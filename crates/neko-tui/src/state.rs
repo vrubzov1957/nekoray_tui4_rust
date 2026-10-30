@@ -505,7 +505,19 @@ impl UiCatalog {
 
 #[derive(Debug, Clone)]
 pub enum ModalState {
-    Help,
+    /// The `?` screen: every binding this build has, grouped by context.
+    ///
+    /// It carries a scroll offset because the list is longer than the window — with the WARP row and
+    /// the modal keys the help screen runs past 86 % of a 40-row terminal, and before this field the
+    /// bottom of the list was simply unreachable: the modal swallowed every press, so the arrows did
+    /// nothing and the last contexts could not be read at all.
+    ///
+    /// The offset is **clamped by the render**, which is the only code that knows how tall the view
+    /// is (`modal::render`), and written back the same way the `m` window's is. `u16::MAX` from `End`
+    /// is therefore a legal stored value: the next frame lands it on the last page.
+    Help {
+        scroll: u16,
+    },
     AddServers {
         input: String,
         source_kind: SourceKind,
@@ -688,6 +700,54 @@ pub enum ModalState {
     /// (ADR-0037), which is the same mistake as a lit control with nothing behind it.
     TunAuthorization {
         message: String,
+    },
+    /// `shift+t` — attach the TUN to the **row under the cursor's** AUX channel (`ADR-0169`).
+    ///
+    /// Three variants rather than one with a flag, because the three answers carry different keys:
+    /// only the confirmation has anything for `Enter` to do, and the other two are `Esc`-only. A
+    /// single variant with an `enabled: bool` would make "nothing to confirm" and "confirm" the same
+    /// state with a hidden difference — the shape this codebase refuses everywhere else.
+    ///
+    /// The bodies are composed when the key is pressed, from the snapshot the press was made
+    /// against, for the reason `ChainPrompt` and the layer bodies are: a modal that recomputed its
+    /// text at render time would rewrite itself under the user's cursor.
+    ///
+    /// # Three fields, three jobs — and the keys are **not** in the body
+    ///
+    /// `title` is the line the box opens with (`AUX TUN: Confirmation`), `body` is the prose, and
+    /// `hint` is the key line the renderer **pins to the bottom** of the box. The hint used to be the
+    /// last sentence of `body`, which meant it moved with the prose and sat among it; splitting it out
+    /// is what lets the modal look like the `m` window, where the actions are one row of their own.
+    /// It is composed here rather than derived at render time for the same reason the body is: the
+    /// keys a modal offers are a property of the answer it gives, and the confirmation's `Enter` has
+    /// no counterpart in the two refusals.
+    TunAuxConfirm {
+        /// The server whose AUX channel will carry the TUN. Carried rather than re-derived at
+        /// confirm time, because the cursor may have moved: the modal names a row, and `Enter` must
+        /// act on the row it named.
+        server_id: ServerId,
+        title: String,
+        body: String,
+        hint: String,
+    },
+    /// The row has no AUX channel, so there is nothing to attach the TUN to. `Esc` only — and the
+    /// body names `+` and `shift+<n>`, because the fix is one keystroke away and a refusal that does
+    /// not say so is a dead end.
+    TunAuxNeedsAux {
+        title: String,
+        body: String,
+        hint: String,
+    },
+    /// The row is a zapret strategy, and a TUN on the raw tier is the one placement this product
+    /// cannot serve (`ADR-0169`): the exit's egress is a container whose own traffic goes through the
+    /// TUN, so pointing the TUN at the exit closes a loop instead of opening a path.
+    ///
+    /// A modal rather than a notice, and it names the alternative — the exit's own SOCKS port — which
+    /// is what the user actually wanted from `shift+t`.
+    TunAuxZapret {
+        title: String,
+        body: String,
+        hint: String,
     },
     BackendTransition {
         target: BackendMode,
@@ -1851,6 +1911,90 @@ impl UiState {
             .count()
     }
 
+    /// How many of the ready channels are also published on the LAN.
+    ///
+    /// The header's `(N LAN)` counter. It is a **subset** of [`Self::effective_connection_count`],
+    /// not a third population: the same readiness filter decides both, so the parenthesised number
+    /// can never exceed the one in front of it. `share_lan` is the applied fact — the listener is
+    /// bound to a LAN address rather than to loopback — so nothing here re-derives it.
+    #[must_use]
+    pub fn lan_shared_connection_count(&self) -> usize {
+        self.runtime
+            .applied
+            .connections
+            .iter()
+            .filter(|connection| {
+                connection.share_lan
+                    && runtime_slot_ready(
+                        &self.runtime,
+                        if connection.primary {
+                            RuntimeSlot::Primary
+                        } else {
+                            RuntimeSlot::Aux
+                        },
+                    )
+            })
+            .count()
+    }
+
+    /// How many zapret exits are serving as SOCKS channels right now.
+    ///
+    /// A zapret exit **is** an AUX channel: it publishes a local port, a client dials it, and the only
+    /// thing separating it from a server's AUX connection is that the storage is a container rather
+    /// than a slot (`ADR-0042`). The header counts it for that reason — a machine whose only way out
+    /// is a strategy used to read `RUNTIME OFF` in grey while a listener was answering on
+    /// `127.0.0.1:<port>`, which is the claim `ADR-0037` forbids this interface to make.
+    ///
+    /// Read from [`neko_control::ZapretExitRow::is_connected_channel`] and deliberately **not** from
+    /// `RuntimeSlot::Zapret`: the slot says the engine is up, the row says a listener answers. A tier
+    /// that is running with no published port serves nothing a user can point at, so counting it
+    /// would put a number in the header that no client can use.
+    #[must_use]
+    pub fn zapret_channel_count(&self) -> usize {
+        self.zapret_exits.as_ref().map_or(0, |status| {
+            status
+                .exits
+                .iter()
+                .filter(|row| row.is_connected_channel())
+                .count()
+        })
+    }
+
+    /// The subset of [`Self::zapret_channel_count`] another device can reach.
+    ///
+    /// `lan_endpoint` rather than `share_lan`, and the difference is not pedantry: for a container
+    /// exit `share_lan` is the *container's* publish address, which on Windows lives inside the WSL2
+    /// distribution where no phone can reach it (`ADR-0159`). `lan_endpoint` is stamped only when the
+    /// host-side publication is actually running, so it is the field that means "reachable".
+    #[must_use]
+    pub fn zapret_lan_channel_count(&self) -> usize {
+        self.zapret_exits.as_ref().map_or(0, |status| {
+            status
+                .exits
+                .iter()
+                .filter(|row| row.is_connected_channel() && row.lan_endpoint.is_some())
+                .count()
+        })
+    }
+
+    /// Every SOCKS channel the header counts: the runtime's own connections **plus** the zapret exits.
+    ///
+    /// One number, one place. The title row and the header's colour both read this, so the count can
+    /// never say `1 SOCKS` on a grey header or `RUNTIME OFF` next to a serving listener.
+    #[must_use]
+    pub fn socks_channel_count(&self) -> usize {
+        self.effective_connection_count() + self.zapret_channel_count()
+    }
+
+    /// The LAN-shared subset of [`Self::socks_channel_count`].
+    ///
+    /// A subset of the number in front of it, by construction: both halves add the same two
+    /// populations in the same order.
+    #[must_use]
+    pub fn socks_lan_channel_count(&self) -> usize {
+        self.lan_shared_connection_count() + self.zapret_lan_channel_count()
+    }
+
     #[must_use]
     pub fn primary_connection(&self) -> Option<&AppliedConnection> {
         if !runtime_slot_ready(&self.runtime, RuntimeSlot::Primary) {
@@ -1868,6 +2012,20 @@ impl UiState {
         self.primary_connection().is_some()
     }
 
+    /// Whether a **proxy server** — a node on the Primary or the AUX role — is serving.
+    ///
+    /// This is the header's green, and it is deliberately narrower than
+    /// [`Self::socks_channel_count`] > 0: a zapret exit is a *channel* (it counts in the title
+    /// row's number) but it is not a proxy *server* — the machine is exiting through a strategy's
+    /// container, and no node of the catalogue is connected. The maintainer's revision is explicit:
+    /// green means "a proxy server is on", and a runtime whose only way out is an exit keeps the
+    /// channel grey instead. One predicate, read by the colour alone — the count keeps its own,
+    /// wider one, so neither can drift into the other's meaning.
+    #[must_use]
+    pub fn proxy_server_active(&self) -> bool {
+        self.effective_connection_count() > 0
+    }
+
     /// Whether an AUX channel is up while the Primary role is not.
     ///
     /// The state the header's sixth colour exists for. An AUX-only runtime is a listener that is
@@ -1881,9 +2039,59 @@ impl UiState {
         !self.primary_active() && runtime_slot_ready(&self.runtime, RuntimeSlot::Aux)
     }
 
+    /// Whether the TUN is up **and has a channel to exit through**.
+    ///
+    /// The second half is not pedantry. The slot is the observed fact, but a TUN slot with nothing
+    /// behind it is a capture that would black-hole the machine, so the plane is only "active" when
+    /// the thing it dials is up too. Before `ADR-0169` that thing could only be the Primary, which is
+    /// why this used to read `primary_active()`. Now the TUN can ride an AUX channel, and an
+    /// AUX-only runtime — no Primary at all — is a perfectly ordinary state for it, so the condition
+    /// is "the Primary **or** the channel the TUN is attached to".
     #[must_use]
     pub fn tun_active(&self) -> bool {
-        self.primary_active() && runtime_slot_ready(&self.runtime, RuntimeSlot::Tun)
+        runtime_slot_ready(&self.runtime, RuntimeSlot::Tun)
+            && (self.primary_active() || self.tun_aux_target().is_some())
+    }
+
+    /// The port the TUN exits through when it rides an AUX channel, or `None` for a Primary TUN or
+    /// no TUN at all (`ADR-0169`).
+    ///
+    /// Read from the **desired** plan rather than from the applied connections, because the target
+    /// is an intent: it is what the next apply will dial, and the gesture that sets it is answered
+    /// before the port is bound.
+    #[must_use]
+    pub fn tun_aux_target(&self) -> Option<u16> {
+        self.runtime
+            .desired
+            .as_ref()
+            .and_then(neko_domain::DesiredRuntime::tun_aux_target)
+    }
+
+    /// The connection the TUN exits through — the Primary's, or the AUX channel it is attached to.
+    ///
+    /// `None` when the TUN is down, and also when it is up but its channel is not in the applied
+    /// snapshot yet: the second is a real state for the moment between the apply and the connection
+    /// landing, and naming a channel that is not there would be the interface claiming a datapath it
+    /// cannot see.
+    #[must_use]
+    pub fn tun_carrier(&self) -> Option<&neko_domain::AppliedConnection> {
+        if !runtime_slot_ready(&self.runtime, RuntimeSlot::Tun) {
+            return None;
+        }
+        match self.tun_aux_target() {
+            Some(port) => self
+                .runtime
+                .applied
+                .connections
+                .iter()
+                .find(|connection| !connection.primary && connection.socks_addr.port() == port),
+            None => self
+                .runtime
+                .applied
+                .connections
+                .iter()
+                .find(|connection| connection.primary),
+        }
     }
 
     /// Whether the zapret raw tier is live.
@@ -2845,6 +3053,74 @@ mod armed_tier_tests {
             });
         }
         runtime
+    }
+
+    /// `ADR-0169`: a TUN riding an AUX channel is **up** with no Primary at all.
+    ///
+    /// This is the state `tun_active` used to refuse — it required `primary_active()` — and the
+    /// refusal was right until the TUN could exit through an AUX channel. The predicate now asks
+    /// "is the plane up *and* is the thing it dials up", which for an AUX TUN is the channel, not
+    /// the Primary.
+    #[test]
+    fn an_aux_tun_is_active_without_a_primary() {
+        let mut state = test_state();
+        let server = ServerId::new();
+        let mut runtime = RuntimeSnapshot::default();
+        runtime.applied.slots.tun = RuntimeStatus::Running;
+        runtime.applied.slots.aux = RuntimeStatus::Running;
+        runtime.applied.connections.push(AppliedConnection {
+            server_id: server,
+            socks_addr: "127.0.0.1:2083".parse().expect("a literal address"),
+            primary: false,
+            share_lan: false,
+        });
+        runtime.observed.slots.push(neko_domain::ObservedSlot {
+            slot: RuntimeSlot::Tun,
+            pid: Some(7),
+            ready: true,
+        });
+        runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(2083),
+            connections: vec![neko_domain::RuntimeConnection {
+                group_id: GroupId::new(),
+                server_id: server,
+                profile_id: ProfileId::new(),
+                socks_port: Some(2083),
+                primary: false,
+                share_lan: false,
+            }],
+            chain: None,
+        });
+        state.runtime = runtime;
+
+        assert!(!state.primary_active(), "the premise: no Primary role");
+        assert!(state.tun_active(), "an AUX TUN is a live plane");
+        assert_eq!(state.tun_aux_target(), Some(2083));
+        assert_eq!(
+            state.tun_carrier().map(|connection| connection.server_id),
+            Some(server),
+            "the `m` window must be able to name the channel"
+        );
+    }
+
+    /// The Primary half is unchanged: a Primary TUN still reports the Primary as its carrier.
+    #[test]
+    fn a_primary_tun_still_names_the_primary() {
+        let mut state = test_state();
+        let runtime = tun_up();
+        let primary = runtime.applied.connections[0].server_id;
+        state.runtime = runtime;
+
+        assert!(state.tun_active());
+        assert_eq!(state.tun_aux_target(), None);
+        assert_eq!(
+            state.tun_carrier().map(|connection| connection.server_id),
+            Some(primary)
+        );
     }
 
     /// An armed tier is **on** for the group and the toggle, and **off** for the header's "is

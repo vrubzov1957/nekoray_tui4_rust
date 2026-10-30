@@ -625,6 +625,7 @@ mod tests {
             profile_id: ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: primary
                 .map(|server_id| RuntimeConnection {
                     group_id: GroupId::new(),

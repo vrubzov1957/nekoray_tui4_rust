@@ -17,7 +17,7 @@ use crossterm::{
 use neko_api::Client;
 use neko_domain::{
     BackendMode, ErrorCode, Event, GroupKind, GroupSummary, OperationKind, OperationState,
-    RuntimeStatus, ServiceAction, SourceKind, SystemProxyStatus, TestOrder,
+    RuntimeStatus, ServerId, ServiceAction, SourceKind, SystemProxyStatus, TestOrder,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
@@ -424,6 +424,14 @@ enum PlaneIntent {
     },
     /// Flip TUN.
     TunToggle,
+    /// Put the TUN on one server's **AUX channel** (`ADR-0169`, `shift+t`).
+    ///
+    /// A separate arm from [`Self::TunToggle`] rather than a payload on it, because the two mean
+    /// different things to the user and to the service: `t` is a statement about the plane with no
+    /// subject, and this one names a row. The service resolves the port, because the port is the
+    /// coordinator's, and it turns the plane **off** when it is already on — which is what makes
+    /// `t` and `shift+t` identical in that state.
+    TunAux { server_id: ServerId },
     /// Run the resolver's enable transaction (§D7): preflight → engine → canary → apply → verify.
     ///
     /// It rides the same pending-work mechanism as the packet planes even though the resolver is
@@ -898,6 +906,7 @@ fn is_backend_action(action: Action) -> bool {
             | Action::DropUnavailable
             | Action::SystemProxy
             | Action::Tun
+            | Action::TunAux
             | Action::Zapret
             | Action::Dns
             // The snapshot keys call the backend, and `Esc` on the main screen cancels a running
@@ -1566,6 +1575,7 @@ fn request_plane(
         PlaneIntent::ZapretArm => "checking the container-router subsystem…",
         PlaneIntent::ZapretOn { .. } => "starting the zapret raw tier…",
         PlaneIntent::TunToggle => "switching TUN…",
+        PlaneIntent::TunAux { .. } => "installing TUN on the AUX channel…",
         // The enable transaction starts a container, waits for it to answer, sweeps upstreams and
         // runs two canaries, so its wait is the longest of the five and the notice says what it is
         // waiting on rather than leaving the user to guess from a frozen button.
@@ -1631,6 +1641,18 @@ async fn run_plane_intent(
         }
         PlaneIntent::TunToggle => Ok(PlaneOutcome {
             runtime: Some(client.toggle_tun().await?),
+            zapret: None,
+            catalog: None,
+            exits: None,
+            dns: None,
+            message: PlaneMessage::Tun,
+        }),
+        // One call, and it is the service that decides which of the two things the gesture means:
+        // with the plane already on it takes it down, and otherwise it attaches it to the channel.
+        // The same message as `TunToggle`, because it is the same plane and the header must not
+        // learn a second way to say "TUN".
+        PlaneIntent::TunAux { server_id } => Ok(PlaneOutcome {
+            runtime: Some(client.toggle_tun_aux(server_id).await?),
             zapret: None,
             catalog: None,
             exits: None,
@@ -2134,6 +2156,183 @@ fn describe_dns_line(dns: &neko_domain::DnsSnapshot) -> String {
         dns.state,
         dns.backend.as_str(),
     )
+}
+
+// ── `shift+t`: the TUN's AUX target (`ADR-0169`) ────────────────────────────────────────────────
+
+/// The port of the AUX channel `server_id` holds, or `None` when it holds none.
+///
+/// Read from the **applied** snapshot, and that is the whole point: "this server has an AUX
+/// connection" is a fact about a bound listener, not about an intent. A server whose enable is still
+/// in flight has no port yet, and the honest answer for it is the same one a server with no channel
+/// gets — try again once the channel is up.
+fn tun_aux_port(state: &UiState, server_id: ServerId) -> Option<u16> {
+    state
+        .runtime
+        .applied
+        .connections
+        .iter()
+        .find(|connection| !connection.primary && connection.server_id == server_id)
+        .map(|connection| connection.socks_addr.port())
+}
+
+/// The row's name, cut to 24 **characters** — the width the maintainer asked the prompt to hold.
+///
+/// Characters, not bytes: a name is user text and may be Cyrillic, and a byte-wise cut would panic
+/// on a boundary or split a letter in half.
+fn short_server_name(name: &str) -> String {
+    const LIMIT: usize = 24;
+    if name.chars().count() <= LIMIT {
+        return name.to_owned();
+    }
+    let mut cut: String = name.chars().take(LIMIT.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// The three lines every `shift+t` prompt prints about the row: its name, its group, its endpoint.
+///
+/// Pure, and separate from the lookup below, because the **shape** is the thing worth asserting —
+/// a name cut to 24 characters, the group in parentheses, one `address:port` — and a test that had to
+/// build a whole catalogue row to check it would be asserting the fixture instead.
+fn tun_aux_subject_lines(name: &str, group: &str, address: &str, port: Option<u16>) -> String {
+    let endpoint = port.map_or_else(|| address.to_owned(), |port| format!("{address}:{port}"));
+    format!(
+        "  name     {}\n  group    ({group})\n  address  {endpoint}\n",
+        short_server_name(name),
+    )
+}
+
+/// The same three lines for a row of the catalogue, or the id when the session has never resolved it.
+fn tun_aux_subject(state: &UiState, server_id: ServerId) -> String {
+    let Some(summary) = state
+        .catalog
+        .summaries
+        .iter()
+        .find(|summary| summary.id == server_id)
+    else {
+        // The row can be one this session has never resolved — a restored snapshot puts a server
+        // into the plan before its group is opened. The id is all that is left, and printing it is
+        // better than printing nothing.
+        return format!("  name     {server_id}\n");
+    };
+    let group = state
+        .groups
+        .iter()
+        .find(|group| group.id == summary.group_id)
+        .map_or_else(String::new, |group| group.name.clone());
+    tun_aux_subject_lines(
+        summary.name.as_ref(),
+        &group,
+        summary.address.as_ref(),
+        Some(summary.port),
+    )
+}
+
+/// The prompt that asks before the TUN is attached to a channel.
+///
+/// A confirmation and not an immediate action, because the TUN captures **everything** the machine
+/// sends and the exit it leaves through changes: the user pressed a key on a row and would otherwise
+/// have moved a system-wide datapath without being told. The body names the channel, its port and the
+/// consequence, in that order — the facts first, then what they mean.
+///
+/// The `title` is the **border title** — the verdict, in the contour, the way `Restore the snapshot?`
+/// and `Active connections / live flows` are — and the keys are a separate pinned line (`hint`). The
+/// heading spent one revision as a line inside the box, which made this modal look like a different
+/// kind of screen from the rest of them; the contour is where the family puts its subject.
+fn tun_aux_confirm_modal(state: &UiState, server_id: ServerId, port: u16) -> ModalState {
+    ModalState::TunAuxConfirm {
+        server_id,
+        title: " AUX TUN: Confirmation ".to_owned(),
+        body: format!(
+            "Attempting TUN for server\n\n{}  channel  socks5 127.0.0.1:{port}\n\n\
+             Every packet this machine sends will leave through this AUX channel instead of the \
+             Primary's. The connection keeps its own SOCKS listener, so a client can keep using \
+             `127.0.0.1:{port}` — `m` shows which channel carries the TUN.",
+            tun_aux_subject(state, server_id),
+        ),
+        hint: " Enter installs TUN on this channel · Esc cancels ".to_owned(),
+    }
+}
+
+/// The refusal for a row with no AUX channel: the answer is two keystrokes away, so the body names
+/// them. `Esc` is the only key — there is nothing to confirm.
+fn tun_aux_needs_aux_modal(state: &UiState, server_id: ServerId) -> ModalState {
+    ModalState::TunAuxNeedsAux {
+        title: " AUX TUN: Not applicable ".to_owned(),
+        body: format!(
+            "Attempting TUN for server\n\n{}\n\
+             This server has no AUX channel, so there is nothing to attach the TUN to.\n\n\
+             Connect it on an AUX channel first:\n\n  \
+             +          the next free slot\n  \
+             shift+<n>  the n-th slot\n\n\
+             Then press `shift+t` again.",
+            tun_aux_subject(state, server_id),
+        ),
+        hint: " Esc closes this message ".to_owned(),
+    }
+}
+
+/// The refusal for a zapret strategy (`ADR-0169`): the one placement this product cannot serve.
+///
+/// The exit's egress is a container, and that container's own traffic already leaves through the
+/// TUN, so pointing the TUN at the exit would close a loop rather than open a path. Naming the
+/// loop is what makes the refusal credible; naming the exit's own SOCKS port is what makes it
+/// useful, because that is the reachability the user asked `shift+t` for.
+fn tun_aux_zapret_modal(state: &UiState) -> ModalState {
+    let strategy = state
+        .zapret_cursor_pos()
+        .and_then(|position| state.zapret_row_at(position))
+        .map(|row| row.name.clone());
+    let Some(strategy) = strategy else {
+        return ModalState::TunAuxZapret {
+            title: " AUX TUN: Not available with zapret ".to_owned(),
+            body: "A TUN cannot exit through the zapret raw tier: the exit's own traffic already \
+                   leaves through the TUN, so pointing the TUN at it would close a loop instead of \
+                   opening a path.\n\n\
+                   Put the cursor on a strategy first, or press `+` on one to publish its exit on a \
+                   local port and point the SOCKS5 client at `127.0.0.1:<port>` — `m` shows the \
+                   endpoint."
+                .to_owned(),
+            hint: " Esc closes this message ".to_owned(),
+        };
+    };
+    // The published port of the exit running this strategy, when there is one. `None` is a real
+    // answer: an exit that is not up has no endpoint to name, and the body then says how to get one.
+    let endpoint = state
+        .zapret_exits
+        .as_ref()
+        .and_then(|status| {
+            status
+                .exits
+                .iter()
+                .find(|row| row.strategy.as_deref() == Some(strategy.as_str()) && row.running)
+                .and_then(|row| row.host_port)
+        })
+        .map(|port| format!("127.0.0.1:{port}"));
+    let reach = endpoint.map_or_else(
+        || {
+            "Press `+` (or `shift+<n>`) on this row to publish the exit, then `m` shows the \
+             `127.0.0.1:<port>` it listens on — that address is what a SOCKS5 client is pointed at."
+                .to_owned()
+        },
+        |endpoint| {
+            format!(
+                "This exit is published on `{endpoint}`. Point the SOCKS5 client at that address — \
+                 the same reachability a TUN would give, without capturing the machine."
+            )
+        },
+    );
+    ModalState::TunAuxZapret {
+        title: " AUX TUN: Not available with zapret ".to_owned(),
+        body: format!(
+            "{strategy} is a zapret strategy, and a TUN cannot exit through the raw tier.\n\n\
+             The exit runs in a container whose own traffic already leaves through the TUN, so \
+             pointing the TUN at the exit would close a loop instead of opening a path. This is the \
+             one placement the product cannot serve.\n\n{reach}"
+        ),
+        hint: " Esc closes this message ".to_owned(),
+    }
 }
 
 /// `Enter` on a row of the `Zapret` view: refuse, and name the keys that do work.
@@ -3116,6 +3315,35 @@ fn perform_action(
             // stopping zapret. Deleting it is therefore the whole of "the two now coexist": no
             // modal, no auto-disable, and no predicate to consult (ADR-0048).
             request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
+        }
+        Action::TunAux => {
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            // The row the gesture is about, resolved before anything is asked. A zapret strategy is
+            // not a channel at all, so it gets its own answer instead of "you have no AUX channel"
+            // (`ADR-0169`: the container's egress goes through the TUN, so pointing the TUN at the
+            // exit closes a loop).
+            if state.zapret_view {
+                state.modal = Some(tun_aux_zapret_modal(state));
+                return Ok(());
+            }
+            let Some(server_id) = state.cursor_id else {
+                state.set_notice("no server under the cursor".to_owned());
+                return Ok(());
+            };
+            // `t` and `shift+t` are the same gesture once the plane is up: the second one only says
+            // *where* to put it, and there is nothing to say about where to put something that is
+            // already there. Both take it down.
+            if state.tun_active() {
+                request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
+                return Ok(());
+            }
+            let Some(port) = tun_aux_port(state, server_id) else {
+                state.modal = Some(tun_aux_needs_aux_modal(state, server_id));
+                return Ok(());
+            };
+            state.modal = Some(tun_aux_confirm_modal(state, server_id, port));
         }
         Action::ResetRuntime => {
             if refuse_while_switching(state, pending) {
@@ -4406,6 +4634,9 @@ fn handle_modal_key(
                     | ModalState::LayerSaveConfirm { .. }
                     | ModalState::LayerRestoreConfirm { .. }
                     | ModalState::LayerRefused { .. }
+                    // `shift+t`'s confirmation is the same shape: one subject, no fields, so plain
+                    // `Enter` is its confirm.
+                    | ModalState::TunAuxConfirm { .. }
             ));
     // The `WARP` add modal is **not** in this generic submit list: plain `Enter` activates the row
     // under the cursor, which is what the cursor list is for, and the row that creates is a row the
@@ -4856,6 +5087,29 @@ fn handle_modal_key(
                 return Ok(true);
             }
             state.modal = Some(modal);
+        }
+        ModalState::TunAuxConfirm { server_id, .. } => {
+            if submit {
+                request_plane(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    PlaneIntent::TunAux {
+                        server_id: *server_id,
+                    },
+                );
+                return Ok(true);
+            }
+            state.modal = Some(modal);
+        }
+        // The two refusals have nothing to confirm, so `Enter` dismisses them exactly as Esc does —
+        // the same rule `ZapretAuxOnly` follows. Leaving them on `Esc` alone would trap the user in
+        // the one interaction where the obvious key does nothing.
+        ModalState::TunAuxNeedsAux { .. } | ModalState::TunAuxZapret { .. }
+            if submit || key.code == KeyCode::Enter =>
+        {
+            return Ok(true);
         }
         ModalState::BackendTransition {
             target,
@@ -5617,6 +5871,26 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
+        // The `?` screen is taller than its window, and this modal swallows every press (`F-33`) —
+        // so before these arms the bottom of the list was **unreachable**: the arrows did nothing and
+        // the last contexts (Groups, Profiles, Modal) could not be read at all. The keys are the ones
+        // the `m` window already taught, so the two scrolling screens do not need two hands.
+        //
+        // `End` stores a sentinel rather than a computed maximum, for the reason the `m` window's does:
+        // the render clamps the offset against the height it measured and writes it back, so nothing
+        // here needs a frame.
+        ModalState::Help { scroll } => {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = u16::MAX,
+                _ => {}
+            }
+            state.modal = Some(modal);
+        }
         _ => {
             if key.code != KeyCode::Enter {
                 state.modal = Some(modal);
@@ -6166,6 +6440,7 @@ mod reset_tests {
                 profile_id: ProfileId::new(),
                 socks_enabled: true,
                 tun_enabled: false,
+                tun_aux_port: None,
                 connections: desired,
                 chain: None,
             }),
@@ -6463,6 +6738,125 @@ mod zapret_view_refusal_tests {
     #[test]
     fn latency_stays_a_server_row_action_and_is_spared_by_the_caller() {
         assert!(is_server_row_action(Action::Latency));
+    }
+}
+
+/// `ADR-0169`: the `shift+t` prompts, and the three facts they have to get right.
+///
+/// The bodies are composed when the key is pressed, so what is worth asserting is the **shape** —
+/// a name cut to 24 characters, the group in parentheses, one `address:port`, and the channel's own
+/// port — rather than the prose around it.
+#[cfg(test)]
+mod tun_aux_prompt_tests {
+    use super::{
+        short_server_name, tun_aux_confirm_modal, tun_aux_subject_lines, tun_aux_zapret_modal,
+    };
+    use crate::state::{ModalState, test_state};
+
+    /// The maintainer's width, and the two ways to get it wrong: not cutting at all, and cutting by
+    /// bytes.
+    #[test]
+    fn a_long_name_is_cut_to_twenty_four_characters() {
+        assert_eq!(short_server_name("short"), "short");
+        let long = "a".repeat(40);
+        let cut = short_server_name(&long);
+        assert_eq!(cut.chars().count(), 24, "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
+        // A Cyrillic name is cut by **characters**: a byte-wise cut would either panic on a boundary
+        // or split a letter, and a name is user text that is often not ASCII.
+        let cyrillic = "сервер".repeat(6);
+        assert_eq!(short_server_name(&cyrillic).chars().count(), 24);
+    }
+
+    /// The three lines: the name, the group in parentheses, and the endpoint.
+    #[test]
+    fn the_subject_names_the_row_its_group_and_its_address() {
+        let subject = tun_aux_subject_lines("node-a", "Main", "example.com", Some(443));
+        assert!(subject.contains("name     node-a"), "{subject}");
+        assert!(subject.contains("group    (Main)"), "{subject}");
+        assert!(subject.contains("address  example.com:443"), "{subject}");
+    }
+
+    /// A row with no port is printed as its bare address rather than as `address:None`.
+    #[test]
+    fn a_row_without_a_port_prints_only_its_address() {
+        let subject = tun_aux_subject_lines("node-a", "Main", "example.com", None);
+        assert!(subject.contains("address  example.com\n"), "{subject}");
+    }
+
+    /// The confirmation names the channel's own port, and it separates the three things the modal is
+    /// made of: the heading, the prose, and the keys.
+    ///
+    /// The last part is the maintainer's request — `Enter`/`Esc` used to end the paragraph, which made
+    /// them read as the last sentence rather than as the thing to press. They are now a `hint` the
+    /// renderer pins to the bottom, so the body must **not** carry them.
+    #[test]
+    fn the_confirmation_names_the_channel_and_the_keys() {
+        let state = test_state();
+        let Some(ModalState::TunAuxConfirm {
+            title, body, hint, ..
+        }) = Some(tun_aux_confirm_modal(
+            &state,
+            neko_domain::ServerId::new(),
+            2083,
+        ))
+        else {
+            panic!("the confirmation is its own variant");
+        };
+        assert_eq!(
+            title, " AUX TUN: Confirmation ",
+            "the verdict is the border title, TUN in capitals, as asked"
+        );
+        assert!(body.contains("Attempting TUN for server"), "{body}");
+        assert!(body.contains("127.0.0.1:2083"), "{body}");
+        assert!(
+            !body.contains("Enter") && !body.contains("Esc"),
+            "the keys belong to the footer, not to the prose: {body}"
+        );
+        assert!(hint.contains("Enter installs TUN"), "{hint}");
+        assert!(hint.contains("Esc cancels"), "{hint}");
+    }
+
+    /// The two refusals are `Esc`-only, and their headings say so before the prose does: the answer
+    /// (`Not applicable` / `Not available with zapret`) is the first line of the box.
+    #[test]
+    fn the_refusals_are_titled_and_esc_only() {
+        use super::tun_aux_needs_aux_modal;
+
+        let state = test_state();
+        let Some(ModalState::TunAuxNeedsAux { title, body, hint }) = Some(tun_aux_needs_aux_modal(
+            &state,
+            neko_domain::ServerId::new(),
+        )) else {
+            panic!("the no-channel refusal is its own variant");
+        };
+        assert_eq!(title, " AUX TUN: Not applicable ");
+        assert!(body.contains("no AUX channel"), "{body}");
+        assert!(!body.contains("Esc"), "the key is in the footer: {body}");
+        assert!(hint.contains("Esc"), "{hint}");
+        assert!(
+            !hint.contains("Enter"),
+            "there is nothing to confirm: {hint}"
+        );
+
+        let Some(ModalState::TunAuxZapret { title, hint, .. }) = Some(tun_aux_zapret_modal(&state))
+        else {
+            panic!("the zapret refusal is its own variant");
+        };
+        assert_eq!(title, " AUX TUN: Not available with zapret ");
+        assert!(hint.contains("Esc"), "{hint}");
+    }
+
+    /// With no strategy under the cursor the zapret refusal still refuses, and still says what to do:
+    /// a modal that only said "not supported" would leave the user pressing the key again.
+    #[test]
+    fn the_zapret_refusal_points_at_the_cursor_and_the_exit() {
+        let state = test_state();
+        let Some(ModalState::TunAuxZapret { body, .. }) = Some(tun_aux_zapret_modal(&state)) else {
+            panic!("the zapret refusal is its own variant");
+        };
+        assert!(body.contains("cannot exit through"), "{body}");
+        assert!(body.contains("SOCKS"), "{body}");
     }
 }
 
@@ -7123,6 +7517,7 @@ mod chain_intercept_tests {
             profile_id: neko_domain::ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: connections
                 .iter()
                 .map(|(server_id, primary)| neko_domain::RuntimeConnection {
@@ -7210,6 +7605,7 @@ mod chain_intercept_tests {
             profile_id: neko_domain::ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: vec![neko_domain::RuntimeConnection {
                 group_id: GroupId::new(),
                 server_id: id,
@@ -7630,6 +8026,7 @@ mod layer_key_tests {
             profile_id: neko_domain::ProfileId::new(),
             socks: true,
             tun: false,
+            tun_slot: None,
             system_proxy: false,
             chain: neko_domain::ChainOutcome::Off,
             primary: None,

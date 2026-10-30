@@ -6,11 +6,11 @@ use crate::{
         GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
         LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction, PreviewImport,
         ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules,
-        ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire,
-        UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
-        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
-        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
-        ZapretTestRequest,
+        ServerAction, SetGroup, StartTest, SystemProxyAction, TUN_AUX_PATH, TestModeWire,
+        TestScopeWire, TunAuxAction, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH,
+        ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH,
+        ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH,
+        ZapretEnable, ZapretExitDown, ZapretExitLan, ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -135,6 +135,7 @@ impl ApiServer {
             // its meaning and its clients, and this one is what the Share modal uses.
             .route(LAN_SET_PATH, post(set_lan))
             .route("/v1/runtime/tun", post(toggle_tun))
+            .route(TUN_AUX_PATH, post(toggle_tun_aux))
             .route("/v1/runtime/stop", post(stop_runtime))
             .route(CHAIN_PATH, post(set_chain))
             .route(DISCONNECT_PATH, post(disconnect_primary))
@@ -528,6 +529,18 @@ async fn toggle_tun(
     State(s): State<ApiState>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.toggle_tun().await?))
+}
+
+/// `POST /v1/runtime/tun/aux` — put the TUN on one server's AUX channel (`ADR-0169`).
+///
+/// The handler adds nothing: whether the server has an AUX channel, whether the TUN is already up,
+/// and whether the row is a zapret exit are all service answers, because a remote client and the TUI
+/// have to get the same refusals in the same words (`CD-19` puts the invariants in the daemon).
+async fn toggle_tun_aux(
+    State(s): State<ApiState>,
+    Json(v): Json<TunAuxAction>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(s.app.toggle_tun_aux(v.server_id).await?))
 }
 
 /// Turn chain intent on or off (handbook §4.2, `CD-01`, `CD-16`).

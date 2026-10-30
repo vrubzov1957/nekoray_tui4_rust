@@ -32,13 +32,13 @@ use crate::app::{AppService, LayerStage};
 use crate::zapret::{ZapretExitRow, ZapretExitTarget};
 use neko_domain::{
     ChainOutcome, DesiredRuntime, ErrorCode, LAYER_LOG_CANCELLED, LAYER_LOG_CAPTURE_REFUSED,
-    LAYER_LOG_CAPTURED, LAYER_LOG_PARTIAL, LAYER_LOG_PREVIEWED, LAYER_LOG_RECOVERY_NEEDED,
-    LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED, LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET,
-    LAYER_SCHEMA_VERSION, LayerExit, LayerMember, LayerPreview, LayerSummary, LayerWarning,
-    OperationId, OperationKind, OperationSnapshot, PublicError, RestoreCapabilities, RestoreFacts,
-    RestorePlan, RestoreRefusal, RestoreVerdict, RuntimeConnection, RuntimeLayer, RuntimeSlot,
-    RuntimeSnapshot, ServerFacts, ServerId, SkipReason, Skipped, SystemProxyStatus,
-    ZapretEngineStatus,
+    LAYER_LOG_CAPTURED, LAYER_LOG_LEGACY_TUN, LAYER_LOG_PARTIAL, LAYER_LOG_PREVIEWED,
+    LAYER_LOG_RECOVERY_NEEDED, LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED,
+    LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET, LAYER_SCHEMA_VERSION, LayerExit, LayerMember,
+    LayerPreview, LayerSummary, LayerWarning, OperationId, OperationKind, OperationSnapshot,
+    PublicError, RestoreCapabilities, RestoreFacts, RestorePlan, RestoreRefusal, RestoreVerdict,
+    RuntimeConnection, RuntimeLayer, RuntimeSlot, RuntimeSnapshot, ServerFacts, ServerId,
+    SkipReason, Skipped, SystemProxyStatus, ZapretEngineStatus,
 };
 use neko_platform::elevation::tun_ready;
 use neko_platform::net::port_is_free;
@@ -129,6 +129,31 @@ fn slot_of_port(port: u16, base: u16) -> Option<u16> {
         .then_some(slot)
 }
 
+/// The slot a layer records for a TUN that is riding an AUX channel (`ADR-0169`), or `None` for a
+/// Primary TUN.
+///
+/// The direction is *port → slot*, and the layer stores the slot because a slot is what survives a
+/// change of base (§5.4). Two conditions have to hold before a slot is recorded, and the second is
+/// the one that matters: the port has to fall inside the block **and** an AUX member has to hold the
+/// slot it maps to. Recording a target no member holds would write a layer that
+/// [`RuntimeLayer::integrity`] rejects — and a snapshot that cannot be read back is a worse outcome
+/// than one that names the Primary, because the Primary TUN is at least restorable.
+///
+/// A base that moved between the connect and the save makes the first condition fail, and the TUN
+/// then records as the Primary's. That is the same hazard every pinned exit already has
+/// ([`slot_for_port`]); it is named here rather than fixed, because fixing it means storing the base
+/// in the plan rather than in the layer.
+fn tun_target_slot(
+    desired: Option<&DesiredRuntime>,
+    aux: &[LayerMember],
+    base: u16,
+) -> Option<u16> {
+    desired
+        .and_then(DesiredRuntime::tun_aux_target)
+        .and_then(|port| slot_for_port(port, base))
+        .filter(|slot| aux.iter().any(|member| member.slot == Some(*slot)))
+}
+
 /// Build the plan's target — **the only place** a `DesiredRuntime` is built from a restore plan
 /// (`§9.1`).
 ///
@@ -176,6 +201,11 @@ pub(crate) fn build_target(
         profile_id: plan.profile_id,
         socks_enabled: plan.socks && !connections.is_empty(),
         tun_enabled: plan.tun,
+        // The plan names the channel; this is the one place that knows which base is in force, so
+        // this is the one place that turns the slot into the port the TUN will dial (`ADR-0169`).
+        tun_aux_port: plan
+            .tun_slot
+            .and_then(|slot| neko_domain::ports::aux_port(base_now, slot)),
         connections,
         chain: if plan.chain == ChainOutcome::On {
             chain
@@ -538,6 +568,11 @@ impl AppService {
         let chain = intent
             .as_ref()
             .is_some_and(|desired| desired.chain.is_some());
+        // C-9 — the TUN's target. The plan names a **port**, and a port is what a layer must not
+        // store: it is `base + slot`, and the base can move. So the port is turned back into the
+        // slot that pins it, the same way an exit's published port is (`slot_for_port`, §5.4). A
+        // `None` here means the TUN was on the Primary — the only other possibility.
+        let tun_slot = tun_target_slot(intent.as_ref(), &aux, base);
         let layer = RuntimeLayer {
             schema_version: LAYER_SCHEMA_VERSION,
             saved_at_ms: now_ms(),
@@ -545,6 +580,7 @@ impl AppService {
             profile_name_hint: profile.name.clone(),
             socks: intent.as_ref().is_some_and(|desired| desired.socks_enabled),
             tun: intent.as_ref().is_some_and(|desired| desired.tun_enabled),
+            tun_slot,
             system_proxy: self.system_proxy_status().await.status == SystemProxyStatus::Enabled,
             chain,
             tier_armed: engine_armed && zapret.is_empty() && !chain,
@@ -859,6 +895,17 @@ impl AppService {
             .with_revision(applied_generation));
         }
         let facts = self.restore_facts(&layer).await?;
+        // Say it once, at the only place both restore sources pass through: a row written before
+        // the TUN had a target cannot name one, and the plan reads it as the Primary's (`ADR-0169`).
+        if layer.schema_version < neko_domain::LAYER_SCHEMA_VERSION && layer.tun {
+            tracing::info!(
+                target: LAYER_LOG_TARGET,
+                event = LAYER_LOG_LEGACY_TUN,
+                saved_schema = layer.schema_version,
+                schema = neko_domain::LAYER_SCHEMA_VERSION,
+                "the saved snapshot predates TUN targets; its TUN is restored on the Primary"
+            );
+        }
         let plan = match neko_domain::plan_restore(&layer, &facts, RESTORE_CAPS) {
             RestoreVerdict::Ready(plan) => plan,
             RestoreVerdict::Refused(refusal) => {
@@ -1452,6 +1499,7 @@ impl AppService {
                 profile_id: profile.id,
                 socks_enabled: false,
                 tun_enabled: false,
+                tun_aux_port: None,
                 connections: Vec::new(),
                 chain: None,
             },
@@ -1704,6 +1752,7 @@ mod tests {
             profile_id: ProfileId::new(),
             socks: true,
             tun: false,
+            tun_slot: None,
             system_proxy: false,
             chain: ChainOutcome::Off,
             primary,
@@ -1746,6 +1795,98 @@ mod tests {
         let id = ServerId::new();
         let snapshot = snapshot(vec![connection(ServerId::new(), false, 2081)], 1);
         assert_eq!(slot_for(&snapshot, id, 2080), None);
+    }
+
+    // ── ADR-0169: the TUN's target, both directions ──────────────────────────────────────────────
+
+    /// **Restore** direction: the plan names a slot, and the target names the port that slot pins
+    /// under the base in force — not the port it pinned when the layer was saved.
+    #[test]
+    fn a_plan_target_becomes_the_port_its_slot_pins_now() {
+        let mut plan = plan_with(None, vec![member(ServerId::new(), Some(3))]);
+        plan.tun = true;
+        plan.tun_slot = Some(3);
+        assert_eq!(build_target(&plan, 2080, 1, None).tun_aux_port, Some(2083));
+        // The same layer under a moved base dials the moved port.
+        assert_eq!(build_target(&plan, 3080, 1, None).tun_aux_port, Some(3083));
+    }
+
+    /// A plan with no target is a **Primary** TUN, and that must stay `None` rather than become the
+    /// first AUX port.
+    #[test]
+    fn a_plan_without_a_target_builds_a_primary_tun() {
+        let mut plan = plan_with(None, vec![member(ServerId::new(), Some(1))]);
+        plan.tun = true;
+        let target = build_target(&plan, 2080, 1, None);
+        assert!(target.tun_enabled);
+        assert_eq!(target.tun_aux_port, None);
+    }
+
+    /// **Capture** direction: the port becomes the slot, and only when an AUX member holds it.
+    #[test]
+    fn the_target_slot_comes_back_from_the_port() {
+        let server = ServerId::new();
+        let aux = vec![member(server, Some(3))];
+        let desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(2083),
+            connections: vec![desired_connection(server, false)],
+            chain: None,
+        };
+        assert_eq!(tun_target_slot(Some(&desired), &aux, 2080), Some(3));
+    }
+
+    /// A port outside the block cannot be a slot, so it records as a Primary TUN rather than as a
+    /// target the next read would reject.
+    #[test]
+    fn a_target_outside_the_block_records_no_slot() {
+        let aux = vec![member(ServerId::new(), Some(3))];
+        let desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(9000),
+            connections: Vec::new(),
+            chain: None,
+        };
+        assert_eq!(tun_target_slot(Some(&desired), &aux, 2080), None);
+    }
+
+    /// A slot no member holds records nothing: the layer has to stay inside `I-8`, and a snapshot
+    /// that cannot be read back is worse than one that names the Primary.
+    #[test]
+    fn a_target_no_member_holds_records_no_slot() {
+        let aux = vec![member(ServerId::new(), Some(1))];
+        let desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(2083),
+            connections: Vec::new(),
+            chain: None,
+        };
+        assert_eq!(tun_target_slot(Some(&desired), &aux, 2080), None);
+    }
+
+    /// No TUN, no target — in either direction.
+    #[test]
+    fn a_plan_without_the_tun_has_no_target() {
+        let aux = vec![member(ServerId::new(), Some(3))];
+        let desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: Some(2083),
+            connections: Vec::new(),
+            chain: None,
+        };
+        assert_eq!(tun_target_slot(Some(&desired), &aux, 2080), None);
     }
 
     /// §9.1: the target's generation is the applied one plus one.
@@ -2032,6 +2173,7 @@ mod tests {
             profile_id: ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: vec![desired_connection(id, true)],
             chain: None,
         };

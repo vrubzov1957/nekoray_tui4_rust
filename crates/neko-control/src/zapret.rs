@@ -4467,6 +4467,7 @@ mod tests {
             profile_id: neko_domain::ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: vec![planned(server, 2085)],
             chain: None,
         });
@@ -4487,6 +4488,7 @@ mod tests {
             profile_id: neko_domain::ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: vec![planned(upcoming, 2081)],
             chain: None,
         });

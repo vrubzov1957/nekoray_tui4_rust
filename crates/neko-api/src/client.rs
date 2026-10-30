@@ -3,8 +3,8 @@ use crate::wire::{
     DISCONNECT_PATH, DeleteGroup, GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH,
     LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction,
     PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
-    ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
-    TestScopeWire, UpdateGroup, UpdateServerText,
+    ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TUN_AUX_PATH, TestModeWire,
+    TestScopeWire, TunAuxAction, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -772,6 +772,28 @@ impl Client {
         match self {
             Self::Embedded(a) => a.toggle_tun().await,
             Self::Remote(r) => r.request(Method::POST, "/v1/runtime/tun", None).await,
+        }
+    }
+    /// Put the TUN on `server_id`'s **AUX channel** rather than on the Primary (`ADR-0169`).
+    ///
+    /// The two arms take the same argument because the decision is the service's, not the
+    /// transport's: whether the row has an AUX channel at all, whether a TUN is already up (in which
+    /// case either gesture takes it down), and whether the row is one the TUN cannot ride are all
+    /// answered by the same `AppService` the remote arm reaches over HTTP.
+    pub async fn toggle_tun_aux(
+        &self,
+        server_id: ServerId,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.toggle_tun_aux(server_id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    TUN_AUX_PATH,
+                    Some(value(&TunAuxAction { server_id })?),
+                )
+                .await
+            }
         }
     }
     /// Turn chain intent on or off (handbook §4.2, `CD-01`).
@@ -1619,5 +1641,26 @@ mod tests {
             );
             assert_eq!(path, remote);
         }
+    }
+
+    /// `ADR-0169`: the AUX TUN gesture has both arms, and the remote one names the route the server
+    /// registers.
+    ///
+    /// The same source-parity guard as the layer's, for the same failure: a method whose `Embedded`
+    /// arm works and whose `Remote` arm was forgotten compiles and turns a feature silently
+    /// embedded-only. The subject is a `ServerId` here and a `ServerAction`-shaped body on the wire,
+    /// so both halves are asserted: the call and the payload.
+    #[test]
+    fn client_parity_tun_aux() {
+        let source = include_str!("client.rs");
+        assert!(
+            source.contains("Self::Embedded(a) => a.toggle_tun_aux(server_id).await"),
+            "the embedded arm is missing"
+        );
+        assert!(source.contains("TUN_AUX_PATH"), "the remote arm is missing");
+        assert!(
+            source.contains("&TunAuxAction { server_id }"),
+            "the remote arm must send the server it acts on"
+        );
     }
 }

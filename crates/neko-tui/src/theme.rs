@@ -24,13 +24,17 @@ pub const BROWN: Color = Color::Rgb(180, 138, 92);
 // Go-reference header palette. The entire title row changes surface so runtime ownership is
 // legible at a glance: idle gray, SOCKS green, system proxy blue, TUN red.
 pub const HEADER_IDLE_SURFACE: Color = Color::Rgb(43, 45, 62);
-/// The header surface when an **AUX channel is up and no Primary role is held**.
+/// The header surface when **a channel is up but no proxy server holds the runtime**.
 ///
-/// A deliberate step *lighter* than [`HEADER_IDLE_SURFACE`] rather than a new hue: the state has no
-/// mode colour to borrow (nothing owns the runtime), but it is also not the idle surface — a channel
-/// is listening. The lighter grey is the whole of the signal, and it is why this is a surface of its
-/// own instead of a reuse of the idle one with a different label.
-pub const HEADER_AUX_SURFACE: Color = Color::Rgb(54, 57, 76);
+/// Created for the AUX-only state (`ADR-0064`, hence the old `HEADER_AUX_SURFACE` name) and widened
+/// when the maintainer reserved green for proxy servers (`ADR-0173`): a runtime whose only listener
+/// is a zapret exit has a channel answering and not a single catalogue node connected, which is the
+/// same fact the AUX-only grey was already carrying. A deliberate step *lighter* than
+/// [`HEADER_IDLE_SURFACE`] rather than a new hue: the state has no mode colour to borrow (nothing
+/// owns the runtime), but it is also not the idle surface — a channel is listening. The lighter grey
+/// is the whole of the signal, and it is why this is a surface of its own instead of a reuse of the
+/// idle one with a different label.
+pub const HEADER_CHANNEL_SURFACE: Color = Color::Rgb(54, 57, 76);
 pub const HEADER_SOCKS_SURFACE: Color = Color::Rgb(41, 64, 57);
 pub const HEADER_SYSTEM_SURFACE: Color = Color::Rgb(41, 59, 82);
 pub const HEADER_TUN_SURFACE: Color = Color::Rgb(74, 45, 56);

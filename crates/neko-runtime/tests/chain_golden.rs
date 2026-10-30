@@ -100,6 +100,7 @@ fn input(chain: Option<ChainRoute>, aux_is_sidecar: bool) -> CompileInput {
             profile_id: ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: vec![
                 connection(primary_id, 2080, true),
                 connection(aux_id, 2081, false),

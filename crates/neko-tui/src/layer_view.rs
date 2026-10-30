@@ -362,6 +362,9 @@ pub fn reason_sentence(reason: &SkipReason) -> String {
         SkipReason::ChainTunDisabled => "TUN is not restored together with the chain".to_owned(),
         SkipReason::ChainNoAuxLeft => "no AUX member could join the chain".to_owned(),
         SkipReason::NeedsPrimary => "there is no primary to serve it".to_owned(),
+        SkipReason::TunChannelGone => {
+            "the AUX channel the TUN was attached to was not restored".to_owned()
+        }
         SkipReason::PortBusy { port } => format!("port {port} is taken by another process"),
         SkipReason::NotAuthorized => "TUN is not authorized (no helper)".to_owned(),
         SkipReason::ExternallyModified => {
@@ -407,6 +410,7 @@ mod tests {
             profile_id: ProfileId::new(),
             socks: true,
             tun: false,
+            tun_slot: None,
             system_proxy: false,
             chain: ChainOutcome::On,
             primary: Some(LayerMember {

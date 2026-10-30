@@ -1,5 +1,102 @@
 # Changelog
 
+## Unreleased — iteration 65
+
+### The TUN exits through a port, so an AUX channel can carry it (`ADR-0169`)
+
+- **The question: where does the TUN go?** It is sing-box capturing every packet and forwarding it to a
+  local SOCKS port whose owner holds the upstream — so its choice of exit is a choice of **port**, and
+  until now that port was always the Primary's bridge (2208). `shift+t` attaches it to the AUX channel of
+  the row under the cursor instead, chained or not.
+- **No new inbound, no new port, no new engine.** `compile_aux` emits a config whose only rule is "this
+  inbound → this outbound" with `final: direct` and **no user split rules** — exactly the semantics
+  `tun-bridge-in` exists to provide on the Primary. `tun_config` is handed the AUX's own SOCKS port as
+  `upstream_port`, so the TUN dials a listener that is already there. `tun_bridge_port(base)`'s collision
+  arithmetic is untouched because an AUX TUN binds nothing.
+- **The target is a port, not a server** (`DesiredRuntime::tun_aux_port`). `shift+<n>` onto another server
+  replaces the occupant of the same port and the TUN stays up; removing the last member on that port takes
+  it down. Both rules are enforced once, in `normalize`, so no caller has to remember them.
+- **`t` and `shift+t` are one gesture once the plane is up**: both take the active TUN down, whichever
+  target it had. `t` also clears the target, so the Primary is what the next `t` means.
+- **`POST /v1/runtime/tun/aux`** with a `ServerId` body, `Client::toggle_tun_aux` on both arms, and
+  `AppService::toggle_tun_aux` resolving the port from the **applied** snapshot — the port is the
+  coordinator's, and the "no AUX channel" refusal is then one sentence for a local and a remote caller.
+- **Three prompts on `shift+t`**: a confirmation (name cut to 24 characters, group in parentheses,
+  address:port, the channel's port) that `Enter` accepts; a refusal naming `+` / `shift+<n>` when the row
+  has no AUX channel; and a refusal on a zapret strategy that points at the exit's published
+  `127.0.0.1:<port>`, because a TUN through a container whose egress *is* the TUN closes a loop.
+- **`m` marks the row whose channel carries the TUN** — the Primary's too — and `tun_active()` no longer
+  requires `primary_active()`, so an AUX-only runtime with a TUN is a state the header can name.
+- **The snapshot round-trips an active AUX TUN**: `RuntimeLayer.tun_slot`, `LAYER_SCHEMA_VERSION` 1 → 2,
+  `I-8` (a target requires the TUN, a real slot, and a member holding it), and `P13` branching —
+  `NeedsPrimary` only for a Primary TUN, `TunChannelGone` for an AUX one whose channel is not in the plan.
+- **An old layer still restores**: `tun_slot` is `#[serde(default)]`, `integrity` accepts `1..=2`, only a
+  *newer* schema is refused, and the fallback is stated twice — `LayerWarning::LegacyPrimaryTun` in the
+  plan (confirmation and outcome) and a `layer.legacy_tun` log line in `begin_restore`.
+- **Measured**: `cargo test --workspace --locked` 1630 passed / 13 failed / 6 ignored, where 10 of the
+  failures are the documented sandbox refusals and 3 are `warp::engine` timing tests that pass in
+  isolation (`-p neko-runtime --lib` alone: 472 passed / 6 failed); clippy 437 findings, **0 on added
+  lines**; `verify-static.py` 238 passed / 0 failed / 1 warned.
+
+### The title row counts channels, and a zapret exit is one of them (`ADR-0170`, `ADR-0171`, `ADR-0172`)
+
+- **The header says what is up, in one sentence**: `🐱 NekoTUI — Proxy Servers | 3 SOCKS (2 LAN) | TUN`.
+  `3 SOCKS` counts **every** ready channel including the Primary (the old `(2 AUX)` denominator excluded
+  the one that was up); `(N LAN)` is the LAN-shared subset and the whole parenthetical is omitted at zero;
+  `TUN` and `SYSTEM` close the group, in that order, and each is absent while its plane is off; the
+  `[Embedded]`/`[Daemon]` tag is gone because the right-hand buttons already carry `Engine: …`.
+- **The row counter moved to the group bar**: `1/1 srv` was the header's last segment and is now the
+  bar's, beside the row count it belongs with — `G:Main  2/94 · 1/12 srv · …`. The header is about the
+  runtime, the bar is about the table, and each fact sits on the line a user reads it from. A `-` rather
+  than a `0` when no row is under the cursor.
+- **The mode tag is gone, and `HeaderMode` is colour-only** (`accent`, `surface`, `neutral`). `● SOCKS`,
+  `● TUN`, `◆ SERVER SELECTED` and `○ RUNTIME OFF` were the header repeating its own colour and the
+  table's cursor; the two idle rungs now collapse to one surface. `RUNTIME OFF` returns as a **segment**
+  in the slot the count would occupy, which is the one thing nothing else on screen says.
+- **A zapret exit is a SOCKS channel** (`ADR-0171`). The count and the colour both read
+  `socks_channel_count()` = ready connections + `ZapretExitRow::is_connected_channel()` exits, so a
+  machine whose only way out is a strategy reads `1 SOCKS` on a **green** header instead of `RUNTIME OFF`
+  on grey — the reported bug, and the `ADR-0037` claim it made. The colour ladder gains that rung above the
+  AUX-only one: an exit can never be promoted to the Primary (`ADR-0042`), so there is nothing for the
+  "no Primary" nudge to suggest. An exit's LAN count uses `lan_endpoint`, not `share_lan` (`ADR-0159`).
+- **The footer is a priority list** (`ADR-0172`). `m` takes the visible slot `\ reset all` held, labelled
+  `pipes`; both reset keys move to the tail — registered, `footer = true`, but past the edge of a narrow
+  terminal, because a destructive action that needs a confirmation is not what a reader is hunting for.
+- **The `?` screen scrolls.** It was forty rows in an eighty-six-percent window whose modal swallows every
+  press, so the bottom could not be reached at all: `ModalState::Help { scroll }` with
+  `↑↓`/`jk`/`PgUp`/`PgDn`/`Home`/`End`, a clamp written back by the draw, and a **pinned** hint row.
+- **The three `shift+t` prompts got the shape the `m` and `f` windows already have**: the verdict is the
+  **border title** (` AUX TUN: Confirmation ` / ` AUX TUN: Not applicable ` / ` AUX TUN: Not available with
+  zapret `, `TUN` in capitals as asked), the body opens with `Attempting TUN for server` and the row's
+  facts, and the keys are a pinned footer (`hint`) instead of the last sentence of the body.
+- **Measured (this pass)**: `cargo test --workspace --locked --no-fail-fast` **1644 / 11 / 6** — 10 are
+  the documented sandbox refusals (`ps failed: Operation not permitted` in `identity`, `owner_lock` and
+  `warp::engine`; `Can't assign requested address` in `zapret::lan_relay`) and the eleventh is
+  `neko-runtime`'s `a_reserved_port_is_skipped_even_while_it_is_free`, which binds a port and passes in
+  isolation; `neko-tui` lib **354**; clippy 450 findings, **0 on added lines**; `verify-static.py`
+  **238 / 0 / 1** (its header invariant repointed twice, never dropped).
+
+### Green means a proxy server, not a channel (`ADR-0173`)
+
+- **The count and the colour were reading the same predicate** (`ADR-0171`): a zapret exit counted as
+  a SOCKS channel and painted the header green, so an exit-only runtime — no catalogue node on the
+  Primary or AUX — read `1 SOCKS` on green, claiming the proxy had taken over the machine's traffic.
+  The maintainer split the two facts: the count stays (an exit is a channel), the colour narrows.
+- **Green is now `UiState::proxy_server_active()`** — some applied connection is serving on the
+  **Primary or the AUX** role, one predicate for two roles, so the `ADR-0064` AUX-only grey rung
+  retires as a *state* (the grey itself survives).
+- **The exit-only rung falls to the channel grey, not to green**: `HEADER_AUX_SURFACE` is renamed
+  `HEADER_CHANNEL_SURFACE` because its meaning widened from "AUX up, no Primary" to "a channel is up
+  and no proxy server holds the runtime" — the same fact for an AUX-only and an exit-only runtime. The
+  header still counts the exit (`1 SOCKS`), so the `ADR-0037` bug stays fixed; only the hue is
+  reserved.
+- **One fact, one reader, restated**: the number reads `socks_channel_count()`; the colour reads
+  `proxy_server_active()` (and `zapret_channel_count()`); each reader reads its own predicate and
+  neither re-derives the other's. `aux_only_active()` stays as a predicate, just no longer a colour
+  input.
+- `verify-static.py`'s header invariant is repointed to `HEADER_CHANNEL_SURFACE` +
+  `state.proxy_server_active()` (repoint, never drop).
+
 ## Unreleased — iteration 64
 
 ### A staged bundle carries the two files a person runs (`ADR-0168`)

@@ -76,44 +76,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
             .and_then(|i| state.groups.get(i))
             .map_or_else(
                 || " G:- · no groups ".into(),
-                |g| {
-                    let profile = state
-                        .profiles
-                        .iter()
-                        .find(|p| p.active)
-                        .map_or("-", |p| p.name.as_str());
-                    let source = state
-                        .current_subscription()
-                        .map_or("manual".to_owned(), |s| {
-                            if let Some(err) = &s.last_error {
-                                format!("sub:ERR {}", truncate(err, 20))
-                            } else {
-                                "subscription".into()
-                            }
-                        });
-                    format!(
-                        " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
-                        g.name,
-                        // The position in the *walk* order, not the index in `groups`: the list can
-                        // be sorted, and `]` steps through the sorted order, so a bar numbering the
-                        // database's order would jump `3/40` → `37/40` between two presses.
-                        //
-                        // `ADR-0114`: the walk includes the virtual `Zapret` entry while the tier is
-                        // up, so the pair reads `warp 2/94 · default 3/94` on a machine where `]`
-                        // from `warp` reaches `Zapret` — the numerator and the key name the same
-                        // place. Without the tier the same machine reads `warp 1/93`.
-                        state.current_group_number().unwrap_or(1),
-                        // The denominator is the same walk (`ADR-0112`, `ADR-0114`): a group the user
-                        // put away is one `]` cannot reach, and counting it would make the last
-                        // reachable position read `n-1/n`.
-                        state.group_count(),
-                        g.server_count,
-                        profile,
-                        source,
-                        human_bytes(g.traffic_up_total),
-                        human_bytes(g.traffic_down_total)
-                    )
-                },
+                |group| group_text(state, group),
             )
     };
     frame.render_widget(
@@ -187,6 +150,68 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
 /// gets a *name* instead (`Z`) and the denominator stays the count the walk actually visits.
 /// Reporting the order's index instead would make the bar's own total disagree with the number the
 /// user reaches by pressing `]` one group at a time.
+/// The bar's text for the current stored group.
+///
+/// The shape is the one the zapret view keeps (`G:<name>  i/n · …`), so both bars read as the same
+/// row whatever the table under them is.
+fn group_text(state: &UiState, group: &neko_domain::GroupSummary) -> String {
+    let profile = state
+        .profiles
+        .iter()
+        .find(|p| p.active)
+        .map_or("-", |p| p.name.as_str());
+    let source = state
+        .current_subscription()
+        .map_or("manual".to_owned(), |s| {
+            if let Some(err) = &s.last_error {
+                format!("sub:ERR {}", truncate(err, 20))
+            } else {
+                "subscription".into()
+            }
+        });
+    format!(
+        " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
+        group.name,
+        // The position in the *walk* order, not the index in `groups`: the list can be sorted, and
+        // `]` steps through the sorted order, so a bar numbering the database's order would jump
+        // `3/40` → `37/40` between two presses.
+        //
+        // `ADR-0114`: the walk includes the virtual `Zapret` entry while the tier is up, so the pair
+        // reads `warp 2/94 · default 3/94` on a machine where `]` from `warp` reaches `Zapret` — the
+        // numerator and the key name the same place. Without the tier the same machine reads
+        // `warp 1/93`.
+        state.current_group_number().unwrap_or(1),
+        // The denominator is the same walk (`ADR-0112`, `ADR-0114`): a group the user put away is one
+        // `]` cannot reach, and counting it would make the last reachable position read `n-1/n`.
+        state.group_count(),
+        // The row counter, which used to close the header (`ADR-0172`): the cursor's place in **this**
+        // group's rows, beside the count it belongs with. The denominator is the projection — the rows
+        // the table draws — rather than `server_count`, because those are the rows an arrow can reach,
+        // and the two can disagree while a subscription is still filling in.
+        cursor_counter(
+            state.catalog.cursor_pos(state.cursor_id),
+            state.catalog.projection.len(),
+        ),
+        profile,
+        source,
+        human_bytes(group.traffic_up_total),
+        human_bytes(group.traffic_down_total)
+    )
+}
+
+/// The cursor's place in the table the bar is over, as `i/n`.
+///
+/// The position used to close the **header** (`| 1/1 srv`) and moved here, because it is a fact about
+/// the table and the bar is the line that already describes the table — the count beside it is the same
+/// population, so the pair cannot disagree. A `-` rather than `0` when no row is under the cursor: the
+/// table draws no `>` marker in that state, and `0/12` would be a position no row holds.
+fn cursor_counter(position: Option<usize>, rows: usize) -> String {
+    position.map_or_else(
+        || format!("-/{rows}"),
+        |position| format!("{}/{rows}", position + 1),
+    )
+}
+
 fn zapret_group_text(state: &UiState) -> String {
     let profile = state
         .profiles
@@ -201,7 +226,10 @@ fn zapret_group_text(state: &UiState) -> String {
         " G:Zapret  Z {}/{} · {} strateg · P:{} · engine: {} ",
         state.current_group_number().unwrap_or(1),
         state.group_count(),
-        state.zapret_strategies().len(),
+        // The cursor's place among the strategies, in the same `i/n` shape the header used to carry
+        // (`ADR-0172`). The denominator is the list the table draws, so the pair is one the arrows
+        // can actually walk to.
+        cursor_counter(state.zapret_cursor_pos(), state.zapret_strategies().len()),
         profile,
         zapret_engine_label(&state.zapret),
     )
@@ -232,10 +260,16 @@ fn zapret_engine_label(snapshot: &neko_domain::ZapretEngineSnapshot) -> &'static
 /// Runtime ownership of the title row. One branch paints one surface plus one accent, and the
 /// right-side virtual controls borrow that accent so the header reads as a single mode instead of
 /// mixing a mode surface with fixed per-button colours.
+///
+/// There is no `label`/`marker` pair any more. The title row used to open with a `● TUN`-style tag
+/// and fall back to `◆ SERVER SELECTED` / `○ RUNTIME OFF`, which the maintainer asked to drop: the
+/// mode is now spelled out at the end of the same group as `| TUN |` / `| SYSTEM |`, and "nothing is
+/// running" is said by that group being absent rather than by a word that reads like a state of its
+/// own. What is left is what the struct is actually for — **one colour per mode**, which the buttons
+/// borrow — so the type is now only `accent` + `surface` + the neutral flag that says "there is no
+/// mode colour to borrow".
 #[derive(Clone, Copy)]
 struct HeaderMode {
-    marker: &'static str,
-    label: &'static str,
     accent: Color,
     surface: Color,
     /// True while no plane owns the runtime, so the surface is the neutral gray one. There is no
@@ -391,55 +425,51 @@ impl HeaderMode {
 
 // Effective header state follows the Go reference and handbook §15.7. Persisted/applied intent
 // alone never paints the UI as connected: a plane must also be observed ready.
+//
+// The ladder decides **colour only** now. Five rungs: TUN red, system proxy blue, a proxy server
+// green (the Primary or an AUX node — `ADR-0173`), a channel with no proxy server on the lighter
+// grey, and idle. The last two are both greys and neither prints a word: the table says which row
+// is selected and the bar says whether there is anything at all, so a `SERVER SELECTED` tag was the
+// header repeating the table. Both keep the idle-family surface and the muted accent, which is what
+// "no proxy server owns the runtime" looks like.
 fn header_mode(state: &UiState) -> HeaderMode {
     if state.tun_active() {
         HeaderMode {
-            marker: "●",
-            label: "TUN",
             accent: theme::RED,
             surface: theme::HEADER_TUN_SURFACE,
             neutral: false,
         }
     } else if state.system_proxy_active() {
         HeaderMode {
-            marker: "●",
-            label: "SYSTEM",
             accent: theme::BLUE,
             surface: theme::HEADER_SYSTEM_SURFACE,
             neutral: false,
         }
-    } else if state.primary_active() {
+    } else if state.proxy_server_active() {
+        // Green means **a proxy server is on** — a node on the Primary or the AUX role is serving
+        // (`ADR-0173`). The Primary keeps its own rung *above* this one in the doc sense only: the
+        // two are one colour now, because the maintainer's definition is "some proxy server is
+        // enabled", and an AUX node is as much a proxy server as the Primary is.
         HeaderMode {
-            marker: "●",
-            label: "SOCKS",
             accent: theme::GREEN,
             surface: theme::HEADER_SOCKS_SURFACE,
             neutral: false,
         }
-    } else if state.aux_only_active() {
-        // A channel is serving and nothing holds the Primary role. Neutral like the idle surface
-        // (there is no mode colour to borrow), but a step lighter, and labelled for what is actually
-        // up rather than falling through to "SERVER SELECTED" or "RUNTIME OFF" — both of which would
-        // be wrong while a listener is answering.
+    } else if state.zapret_channel_count() > 0 {
+        // A channel is answering and not a single proxy server is connected: the only way out is a
+        // strategy's container. The title row still counts the exit — `1 SOCKS` — because the count
+        // is "every ready channel" (`ADR-0171`), but the colour is the maintainer's revision, not
+        // the green this rung briefly carried: green is for proxy servers, and an exit can never be
+        // one (`ADR-0042`). So the runtime gets the lighter grey that the AUX-only state used to
+        // own (a channel is listening; nothing holds the runtime) rather than the idle grey, which
+        // would say nothing is up — the original reported bug.
         HeaderMode {
-            marker: "●",
-            label: "AUX",
             accent: theme::HEADER_MUTED,
-            surface: theme::HEADER_AUX_SURFACE,
-            neutral: true,
-        }
-    } else if state.selected_id.is_some() {
-        HeaderMode {
-            marker: "◆",
-            label: "SERVER SELECTED",
-            accent: theme::BLUE,
-            surface: theme::HEADER_IDLE_SURFACE,
+            surface: theme::HEADER_CHANNEL_SURFACE,
             neutral: true,
         }
     } else {
         HeaderMode {
-            marker: "○",
-            label: "RUNTIME OFF",
             accent: theme::HEADER_MUTED,
             surface: theme::HEADER_IDLE_SURFACE,
             neutral: true,
@@ -530,55 +560,57 @@ fn runtime_buttons(
 }
 
 fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
-    // Which table the header is counting: the virtual `Zapret` group, or the server projection. One
-    // branch so the title, the counter and its unit can never disagree with the table below. There is
-    // no `WARP` branch any more — the group's nodes are counted by the projection like every other
-    // group's (`ADR-0112`).
-    let (visible_start, total, subject, unit) = if state.zapret_view {
-        (
-            state.zapret_cursor_pos().map_or(0, |position| position + 1),
-            state.zapret_strategies().len(),
-            "Zapret Strategies",
-            "strat",
-        )
+    // The subject is the table the header is over. The row counter used to close this line
+    // (`| 1/1 srv`) and now lives on the **group bar** below, beside the same table's row count —
+    // the header says what the runtime is doing, the bar says where the cursor is in the table, and
+    // each fact sits on the line the user reads it from.
+    let subject = if state.zapret_view {
+        "Zapret Strategies"
     } else {
-        (
-            state
-                .catalog
-                .cursor_pos(state.cursor_id)
-                .map_or(0, |position| position + 1),
-            state.catalog.projection.len(),
-            "Proxy Servers",
-            "srv",
-        )
+        "Proxy Servers"
     };
     let mode = header_mode(state);
     let background = mode.surface;
-    let primary = state.primary_connection().map_or_else(
-        || "-".into(),
-        |connection| connection.socks_addr.to_string(),
-    );
-    let aux = state
-        .runtime
-        .applied
-        .connections
-        .iter()
-        .filter(|connection| {
-            !connection.primary && state.effective_connection(connection.server_id).is_some()
-        })
-        .count();
-    let connection_count = state.effective_connection_count();
-    let detail = if state.primary_active() {
-        format!("  {primary} | {connection_count} SOCKS ({aux} AUX)")
-    } else if state.selected_id.is_some() {
-        "  runtime off".to_owned()
+    // The mode group, in the order the maintainer asked for: how many channels are up, then the TUN,
+    // then the system proxy — the two planes that are "on top of" the channels sit at the end, where
+    // `SYSTEM` has always been. A segment that says nothing is **absent**, not printed as `0`: an
+    // empty parenthetical and a `TUN` on a machine with no TUN are both noise the user asked to drop.
+    //
+    // The one exception is the channel count itself: nothing serving is said out loud, as
+    // `RUNTIME OFF`, in the slot the count would have occupied. It is the same word the mode tag used
+    // to carry, kept because an empty group would leave the row with no statement about the runtime
+    // at all — and the user asked for exactly that placement.
+    let mut segments: Vec<String> = Vec::new();
+    // `socks_channel_count` and not `effective_connection_count`: a zapret exit publishes a local
+    // port and is dialled like any other channel, so a machine whose only way out is a strategy reads
+    // `1 SOCKS` here instead of `RUNTIME OFF` (`ADR-0170`).
+    let socks = state.socks_channel_count();
+    if socks > 0 {
+        // The count includes the Primary — the user's explicit instruction: "3 SOCKS - считаем все
+        // включая primary". `(N LAN)` is a subset of that same number and the whole parenthetical
+        // disappears when nothing is shared, so a loopback-only setup reads `1 SOCKS` rather than
+        // `1 SOCKS (0 LAN)`.
+        let lan = state.socks_lan_channel_count();
+        segments.push(if lan == 0 {
+            format!("{socks} SOCKS")
+        } else {
+            format!("{socks} SOCKS ({lan} LAN)")
+        });
     } else {
-        String::new()
-    };
-    let mut left = format!(
-        " 🐱 NekoTUI — {subject}  {} {}{detail} | {visible_start}/{total} {unit}  [{:?}]",
-        mode.marker, mode.label, state.mode,
-    );
+        segments.push("RUNTIME OFF".to_owned());
+    }
+    if state.tun_active() {
+        segments.push("TUN".to_owned());
+    }
+    if state.system_proxy_active() {
+        segments.push("SYSTEM".to_owned());
+    }
+    // The backend tag (`[Embedded]`/`[Daemon]`) is gone: the right-hand buttons already carry
+    // `Engine: [temporary]`/`Engine: [background]`, and printing the same fact twice in one row was
+    // the one redundancy the user asked to remove. The row counter is gone for the same reason in the
+    // other direction: it describes the **table**, and the group bar is the line that already describes
+    // the table — so the cursor's `i/n` lives there now, beside the row count it belongs with.
+    let mut left = format!(" 🐱 NekoTUI — {subject} | {}", segments.join(" | "));
     // The WARP indicator is gone (`ADR-0117`). It used to draw the phase's marker, the transport
     // while one was known, and `PRIMARY` when the emergency channel held the Primary — all three read
     // from a subsystem snapshot. There is no snapshot any more: a WARP node is an ordinary row, so
@@ -1366,12 +1398,289 @@ mod tests {
 
     fn mode(accent: Color, neutral: bool) -> HeaderMode {
         HeaderMode {
-            marker: "●",
-            label: "TEST",
             accent,
             surface: theme::HEADER_IDLE_SURFACE,
             neutral,
         }
+    }
+
+    /// The title row's **left half** flattened back into one string, which is what a user reads as
+    /// the mode line. `header_line` answers a `Line` whose first span is the title and whose rest is
+    /// the padding plus the right-hand controls; the controls have their own tests and would only
+    /// make a `contains("TUN")` assertion vacuous, so the helper stops at the first span.
+    fn header_text(state: &UiState) -> String {
+        let (line, _) = header_line(400, state);
+        line.spans
+            .first()
+            .map_or_else(String::new, |span| span.content.to_string())
+    }
+
+    /// A Primary-only runtime, which is the state every other header test starts from.
+    fn with_primary() -> UiState {
+        use crate::state::test_state;
+        use neko_domain::{AppliedConnection, ObservedSlot, RuntimeStatus, ServerId};
+
+        let mut state = test_state();
+        state.runtime.applied.slots.primary = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: neko_domain::RuntimeSlot::Primary,
+            pid: Some(1),
+            ready: true,
+        });
+        state.runtime.applied.connections.push(AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: "0.0.0.0:2080".parse().expect("a literal address"),
+            primary: true,
+            share_lan: false,
+        });
+        state
+    }
+
+    /// The title row the maintainer specified, in order: the channel count, then the planes, then the
+    /// table counter. Every part of this is a change that was asked for, so the assertions name the
+    /// exact substrings rather than a loose `contains`.
+    ///
+    /// The pieces being held: the count **includes** the Primary (`3 SOCKS`, not `2 AUX`); `(N LAN)`
+    /// is the LAN-shared subset and vanishes at zero; `TUN` and `SYSTEM` sit at the end of the group,
+    /// not in front of it; the backend tag is gone.
+    #[test]
+    fn the_title_row_counts_channels_then_names_the_planes() {
+        let state = with_primary();
+        let text = header_text(&state);
+        assert_eq!(
+            text, " 🐱 NekoTUI — Proxy Servers | 1 SOCKS",
+            "the row ends with the mode group: the counter moved to the group bar"
+        );
+        assert!(
+            !text.contains("(0 LAN)"),
+            "an empty parenthetical is omitted, not printed: {text}"
+        );
+        assert!(
+            !text.contains("[Embedded]") && !text.contains("[Daemon]"),
+            "the backend is the right-hand buttons' business now: {text}"
+        );
+    }
+
+    /// Two AUX channels, one of them LAN-shared, plus the Primary: the parenthetical counts the
+    /// shared subset of the same population.
+    #[test]
+    fn the_lan_counter_is_a_subset_of_the_channel_count() {
+        use neko_domain::{AppliedConnection, ObservedSlot, RuntimeStatus, ServerId};
+
+        let mut state = with_primary();
+        state.runtime.applied.slots.aux = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: neko_domain::RuntimeSlot::Aux,
+            pid: Some(7),
+            ready: true,
+        });
+        for (port, share_lan) in [(2081_u16, false), (2082, true)] {
+            state.runtime.applied.connections.push(AppliedConnection {
+                server_id: ServerId::new(),
+                socks_addr: format!("127.0.0.1:{port}")
+                    .parse()
+                    .expect("a literal address"),
+                primary: false,
+                share_lan,
+            });
+        }
+        assert_eq!(
+            state.effective_connection_count(),
+            3,
+            "the premise: the Primary and both AUX channels are ready"
+        );
+        let text = header_text(&state);
+        assert!(
+            text.ends_with("| 3 SOCKS (1 LAN)"),
+            "three channels, one of them shared: {text}"
+        );
+    }
+
+    /// The planes are named **after** the channels and only while they are up. A TUN makes the
+    /// header red and prints `TUN` at the end of the group; switching it off removes the word
+    /// entirely rather than printing a dimmed one.
+    #[test]
+    fn the_planes_are_named_last_and_only_while_up() {
+        let mut state = with_primary();
+        assert!(
+            !header_text(&state).contains("TUN"),
+            "no TUN, no word for it"
+        );
+
+        state.runtime.applied.slots.tun = neko_domain::RuntimeStatus::Running;
+        state
+            .runtime
+            .observed
+            .slots
+            .push(neko_domain::ObservedSlot {
+                slot: neko_domain::RuntimeSlot::Tun,
+                pid: Some(9),
+                ready: true,
+            });
+        let text = header_text(&state);
+        assert_eq!(
+            text, " 🐱 NekoTUI — Proxy Servers | 1 SOCKS | TUN",
+            "TUN closes the group, and nothing follows it"
+        );
+        assert_eq!(
+            header_mode(&state).surface,
+            theme::HEADER_TUN_SURFACE,
+            "and it owns the header's colour"
+        );
+
+        // The system proxy is the second plane in that tail, and it comes after the TUN — the order
+        // the user gave ("TUN переносим в конец, тут также системный прокси ... пишем SYSTEM").
+        state.status.system_proxy.status = neko_domain::SystemProxyStatus::Enabled;
+        let text = header_text(&state);
+        assert_eq!(
+            text, " 🐱 NekoTUI — Proxy Servers | 1 SOCKS | TUN | SYSTEM",
+            "SYSTEM follows TUN, and the row ends there"
+        );
+    }
+
+    /// Nothing is running: the channel slot says so out loud.
+    ///
+    /// `RUNTIME OFF` survives as a **segment** rather than a mode tag — the user asked for it in the
+    /// place the count would occupy, because an empty group left the row with no statement about the
+    /// runtime at all. `SERVER SELECTED` stays gone: the table says which row is selected.
+    #[test]
+    fn an_idle_header_says_the_runtime_is_off() {
+        use crate::state::test_state;
+
+        let idle = test_state();
+        let text = header_text(&idle);
+        assert_eq!(
+            text, " 🐱 NekoTUI — Proxy Servers | RUNTIME OFF",
+            "the row ends at the mode group: the counter lives on the group bar"
+        );
+        for word in ["SERVER SELECTED", "SOCKS", "TUN", "SYSTEM"] {
+            assert!(
+                !text.contains(word),
+                "{word} must not appear while nothing is up: {text}"
+            );
+        }
+        assert_eq!(
+            header_mode(&idle).surface,
+            theme::HEADER_IDLE_SURFACE,
+            "and the header is grey"
+        );
+    }
+
+    /// A zapret exit is a SOCKS channel (`ADR-0170`) — the reported bug, in one test.
+    ///
+    /// The machine has no server connected at all; its only way out is a strategy's container, which
+    /// publishes a local port. Before this the title row read `RUNTIME OFF` on a grey header while a
+    /// listener was answering, which is the claim `ADR-0037` forbids. The count and the word are the
+    /// fix and still hold: one published exit is one channel and `1 SOCKS` replaces `RUNTIME OFF`.
+    ///
+    /// The colour is the maintainer's later revision (`ADR-0173`): this rung briefly went green on
+    /// the theory that a channel is a channel, and the maintainer reserved green for proxy servers —
+    /// a runtime exiting through an exit has no catalogue node connected. So the header is the
+    /// lighter channel grey (a listener is answering; nothing owns the runtime), never the idle one.
+    #[test]
+    fn a_zapret_exit_counts_as_a_socks_channel() {
+        use crate::state::test_state;
+        use neko_control::{ZapretExitRow, ZapretExitStatus};
+
+        let mut state = test_state();
+        assert!(!state.primary_active(), "the premise: no server connected");
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("colima".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            image_present: true,
+            exits: vec![ZapretExitRow {
+                name: "nekotui-zapret-exit-2081".to_owned(),
+                host_port: Some(2081),
+                strategy: Some("alt9".to_owned()),
+                engine: Some(neko_control::EngineFamily::Nfqws1),
+                share_lan: false,
+                running: true,
+                probe: false,
+                state: "running".to_owned(),
+                lan_endpoint: None,
+                lan_error: None,
+            }],
+            guidance: None,
+        });
+
+        assert_eq!(
+            state.socks_channel_count(),
+            1,
+            "one published exit is one channel"
+        );
+        let text = header_text(&state);
+        assert_eq!(
+            text, " 🐱 NekoTUI — Proxy Servers | 1 SOCKS",
+            "the count replaces `RUNTIME OFF`: {text}"
+        );
+        assert!(!text.contains("RUNTIME OFF"), "{text}");
+        let header = header_mode(&state);
+        assert_eq!(
+            header.surface,
+            theme::HEADER_CHANNEL_SURFACE,
+            "the channel grey, not the idle one: a listener is answering"
+        );
+        assert!(
+            header.neutral,
+            "and it borrows no mode colour — green is for proxy servers"
+        );
+        assert_ne!(
+            theme::HEADER_CHANNEL_SURFACE,
+            theme::HEADER_IDLE_SURFACE,
+            "the channel surface is a distinct, lighter grey"
+        );
+        assert_eq!(theme::HEADER_CHANNEL_SURFACE, Color::Rgb(54, 57, 76));
+    }
+
+    /// A LAN-shared exit counts in the parenthetical too, and a tier with nothing published does not
+    /// count at all — the number must be one a client can act on.
+    #[test]
+    fn only_a_published_exit_is_counted_and_a_shared_one_says_lan() {
+        use crate::state::test_state;
+        use neko_control::{ZapretExitRow, ZapretExitStatus};
+
+        let row = |port: Option<u16>, share_lan: bool, lan_endpoint: Option<&str>| ZapretExitRow {
+            name: format!("nekotui-zapret-exit-{}", port.unwrap_or(0)),
+            host_port: port,
+            strategy: Some("alt9".to_owned()),
+            engine: Some(neko_control::EngineFamily::Nfqws1),
+            share_lan,
+            running: true,
+            probe: false,
+            state: "running".to_owned(),
+            lan_endpoint: lan_endpoint.map(str::to_owned),
+            lan_error: None,
+        };
+
+        let mut state = test_state();
+        // A running container with no published port is not an endpoint: `0 SOCKS`.
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("colima".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            image_present: true,
+            exits: vec![row(None, false, None)],
+            guidance: None,
+        });
+        assert_eq!(state.socks_channel_count(), 0, "nothing to dial");
+        assert!(header_text(&state).contains("RUNTIME OFF"));
+
+        // A shared exit is a channel **and** a LAN row.
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("colima".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            image_present: true,
+            exits: vec![row(Some(2081), true, Some("192.168.3.2:2081"))],
+            guidance: None,
+        });
+        assert_eq!(state.socks_lan_channel_count(), 1);
+        assert!(
+            header_text(&state).ends_with("| 1 SOCKS (1 LAN)"),
+            "{}",
+            header_text(&state)
+        );
     }
 
     /// The right-side controls must read as one bracketed `Thing: [state]` family; the two service
@@ -1685,14 +1994,16 @@ mod tests {
         );
     }
 
-    /// The header's sixth state: an AUX channel is up and no Primary role is held.
+    /// An AUX node is a proxy server, and the header treats it as one (`ADR-0173`).
     ///
-    /// Two things are asserted, and both are the point of the state existing. The label names what is
-    /// actually up (`AUX`) rather than falling through to `SERVER SELECTED` or `RUNTIME OFF`, and the
-    /// surface is a step **lighter** than the idle one — the requested "yet another colour state",
-    /// which is the only thing distinguishing it from an idle header at a glance.
+    /// The AUX-only state used to own a lighter grey of its own (`ADR-0064`) — the "channel up, no
+    /// Primary held" nudge. The maintainer's colour revision collapsed that distinction: green means
+    /// "some proxy server is enabled", and a node on the AUX role is as much a proxy server as the
+    /// Primary. What survives of the old state is the *count* half — the title row counts the AUX
+    /// channel like any other — and the grey itself, which now serves the runtime that has a channel
+    /// and no proxy server at all (a zapret exit).
     #[test]
-    fn an_aux_only_runtime_gets_its_own_header_state() {
+    fn an_aux_node_is_a_proxy_server_and_gets_the_green() {
         use crate::state::test_state;
         use neko_domain::{AppliedConnection, ObservedSlot, RuntimeStatus, ServerId};
 
@@ -1709,17 +2020,94 @@ mod tests {
             primary: false,
             share_lan: false,
         });
+        assert!(
+            state.proxy_server_active(),
+            "the premise: an AUX node is connected, so a proxy server is on"
+        );
 
         let header = header_mode(&state);
-        assert_eq!(header.label, "AUX");
-        assert_eq!(header.surface, theme::HEADER_AUX_SURFACE);
-        assert!(header.neutral, "the AUX state borrows no mode colour");
-        assert_ne!(
-            theme::HEADER_AUX_SURFACE,
-            theme::HEADER_IDLE_SURFACE,
-            "the AUX surface is a distinct, lighter grey"
+        assert_eq!(
+            header.surface,
+            theme::HEADER_SOCKS_SURFACE,
+            "the same green the Primary gets"
         );
-        assert_eq!(theme::HEADER_AUX_SURFACE, Color::Rgb(54, 57, 76));
+        assert!(
+            !header.neutral,
+            "the AUX node borrows the SOCKS mode colour"
+        );
+
+        let text = header_text(&state);
+        assert!(
+            text.ends_with("| 1 SOCKS"),
+            "an AUX-only runtime still counts one SOCKS channel: {text}"
+        );
+        assert!(
+            !text.contains("TUN") && !text.contains("SYSTEM"),
+            "neither plane is up, so neither is named: {text}"
+        );
+    }
+
+    /// An exit does not turn the header green even next to nothing — but a node does, and the two
+    /// facts live on one row: `2 SOCKS` on a green header.
+    ///
+    /// The count is "every ready channel" and the colour is "a proxy server is on"; this is the test
+    /// that they are different facts about the same state and neither drags the other.
+    #[test]
+    fn an_exit_alongside_a_node_keeps_the_green_and_the_count() {
+        use crate::state::test_state;
+        use neko_control::{ZapretExitRow, ZapretExitStatus};
+        use neko_domain::{AppliedConnection, ObservedSlot, RuntimeStatus, ServerId};
+
+        let mut state = test_state();
+        state.runtime.applied.slots.aux = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: neko_domain::RuntimeSlot::Aux,
+            pid: Some(7),
+            ready: true,
+        });
+        state.runtime.applied.connections.push(AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: "127.0.0.1:2081".parse().expect("a literal address"),
+            primary: false,
+            share_lan: false,
+        });
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("colima".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            image_present: true,
+            exits: vec![ZapretExitRow {
+                name: "nekotui-zapret-exit-2082".to_owned(),
+                host_port: Some(2082),
+                strategy: Some("alt9".to_owned()),
+                engine: Some(neko_control::EngineFamily::Nfqws1),
+                share_lan: false,
+                running: true,
+                probe: false,
+                state: "running".to_owned(),
+                lan_endpoint: None,
+                lan_error: None,
+            }],
+            guidance: None,
+        });
+
+        assert_eq!(
+            state.socks_channel_count(),
+            2,
+            "the node and the exit are both channels"
+        );
+        let header = header_mode(&state);
+        assert_eq!(
+            header.surface,
+            theme::HEADER_SOCKS_SURFACE,
+            "one node is enough for green; the exit neither adds nor subtracts colour"
+        );
+        assert!(!header.neutral);
+        assert!(
+            header_text(&state).ends_with("| 2 SOCKS"),
+            "the count names both channels: {}",
+            header_text(&state)
+        );
     }
 }
 
@@ -1754,8 +2142,24 @@ mod zapret_group_bar_tests {
         state.zapret_catalog = test_zapret_catalog(&[("a", false), ("b", true)]);
         let text = zapret_group_text(&state);
         assert!(text.starts_with(" G:Zapret  Z 1/1 "), "{text}");
-        assert!(text.contains("2 strateg"), "{text}");
+        assert!(
+            text.contains("-/2 strateg"),
+            "no strategy is under the cursor, and `-` says so rather than `0`: {text}"
+        );
         assert!(text.contains("engine: running"), "{text}");
+
+        // The cursor is the second half of the same counter: naming the row the table has marked.
+        let second = state
+            .zapret_strategies()
+            .get(1)
+            .map(|strategy| strategy.id)
+            .expect("two strategies");
+        state.zapret_cursor = Some(second);
+        let text = zapret_group_text(&state);
+        assert!(
+            text.contains("2/2 strateg"),
+            "the cursor's place, in the shape the header used to carry: {text}"
+        );
 
         // With real groups present the denominator is the **navigation order's** length, which is
         // one more than `groups` because the order holds the virtual entry too. That is the same
@@ -1826,6 +2230,45 @@ mod zapret_group_bar_tests {
         };
         assert_eq!(zapret_engine_label(&degraded), "degraded");
     }
+
+    /// The row counter the header used to carry, now on this line (`ADR-0172`).
+    ///
+    /// The pure half is asserted directly, because its shape is the contract: `i/n`, and a `-` —
+    /// never a `0` — while no row is under the cursor, because `0/12` is a position no row holds and
+    /// the table draws no `>` in that state.
+    #[test]
+    fn the_bar_counts_the_cursor_and_the_rows() {
+        use super::{cursor_counter, group_text};
+
+        assert_eq!(cursor_counter(None, 12), "-/12");
+        assert_eq!(cursor_counter(Some(0), 12), "1/12");
+        assert_eq!(cursor_counter(Some(11), 12), "12/12");
+
+        // And the bar carries it: the fixture has a group but no catalog rows, so the denominator is
+        // the projection's own length and the cursor is unplaced.
+        let mut state = test_state();
+        state.zapret = running(ZapretEngineStatus::Running);
+        let group = neko_domain::GroupSummary {
+            id: neko_domain::GroupId::new(),
+            name: "manual".to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count: 3,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+            warp_label: false,
+        };
+        state.groups = vec![group.clone()];
+        state.status.current_group_id = Some(group.id);
+        let text = group_text(&state, &state.groups[0]);
+        assert!(
+            text.contains("-/0 srv"),
+            "the projection is what the bar counts, not `server_count`: {text}"
+        );
+    }
 }
 
 /// The WARP control in the header (`ADR-0104`, `ADR-0147`).
@@ -1849,8 +2292,6 @@ mod warp_control_render_tests {
     /// paints its own accent over the top of the controls.
     fn neutral() -> HeaderMode {
         HeaderMode {
-            marker: "·",
-            label: "Idle",
             accent: theme::BLUE,
             surface: theme::MANTLE,
             neutral: true,
@@ -1862,8 +2303,6 @@ mod warp_control_render_tests {
     /// is a choice, not an accident of which mode happens to be on screen.
     fn owned(accent: Color) -> HeaderMode {
         HeaderMode {
-            marker: "●",
-            label: "TEST",
             accent,
             surface: theme::HEADER_IDLE_SURFACE,
             neutral: false,

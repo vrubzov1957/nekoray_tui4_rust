@@ -307,6 +307,28 @@ pub const DISCONNECT_PATH: &str = "/v1/runtime/disconnect";
 /// does not support it" rather than like the bug it is.
 pub const LAN_SET_PATH: &str = "/v1/runtime/lan/set";
 
+/// The route that puts the TUN on the server's **AUX channel** rather than on the Primary
+/// (`ADR-0169`, the `shift+t` gesture).
+///
+/// A separate route from `/v1/runtime/tun`, not a flag on it, for the reason `LAN_SET_PATH` is
+/// separate from `/v1/runtime/lan`: the two gestures mean different things and only one of them
+/// carries a subject. `t` is about the plane — "turn the TUN on or off" — and has no server in it;
+/// `shift+t` is about a **row**, and a route without a body would have to guess which one. The old
+/// route keeps its meaning and its clients (`R-09`).
+pub const TUN_AUX_PATH: &str = "/v1/runtime/tun/aux";
+
+/// The payload for [`TUN_AUX_PATH`]: the server whose AUX channel should carry the TUN.
+///
+/// A `ServerId` and not a port, because the TUI knows which row is under the cursor and does not
+/// know the port: the coordinator allocates it, and a client that named one would be describing
+/// state it does not own. The service resolves the port from the applied snapshot, which is also
+/// what makes the "this server has no AUX channel" refusal a service answer rather than a client
+/// guess.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunAuxAction {
+    pub server_id: ServerId,
+}
+
 /// The snapshot layer's routes (snapshot handbook §10.1), named once for the same reason the others
 /// are.
 ///

@@ -39,6 +39,24 @@ pub struct DesiredRuntime {
     pub profile_id: ProfileId,
     pub socks_enabled: bool,
     pub tun_enabled: bool,
+    /// Which AUX channel the TUN exits through, by its **port**; `None` means the Primary
+    /// (`ADR-0169`).
+    ///
+    /// # Why a port and not a `ServerId`
+    ///
+    /// `shift+<n>` on a server row **replaces the occupant** of slot `n`: the plan drops the member
+    /// that was there and pushes another one on the same port, in one apply. A target held as a
+    /// server id would name a member that no longer exists after that gesture — the TUN would either
+    /// have to be dropped (the switch the user asked for, undone) or rewritten by every plan edit.
+    /// Held as a port, the channel is the thing the TUN is attached to, and the member behind it may
+    /// change underneath: `normalize` drops the target only when **no** non-Primary member holds the
+    /// port any more, which is exactly "the AUX channel was disconnected".
+    ///
+    /// `#[serde(default)]` because the field is newer than the row that carries the plan
+    /// (`runtime_state.desired_json`): a plan written by an earlier build has no target, and its TUN
+    /// was a Primary TUN — the only thing it could have meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_aux_port: Option<u16>,
     pub connections: Vec<RuntimeConnection>,
     /// Chain intent (`CD-01`). `Some` means the user asked for chain mode; the session's port and
     /// password are fixed for as long as it holds (`CD-05`).
@@ -74,6 +92,13 @@ impl DesiredRuntime {
     /// exactly one member per port in the distribution block. The old flat `> 16` check let a plan
     /// with no Primary hold sixteen AUX connections and bind a sixteenth port the block does not
     /// have; the check is now against the block, so the model and the port namespace cannot disagree.
+    ///
+    /// # The TUN's target is a member of this plan
+    ///
+    /// [`Self::tun_aux_port`] names a channel, and a channel is a member with a port. Normalising the
+    /// pair here — rather than at each of the seven places that build a plan — is what makes "the AUX
+    /// the TUN was on was disconnected" mean *the TUN came down* everywhere at once, including in a
+    /// plan restored from a snapshot whose member did not survive (`ADR-0169`).
     pub fn normalize(mut self) -> Result<Self, &'static str> {
         if self.tun_enabled {
             self.socks_enabled = true;
@@ -84,7 +109,24 @@ impl DesiredRuntime {
         if !self.socks_enabled {
             self.connections.clear();
             self.tun_enabled = false;
+            self.tun_aux_port = None;
             return Ok(self);
+        }
+        // The TUN's target is a fact about the plan, so it is kept consistent with the plan here
+        // rather than at every caller: a target with no channel behind it is a capture whose exit has
+        // no listener, and the honest reading of that state is "the TUN came down with its channel".
+        // Two shapes produce it — `shift+<n>` removing the only member on that port, and a restored
+        // plan whose target did not survive — and both mean the same thing.
+        if !self.tun_enabled {
+            self.tun_aux_port = None;
+        } else if let Some(port) = self.tun_aux_port
+            && !self
+                .connections
+                .iter()
+                .any(|conn| !conn.primary && conn.socks_port == Some(port))
+        {
+            self.tun_aux_port = None;
+            self.tun_enabled = false;
         }
         let has_primary = self.connections.iter().any(|c| c.primary);
         if has_primary {
@@ -99,6 +141,26 @@ impl DesiredRuntime {
             conn.primary = has_primary && index == 0;
         }
         Ok(self)
+    }
+
+    /// The AUX port the TUN exits through, or `None` when it exits through the Primary.
+    ///
+    /// A read of the plan's own field, and the one question every reader that used to assume "the
+    /// TUN bridges through the Primary" should ask instead: the compiler, the `m` window, the
+    /// snapshot layer and the layer's restore all ask it here rather than testing `tun_enabled`
+    /// and guessing.
+    #[must_use]
+    pub fn tun_aux_target(&self) -> Option<u16> {
+        self.tun_aux_port.filter(|_| self.tun_enabled)
+    }
+
+    /// The connection the TUN exits through, when it exits through an AUX channel.
+    #[must_use]
+    pub fn tun_aux_connection(&self) -> Option<&RuntimeConnection> {
+        let port = self.tun_aux_target()?;
+        self.connections
+            .iter()
+            .find(|conn| !conn.primary && conn.socks_port == Some(port))
     }
 
     /// The member holding the Primary role, or `None` when the set is AUX-only.
@@ -332,6 +394,7 @@ mod tests {
             profile_id: ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections,
             chain: None,
         }
@@ -493,5 +556,106 @@ mod tests {
             AuxKeyIntent::Remove { index: 0 }
         );
         assert_eq!(desired.aux_key_intent(ServerId::new()), AuxKeyIntent::Add);
+    }
+
+    // ── The TUN's target (`ADR-0169`) ────────────────────────────────────────────────────────────
+
+    /// A plan whose TUN exits through the AUX on `port`.
+    fn plan_with_aux_tun(port: u16) -> DesiredRuntime {
+        let mut member = connection(false);
+        member.socks_port = Some(port);
+        DesiredRuntime {
+            tun_enabled: true,
+            tun_aux_port: Some(port),
+            ..plan(vec![connection(true), member])
+        }
+    }
+
+    /// The ordinary case: the target is a member of the plan, so `normalize` leaves the pair alone
+    /// and both readers answer.
+    #[test]
+    fn an_aux_tun_target_survives_when_its_channel_is_a_member() {
+        let normalized = plan_with_aux_tun(2083)
+            .normalize()
+            .expect("a plan with an AUX TUN is valid");
+        assert!(normalized.tun_enabled);
+        assert_eq!(normalized.tun_aux_target(), Some(2083));
+        assert_eq!(
+            normalized.tun_aux_connection().map(|conn| conn.server_id),
+            normalized.connections.get(1).map(|conn| conn.server_id),
+            "the connection behind the target is the member that holds the port"
+        );
+    }
+
+    /// The gesture the maintainer named: `shift+<n>` removes the **only** member on the TUN's port,
+    /// so nothing is left behind it. The TUN must come down with its channel — a capture whose exit
+    /// has no listener is not a state this model can hold.
+    #[test]
+    fn an_aux_tun_comes_down_when_its_channel_is_removed() {
+        let mut desired = plan_with_aux_tun(2083);
+        desired.connections.retain(|conn| conn.primary);
+        let normalized = desired.normalize().expect("the Primary is still a member");
+        assert!(!normalized.tun_enabled, "the TUN has no exit left");
+        assert_eq!(normalized.tun_aux_port, None);
+        assert_eq!(normalized.tun_aux_target(), None);
+    }
+
+    /// The other half of the same gesture: the port is still occupied — by **another** server, which
+    /// is what `shift+<n>` on a different row produces — so the TUN stays up and now exits through the
+    /// new member. This is the switch the maintainer asked not to break.
+    #[test]
+    fn an_aux_tun_survives_a_switch_onto_the_same_port() {
+        let mut desired = plan_with_aux_tun(2083);
+        let mut replacement = connection(false);
+        // `shift+<n>` pushes the incoming server **on the pinned port**, which is the whole reason the
+        // target is a port: the member changes, the channel does not.
+        replacement.socks_port = Some(2083);
+        let replacement_id = replacement.server_id;
+        desired.connections[1] = replacement;
+        let normalized = desired.normalize().expect("still a valid plan");
+        assert!(normalized.tun_enabled);
+        assert_eq!(normalized.tun_aux_target(), Some(2083));
+        assert_eq!(
+            normalized.tun_aux_connection().map(|conn| conn.server_id),
+            Some(replacement_id)
+        );
+    }
+
+    /// A plan that says "TUN on" with no target is a Primary TUN, which is what every plan written
+    /// before this field existed meant. `normalize` must not invent a target for it.
+    #[test]
+    fn a_tun_without_a_target_is_a_primary_tun() {
+        let mut desired = plan(vec![connection(true), connection(false)]);
+        desired.tun_enabled = true;
+        let normalized = desired.normalize().expect("valid");
+        assert!(normalized.tun_enabled);
+        assert_eq!(normalized.tun_aux_port, None);
+        assert_eq!(normalized.tun_aux_target(), None);
+    }
+
+    /// A target with the TUN switched off is a leftover, not a request: the pair is written by
+    /// `toggle_tun` and a plan that says "off" must not carry where it *was*.
+    #[test]
+    fn a_target_without_the_tun_is_cleared() {
+        let mut desired = plan_with_aux_tun(2083);
+        desired.tun_enabled = false;
+        let normalized = desired.normalize().expect("valid");
+        assert_eq!(normalized.tun_aux_port, None);
+        assert!(!normalized.tun_enabled);
+    }
+
+    /// `socks_enabled = false` clears the whole plane, target included — the rule the flag already
+    /// had for `tun_enabled` alone. Note the flag's own precedence: TUN forces SOCKS **on**, so the
+    /// only plan that reaches this branch is one where both are off and a stale target was left
+    /// behind, which is exactly the shape a hand-edited or migrated row can have.
+    #[test]
+    fn switching_socks_off_clears_the_target_too() {
+        let mut desired = plan_with_aux_tun(2083);
+        desired.tun_enabled = false;
+        desired.socks_enabled = false;
+        let normalized = desired.normalize().expect("an empty plan is valid");
+        assert!(!normalized.tun_enabled);
+        assert_eq!(normalized.tun_aux_port, None);
+        assert!(normalized.connections.is_empty());
     }
 }

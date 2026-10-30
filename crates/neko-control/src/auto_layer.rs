@@ -588,6 +588,7 @@ mod tests {
             profile_name_hint: "Default".into(),
             socks: true,
             tun: false,
+            tun_slot: None,
             system_proxy: false,
             chain: false,
             tier_armed: false,

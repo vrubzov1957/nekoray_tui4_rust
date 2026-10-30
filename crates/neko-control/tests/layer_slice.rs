@@ -324,6 +324,7 @@ fn layer(profile: ProfileId, primary: Option<LayerMember>, aux: Vec<LayerMember>
         profile_name_hint: "default".into(),
         socks: true,
         tun: false,
+        tun_slot: None,
         system_proxy: false,
         chain: false,
         tier_armed: false,

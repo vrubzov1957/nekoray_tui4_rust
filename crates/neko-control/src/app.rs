@@ -1776,6 +1776,10 @@ impl AppService {
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
+            // `ADR-0169`: the target travels with the plane. Dropping it here would turn an AUX TUN
+            // into a Primary TUN on the next `Enter` — the plan would still say "TUN on", and the
+            // exit would silently move.
+            tun_aux_port: carried_tun_target(&current),
             connections: conns,
             // Chain intent survives an ordinary connection change (`CD-16`): the session's port and
             // password are fixed, so the same `ChainSession` is carried into the new plan rather than
@@ -1983,6 +1987,11 @@ impl AppService {
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
+            // The switch the maintainer asked to keep: `shift+<n>` on another server replaces the
+            // occupant of the **same port**, and the TUN is attached to the port, so it stays up and
+            // now exits through the incoming member. `normalize` is what turns it off when the
+            // gesture removes the last member on that port instead.
+            tun_aux_port: carried_tun_target(&current),
             connections: conns,
             // Chain intent survives an ordinary connection change (`CD-16`): the session's port and
             // password are fixed, so the same `ChainSession` is carried into the new plan rather than
@@ -2224,11 +2233,17 @@ impl AppService {
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: Vec::new(),
             chain: None,
         });
         desired.generation = current.applied.generation.saturating_add(1);
         desired.tun_enabled = !desired.tun_enabled;
+        // `ADR-0169`: `t` is the **Primary's** toggle, so the target is cleared in both directions —
+        // switching the plane on always means the Primary, and switching it off must not leave a plan
+        // that says "off" while remembering where it used to exit. `shift+t` is the only key that
+        // sets a target, and it sets it after this.
+        desired.tun_aux_port = None;
         desired.socks_enabled = true;
         // TUN's bridge inbound lives in the Primary's sing-box config (`single_config`, via
         // `tun_bridge_port`), so enabling it on a set with no Primary has to resolve a Primary first,
@@ -2242,6 +2257,79 @@ impl AppService {
                 "select a server before enabling TUN",
             ));
         }
+        self.apply_runtime(desired, profile).await
+    }
+
+    /// `shift+t`: put the TUN on the AUX channel this server holds, or turn an active TUN off.
+    ///
+    /// # One key, two directions, and the direction is read from the runtime
+    ///
+    /// The maintainer's rule is that **either** TUN key only ever *stops* a TUN that is already up:
+    /// `t` and `shift+t` are the same gesture in that state, because a user who wants the capture gone
+    /// should not have to remember which exit they gave it. So the first question is `tun_enabled`, and
+    /// the target is not consulted at all.
+    ///
+    /// # Why the port comes from `applied`
+    ///
+    /// The TUN dials a **listener**, so the port has to be one that is really bound. `applied` is the
+    /// fact (`desired` may hold a port the coordinator has not allocated yet), and the AUX member is
+    /// found by the role flag rather than by position, like every other reader of the plan.
+    ///
+    /// # What is refused
+    ///
+    /// A server with no AUX channel is refused by name: there is nothing to attach the capture to, and
+    /// the sentence names the key that would create one. The TUI asks the same question before it shows
+    /// its modal — that is a *preview* of this refusal, not a second guard of it, because the plan can
+    /// move while the modal is open and this call is the one that decides.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when the server holds no AUX channel, and whatever
+    /// [`Self::apply_runtime`] returns.
+    pub async fn toggle_tun_aux(
+        &self,
+        server_id: ServerId,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
+        // The same gate `toggle_tun` takes, for the same reason: this is a read-modify-write of the
+        // plan, and a concurrent `_`/`t` must not read the plan this call is about to replace.
+        let _move = self.inner.move_gate.lock().await;
+        let profile = self.active_profile().await?;
+        let current = self.inner.runtime.snapshot();
+        let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
+            generation: current.applied.generation,
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: Vec::new(),
+            chain: None,
+        });
+        desired.generation = current.applied.generation.saturating_add(1);
+        if desired.tun_enabled {
+            desired.tun_enabled = false;
+            desired.tun_aux_port = None;
+            return self.apply_runtime(desired, profile).await;
+        }
+        let Some(port) = current
+            .applied
+            .connections
+            .iter()
+            .find(|conn| !conn.primary && conn.server_id == server_id)
+            .map(|conn| conn.socks_addr.port())
+        else {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "this server has no AUX channel, so there is nothing to attach the TUN to",
+            )
+            .detail(
+                "connect it on an AUX channel first — `+` for the next free slot, or `shift+<n>` for \
+                 a named one — and press `shift+t` again",
+            ));
+        };
+        desired.socks_enabled = true;
+        desired.tun_enabled = true;
+        desired.tun_aux_port = Some(port);
         self.apply_runtime(desired, profile).await
     }
 
@@ -2328,6 +2416,7 @@ impl AppService {
                 profile_id: profile.id,
                 socks_enabled: true,
                 tun_enabled: false,
+                tun_aux_port: None,
                 connections: Vec::new(),
                 chain: None,
             });
@@ -4194,6 +4283,7 @@ impl AppService {
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: Vec::new(),
             chain: None,
         });
@@ -6153,6 +6243,10 @@ impl AppService {
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
+            // Dropping the Primary leaves its own exit behind: an AUX TUN is untouched by this key,
+            // and a Primary TUN has nothing to bridge through once the role is gone, which is what
+            // `normalize` reads as "the plane came down with its channel".
+            tun_aux_port: carried_tun_target(&current),
             connections: conns,
             chain: current
                 .desired
@@ -7781,6 +7875,19 @@ fn was_suspended(gap_ms: i64, tick_ms: i64) -> bool {
 /// The final loop restores the invariant [`DesiredRuntime::normalize`] enforces — index 0 is the
 /// Primary and nothing else is — so the set this returns is valid on its own rather than only after
 /// the coordinator has had a look at it.
+/// The AUX port the current plan's TUN exits through, if it exits through one (`ADR-0169`).
+///
+/// Read from the **intent**, because that is where the target lives: it is a decision the user made
+/// (`shift+t`) and no observation can re-derive it. Every plan edit that carries `tun_enabled`
+/// forward must carry this with it, or the next apply silently re-points the capture at the Primary —
+/// which is why the read is one function rather than an expression at each of the five call sites.
+fn carried_tun_target(current: &RuntimeSnapshot) -> Option<u16> {
+    current
+        .desired
+        .as_ref()
+        .and_then(|desired| desired.tun_aux_port)
+}
+
 /// The ports a fresh `chain-in` must not take: every connection port the plan already owns, plus the
 /// TUN bridge when a tunnel is enabled (`CD-05`, `§4.6`).
 ///
@@ -8653,6 +8760,7 @@ mod tests {
             profile_id: ProfileId::new(),
             socks_enabled: true,
             tun_enabled: false,
+            tun_aux_port: None,
             connections: vec![runtime_conn(ServerId::new(), false)],
             chain: None,
         };

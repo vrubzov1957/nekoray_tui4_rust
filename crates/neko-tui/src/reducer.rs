@@ -9,12 +9,18 @@ use neko_domain::SourceKind;
 pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
     if state.modal.is_some() {
         if action == Action::Help {
-            state.modal = Some(ModalState::Help);
+            // Re-pressing `?` over the help screen leaves it where it is. The key means "show me the
+            // keys", and jumping back to the top while the user is reading the bottom of a list that
+            // only just became scrollable is the one thing it must not do; opening it from anywhere
+            // else starts at the top.
+            if !matches!(state.modal, Some(ModalState::Help { .. })) {
+                state.modal = Some(ModalState::Help { scroll: 0 });
+            }
         }
         return;
     }
     match action {
-        Action::Help => state.modal = Some(ModalState::Help),
+        Action::Help => state.modal = Some(ModalState::Help { scroll: 0 }),
         // `Shift+C` opens a confirmation and touches nothing (`§5.4`: the modal remembers the
         // *intent*, not a prepared command). The body is composed here, from the snapshot the press
         // was made against, so the text cannot change under the cursor while the modal is open; the
@@ -550,10 +556,10 @@ mod chain_key_tests {
     #[test]
     fn the_key_does_not_replace_an_open_modal() {
         let mut state = test_state();
-        state.modal = Some(ModalState::Help);
+        state.modal = Some(ModalState::Help { scroll: 0 });
         reduce_local(&mut state, Action::Chain, ROWS);
         assert!(
-            matches!(state.modal, Some(ModalState::Help)),
+            matches!(state.modal, Some(ModalState::Help { .. })),
             "the help screen survived: {:?}",
             state.modal
         );

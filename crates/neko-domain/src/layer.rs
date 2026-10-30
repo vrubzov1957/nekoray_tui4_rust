@@ -41,7 +41,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// The layer's own schema version. A layer written by a newer build is refused, not guessed at.
-pub const LAYER_SCHEMA_VERSION: u32 = 1;
+///
+/// # Version 2 — the TUN's target (`ADR-0169`)
+///
+/// Version 1 could only describe one TUN: the one on the Primary. Version 2 adds
+/// [`RuntimeLayer::tun_slot`], which says *which* AUX channel the TUN was riding, and `None` keeps
+/// its old meaning — a Primary TUN. That is deliberate: the old meaning is still a meaning, so a
+/// version 1 row deserialises into a valid version 2 layer with no migration step, no data loss and
+/// no guessing. [`RuntimeLayer::integrity`] accepts a 1 and [`plan_restore`] reports it as
+/// [`LayerWarning::LegacyPrimaryTun`], so the fallback is visible rather than silent.
+///
+/// The version is *not* rewritten on read: a layer keeps the version it was written with until it
+/// is captured again, because "this row is old" is a fact the next reader may want too.
+pub const LAYER_SCHEMA_VERSION: u32 = 2;
+
+/// The oldest schema this build still understands. A row between the two is read as-is.
+pub const LAYER_SCHEMA_MIN: u32 = 1;
 
 // ── Diagnostics (handbook §15) ───────────────────────────────────────────────────────────────────
 //
@@ -73,6 +88,14 @@ pub const LAYER_LOG_ROLLED_BACK: &str = "layer.rolled_back";
 pub const LAYER_LOG_RECOVERY_NEEDED: &str = "layer.recovery_needed";
 /// A restore was cancelled. Fields: `stage`.
 pub const LAYER_LOG_CANCELLED: &str = "layer.cancelled";
+/// A layer saved by an older build was read, and its TUN was taken to be the Primary's. Fields:
+/// `saved_schema`, `schema`.
+///
+/// Its own event rather than a field on `LAYER_LOG_RESTORE_STARTED`, because it is a fact about the
+/// **payload** and not about the transaction: the same row says the same thing on every restore, and
+/// a reader looking for "did this build interpret an old snapshot" should not have to read a restore
+/// log to find out (`ADR-0169`).
+pub const LAYER_LOG_LEGACY_TUN: &str = "layer.legacy_tun";
 
 /// Every layer event name, for the static verifier and for a reader who wants the list in one place.
 pub const LAYER_LOG_EVENTS: &[&str] = &[
@@ -85,6 +108,7 @@ pub const LAYER_LOG_EVENTS: &[&str] = &[
     LAYER_LOG_ROLLED_BACK,
     LAYER_LOG_RECOVERY_NEEDED,
     LAYER_LOG_CANCELLED,
+    LAYER_LOG_LEGACY_TUN,
 ];
 
 // ── The layer itself (handbook §5.1) ─────────────────────────────────────────────────────────────
@@ -109,6 +133,18 @@ pub struct RuntimeLayer {
     pub profile_name_hint: String,
     pub socks: bool,
     pub tun: bool,
+    /// The AUX channel the TUN was riding, as a slot — `None` means the TUN was on the Primary, or
+    /// there was no TUN (`ADR-0169`).
+    ///
+    /// A slot, not a port, for the reason every slot in this module is a slot: the port is
+    /// `base + slot`, and the base can move between the save and the restore. A `ServerId` would
+    /// have been the obvious field and is the wrong one: `shift+<n>` onto another server keeps the
+    /// TUN up on the same port, so the port — not the server — is what the TUN is attached to.
+    ///
+    /// Absent from a version 1 payload, which is why it carries `#[serde(default)]`: a missing key
+    /// deserialises to `None`, which is exactly the old layer's only possibility.
+    #[serde(default)]
+    pub tun_slot: Option<u16>,
     pub system_proxy: bool,
     /// The chain flag. The session's port and password are **not** stored (`ADR-0124`, `R11`).
     pub chain: bool,
@@ -174,7 +210,7 @@ impl LayerExit {
 }
 
 impl RuntimeLayer {
-    /// Check invariants I-1…I-7 (§5.2).
+    /// Check invariants I-1…I-8 (§5.2).
     ///
     /// The error is a reason string, not an enum: it is written into a `CorruptLayer` refusal and
     /// into the log, and nothing branches on it. What is deliberately **not** checked is as
@@ -187,9 +223,12 @@ impl RuntimeLayer {
     ///
     /// A message naming the invariant that was broken.
     pub fn integrity(&self) -> Result<(), String> {
-        if self.schema_version != LAYER_SCHEMA_VERSION {
+        // I-1 — the version is one this build understands. A *newer* one is refused, never guessed
+        // at; an older one is read as-is, because every older meaning is still a meaning (`ADR-0169`
+        // added `tun_slot` as an optional field, so a version 1 payload is a valid version 2 layer).
+        if !(LAYER_SCHEMA_MIN..=LAYER_SCHEMA_VERSION).contains(&self.schema_version) {
             return Err(format!(
-                "I-1: schema version {} is not {LAYER_SCHEMA_VERSION}",
+                "I-1: schema version {} is outside {LAYER_SCHEMA_MIN}..={LAYER_SCHEMA_VERSION}",
                 self.schema_version
             ));
         }
@@ -251,6 +290,22 @@ impl RuntimeLayer {
         // on, so an armed tier beside a chain is a state the product cannot reach (`F-08`).
         if self.chain && self.tier_armed {
             return Err("I-7: tier_armed cannot be set while chain is on".to_owned());
+        }
+        // I-8: a TUN target names a channel of *this* layer, and a layer with no TUN has no target.
+        // The second half matters as much as the first: a target left behind by a TUN that was
+        // switched off would be read by the next restore as "the TUN was on this channel".
+        if let Some(slot) = self.tun_slot {
+            if !self.tun {
+                return Err("I-8: a TUN target requires the TUN".to_owned());
+            }
+            if slot == 0 || slot > AUX_SLOTS {
+                return Err(format!("I-8: TUN slot {slot} is outside 1..={AUX_SLOTS}"));
+            }
+            if !self.aux.iter().any(|member| member.slot == Some(slot)) {
+                return Err(format!(
+                    "I-8: the TUN rides slot {slot}, which no AUX channel holds"
+                ));
+            }
         }
         Ok(())
     }
@@ -382,6 +437,12 @@ pub struct RestorePlan {
     pub profile_id: ProfileId,
     pub socks: bool,
     pub tun: bool,
+    /// The AUX channel the TUN will ride, as a slot; `None` is a Primary TUN (`ADR-0169`).
+    ///
+    /// Carried as a slot rather than as a port for the same reason the layer does: the transaction
+    /// turns it into `base_now + slot` at the moment it builds the target, and that is the one place
+    /// that knows which base is in force.
+    pub tun_slot: Option<u16>,
     pub system_proxy: bool,
     pub chain: ChainOutcome,
     pub primary: Option<LayerMember>,
@@ -441,6 +502,13 @@ pub enum SkipReason {
     ChainTunDisabled,
     ChainNoAuxLeft,
     NeedsPrimary,
+    /// The AUX channel the TUN was riding is not in the plan, so there is no port to dial
+    /// (`ADR-0169`).
+    ///
+    /// The AUX counterpart of [`SkipReason::NeedsPrimary`]: an AUX TUN needs no Primary at all, so
+    /// the Primary's absence says nothing about it — what it needs is *its own* channel, and a
+    /// channel that was skipped for any reason (gone, busy, chain gate) takes the TUN with it.
+    TunChannelGone,
     PortBusy {
         port: u16,
     },
@@ -479,6 +547,16 @@ pub enum LayerWarning {
         strategy: String,
     },
     ChainNoAuxLeft,
+    /// The layer was saved by a build that had no TUN target, so its TUN is taken to be the
+    /// Primary's (`ADR-0169`).
+    ///
+    /// A warning and not a skip: the TUN **is** restored, on the only channel that version could
+    /// have meant. What the user is owed is the fact that the build is guessing — a version 1 layer
+    /// with `tun` set can only ever have been a Primary TUN, but saying so costs one line and turns
+    /// a silent interpretation into a stated one.
+    LegacyPrimaryTun {
+        saved_schema: u32,
+    },
 }
 
 impl LayerWarning {
@@ -507,6 +585,10 @@ impl LayerWarning {
             Self::ChainNoAuxLeft => {
                 "the chain has no AUX member left, so it is restored as off".to_owned()
             }
+            Self::LegacyPrimaryTun { saved_schema } => format!(
+                "this layer was saved by an older build (schema {saved_schema}), so its TUN is \
+                 restored on the Primary"
+            ),
         }
     }
 }
@@ -527,8 +609,10 @@ pub fn plan_restore(
     facts: &RestoreFacts,
     caps: RestoreCapabilities,
 ) -> RestoreVerdict {
-    // P2 — a newer schema is refused before anything is read out of the payload.
-    if layer.schema_version != LAYER_SCHEMA_VERSION {
+    // P2 — a newer schema is refused before anything is read out of the payload. An older one is
+    // read as-is: `integrity` (P3) is what decides whether the payload makes sense, and a version 1
+    // layer has no field a version 2 build cannot already express (`ADR-0169`).
+    if layer.schema_version > LAYER_SCHEMA_VERSION {
         return RestoreVerdict::Refused(RestoreRefusal::UnknownSchema {
             found: layer.schema_version,
         });
@@ -688,25 +772,50 @@ pub fn plan_restore(
         }
     };
 
-    // P13 — TUN.
+    // P13 — TUN, on the Primary or on one of the AUX channels.
+    //
+    // The two targets ask different questions. A Primary TUN needs a Primary (`NeedsPrimary`); an
+    // AUX TUN needs *its own channel* in the plan, because that channel's SOCKS port is the port the
+    // TUN dials (`ADR-0169`). Everything after that — the chain gate and the authorization — is
+    // about the composition and the machine, not about the role, so it is shared.
     let mut tun = layer.tun;
+    let mut tun_slot = layer.tun_slot;
     if tun {
-        if plan_primary.is_none() {
-            skipped.push(Skipped::Tun {
-                reason: SkipReason::NeedsPrimary,
-            });
-            tun = false;
-        } else if layer.chain && !caps.tun_with_chain {
-            skipped.push(Skipped::Tun {
-                reason: SkipReason::ChainTunDisabled,
-            });
-            tun = false;
-        } else if !facts.tun_ready {
-            skipped.push(Skipped::Tun {
-                reason: SkipReason::NotAuthorized,
-            });
-            tun = false;
+        match tun_slot {
+            Some(slot) if plan_aux.iter().all(|member| member.slot != Some(slot)) => {
+                // The channel is gone for one of two reasons, and the report should name the one
+                // that applies: the chain gate dropped every AUX (`F-01`), or this one was skipped.
+                let reason = if layer.chain && !caps.chain_restore {
+                    SkipReason::ChainNotRestored
+                } else {
+                    SkipReason::TunChannelGone
+                };
+                skipped.push(Skipped::Tun { reason });
+                tun = false;
+                tun_slot = None;
+            }
+            None if plan_primary.is_none() => {
+                skipped.push(Skipped::Tun {
+                    reason: SkipReason::NeedsPrimary,
+                });
+                tun = false;
+            }
+            _ => {}
         }
+    }
+    if tun && layer.chain && !caps.tun_with_chain {
+        skipped.push(Skipped::Tun {
+            reason: SkipReason::ChainTunDisabled,
+        });
+        tun = false;
+        tun_slot = None;
+    }
+    if tun && !facts.tun_ready {
+        skipped.push(Skipped::Tun {
+            reason: SkipReason::NotAuthorized,
+        });
+        tun = false;
+        tun_slot = None;
     }
 
     // P14 — the system proxy.
@@ -737,10 +846,21 @@ pub fn plan_restore(
         }
     }
 
+    // A version 1 layer cannot say where its TUN was, because there was nowhere else for it to be.
+    // The fallback is the Primary, and the plan says so out loud rather than assuming it silently
+    // (`ADR-0169`). Only when a TUN is actually being raised: an old layer with the TUN off has
+    // nothing to interpret, and a warning about it would be noise.
+    if tun && tun_slot.is_none() && layer.schema_version < LAYER_SCHEMA_VERSION {
+        warnings.push(LayerWarning::LegacyPrimaryTun {
+            saved_schema: layer.schema_version,
+        });
+    }
+
     RestoreVerdict::Ready(RestorePlan {
         profile_id: layer.profile_id,
         socks: layer.socks,
         tun,
+        tun_slot,
         system_proxy,
         chain,
         primary: plan_primary,
@@ -808,6 +928,7 @@ mod tests {
             profile_name_hint: "Default".into(),
             socks: true,
             tun: false,
+            tun_slot: None,
             system_proxy: false,
             chain: false,
             tier_armed: false,
@@ -1137,6 +1258,194 @@ mod tests {
         }));
     }
 
+    // ── ADR-0169: the TUN's target ───────────────────────────────────────────────────────────────
+
+    /// A layer whose TUN rides an AUX channel: the Primary, one AUX on slot 1, and the TUN on it.
+    fn layer_with_aux_tun() -> RuntimeLayer {
+        let mut layer = layer();
+        layer.tun = true;
+        layer.aux = vec![member(Some(1))];
+        layer.tun_slot = Some(1);
+        layer
+    }
+
+    /// The target survives planning: the plan names the channel, and nothing is skipped.
+    #[test]
+    fn an_aux_tun_is_planned_onto_its_own_channel() {
+        let layer = layer_with_aux_tun();
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(plan.tun);
+        assert_eq!(plan.tun_slot, Some(1));
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    /// An AUX TUN needs **no Primary** — that is the point of the gesture. The TUN dials the
+    /// channel's own SOCKS port, so the Primary's absence says nothing about it.
+    #[test]
+    fn an_aux_tun_needs_no_primary() {
+        let mut layer = layer_with_aux_tun();
+        layer.primary = None;
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(plan.tun, "an AUX TUN must not wait for a Primary");
+        assert_eq!(plan.tun_slot, Some(1));
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    /// The channel is skipped, so the TUN goes with it: there is no port left to dial.
+    #[test]
+    fn an_aux_tun_goes_when_its_channel_goes() {
+        let layer = layer_with_aux_tun();
+        let mut facts = facts(&layer);
+        facts.servers.remove(&layer.aux[0].server_id);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(!plan.tun);
+        assert_eq!(
+            plan.tun_slot, None,
+            "a target with no channel must not survive"
+        );
+        assert!(plan.skipped.contains(&Skipped::Tun {
+            reason: SkipReason::TunChannelGone
+        }));
+    }
+
+    /// With the chain gate closed every AUX is dropped (`F-01`), and the TUN names **that** rather
+    /// than "the channel is gone" — which would send the user looking for a deleted server.
+    #[test]
+    fn an_aux_tun_under_a_closed_chain_gate_names_the_chain() {
+        let mut layer = layer_with_aux_tun();
+        layer.chain = true;
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(!plan.tun);
+        assert!(plan.skipped.contains(&Skipped::Tun {
+            reason: SkipReason::ChainNotRestored
+        }));
+    }
+
+    /// With the gate open the channel and its TUN both come back.
+    #[test]
+    fn an_aux_tun_rides_the_chain_when_the_gate_is_open() {
+        let mut layer = layer_with_aux_tun();
+        layer.chain = true;
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, OPEN);
+        assert!(plan.tun);
+        assert_eq!(plan.tun_slot, Some(1));
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    /// A version 1 payload has no `tun_slot` key at all. It must deserialise, its TUN must be read
+    /// as the Primary's, and the interpretation must be **stated** rather than silent (`ADR-0169`).
+    #[test]
+    fn a_version_one_payload_reads_as_a_primary_tun() {
+        let mut layer = layer();
+        layer.tun = true;
+        let mut value = serde_json::to_value(&layer).expect("serialise");
+        let object = value.as_object_mut().expect("an object");
+        // Exactly what the old build wrote: the same document, minus the key that did not exist.
+        object.remove("tun_slot");
+        object.insert("schema_version".into(), serde_json::json!(1));
+        let legacy: RuntimeLayer =
+            serde_json::from_value(value).expect("a version 1 payload still reads");
+        assert!(legacy.tun);
+        assert_eq!(legacy.tun_slot, None, "a missing key is the old meaning");
+
+        let facts = facts(&legacy);
+        let plan = plan(&legacy, &facts, CLOSED);
+        assert!(
+            plan.tun,
+            "the TUN is restored, on the only channel v1 could mean"
+        );
+        assert_eq!(plan.tun_slot, None);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        assert!(
+            plan.warnings
+                .contains(&LayerWarning::LegacyPrimaryTun { saved_schema: 1 }),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    /// A version 1 layer with the TUN **off** has nothing to interpret, so it says nothing.
+    #[test]
+    fn a_version_one_layer_without_a_tun_says_nothing() {
+        let mut layer = layer();
+        layer.schema_version = 1;
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| matches!(warning, LayerWarning::LegacyPrimaryTun { .. })),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    /// A **current** layer with a Primary TUN is not legacy: the fallback is for old payloads only,
+    /// and a warning here would fire on every save this build makes.
+    #[test]
+    fn a_current_layer_with_a_primary_tun_is_not_called_legacy() {
+        let mut layer = layer();
+        layer.tun = true;
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(plan.tun);
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| matches!(warning, LayerWarning::LegacyPrimaryTun { .. })),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    /// I-8: a target without the TUN is a stale field, and reading it back would mean "the TUN was
+    /// on this channel" on the next restore.
+    #[test]
+    fn integrity_rejects_a_target_without_a_tun() {
+        let mut layer = layer();
+        layer.aux = vec![member(Some(1))];
+        layer.tun_slot = Some(1);
+        let error = layer.integrity().expect_err("a target with no TUN");
+        assert!(error.contains("I-8"), "{error}");
+    }
+
+    /// I-8: a target no AUX channel holds is a port the restore could not dial.
+    #[test]
+    fn integrity_rejects_a_target_no_channel_holds() {
+        let mut layer = layer();
+        layer.tun = true;
+        layer.tun_slot = Some(3);
+        let error = layer.integrity().expect_err("a target with no channel");
+        assert!(error.contains("I-8"), "{error}");
+    }
+
+    /// I-8: and the target must be a real slot.
+    #[test]
+    fn integrity_rejects_a_target_outside_the_block() {
+        let mut layer = layer();
+        layer.tun = true;
+        layer.aux = vec![member(Some(1))];
+        layer.tun_slot = Some(AUX_SLOTS + 1);
+        let error = layer.integrity().expect_err("a slot outside the block");
+        assert!(error.contains("I-8"), "{error}");
+    }
+
+    /// The layer carries the target through the wire form, which is what the store writes and reads.
+    #[test]
+    fn the_tun_target_round_trips_through_the_wire() {
+        let layer = layer_with_aux_tun();
+        let json = serde_json::to_string(&layer).expect("serialise");
+        assert!(json.contains("\"tun_slot\":1"), "{json}");
+        let back: RuntimeLayer = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back, layer);
+    }
+
     /// P14: the system proxy dials the Primary, so it needs one.
     #[test]
     fn system_proxy_without_primary_is_skipped() {
@@ -1189,7 +1498,9 @@ mod tests {
         let facts = facts(&layer);
         assert_eq!(
             plan_restore(&layer, &facts, CLOSED),
-            RestoreVerdict::Refused(RestoreRefusal::UnknownSchema { found: 2 })
+            RestoreVerdict::Refused(RestoreRefusal::UnknownSchema {
+                found: LAYER_SCHEMA_VERSION + 1
+            })
         );
     }
 
@@ -1279,7 +1590,8 @@ mod tests {
         let plan = RestorePlan {
             profile_id: profile(),
             socks: true,
-            tun: false,
+            tun: true,
+            tun_slot: Some(1),
             system_proxy: false,
             chain: ChainOutcome::NotRestored,
             primary: Some(member(None)),
@@ -1313,6 +1625,9 @@ mod tests {
                 Skipped::SystemProxy {
                     reason: SkipReason::ExternallyModified,
                 },
+                Skipped::Tun {
+                    reason: SkipReason::TunChannelGone,
+                },
                 Skipped::Chain {
                     reason: SkipReason::ChainNotRestored,
                 },
@@ -1332,6 +1647,7 @@ mod tests {
                     strategy: "s".into(),
                 },
                 LayerWarning::ChainNoAuxLeft,
+                LayerWarning::LegacyPrimaryTun { saved_schema: 1 },
             ],
         };
         let verdict = RestoreVerdict::Ready(plan);

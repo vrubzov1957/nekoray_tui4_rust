@@ -105,9 +105,16 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
     // The TUN bridge is a function of the block base, never a constant (`P0.2`, `ADR-0132`). The
     // base is `primary_preferred_port`, the configured `socks_port` the caller passes in.
     let tun_bridge = neko_domain::tun_bridge_port(input.primary_preferred_port);
-    // TUN's bridge inbound is built into the Primary's config, so a tunnel with no Primary would be
-    // a capture whose exit has no listener. Refuse rather than emit that plan.
-    if desired.tun_enabled && !desired.has_primary() {
+    // Where the TUN's one outbound dials (`ADR-0169`). `None` is the Primary, and the listener is the
+    // bridge above; `Some(port)` is an AUX channel's **own** SOCKS listener, which needs no bridge:
+    // the AUX process carries no split rules and its one route rule is "this inbound → this outbound"
+    // (`compile_aux`), so its port already means exactly what `tun-bridge-in` means on the Primary.
+    let tun_aux = desired.tun_aux_target();
+    // A Primary TUN's bridge inbound is built into the Primary's config, so a tunnel with no Primary
+    // would be a capture whose exit has no listener. Refuse rather than emit that plan. An AUX TUN
+    // has its own listener and therefore needs no Primary at all — the AUX-only runtime is a state
+    // this product already represents (`DesiredRuntime::normalize`).
+    if desired.tun_enabled && tun_aux.is_none() && !desired.has_primary() {
         return Err("TUN requires a Primary connection".into());
     }
 
@@ -131,7 +138,10 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             },
             primary_port,
         );
-        let bridge_port = if desired.tun_enabled {
+        // `ADR-0169`: the bridge inbound exists **only** for a Primary TUN. An AUX TUN dials that
+        // channel's own listener, so leaving the bridge compiled would be a second, silent claim
+        // about where the tunnel exits — and a port bound for nothing.
+        let bridge_port = if desired.tun_enabled && tun_aux.is_none() {
             Some(tun_bridge)
         } else {
             None
@@ -185,6 +195,11 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         &input.sidecar_nodes,
     )?;
     let tun = if desired.tun_enabled {
+        // The one listener the TUN's outbound dials: the Primary's bridge, or the AUX channel's own
+        // SOCKS port (`ADR-0169`). Everything else about the capture — the route rules, the DNS, the
+        // process exclusions, the platform fields — is the same for both targets, which is what makes
+        // this a change of *where* the TUN exits rather than of what it does.
+        let upstream_port = tun_aux.unwrap_or(tun_bridge);
         Some(slot(
             RuntimeSlot::Tun,
             desired.generation,
@@ -194,7 +209,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
                 &input.split_rules,
                 input.controller_port.saturating_add(TUN_CONTROLLER_OFFSET),
                 input.linux_auto_redirect,
-                tun_bridge,
+                upstream_port,
                 &input.runtime_process_paths,
                 &TunExclusions {
                     interfaces: &input.tun_exclude_interfaces,
@@ -456,7 +471,10 @@ fn tun_config(
     split_rules: &[SplitRule],
     controller_port: u16,
     linux_auto_redirect: bool,
-    bridge_port: u16,
+    // The loopback listener the capture's one outbound dials: the Primary's `tun-bridge-in`, or an
+    // AUX channel's own SOCKS port (`ADR-0169`). The capture does not know which it is, and must not:
+    // everything above this line is the same for both.
+    upstream_port: u16,
     runtime_process_paths: &[String],
     exclusions: &TunExclusions<'_>,
 ) -> Result<Value, String> {
@@ -496,7 +514,7 @@ fn tun_config(
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":[tun_inbound],
         "outbounds":[
-            {"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":bridge_port,"version":"5"},
+            {"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":upstream_port,"version":"5"},
             {"type":"direct","tag":"direct"},{"type":"block","tag":"block"}
         ],
         "route":{
@@ -1112,6 +1130,25 @@ mod tests {
     }
 
     fn plan_with(shape: ConnectionShape) -> RuntimePlan {
+        plan_with_tun(shape, None)
+    }
+
+    /// A plan whose TUN is on through `target`, or off when `target` is `None`… which is not the same
+    /// question as "a Primary TUN". The two are told apart by [`plan_with_primary_tun`].
+    ///
+    /// `tun_aux_port` is set **after** `normalize` would drop a target with no member behind it, so
+    /// the harness only ever builds targets that exist — which is what the compiler is entitled to
+    /// assume (`DesiredRuntime::normalize`).
+    fn plan_with_tun(shape: ConnectionShape, target: Option<u16>) -> RuntimePlan {
+        build(shape, target.is_some(), target)
+    }
+
+    /// The ordinary installation: TUN on, exiting through the Primary's bridge.
+    fn plan_with_primary_tun(shape: ConnectionShape) -> RuntimePlan {
+        build(shape, true, None)
+    }
+
+    fn build(shape: ConnectionShape, tun_enabled: bool, target: Option<u16>) -> RuntimePlan {
         let primary_id = ServerId::new();
         let aux_id = ServerId::new();
         let mut specs = HashMap::new();
@@ -1142,7 +1179,8 @@ mod tests {
                 generation: 1,
                 profile_id: ProfileId::new(),
                 socks_enabled: true,
-                tun_enabled: false,
+                tun_enabled,
+                tun_aux_port: target,
                 connections,
                 chain: None,
             },
@@ -1936,5 +1974,237 @@ mod tests {
         let error =
             validate_split_rule_capabilities(&[rule]).expect_err("legacy GeoIP must fail closed");
         assert!(error.contains("rule-set migration"));
+    }
+
+    // ── The TUN's exit (`ADR-0169`) ─────────────────────────────────────────────────────────────
+
+    /// One Primary and one ordinary AUX, with the TUN exiting through the AUX on `2081`.
+    ///
+    /// The shape the whole decision is about: the capture is unchanged, only the listener its one
+    /// outbound dials moves — from the Primary's dedicated bridge to the AUX channel's own port.
+    fn plan_with_primary_and_aux_tun() -> RuntimePlan {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, vless_spec("primary.example"));
+        specs.insert(aux_id, vless_spec("aux.example"));
+        compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: true,
+                tun_aux_port: Some(2081),
+                connections: vec![
+                    runtime_connection(primary_id, 2080, true),
+                    runtime_connection(aux_id, 2081, false),
+                ],
+                chain: None,
+            },
+            specs,
+            profile: global_profile(),
+            split_rules: Vec::new(),
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: None,
+            sidecar_nodes: Vec::new(),
+        })
+        .expect("a plan")
+    }
+
+    /// The TUN's one outbound is a SOCKS dial, and for an AUX TUN it names the **AUX channel's** port.
+    /// The `proxy` tag is unchanged, so every rule and the DNS `detour` that name it keep working —
+    /// that is what makes this a change of destination rather than of configuration.
+    #[test]
+    fn an_aux_tun_dials_the_channels_own_socks_port() {
+        let plan = plan_with_primary_and_aux_tun();
+        let tun = plan.tun.expect("the TUN slot");
+        assert_eq!(tun.config["outbounds"][0]["type"], "socks");
+        assert_eq!(tun.config["outbounds"][0]["server"], "127.0.0.1");
+        assert_eq!(
+            tun.config["outbounds"][0]["server_port"], 2081,
+            "the AUX channel's own listener, not the Primary's bridge"
+        );
+        assert_eq!(tun.config["route"]["final"], "proxy");
+        assert_eq!(
+            tun.config["dns"]["servers"][2]["detour"], "proxy",
+            "the encrypted resolver rides the same outbound, so DNS exits through the AUX too"
+        );
+    }
+
+    /// The bridge exists for a Primary TUN and must not be compiled for an AUX one: a listener bound
+    /// for nothing is a second, silent claim about where the tunnel exits (`ADR-0169` decision 3).
+    #[test]
+    fn an_aux_tun_leaves_the_primary_without_a_bridge_listener() {
+        let plan = plan_with_primary_and_aux_tun();
+        let primary = plan.primary.expect("the Primary slot");
+        let tags = primary.config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .filter_map(|inbound| inbound["tag"].as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            !tags.contains(&"tun-bridge-in"),
+            "an AUX TUN must not bind the Primary's bridge: {tags:?}"
+        );
+        assert!(
+            primary
+                .expected_listeners
+                .iter()
+                .all(|listener| listener.port() != neko_domain::tun_bridge_port(2080)),
+            "the bridge port is not a listener of the Primary any more"
+        );
+    }
+
+    /// The behaviour every existing installation has, asserted byte-for-byte on the two values that
+    /// identify it: the bridge is bound and it is what the TUN dials. This is the regression guard for
+    /// "`t` on a Primary-only runtime did not change".
+    #[test]
+    fn a_primary_tun_still_binds_and_dials_the_bridge() {
+        let plan = plan_with_primary_tun(ConnectionShape::OrdinaryPrimary);
+        let bridge = neko_domain::tun_bridge_port(2080);
+        let tun = plan.tun.expect("the TUN slot");
+        assert_eq!(tun.config["outbounds"][0]["server_port"], bridge);
+        let primary = plan.primary.expect("the Primary slot");
+        let inbound = primary.config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|inbound| inbound["tag"] == "tun-bridge-in")
+            .expect("the bridge inbound");
+        assert_eq!(inbound["listen_port"], bridge);
+        assert_eq!(inbound["listen"], "127.0.0.1");
+        assert!(
+            primary
+                .expected_listeners
+                .iter()
+                .any(|listener| listener.port() == bridge),
+            "readiness has to cover the listener the TUN dials"
+        );
+    }
+
+    /// Chain mode is untouched by the target: the hop lives on the AUX's **outbound**, so a TUN that
+    /// dials that channel's port rides the chain without knowing it exists, and the TUN's own config
+    /// gains no chain key (`CD-03`, `CD-04`, `ADR-0169`).
+    #[test]
+    fn an_aux_tun_rides_the_chain_without_learning_about_it() {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, vless_spec("primary.example"));
+        specs.insert(aux_id, vless_spec("aux.example"));
+        let route = ChainRoute {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+        };
+        let plan = compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: true,
+                tun_aux_port: Some(2081),
+                connections: vec![
+                    runtime_connection(primary_id, 2080, true),
+                    runtime_connection(aux_id, 2081, false),
+                ],
+                chain: None,
+            },
+            specs,
+            profile: global_profile(),
+            split_rules: Vec::new(),
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: Some(route),
+            sidecar_nodes: Vec::new(),
+        })
+        .expect("a chained plan with an AUX TUN");
+
+        // The chain is exactly where it was: `chain-in` on the Primary, and a `detour` on the AUX's
+        // outbound that names the hop.
+        let primary = plan.primary.expect("the Primary slot");
+        let tags = primary.config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .filter_map(|inbound| inbound["tag"].as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            tags.contains(&"chain-in"),
+            "the hop is still the Primary's: {tags:?}"
+        );
+        let aux = plan.aux.expect("the AUX slot");
+        assert!(
+            aux.config["outbounds"][0].get("detour").is_some(),
+            "the AUX still dials through the hop"
+        );
+
+        // And the capture: it dials the AUX's port and says nothing about the chain.
+        let tun = plan.tun.expect("the TUN slot");
+        assert_eq!(tun.config["outbounds"][0]["server_port"], 2081);
+        assert!(tun.config["outbounds"][0].get("detour").is_none());
+        assert_eq!(
+            tun.config["inbounds"].as_array().expect("inbounds").len(),
+            1,
+            "the capture's only inbound is the tun device"
+        );
+    }
+
+    /// An AUX-only runtime with a TUN on it is legal: the capture's exit is the AUX channel, and no
+    /// Primary is needed for a listener that already exists. Before `ADR-0169` this plan was refused
+    /// by name, which is why the assertion is on the TUN slot existing rather than on an error.
+    #[test]
+    fn an_aux_only_plan_can_carry_a_tun() {
+        let plan = plan_with_tun(ConnectionShape::OrdinaryAux, Some(2081));
+        assert!(plan.primary.is_none(), "no Primary is involved");
+        let tun = plan.tun.expect("the TUN slot");
+        assert_eq!(tun.config["outbounds"][0]["server_port"], 2081);
+        assert!(plan.aux.is_some());
+    }
+
+    /// A Primary TUN on a plan with no Primary is still refused: its bridge inbound lives in the
+    /// Primary's own config, so the capture would have no exit at all.
+    #[test]
+    fn a_primary_tun_still_requires_a_primary() {
+        // The AUX has a spec, so the only thing that can refuse this plan is the missing Primary.
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(aux_id, vless_spec("aux.example"));
+        let input = CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: true,
+                tun_aux_port: None,
+                connections: vec![runtime_connection(aux_id, 2081, false)],
+                chain: None,
+            },
+            specs,
+            profile: global_profile(),
+            split_rules: Vec::new(),
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: None,
+            sidecar_nodes: Vec::new(),
+        };
+        let error = compile_plan(&input).expect_err("a Primary TUN needs a Primary");
+        assert!(
+            error.contains("TUN requires a Primary connection"),
+            "the refusal has to name the reason: {error}"
+        );
     }
 }

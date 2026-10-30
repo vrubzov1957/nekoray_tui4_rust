@@ -96,12 +96,17 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         return;
     };
     let (px, py) = match modal {
-        ModalState::Help => (82, 86),
+        ModalState::Help { .. } => (82, 86),
         ModalState::ServerDetails { .. } => (82, 82),
         // The snapshot modals are text, so they take the default width and a height that fits the
         // longest body — a partial restore lists one line per skipped element.
         ModalState::LayerNoSnapshot | ModalState::LayerRefused { .. } => (74, 50),
         ModalState::LayerSaveConfirm { .. } | ModalState::LayerRestoreConfirm { .. } => (74, 60),
+        // `shift+t`'s three prompts are a heading, a dozen lines of prose and one pinned key row —
+        // the default height would draw three quarters of an empty box around them.
+        ModalState::TunAuxConfirm { .. }
+        | ModalState::TunAuxNeedsAux { .. }
+        | ModalState::TunAuxZapret { .. } => (74, 50),
         // The Share modal is the tallest: its Ready screen carries the address, the URI, a 19-row code
         // and an eighteen-line hint, and `HB` §9.5 fixes 96 % of the terminal as the height it may use.
         // The default `(74, 72)` would cut the code off at 30 rows, which is the size the handbook
@@ -119,7 +124,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
     // `state.modal` this match holds has ended.
     let mut clamped_scroll: Option<u16> = None;
     match modal {
-        ModalState::Help => {
+        ModalState::Help { scroll } => {
             let mut lines = Vec::new();
             for context in [HotkeyContext::Global, HotkeyContext::Servers, HotkeyContext::Runtime, HotkeyContext::Groups, HotkeyContext::Profiles, HotkeyContext::Modal] {
                 lines.push(Line::from(Span::styled(format!(" {context:?} "), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
@@ -130,7 +135,50 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                     ]));
                 }
             }
-            frame.render_widget(Paragraph::new(lines).block(block.title(" Help / hotkeys ")).wrap(Wrap { trim: false }), area);
+            // The list is taller than the window, so it scrolls — and the hint that says so is a
+            // **pinned footer**, the shape `GroupManager` and the `m` window already use. Folding it
+            // into the scrolling text would let it ride off the bottom edge, which is the failure the
+            // other two fixed.
+            let hint = "\n ↑↓ / jk scroll · PgUp/PgDn page · Home/End · Esc close";
+            let inner = area.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            });
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let footer_height = wrapped_line_count(hint, inner.width)
+                .min(inner.height.saturating_sub(1).max(1));
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)])
+                .split(inner);
+            let view = chunks[0];
+            // Measured the way the paragraph draws: one wrapped row per logical line, so a key row
+            // whose label pushes it past the width counts as the two rows it occupies. A total that
+            // ignored wrapping would stop the scroll a few rows short of the last context.
+            let total = lines
+                .iter()
+                .map(|line| {
+                    let text: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    wrapped_line_count(&text, view.width)
+                })
+                .fold(0u16, u16::saturating_add);
+            // Clamped here and written back after the match, for the reason the `m` window's offset
+            // is: the draw is the only place that knows the view height, and `End` stores a sentinel
+            // rather than a maximum.
+            let offset = (*scroll).min(total.saturating_sub(view.height));
+            clamped_scroll = Some(offset);
+            frame.render_widget(block.title(" Help / hotkeys "), area);
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((offset, 0)),
+                view,
+            );
+            frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
         }
         ModalState::AddServers { input, title, .. } => frame.render_widget(
             Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter/F2 preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
@@ -564,6 +612,39 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 area,
             );
         }
+        ModalState::TunAuxConfirm { title, body, hint, .. }
+        | ModalState::TunAuxNeedsAux { title, body, hint, .. }
+        | ModalState::TunAuxZapret { title, body, hint, .. } => {
+            // One arm for the three, because they are one **shape** — and the shape is the one every
+            // other modal in this file has: the verdict is the **border title** (`AUX TUN:
+            // Confirmation`, like `Restore the snapshot?` and `Active connections / live flows`), the
+            // body opens with the line that says what is being attempted, and the keys are a footer
+            // pinned to the bottom (`GroupManager`, `m`).
+            //
+            // The heading spent one revision as a line *inside* the box, which was wrong in the way
+            // that matters for a family of modals: every other window puts its subject in the
+            // contour, so a heading that sat in the body read as content and made this one look like
+            // a different kind of screen. The keys stay pinned — that half of the change was right,
+            // and it is what separates the action from the prose.
+            let inner = area.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            });
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let footer = format!("\n{hint}");
+            let footer_height = wrapped_line_count(&footer, inner.width)
+                .min(inner.height.saturating_sub(1).max(1));
+            let chunks =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).split(inner);
+            frame.render_widget(block.title(title.clone()), area);
+            frame.render_widget(
+                Paragraph::new(body.as_str()).wrap(Wrap { trim: false }),
+                chunks[0],
+            );
+            frame.render_widget(Paragraph::new(footer).wrap(Wrap { trim: false }), chunks[1]);
+        }
         ModalState::ZapretEngineUnavailable { message } => {
             // The one message this subsystem owes at the moment it cannot do anything: what is wrong
             // and which commands bring the ecosystem back. A table of strategies is not the place to
@@ -706,9 +787,13 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         ModalState::Share(share) => share::render(frame, area, block, state, share, share_pending),
     }
     // The one piece of state a draw is allowed to write back. `clamped_scroll` is `Some` only from the
-    // `m` arm, and the borrow of `state.modal` the match held has ended by here.
-    if let (Some(offset), Some(ModalState::Connections { scroll, .. })) =
-        (clamped_scroll, state.modal.as_mut())
+    // two scrolling arms (`m` and the help screen), and the borrow of `state.modal` the match held has
+    // ended by here. One pattern for both because the two variants carry the offset under the same
+    // name: a second copy of `*scroll = offset` would be the same statement written twice.
+    if let (
+        Some(offset),
+        Some(ModalState::Connections { scroll, .. } | ModalState::Help { scroll }),
+    ) = (clamped_scroll, state.modal.as_mut())
     {
         *scroll = offset;
     }
@@ -775,6 +860,11 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
 /// The zapret exits keep their own shape (`zapret_exit_rows`): their "name" is the strategy that runs
 /// in them, because a strategy is what an exit *is*.
 fn connection_rows(state: &UiState, lan_ip: Option<Ipv4Addr>) -> String {
+    // The channel the TUN exits through, if any (`ADR-0169`). Resolved once, because the answer is
+    // one row: an AUX TUN names its own channel, and a Primary TUN names the Primary. The maintainer's
+    // ask was to be able to see *which server* the capture leaves through, and this window is where
+    // the endpoints are — a second line elsewhere would make the user match two lists by eye.
+    let carrier = state.tun_carrier().map(|connection| connection.server_id);
     state
         .runtime
         .applied
@@ -787,7 +877,15 @@ fn connection_rows(state: &UiState, lan_ip: Option<Ipv4Addr>) -> String {
             let designation = slot_designation(state, connection.server_id)
                 .map_or_else(String::new, |label| format!(" → {label}"));
             let shared = if connection.share_lan { " · LAN" } else { "" };
-            format!("{role} {endpoint}{designation}{shared}")
+            // `TUN` marks the **channel**, not the port the kernel dials: for a Primary TUN that is
+            // the bridge, which is an internal number the user never types. What the row has to
+            // answer is "which of these exits is the machine's traffic leaving through".
+            let tun = if carrier == Some(connection.server_id) {
+                " · TUN"
+            } else {
+                ""
+            };
+            format!("{role} {endpoint}{designation}{shared}{tun}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1015,6 +1113,79 @@ mod tests {
     };
     use crate::state::{ROUTER_UNAVAILABLE_STRIKES, RouterProbe, test_state, test_zapret_catalog};
     use std::net::Ipv4Addr;
+
+    /// `ADR-0169`: the window says **which** channel the TUN leaves through.
+    ///
+    /// The maintainer's ask was to be able to see the node *and* its local SOCKS port — and to have
+    /// that work for the Primary too, which is why the mark is on the row rather than a separate
+    /// line that only appears for an AUX target. Both states are asserted here because the failure
+    /// that matters is the marker staying put when the target moves.
+    #[test]
+    fn the_row_carrying_the_tun_says_so() {
+        use neko_domain::{DesiredRuntime, ObservedSlot, ProfileId, RuntimeSlot, RuntimeStatus};
+        let mut state = with_slots();
+        state.runtime.applied.slots.tun = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: RuntimeSlot::Tun,
+            pid: Some(42),
+            ready: true,
+        });
+        let aux_id = state.runtime.applied.connections[1].server_id;
+
+        // A Primary TUN: the mark is on the PRIMARY row, and only there.
+        let rows = connection_rows(&state, None);
+        let primary = rows
+            .lines()
+            .find(|line| line.starts_with("PRIMARY"))
+            .expect("a primary row");
+        let aux = rows
+            .lines()
+            .find(|line| line.starts_with("AUX"))
+            .expect("an aux row");
+        assert!(primary.ends_with("· TUN"), "{rows}");
+        assert!(!aux.contains("· TUN"), "{rows}");
+
+        // An AUX TUN: the mark moves to the channel it dials, and the Primary's row loses it.
+        state.runtime.desired = Some(DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(2081),
+            connections: vec![neko_domain::RuntimeConnection {
+                group_id: state.catalog.summaries[1].group_id,
+                server_id: aux_id,
+                profile_id: ProfileId::new(),
+                socks_port: Some(2081),
+                primary: false,
+                share_lan: true,
+            }],
+            chain: None,
+        });
+        let rows = connection_rows(&state, None);
+        let primary = rows
+            .lines()
+            .find(|line| line.starts_with("PRIMARY"))
+            .expect("a primary row");
+        let aux = rows
+            .lines()
+            .find(|line| line.starts_with("AUX"))
+            .expect("an aux row");
+        assert!(!primary.contains("· TUN"), "{rows}");
+        assert!(aux.ends_with("· TUN"), "{rows}");
+        assert_eq!(
+            state.tun_carrier().map(|connection| connection.server_id),
+            Some(aux_id),
+            "and the carrier is the AUX, not the Primary"
+        );
+    }
+
+    /// A TUN that is down marks nothing, whatever the plan says — the mark is about the datapath.
+    #[test]
+    fn a_tun_that_is_not_running_marks_no_row() {
+        let state = with_slots();
+        assert!(!connection_rows(&state, None).contains("· TUN"));
+    }
 
     /// A catalog row. The `name` is deliberately not the address: the row proves the window prints
     /// the **address** the header prints, so a test that made them equal would pass either way.
@@ -2454,5 +2625,95 @@ mod share_render_tests {
         });
         let screen = drawn(&mut state, 120, 40);
         assert!(screen.contains("n share"), "{screen}");
+    }
+}
+
+/// The `?` screen scrolls.
+///
+/// The list of bindings is taller than the window on any ordinary terminal, and the modal swallows
+/// every press — so before this the bottom of it was unreachable: the arrows did nothing and the last
+/// contexts (Groups, Profiles, Modal) could not be read at all. The three tests below hold the three
+/// halves of the fix: the offset is stored, it reaches the last row, and it is clamped rather than
+/// allowed past the end.
+#[cfg(test)]
+mod help_render_tests {
+    use super::render;
+    use crate::state::{ModalState, test_state};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 40;
+
+    /// Draw the screen at `scroll` and answer the drawn text **and** the offset the draw stored.
+    ///
+    /// Both halves matter: the text is what the user reads, the offset is what the next `↓` acts on,
+    /// and a render that scrolled the paragraph without writing the clamp back would let the stored
+    /// value run away from the screen.
+    fn drawn(scroll: u16) -> (String, u16) {
+        let mut state = test_state();
+        state.modal = Some(ModalState::Help { scroll });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw the help screen");
+        let buffer = terminal.backend().buffer();
+        let screen = (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Some(ModalState::Help { scroll }) = state.modal else {
+            panic!("the help screen stays open");
+        };
+        (screen, scroll)
+    }
+
+    /// The first page: the first context, and the footer that says the list can be scrolled.
+    ///
+    /// The hint is asserted here because it is the whole of the discoverability: a screen that scrolls
+    /// but never says so is a screen whose bottom is still, in practice, unreachable.
+    #[test]
+    fn the_first_page_starts_at_the_top_and_advertises_the_arrows() {
+        let (screen, offset) = drawn(0);
+        assert_eq!(offset, 0, "nothing to clamp at the top");
+        assert!(screen.contains("Global"), "the first context: {screen}");
+        assert!(screen.contains("↑↓ / jk scroll"), "{screen}");
+        assert!(screen.contains("Esc close"), "{screen}");
+    }
+
+    /// `End` stores `u16::MAX` and the draw lands it on the **last** page: the final row of the
+    /// registry is on screen and the first context has scrolled away.
+    #[test]
+    fn the_sentinel_lands_on_the_last_page() {
+        let (screen, offset) = drawn(u16::MAX);
+        assert!(offset > 0, "the list is taller than the window: {offset}");
+        assert!(
+            screen.contains("modal back"),
+            "the last row of the registry is reachable: {screen}"
+        );
+        assert!(
+            !screen.contains("Global"),
+            "the first context has scrolled off: {screen}"
+        );
+        assert!(
+            screen.contains("↑↓ / jk scroll"),
+            "the hint is pinned, not scrolled away: {screen}"
+        );
+    }
+
+    /// The clamp is idempotent: drawing at the offset the previous draw stored stores the same value.
+    ///
+    /// This is what makes `End` safe to implement as a sentinel. A render that only scrolled the
+    /// paragraph and left the stored value alone would fail here on the second draw.
+    #[test]
+    fn the_offset_is_clamped_and_the_clamp_is_stable() {
+        let (_, first) = drawn(u16::MAX);
+        let (_, second) = drawn(first);
+        assert_eq!(first, second, "the clamp settles instead of drifting");
+        let (_, down) = drawn(second.saturating_add(1));
+        assert_eq!(down, second, "and one more row past the end stays put");
     }
 }

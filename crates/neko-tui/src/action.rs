@@ -46,6 +46,15 @@ pub enum Action {
     Graph,
     SystemProxy,
     Tun,
+    /// Put the TUN on the **server under the cursor's AUX channel** instead of on the Primary
+    /// (`ADR-0169`, `shift+t`).
+    ///
+    /// A separate action from [`Action::Tun`] because it carries a subject: `t` is a statement about
+    /// the plane and needs no row, while this one is a statement about a row and has no meaning
+    /// without one. The reducer resolves the row to a `ServerId` and asks the service, which is
+    /// where "does this server have an AUX channel" is answered — the TUI cannot know, because the
+    /// port is the coordinator's.
+    TunAux,
     /// Tear down every plane at once — Primary, the AUX set, TUN and the zapret raw tier.
     ///
     /// This is the action plain `Enter` used to perform *as a side effect* in one case (a sole
@@ -182,21 +191,19 @@ pub const BINDINGS: &[Binding] = &[
         HotkeyContext::Servers,
         true
     ),
-    // Both reset keys are in the footer, and that is not redundancy: `shift+enter` is the one the
-    // user asked for and the one a terminal that speaks the modifier will report, while `\` is the
-    // one that arrives everywhere (see the modifier note in `input.rs`). Showing only the first
-    // would hide the binding from the terminals that need the second.
+    // `m` takes the slot `\ reset all` used to hold. The footer is read left to right until the
+    // terminal runs out of width, so its order **is** its priority: a window the user opens while
+    // reading the screen belongs in the visible head, and an action that stops every plane does not.
+    //
+    // The label is `pipes`, which is the short name the maintainer asked for. The long form is the
+    // window's own title ("Active connections / live flows"), and repeating it here would spend
+    // eleven columns of the most contended row in the interface on a word the modal already says.
+    // "Pipes" is the one word that covers what the window actually shows — the channels and exits
+    // traffic leaves through — rather than only the flow list at its bottom.
     bind!(
-        "shift+enter",
-        "reset all",
-        Action::ResetRuntime,
-        HotkeyContext::Runtime,
-        true
-    ),
-    bind!(
-        "\\",
-        "reset all",
-        Action::ResetRuntime,
+        "m",
+        "pipes",
+        Action::Connections,
         HotkeyContext::Runtime,
         true
     ),
@@ -377,6 +384,18 @@ pub const BINDINGS: &[Binding] = &[
         true
     ),
     bind!("t", "TUN", Action::Tun, HotkeyContext::Runtime, true),
+    // `shift+t` — the same plane, a different **exit** (`ADR-0169`). `t` is about the plane ("TUN on
+    // or off") and `shift+t` is about a row ("this server's AUX channel carries the TUN"), which is
+    // why the second one asks first and the first one does not. The uppercase form is the shape
+    // `shift+h` and `shift+c` already have, and the Russian layout's `Е` reaches it through
+    // `normalize_russian_layout`, so the key survives a layout switch.
+    bind!(
+        "shift+t",
+        "TUN on AUX",
+        Action::TunAux,
+        HotkeyContext::Runtime,
+        true
+    ),
     bind!(
         "z",
         "zapret raw tier",
@@ -463,13 +482,6 @@ pub const BINDINGS: &[Binding] = &[
         true
     ),
     bind!(
-        "m",
-        "connections",
-        Action::Connections,
-        HotkeyContext::Runtime,
-        true
-    ),
-    bind!(
         "[",
         "previous group",
         Action::PrevGroup,
@@ -531,6 +543,31 @@ pub const BINDINGS: &[Binding] = &[
         Action::Cancel,
         HotkeyContext::Modal,
         false
+    ),
+    // The two reset keys, at the **tail** of the registry, where the footer's left-to-right fill
+    // reaches them last (and, on a narrow terminal, not at all). `reset all` stops every plane after
+    // a confirmation, so it is the least likely thing someone is hunting for while reading the
+    // footer; `m pipes` now holds the visible slot it used to occupy.
+    //
+    // Both stay in the registry with `footer = true` rather than being deleted, and that is not
+    // redundancy: `shift+enter` is the form the user asked for and the one a terminal that reports
+    // the modifier will deliver, while `\` is the one that arrives everywhere (see the modifier note
+    // in `input.rs`). Dropping either would hide the binding from the terminals that need it — and
+    // from a user whose only route to `\` was the footer — so the demotion is one of **position**,
+    // not of registration. `input.rs` asserts exactly that.
+    bind!(
+        "shift+enter",
+        "reset all",
+        Action::ResetRuntime,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "\\",
+        "reset all",
+        Action::ResetRuntime,
+        HotkeyContext::Runtime,
+        true
     ),
 ];
 

@@ -603,11 +603,24 @@ def check_architecture_constants() -> None:
             and "HEADER_SOCKS_SURFACE" in theme
             and "HEADER_SYSTEM_SURFACE" in theme
             and "HEADER_TUN_SURFACE" in theme
-            # The sixth state: an AUX channel up and no Primary held (ADR-0064). Its surface is a grey
-            # of its own, so a header that reused the idle one would silently lose the signal.
-            and "HEADER_AUX_SURFACE" in theme
-            and "state.aux_only_active()" in render
-            and "label: \"AUX\"" in render
+            # The sixth surface: a channel up and no proxy server on it (`ADR-0064`, widened by
+            # `ADR-0173`). Its surface is a grey of its own, so a header that reused the idle one
+            # would silently lose the signal.
+            and "HEADER_CHANNEL_SURFACE" in theme
+            and "state.proxy_server_active()" in render
+            # The mode **tag** (`● AUX`, `◆ SERVER SELECTED`, `○ RUNTIME OFF`) is gone by request: the
+            # title row now counts the channels and names the planes at the end of one group
+            # (`| 3 SOCKS (2 LAN) | TUN | SYSTEM |`), and the AUX state is carried by its surface
+            # alone. Repointed rather than dropped, so a build that lost either composer — the
+            # channel/LAN count, or the planes — still fails here.
+            and "segments.push(\"TUN\".to_owned())" in render
+            # A zapret exit is one of those channels (`ADR-0171`): the count reads the two
+            # populations through one predicate, so a header that forgot the exits would say
+            # `RUNTIME OFF` on a machine whose only way out is a strategy — the reported bug. The
+            # colour is a narrower fact (`ADR-0173`): green means a proxy server, so the ladder also
+            # reads `zapret_channel_count` for the channel grey.
+            and "state.socks_channel_count()" in render
+            and "state.zapret_channel_count()" in render
             and "state.system_proxy_active()" in render
             and "state.tun_active()" in render,
         ),

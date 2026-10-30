@@ -119,6 +119,11 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('g') => Some(Action::Graph),
         KeyCode::Char('o') => Some(Action::SystemProxy),
         KeyCode::Char('t') => Some(Action::Tun),
+        // `shift+t` puts the TUN on the cursor's AUX channel (`ADR-0169`). Uppercase for the reason
+        // `H`/`C` are: plain `t` already means the plane, and the two gestures differ in whether
+        // they name a row. The Russian layout's `Е` is the same physical key and reaches this arm
+        // through `normalize_russian_layout`.
+        KeyCode::Char('T') => Some(Action::TunAux),
         KeyCode::Char('z') => Some(Action::Zapret),
         // Uppercase `H` (`shift+h`), deliberately distinct from the `z` above: the resolver and the
         // raw tier are two subsystems the header shows at once, so one key cannot mean both. It
@@ -403,6 +408,60 @@ mod tests {
         }
     }
 
+    /// The footer is filled left to right until the terminal runs out of width, so its order **is**
+    /// its priority. Two facts are pinned here, and they are one change seen from two sides: the `m`
+    /// window's hint now holds the visible slot `\ reset all` used to occupy, and both reset keys
+    /// moved to the tail of the registry, where a narrow footer never reaches them.
+    ///
+    /// `\ reset all` is the least likely thing someone hunts for while reading the footer — it stops
+    /// every plane after a confirmation — while `m` is a window the user opens *while* reading the
+    /// screen. That is the whole argument for the swap, and the demotion is one of **position**: both
+    /// keys stay registered with `footer = true`, so the help screen still lists them and a wide
+    /// terminal still shows them (see the test above for why `\` must be advertised at all).
+    #[test]
+    fn the_connections_hint_precedes_the_reset_keys_in_the_footer() {
+        let footer: Vec<&str> = crate::action::bindings()
+            .filter(|binding| binding.footer)
+            .map(|binding| binding.key)
+            .collect();
+        let position = |key: &str| {
+            footer
+                .iter()
+                .position(|candidate| *candidate == key)
+                .unwrap_or_else(|| panic!("{key} is not a footer row: {footer:?}"))
+        };
+
+        let pipes = position("m");
+        assert!(pipes < 8, "`m` is in the visible head: {footer:?}");
+        assert!(
+            pipes < position("shift+enter"),
+            "`m` comes before the reset keys: {footer:?}"
+        );
+        assert!(
+            position("shift+enter") < position("\\"),
+            "`shift+enter` is the form to read first: {footer:?}"
+        );
+
+        // The two reset rows close the registry itself. `BINDINGS` rather than `bindings()` because
+        // the gated `w` row is appended after the array, which is a property of the `cfg` join and
+        // not of this order.
+        let tail: Vec<&str> = crate::action::BINDINGS
+            .iter()
+            .rev()
+            .take(2)
+            .map(|binding| binding.key)
+            .collect();
+        assert_eq!(tail, ["\\", "shift+enter"], "the reset keys are last");
+
+        // And the label is the short name the maintainer asked for: the window's own title carries
+        // the long form ("Active connections / live flows"), so the footer does not repeat it.
+        let connections = crate::action::bindings()
+            .find(|binding| binding.action == Action::Connections)
+            .expect("the `m` window is registered");
+        assert_eq!(connections.label, "pipes");
+        assert_eq!(connections.key, "m");
+    }
+
     /// The group has one WARP control; the former uppercase catalogue key is deliberately absent
     /// (`ADR-0116`).
     #[cfg(feature = "warp")]
@@ -453,6 +512,24 @@ mod tests {
         // what keeps TUN reachable when the user has that layout active.
         let russian = KeyEvent::new(KeyCode::Char('е'), KeyModifiers::NONE);
         assert_eq!(map_key(russian, false), Some(Action::Tun));
+    }
+
+    /// `shift+t` is the AUX TUN gesture, and it must not collide with `t` (`ADR-0169`).
+    ///
+    /// Checked as a pair, because the failure that matters is not "the new key is missing" — that
+    /// would be caught by any assertion — but "the new key took `t`'s meaning", which would leave the
+    /// plain TUN toggle unreachable while the footer still advertised it.
+    #[test]
+    fn shift_t_is_the_aux_tun_and_t_stays_the_plane() {
+        let lower = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(map_key(lower, false), Some(Action::Tun));
+        let upper = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(upper, false), Some(Action::TunAux));
+        // The Russian layout's `Е` is the same physical key as `shift+t`, and
+        // `normalize_russian_layout` is what keeps the gesture reachable on that layout — the same
+        // argument `tun_is_t_in_the_warp_group_too` makes for the lowercase form.
+        let russian = KeyEvent::new(KeyCode::Char('Е'), KeyModifiers::NONE);
+        assert_eq!(map_key(russian, false), Some(Action::TunAux));
     }
 
     #[test]
