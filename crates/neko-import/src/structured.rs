@@ -1,8 +1,8 @@
 use crate::{
     normalize::finish_draft,
     protocols::uri::{
-        ParsedDraft, parse_tls_fields, transport_from_parts, unsupported_protocol_message,
-        unsupported_wireguard_message, wireguard_addresses,
+        ParsedDraft, TlsFields, parse_tls_fields, transport_from_parts,
+        unsupported_protocol_message, unsupported_wireguard_message, wireguard_addresses,
     },
 };
 use base64::{Engine as _, engine::general_purpose};
@@ -31,6 +31,12 @@ fn unsupported_kind(kind: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
+/// One line's contribution to an import.
+///
+/// `#[allow(clippy::large_enum_variant)]` rather than a boxed `Server`: the enum is the return value of
+/// a per-line parse and is matched immediately, so boxing would add one allocation to every imported
+/// server to shrink a value that lives for one `match` (`iteration 66`).
+#[allow(clippy::large_enum_variant)]
 pub enum StructuredItem {
     Server(ParsedDraft),
     Warning(ImportWarning),
@@ -112,20 +118,20 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
                 .map(str::to_owned)
                 .collect()
         });
-    let tls = parse_tls_fields(
-        tls_hint.as_deref(),
-        str_field(item, &["sni", "servername", "server_name"]).as_deref(),
-        str_field(item, &["fingerprint", "fp"]).as_deref(),
+    let tls = parse_tls_fields(TlsFields {
+        security: tls_hint.as_deref(),
+        sni: str_field(item, &["sni", "servername", "server_name"]).as_deref(),
+        fingerprint: str_field(item, &["fingerprint", "fp"]).as_deref(),
         alpn,
-        bool_field(
+        insecure: bool_field(
             item,
             &["allow_insecure", "allowInsecure", "skip-cert-verify"],
         )
         .unwrap_or(false),
-        str_field(item, &["public_key", "pbk"]).as_deref(),
-        str_field(item, &["short_id", "sid"]).as_deref(),
-        str_field(item, &["pin_sha256", "pinSHA256"]).as_deref(),
-    );
+        public_key: str_field(item, &["public_key", "pbk"]).as_deref(),
+        short_id: str_field(item, &["short_id", "sid"]).as_deref(),
+        pin: str_field(item, &["pin_sha256", "pinSHA256"]).as_deref(),
+    });
     let spec = match kind.as_str() {
         "vless" => ServerSpec::Vless(VlessSpec {
             endpoint,
@@ -884,20 +890,20 @@ pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredI
         return Err("Amnezia decoded size is outside the allowed limit".into());
     }
     let mut decoder = ZlibDecoder::new(&raw[4..]);
-    let mut decoded = Vec::with_capacity(declared.min(1024 * 1024));
+    let mut payload = Vec::with_capacity(declared.min(1024 * 1024));
     decoder
         .by_ref()
         .take((10 * 1024 * 1024 + 1) as u64)
-        .read_to_end(&mut decoded)
+        .read_to_end(&mut payload)
         .map_err(|e| format!("decompress Amnezia payload: {e}"))?;
-    if decoded.len() != declared {
+    if payload.len() != declared {
         return Err(format!(
             "Amnezia payload size mismatch: header={declared} actual={}",
-            decoded.len()
+            payload.len()
         ));
     }
     let cfg: Value =
-        serde_json::from_slice(&decoded).map_err(|e| format!("decode Amnezia JSON: {e}"))?;
+        serde_json::from_slice(&payload).map_err(|e| format!("decode Amnezia JSON: {e}"))?;
     let containers = cfg
         .get("containers")
         .and_then(Value::as_array)
@@ -1075,22 +1081,23 @@ fn tls_from_singbox(v: &Value) -> TlsOptions {
 
 fn clash_tls(v: &Value) -> TlsOptions {
     let reality = v.get("reality-opts").or_else(|| v.get("reality_opts"));
-    parse_tls_fields(
-        reality
+    parse_tls_fields(TlsFields {
+        security: reality
             .map(|_| "reality")
             .or_else(|| bool_field(v, &["tls"]).filter(|x| *x).map(|_| "tls")),
-        str_field(v, &["servername", "sni"]).as_deref(),
-        str_field(v, &["client-fingerprint", "fingerprint"]).as_deref(),
-        string_list(v.get("alpn")),
-        bool_field(v, &["skip-cert-verify", "skip_cert_verify", "insecure"]).unwrap_or(false),
-        reality
+        sni: str_field(v, &["servername", "sni"]).as_deref(),
+        fingerprint: str_field(v, &["client-fingerprint", "fingerprint"]).as_deref(),
+        alpn: string_list(v.get("alpn")),
+        insecure: bool_field(v, &["skip-cert-verify", "skip_cert_verify", "insecure"])
+            .unwrap_or(false),
+        public_key: reality
             .and_then(|r| str_field(r, &["public-key", "public_key"]))
             .as_deref(),
-        reality
+        short_id: reality
             .and_then(|r| str_field(r, &["short-id", "short_id"]))
             .as_deref(),
-        str_field(v, &["certificate-pin", "pinSHA256"]).as_deref(),
-    )
+        pin: str_field(v, &["certificate-pin", "pinSHA256"]).as_deref(),
+    })
 }
 
 fn clash_transport(v: &Value) -> Result<neko_domain::Transport, String> {
@@ -1165,35 +1172,36 @@ fn xray_tls(stream: Option<&Value>) -> TlsOptions {
         let r = stream
             .get("realitySettings")
             .or_else(|| stream.get("reality_settings"));
-        return parse_tls_fields(
-            Some("reality"),
-            r.and_then(|v| str_field(v, &["serverName", "server_name"]))
+        return parse_tls_fields(TlsFields {
+            security: Some("reality"),
+            sni: r
+                .and_then(|v| str_field(v, &["serverName", "server_name"]))
                 .as_deref(),
-            r.and_then(|v| str_field(v, &["fingerprint"])).as_deref(),
-            Vec::new(),
-            false,
-            r.and_then(|v| str_field(v, &["publicKey", "public_key"]))
+            fingerprint: r.and_then(|v| str_field(v, &["fingerprint"])).as_deref(),
+            public_key: r
+                .and_then(|v| str_field(v, &["publicKey", "public_key"]))
                 .as_deref(),
-            r.and_then(|v| str_field(v, &["shortId", "short_id"]))
+            short_id: r
+                .and_then(|v| str_field(v, &["shortId", "short_id"]))
                 .as_deref(),
-            None,
-        );
+            ..TlsFields::default()
+        });
     }
     let t = stream
         .get("tlsSettings")
         .or_else(|| stream.get("tls_settings"));
-    parse_tls_fields(
-        Some(&security),
-        t.and_then(|v| str_field(v, &["serverName", "server_name"]))
+    parse_tls_fields(TlsFields {
+        security: Some(&security),
+        sni: t
+            .and_then(|v| str_field(v, &["serverName", "server_name"]))
             .as_deref(),
-        t.and_then(|v| str_field(v, &["fingerprint"])).as_deref(),
-        t.map(|v| string_list(v.get("alpn"))).unwrap_or_default(),
-        t.and_then(|v| bool_field(v, &["allowInsecure", "insecure"]))
+        fingerprint: t.and_then(|v| str_field(v, &["fingerprint"])).as_deref(),
+        alpn: t.map(|v| string_list(v.get("alpn"))).unwrap_or_default(),
+        insecure: t
+            .and_then(|v| bool_field(v, &["allowInsecure", "insecure"]))
             .unwrap_or(false),
-        None,
-        None,
-        None,
-    )
+        ..TlsFields::default()
+    })
 }
 
 fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, bool), String> {

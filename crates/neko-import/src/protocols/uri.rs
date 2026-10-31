@@ -114,7 +114,7 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
             "wireguard" => ServerSpec::Wgx(parse_wireguard(&url, source)?),
             _ => return Err(format!("unsupported URI scheme: {scheme}")),
         };
-        finish(name, spec)?
+        finish(&name, spec)?
     };
 
     if stripped_controls {
@@ -411,8 +411,8 @@ fn encode_userinfo_component(value: &str) -> String {
     out
 }
 
-fn finish(name: String, spec: ServerSpec) -> Result<ParsedDraft, String> {
-    let (draft, warnings) = finish_draft(&name, spec)?;
+fn finish(name: &str, spec: ServerSpec) -> Result<ParsedDraft, String> {
+    let (draft, warnings) = finish_draft(name, spec)?;
     Ok(ParsedDraft { draft, warnings })
 }
 
@@ -812,7 +812,7 @@ fn parse_ss(input: &str, source: SourceMeta) -> Result<ParsedDraft, String> {
         )
     });
     finish(
-        name,
+        &name,
         ServerSpec::Shadowsocks(ShadowsocksSpec {
             endpoint,
             method: method.to_string(),
@@ -932,7 +932,7 @@ pub fn parse_vmess_object(value: &Value, source: SourceMeta) -> Result<ParsedDra
         tls.mode = TlsMode::Tls;
     }
     finish(
-        name,
+        &name,
         ServerSpec::Vmess(VmessSpec {
             endpoint: Endpoint { host, port },
             uuid: SecretString::new(uuid),
@@ -1066,17 +1066,44 @@ fn xray_tcp_http_header(q: &HashMap<String, String>) -> bool {
             .is_some_and(|value| transport_kind_token(&value) == "http")
 }
 
+/// The eight fields a link or an export can say about TLS.
+///
+/// A struct rather than eight positional arguments, five of which are `Option<&str>`: a call site that
+/// passed `sni` where `pin` belongs compiled and said nothing, and the reviewer had to count
+/// arguments to see it. Every field defaults to "the link said nothing", which is what an absent
+/// field already meant (`iteration 66`).
+#[derive(Debug, Default, Clone)]
+pub struct TlsFields<'a> {
+    /// `security=` — `tls`, `reality`, or an off-sentinel.
+    pub security: Option<&'a str>,
+    /// `sni=` — the name the certificate is checked against.
+    pub sni: Option<&'a str>,
+    /// `fp=` — the uTLS fingerprint the client should imitate.
+    pub fingerprint: Option<&'a str>,
+    /// `alpn=` — the protocols offered, already split.
+    pub alpn: Vec<String>,
+    /// `allowInsecure=`/`skip-cert-verify=` — verify nothing.
+    pub insecure: bool,
+    /// `pbk=` — the Reality public key.
+    pub public_key: Option<&'a str>,
+    /// `sid=` — the Reality short id.
+    pub short_id: Option<&'a str>,
+    /// `pinSHA256=` — a pinned certificate hash.
+    pub pin: Option<&'a str>,
+}
+
 #[must_use]
-pub fn parse_tls_fields(
-    security: Option<&str>,
-    sni: Option<&str>,
-    fingerprint: Option<&str>,
-    alpn: Vec<String>,
-    insecure: bool,
-    public_key: Option<&str>,
-    short_id: Option<&str>,
-    pin: Option<&str>,
-) -> TlsOptions {
+pub fn parse_tls_fields(fields: TlsFields<'_>) -> TlsOptions {
+    let TlsFields {
+        security,
+        sni,
+        fingerprint,
+        alpn,
+        insecure,
+        public_key,
+        short_id,
+        pin,
+    } = fields;
     let security = security.unwrap_or("").trim().to_ascii_lowercase();
     // The recognised off-sentinels are `none`, `false`, `0` and `""`; an unrecognised value is off
     // for the same reason rather than being an error, because `security` arrives from arbitrary
@@ -1118,14 +1145,14 @@ fn tls_has_evidence(tls: &TlsOptions) -> bool {
 }
 
 fn parse_tls(q: &HashMap<String, String>) -> TlsOptions {
-    parse_tls_fields(
-        lookup(q, &["security", "tls"]).as_deref(),
-        lookup(q, &["sni", "server_name", "servername"]).as_deref(),
-        lookup(q, &["fp", "fingerprint", "client-fingerprint"]).as_deref(),
-        lookup(q, &["alpn"])
+    parse_tls_fields(TlsFields {
+        security: lookup(q, &["security", "tls"]).as_deref(),
+        sni: lookup(q, &["sni", "server_name", "servername"]).as_deref(),
+        fingerprint: lookup(q, &["fp", "fingerprint", "client-fingerprint"]).as_deref(),
+        alpn: lookup(q, &["alpn"])
             .map(|v| v.split(',').map(str::to_owned).collect())
             .unwrap_or_default(),
-        lookup(
+        insecure: lookup(
             q,
             &[
                 "allowInsecure",
@@ -1135,10 +1162,10 @@ fn parse_tls(q: &HashMap<String, String>) -> TlsOptions {
             ],
         )
         .is_some_and(|v| boolish(&v)),
-        lookup(q, &["pbk", "public_key", "public-key"]).as_deref(),
-        lookup(q, &["sid", "short_id", "short-id"]).as_deref(),
-        lookup(q, &["pinSHA256", "pin_sha256"]).as_deref(),
-    )
+        public_key: lookup(q, &["pbk", "public_key", "public-key"]).as_deref(),
+        short_id: lookup(q, &["sid", "short_id", "short-id"]).as_deref(),
+        pin: lookup(q, &["pinSHA256", "pin_sha256"]).as_deref(),
+    })
 }
 
 fn parse_host_port(value: &str, default_port: Option<u16>) -> Result<Endpoint, String> {
@@ -1268,6 +1295,13 @@ fn value_to_string_list(value: &Value) -> Vec<String> {
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default()
 }
+/// The advertised rate in Mb/s, if the link states one.
+///
+/// The value is clamped at zero before it is converted, so no sign can be lost, and the truncation
+/// is the `round` the line above asked for — a link that says `10.5mbps` means ten and a half, and the
+/// hint is whole. Both casts are allowed here, at the one place that converts a float, rather than at
+/// the workspace level where they would hide a real truncation elsewhere (`iteration 66`).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn parse_rate_hint(value: &str) -> Option<u32> {
     let clean = value
         .trim()
@@ -1305,7 +1339,7 @@ mod tests {
     }
 
     /// Cloudflare's email protection replaces `credential@address` with a literal placeholder. The
-    /// URL parser then reports the stray `[` as an invalid IPv6 address, which names the symptom
+    /// URL parser then reports the stray `[` as an invalid `IPv6` address, which names the symptom
     /// rather than the cause.
     #[test]
     fn email_protection_placeholder_is_reported_with_its_actual_cause() {
@@ -1324,7 +1358,7 @@ mod tests {
         }
     }
 
-    /// The placeholder check must stay narrow: an unclosed IPv6 bracket is the same parser failure
+    /// The placeholder check must stay narrow: an unclosed `IPv6` bracket is the same parser failure
     /// shape it intercepts, and it must still carry the parser's own message.
     #[test]
     fn an_ordinary_invalid_authority_keeps_the_parser_message() {

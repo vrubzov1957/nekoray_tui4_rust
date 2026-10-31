@@ -86,7 +86,7 @@ fn gsettings_get(schema: &str, key: &str) -> Result<String, PublicError> {
     let out = std::process::Command::new(gsettings_path()?)
         .args(["get", schema, key])
         .output()
-        .map_err(io_error)?;
+        .map_err(|error| io_error(&error))?;
     if !out.status.success() {
         return Err(PublicError::new(
             ErrorCode::UnsupportedEnvironment,
@@ -161,7 +161,7 @@ fn parse_networksetup_proxy(raw: &str) -> MacProxyState {
                 state.enabled =
                     value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true");
             }
-            "server" => state.server = value.to_owned(),
+            "server" => value.clone_into(&mut state.server),
             "port" => state.port = value.parse().unwrap_or(0),
             "authenticated proxy enabled" => {
                 state.authenticated =
@@ -287,7 +287,7 @@ fn run_networksetup(args: &[&str]) -> Result<String, PublicError> {
     let out = std::process::Command::new("/usr/sbin/networksetup")
         .args(args)
         .output()
-        .map_err(io_error)?;
+        .map_err(|error| io_error(&error))?;
     if !out.status.success() {
         return Err(
             PublicError::new(ErrorCode::PermissionDenied, "networksetup command failed")
@@ -323,7 +323,7 @@ fn run_networksetup_privileged(commands: &[Vec<String>]) -> Result<(), PublicErr
         ])
         .arg(script)
         .output()
-        .map_err(io_error)?;
+        .map_err(|error| io_error(&error))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -357,6 +357,6 @@ fn native_restore(_snapshot: &ProxySnapshot) -> Result<(), PublicError> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn io_error(err: std::io::Error) -> PublicError {
+fn io_error(err: &std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "system proxy OS command failed").detail(err.to_string())
 }

@@ -78,6 +78,30 @@ pub struct DbHandle {
 
 type Reply<T> = oneshot::Sender<Result<T, PublicError>>;
 
+/// One speed-test observation, as the reporter has it.
+///
+/// Seven values that always travel together: the reporter knows the verdict, and every other field is
+/// either a measurement or `None`. They cross the actor boundary as one value rather than as seven
+/// positional arguments, four of which are `Option` — a call site that passed `down_mbps` where
+/// `up_mbps` belongs compiled and said nothing (`iteration 66`).
+#[derive(Debug, Clone)]
+pub struct SpeedSample {
+    /// The availability verdict this observation reports.
+    pub status: TestStatus,
+    /// The measured latency, or `None` when this observation measured none (the stored one is kept).
+    pub latency_ms: Option<u32>,
+    /// Measured downlink, in Mb/s.
+    pub down_mbps: Option<f32>,
+    /// Measured uplink, in Mb/s.
+    pub up_mbps: Option<f32>,
+    /// `GeoIP` country code, when a lookup succeeded.
+    pub geo_country_code: Option<String>,
+    /// `GeoIP` city, when a lookup succeeded.
+    pub geo_city: Option<String>,
+    /// `Some(true)` when the probe dialled through the chain, `None` when it did not measure.
+    pub measured_via_chain: Option<bool>,
+}
+
 #[derive(Debug)]
 enum DbMsg {
     ListGroups(Reply<Vec<GroupSummary>>),
@@ -132,7 +156,7 @@ enum DbMsg {
     },
     UpdateServer {
         group_id: GroupId,
-        server: StoredServer,
+        server: Box<StoredServer>,
         expected_revision: u64,
         reply: Reply<u64>,
     },
@@ -245,13 +269,7 @@ enum DbMsg {
     },
     PatchSpeed {
         server_id: ServerId,
-        status: TestStatus,
-        latency_ms: Option<u32>,
-        down_mbps: Option<f32>,
-        up_mbps: Option<f32>,
-        geo_country_code: Option<String>,
-        geo_city: Option<String>,
-        measured_via_chain: Option<bool>,
+        sample: SpeedSample,
         reply: Reply<u64>,
     },
     AddTraffic {
@@ -630,7 +648,7 @@ impl DbHandle {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::UpdateServer {
             group_id,
-            server,
+            server: Box::new(server),
             expected_revision,
             reply: tx,
         })
@@ -974,24 +992,12 @@ impl DbHandle {
     pub async fn patch_speed(
         &self,
         server_id: ServerId,
-        status: TestStatus,
-        latency_ms: Option<u32>,
-        down_mbps: Option<f32>,
-        up_mbps: Option<f32>,
-        geo_country_code: Option<String>,
-        geo_city: Option<String>,
-        measured_via_chain: Option<bool>,
+        sample: SpeedSample,
     ) -> Result<u64, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::PatchSpeed {
             server_id,
-            status,
-            latency_ms,
-            down_mbps,
-            up_mbps,
-            geo_country_code,
-            geo_city,
-            measured_via_chain,
+            sample,
             reply: tx,
         })
         .await?;
@@ -1502,7 +1508,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
         } => send_reply(
             reply,
-            update_server(conn, group_id, server, expected_revision),
+            update_server(conn, group_id, *server, expected_revision),
         ),
         DbMsg::ApplyImport {
             group_id,
@@ -1641,28 +1647,9 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         ),
         DbMsg::PatchSpeed {
             server_id,
-            status,
-            latency_ms,
-            down_mbps,
-            up_mbps,
-            geo_country_code,
-            geo_city,
-            measured_via_chain,
+            sample,
             reply,
-        } => send_reply(
-            reply,
-            patch_speed(
-                conn,
-                server_id,
-                status,
-                latency_ms,
-                down_mbps,
-                up_mbps,
-                geo_country_code,
-                geo_city,
-                measured_via_chain,
-            ),
-        ),
+        } => send_reply(reply, patch_speed(conn, server_id, sample)),
         DbMsg::AddTraffic {
             server_id,
             up_delta,
@@ -3678,14 +3665,17 @@ fn patch_latency(
 fn patch_speed(
     conn: &Connection,
     server_id: ServerId,
-    status: TestStatus,
-    latency_ms: Option<u32>,
-    down_mbps: Option<f32>,
-    up_mbps: Option<f32>,
-    geo_country_code: Option<String>,
-    geo_city: Option<String>,
-    measured_via_chain: Option<bool>,
+    sample: SpeedSample,
 ) -> Result<u64, PublicError> {
+    let SpeedSample {
+        status,
+        latency_ms,
+        down_mbps,
+        up_mbps,
+        geo_country_code,
+        geo_city,
+        measured_via_chain,
+    } = sample;
     // Speed is the current availability verdict and therefore always replaces test_status and
     // speed metrics. Latency is best-effort metadata: a speed test that cannot measure it must
     // not erase a prior latency value. GeoIP is even more conservative: only a successful lookup
@@ -3946,7 +3936,7 @@ fn zapret_get_spec(
 /// caller: "is this name taken?" followed by "then write it" is a race in any other arrangement, and
 /// the two halves have to agree about *which* row is being replaced. Every write goes through the
 /// store's single actor, so no two of these can interleave; two *processes* importing at once are
-/// serialised by SQLite's own write lock, which fails the loser rather than duplicating the row.
+/// serialised by `SQLite`'s own write lock, which fails the loser rather than duplicating the row.
 ///
 /// The lookup is by `(group_id, name)` and reads `idx_zapret_strategies_group_name`, which exists for
 /// it. That index is deliberately **not** unique, and the rule is enforced here rather than by the
@@ -4011,25 +4001,24 @@ fn zapret_insert(
         }
     }
     let now = now_ms();
-    let outcome = match existing {
-        Some((existing_id, existing_ir)) => {
-            let id: ZapretStrategyId = parse_id(existing_id).map_err(db_error)?;
-            // The row keeps **its own** id, so the IR is rewritten under that id rather than the one
-            // the importer just minted. Writing the minted one would leave `zapret_get_spec(row.id)`
-            // returning a spec whose `id` field names a row that does not exist — and the engine
-            // snapshot refers to strategies by id.
-            let mut stored = spec.clone();
-            stored.id = id;
-            // A probe result describes the strategy that was probed, so it survives a replacement
-            // only when the strategy really is the same. A byte comparison cannot answer that: the
-            // importer mints a fresh id per conversion and the id is part of the persisted IR, so
-            // every re-import would look like a change. Comparing the specs with the id normalised
-            // away is what answers it. A stored IR that does not parse counts as changed, because
-            // the honest reading of "I cannot tell" is "reset it" rather than "it is still valid".
-            let strategy_changed = !serde_json::from_str::<ZapretStrategySpec>(&existing_ir)
-                .is_ok_and(|previous| previous == stored);
-            let stored_json = spec_json(&stored)?;
-            tx.execute(
+    let outcome = if let Some((found_id, found_ir)) = existing {
+        let id: ZapretStrategyId = parse_id(found_id).map_err(db_error)?;
+        // The row keeps **its own** id, so the IR is rewritten under that id rather than the one
+        // the importer just minted. Writing the minted one would leave `zapret_get_spec(row.id)`
+        // returning a spec whose `id` field names a row that does not exist — and the engine
+        // snapshot refers to strategies by id.
+        let mut stored = spec.clone();
+        stored.id = id;
+        // A probe result describes the strategy that was probed, so it survives a replacement
+        // only when the strategy really is the same. A byte comparison cannot answer that: the
+        // importer mints a fresh id per conversion and the id is part of the persisted IR, so
+        // every re-import would look like a change. Comparing the specs with the id normalised
+        // away is what answers it. A stored IR that does not parse counts as changed, because
+        // the honest reading of "I cannot tell" is "reset it" rather than "it is still valid".
+        let strategy_changed = !serde_json::from_str::<ZapretStrategySpec>(&found_ir)
+            .is_ok_and(|previous| previous == stored);
+        let stored_json = spec_json(&stored)?;
+        tx.execute(
                 "UPDATE zapret_strategies SET name=?11,ir_json=?1,provenance_json=?2,tier=?3,platform_mask=?4,\
                  ir_schema_version=?5,search_key=?6,engine_family=?10,\
                  test_outcome=CASE WHEN ?7 THEN 'unknown' ELSE test_outcome END,\
@@ -4050,17 +4039,16 @@ fn zapret_insert(
                 ],
             )
             .map_err(db_error)?;
-            ZapretInsertOutcome { id, replaced: true }
-        }
-        None => {
-            let next_sort: i64 = tx
+        ZapretInsertOutcome { id, replaced: true }
+    } else {
+        let next_sort: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(sort_order), -10) + 10 FROM zapret_strategies WHERE group_id=?1",
                     [group_id.to_string()],
                     |row| row.get(0),
                 )
                 .map_err(db_error)?;
-            tx.execute(
+        tx.execute(
                 "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,engine_family,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?12,?12)",
                 params![
                     spec.id.to_string(),
@@ -4078,10 +4066,9 @@ fn zapret_insert(
                 ],
             )
             .map_err(db_error)?;
-            ZapretInsertOutcome {
-                id: spec.id,
-                replaced: false,
-            }
+        ZapretInsertOutcome {
+            id: spec.id,
+            replaced: false,
         }
     };
     tx.execute(
@@ -4890,13 +4877,15 @@ mod tests {
 
         db.patch_speed(
             server_id,
-            TestStatus::Unavailable,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            SpeedSample {
+                status: TestStatus::Unavailable,
+                latency_ms: None,
+                down_mbps: None,
+                up_mbps: None,
+                geo_country_code: None,
+                geo_city: None,
+                measured_via_chain: None,
+            },
         )
         .await
         .expect("failed speed verdict");
@@ -4920,13 +4909,15 @@ mod tests {
 
         db.patch_speed(
             server_id,
-            TestStatus::Available,
-            Some(33),
-            Some(88.0),
-            Some(7.0),
-            Some("JP".into()),
-            Some("Tokyo".into()),
-            None,
+            SpeedSample {
+                status: TestStatus::Available,
+                latency_ms: Some(33),
+                down_mbps: Some(88.0),
+                up_mbps: Some(7.0),
+                geo_country_code: Some("JP".into()),
+                geo_city: Some("Tokyo".into()),
+                measured_via_chain: None,
+            },
         )
         .await
         .expect("successful speed geo refresh");
@@ -5003,13 +4994,15 @@ mod tests {
         // The speed path carries the same tri-state, through its own SQL.
         db.patch_speed(
             server_id,
-            TestStatus::Available,
-            Some(8),
-            Some(50.0),
-            Some(5.0),
-            None,
-            None,
-            Some(true),
+            SpeedSample {
+                status: TestStatus::Available,
+                latency_ms: Some(8),
+                down_mbps: Some(50.0),
+                up_mbps: Some(5.0),
+                geo_country_code: None,
+                geo_city: None,
+                measured_via_chain: Some(true),
+            },
         )
         .await
         .expect("a chained speed verdict");
@@ -5017,13 +5010,15 @@ mod tests {
         assert!(marked(&rows, server_id), "speed sets it too");
         db.patch_speed(
             server_id,
-            TestStatus::Available,
-            Some(8),
-            Some(50.0),
-            Some(5.0),
-            None,
-            None,
-            None,
+            SpeedSample {
+                status: TestStatus::Available,
+                latency_ms: Some(8),
+                down_mbps: Some(50.0),
+                up_mbps: Some(5.0),
+                geo_country_code: None,
+                geo_city: None,
+                measured_via_chain: None,
+            },
         )
         .await
         .expect("a speed write that is not a measurement");
@@ -5849,7 +5844,7 @@ mod tests {
             summary.last_test_degree,
             Some(test_degree(4, 9, &["Discord"]))
         );
-        assert_eq!(summary.last_test_at_ms.is_some(), true);
+        assert!(summary.last_test_at_ms.is_some());
 
         // A probe observation is not a structural edit, so the group revision must not move.
         let revision_after = db

@@ -59,14 +59,14 @@ impl OwnerLock {
                     {
                         use std::os::unix::fs::PermissionsExt;
                         file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                            .map_err(io_error)?;
+                            .map_err(|error| io_error(&error))?;
                     }
                     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| {
                         PublicError::new(ErrorCode::Internal, "owner lock serialization failed")
                             .detail(e.to_string())
                     })?;
-                    file.write_all(&bytes).map_err(io_error)?;
-                    file.sync_all().map_err(io_error)?;
+                    file.write_all(&bytes).map_err(|error| io_error(&error))?;
+                    file.sync_all().map_err(|error| io_error(&error))?;
                     return Ok(Self { path, record });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
@@ -77,9 +77,9 @@ impl OwnerLock {
                         ));
                     }
                     let stale = path.with_extension(format!("stale.{}", now_ms()));
-                    std::fs::rename(&path, stale).map_err(io_error)?;
+                    std::fs::rename(&path, stale).map_err(|error| io_error(&error))?;
                 }
-                Err(e) => return Err(io_error(e)),
+                Err(e) => return Err(io_error(&e)),
             }
         }
         Err(PublicError::new(
@@ -145,7 +145,7 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |v| i64::try_from(v.as_millis()).unwrap_or(i64::MAX))
 }
-fn io_error(err: std::io::Error) -> PublicError {
+fn io_error(err: &std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "runtime owner lock operation failed")
         .detail(err.to_string())
 }

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 /// Named rather than generated so that the fold is idempotent **by name**: a machine that already has
 /// this node must not grow a second copy of the same account on the next launch. It says `MASQUE`
 /// because that is the transport the legacy registration actually produced — the account file
-/// predates the WireGuard branch (`ADR-0078` decision 2, supplement C6).
+/// predates the `WireGuard` branch (`ADR-0078` decision 2, supplement C6).
 pub const WARP_LEGACY_PROFILE_NAME: &str = "WARP (MASQUE)";
 
 /// What one probe of one variant concluded.
@@ -86,12 +86,12 @@ impl WarpVerdict {
 /// Which program carries a node's tunnel.
 ///
 /// An engine is a **property of a node's transport**, not a global switch. Both are already shipped:
-/// `xray` speaks WireGuard with the release's own `finalmask` noise — the same sidecar that already
+/// `xray` speaks `WireGuard` with the release's own `finalmask` noise — the same sidecar that already
 /// carries xhttp — and `usque` speaks MASQUE. Neither is fetched at run time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarpEngineKind {
-    /// The `xray` sidecar: WireGuard outbound plus `streamSettings.finalmask.udp[noise]`.
+    /// The `xray` sidecar: `WireGuard` outbound plus `streamSettings.finalmask.udp[noise]`.
     Xray,
     /// The `usque` sidecar: MASQUE over HTTP/3 or HTTP/2.
     Usque,

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 /// The hard cap on one frame's payload.
 ///
-/// The protocol only ever carries a handful of short strings, so 64 KiB is enormously generous —
+/// The protocol only ever carries a handful of short strings, so 64 `KiB` is enormously generous —
 /// which is the point: the cap exists to bound the memory an unexpected/malicious length prefix can
 /// make the reader allocate, not to fit the real messages. A frame larger than this is refused
 /// rather than truncated, because a truncated JSON document is indistinguishable from a length bug.

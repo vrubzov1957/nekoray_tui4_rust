@@ -271,7 +271,13 @@ fn likely_utf16(bytes: &[u8]) -> Option<bool> {
 }
 
 fn decode_legacy_text(bytes: &[u8]) -> Result<(String, &'static str), PublicError> {
-    if bytes.iter().filter(|&&byte| byte == 0).count() > bytes.len().saturating_div(200).max(2) {
+    // A manual count rather than `filter(..).count()`: the only crate that answers this in one call
+    // is `bytecount`, and one loop over a prefix the caller already bounded is not a dependency.
+    let mut zeros = 0usize;
+    for &byte in bytes {
+        zeros += usize::from(byte == 0);
+    }
+    if zeros > bytes.len().saturating_div(200).max(2) {
         return Err(binary_source_error());
     }
     // Score a bounded prefix directly from bytes, then decode only the selected candidate. This

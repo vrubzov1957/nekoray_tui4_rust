@@ -350,7 +350,12 @@ pub fn reason_sentence(reason: &SkipReason) -> String {
     match reason {
         SkipReason::ServerGone => "the server is no longer in any group".to_owned(),
         SkipReason::StrategyGone => "the strategy is no longer in the catalog".to_owned(),
-        SkipReason::ContainerMissing => "no zapret container runtime is available".to_owned(),
+        // The command is `neko_domain::skip_remedy`'s, not a second copy: the confirmation and the
+        // outcome line must name the same thing, and the sentence is platform-specific once.
+        SkipReason::ContainerMissing => format!(
+            "no zapret container runtime answers: {}",
+            neko_domain::skip_remedy(reason).unwrap_or_default()
+        ),
         SkipReason::Unsupported { protocol_hint } => {
             format!("{protocol_hint} cannot run through a chain")
         }
@@ -366,7 +371,13 @@ pub fn reason_sentence(reason: &SkipReason) -> String {
             "the AUX channel the TUN was attached to was not restored".to_owned()
         }
         SkipReason::PortBusy { port } => format!("port {port} is taken by another process"),
-        SkipReason::NotAuthorized => "TUN is not authorized (no helper)".to_owned(),
+        // The daemon cannot ask for a password (`Prompt::Never`), so a restore that reached this
+        // reason was silent by construction. The sentence names the command instead: the reader's
+        // key press is the one place the authorization can actually be granted (iteration 66).
+        SkipReason::NotAuthorized => format!(
+            "TUN needs the privileged helper: {}",
+            neko_domain::skip_remedy(reason).unwrap_or_default()
+        ),
         SkipReason::ExternallyModified => {
             "the system proxy was changed by something else".to_owned()
         }
@@ -517,8 +528,9 @@ mod tests {
             "{partial}"
         );
         assert!(
-            partial.contains("• TUN: TUN is not authorized"),
-            "{partial}"
+            partial
+                .contains("• TUN: TUN needs the privileged helper: run `nekotui helper install`"),
+            "the skip names the command that fixes it, not just the fact: {partial}"
         );
         assert!(partial.contains("Restore the rest?"), "{partial}");
     }

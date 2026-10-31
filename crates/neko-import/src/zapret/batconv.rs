@@ -1056,7 +1056,7 @@ impl Consumed {
     /// passthrough path asks about the fake-payload flags, whose names come from the flag table and
     /// not from a constant here.
     fn claimed(&self, knob: &str) -> bool {
-        self.claimed.iter().any(|name| *name == knob)
+        self.claimed.contains(&knob)
     }
 }
 
@@ -1862,9 +1862,20 @@ fn split_hostlist_value(value: &str) -> (String, Vec<String>) {
 fn looks_like_list_file(token: &str) -> bool {
     token.contains('/')
         || token.contains('\\')
-        || token.ends_with(".txt")
-        || token.ends_with(".gz")
-        || token.ends_with(".list")
+        || ends_with_ignore_ascii_case(token, ".txt")
+        || ends_with_ignore_ascii_case(token, ".gz")
+        || ends_with_ignore_ascii_case(token, ".list")
+}
+
+/// `token.ends_with(suffix)`, ASCII-case-insensitively.
+///
+/// The command lines this reads come from a `.bat` written on Windows, where `HOSTLIST.TXT` and
+/// `hostlist.Txt` are the same file and `str::ends_with` says they are not (`iteration 66`).
+fn ends_with_ignore_ascii_case(token: &str, suffix: &str) -> bool {
+    token
+        .len()
+        .checked_sub(suffix.len())
+        .is_some_and(|start| token[start..].eq_ignore_ascii_case(suffix))
 }
 
 // ---------------------------------------------------------------------------------------------

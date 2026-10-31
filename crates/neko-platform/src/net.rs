@@ -1,6 +1,6 @@
 //! The machine's own address on the local network.
 //!
-//! One question only: *which IPv4 address would another device on this LAN reach this machine on.*
+//! One question only: *which `IPv4` address would another device on this LAN reach this machine on.*
 //! The `m` window needs it to print an address a user can paste into a client on another machine,
 //! because the runtime binds a LAN-shared SOCKS listener on `0.0.0.0` and `0.0.0.0` is not something
 //! anyone can dial.
@@ -38,7 +38,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 pub struct LanInterface {
     /// The interface's name, as the operating system spells it (`en0`, `eth0`, `Wi-Fi`).
     pub name: String,
-    /// The interface's IPv4 address.
+    /// The interface's `IPv4` address.
     pub address: Ipv4Addr,
     /// The length of the interface's prefix — `/24` on a typical LAN, `/30` on a point-to-point
     /// tunnel. Only used to rank two otherwise-equal candidates.
@@ -128,7 +128,7 @@ pub fn lan_addresses() -> Vec<LanInterface> {
     lan_candidates(if_addrs::get_if_addrs(), route_hint)
 }
 
-/// The machine's own IPv4 address on the local network, if there is one.
+/// The machine's own `IPv4` address on the local network, if there is one.
 ///
 /// The address half of [`lan_interface`], for the callers that only print it.
 #[must_use]
@@ -196,7 +196,7 @@ fn route_hint() -> Option<Ipv4Addr> {
     }
 }
 
-/// Every IPv4 address the machine holds, as candidates for the LAN address.
+/// Every `IPv4` address the machine holds, as candidates for the LAN address.
 fn candidates(enumerated: &[if_addrs::Interface]) -> Vec<LanInterface> {
     enumerated
         .iter()
@@ -346,7 +346,7 @@ pub fn container_router_interfaces() -> Vec<String> {
 pub struct ContainerRouter {
     /// The interface's name, as the operating system spells it (`bridge100`, `docker0`).
     pub interface: String,
-    /// The host's own IPv4 address on that network.
+    /// The host's own `IPv4` address on that network.
     pub address: Ipv4Addr,
     /// The length of the interface's prefix.
     pub prefix_len: u8,
@@ -368,7 +368,7 @@ impl ContainerRouter {
 ///
 /// The address-carrying counterpart of [`container_router_interfaces`], and the same enumeration and
 /// the same name rule — a second list here would be a second answer to "which interfaces are a
-/// container runtime's", and the two would drift. An interface with no IPv4 address is skipped
+/// container runtime's", and the two would drift. An interface with no `IPv4` address is skipped
 /// rather than reported with a placeholder: a rule naming `0.0.0.0/0` as a *source* would redirect
 /// the whole internet.
 #[must_use]
@@ -392,7 +392,7 @@ pub fn container_router_networks() -> Vec<ContainerRouter> {
     networks
 }
 
-/// Every network this machine holds an IPv4 address on, in CIDR form, sorted and deduplicated.
+/// Every network this machine holds an `IPv4` address on, in CIDR form, sorted and deduplicated.
 ///
 /// The destinations reachable without a router — and therefore the ones a rule that redirects traffic
 /// to a *gateway* has to leave alone. It is the whole interface list rather than a selection on
@@ -416,7 +416,7 @@ pub fn host_networks() -> Vec<String> {
     networks
 }
 
-/// The next hop of the machine's IPv4 default route, if the platform will say.
+/// The next hop of the machine's `IPv4` default route, if the platform will say.
 ///
 /// `None` is a normal answer and callers must treat it as one: a machine with no default route has no
 /// gateway, and a platform this module has no reader for has no answer. It is deliberately not an
@@ -452,7 +452,7 @@ pub fn default_gateway_v4() -> Option<Ipv4Addr> {
     }
 }
 
-/// The IPv4 default route's gateway, read out of `netstat -rn -f inet` (macOS).
+/// The `IPv4` default route's gateway, read out of `netstat -rn -f inet` (macOS).
 ///
 /// The first `default` row whose second column is an address. The second column is *not* always one:
 /// a virtual machine's bridge contributes `default link#22 …`, and a `link#` spelling is a route
@@ -469,7 +469,7 @@ pub fn gateway_from_netstat(output: &str) -> Option<Ipv4Addr> {
     })
 }
 
-/// The IPv4 default route's gateway, read out of `/proc/net/route` (Linux).
+/// The `IPv4` default route's gateway, read out of `/proc/net/route` (Linux).
 ///
 /// The kernel writes the gateway in hexadecimal, little-endian, so `0103A8C0` is `192.168.3.1`. A row
 /// whose destination is `00000000` is the default route. A gateway of `00000000` is a link-scope

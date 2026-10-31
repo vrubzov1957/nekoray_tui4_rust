@@ -22,6 +22,21 @@ if [ -z "${NEKOTUI_TOOLCHAIN_SH:-}" ]; then
         printf '%s\n' "$1" | sed -e 's|\\|/|g' -e 's|^\([A-Za-z]\):|/\1|'
     }
 
+    # The repository pins its compiler in `rust-toolchain.toml`, and only a rustup shim reads that
+    # pin. A Homebrew or distro `cargo` that happens to come first on PATH is a plain binary: it
+    # compiles with whatever version it is, silently, so `just test` and `just lint` would measure a
+    # different compiler than the one the repository pins (`ADR-0177`). Ask rustup for the cargo the
+    # pin resolves to and put its directory first; `rustup which` honours `RUSTUP_TOOLCHAIN` and
+    # `rust-toolchain.toml`, so an explicit choice is still the one that wins.
+    if command -v rustup >/dev/null 2>&1; then
+        nekotui_pinned_cargo="$(rustup which cargo 2>/dev/null || true)"
+        if [ -n "$nekotui_pinned_cargo" ]; then
+            PATH="$(dirname -- "$nekotui_pinned_cargo"):$PATH"
+            export PATH
+        fi
+        unset nekotui_pinned_cargo
+    fi
+
     if ! command -v cargo >/dev/null 2>&1; then
         nekotui_cargo_dirs=""
         if [ -n "${CARGO_HOME:-}" ]; then

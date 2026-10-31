@@ -84,7 +84,7 @@ pub fn init_logging(
     component: LogComponent,
     mirror_stderr: bool,
 ) -> Result<LoggingGuards, PublicError> {
-    std::fs::create_dir_all(&paths.log_dir).map_err(io_error)?;
+    std::fs::create_dir_all(&paths.log_dir).map_err(|error| io_error(&error))?;
     let stem = component.stem();
     let lite_path = paths.log_dir.join(format!("{stem}-lite.log"));
     let import_path = paths.log_dir.join(format!("{stem}-import.log"));
@@ -98,9 +98,9 @@ pub fn init_logging(
     let lite_filter = EnvFilter::try_new(
         "info,sing_box=warn,neko_runtime::supervisor=warn,neko_import::pipeline=off",
     )
-    .map_err(filter_error)?;
-    let import_filter =
-        EnvFilter::try_new("off,neko_import::pipeline=trace").map_err(filter_error)?;
+    .map_err(|error| filter_error(&error))?;
+    let import_filter = EnvFilter::try_new("off,neko_import::pipeline=trace")
+        .map_err(|error| filter_error(&error))?;
 
     let lite_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -118,7 +118,7 @@ pub fn init_logging(
         guards.push(guard);
         let configured = std::env::var("NEKOTUI_LOG").unwrap_or_else(|_| "debug".into());
         let filter = EnvFilter::try_new(format!("{configured},neko_import::pipeline=off"))
-            .map_err(filter_error)?;
+            .map_err(|error| filter_error(&error))?;
         Some(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -134,7 +134,7 @@ pub fn init_logging(
         let filter = EnvFilter::try_new(
             "info,sing_box=warn,neko_runtime::supervisor=warn,neko_import::pipeline=off",
         )
-        .map_err(filter_error)?;
+        .map_err(|error| filter_error(&error))?;
         Some(
             tracing_subscriber::fmt::layer()
                 .with_target(false)
@@ -167,8 +167,9 @@ pub fn init_logging(
 }
 
 fn non_blocking_writer(path: &Path) -> Result<(LogMakeWriter, LogWorkerGuard), PublicError> {
-    let writer = RotatingWriter::new(path.to_path_buf(), DEFAULT_MAX_BYTES, DEFAULT_ROTATED_FILES)
-        .map_err(io_error)?;
+    let mut writer =
+        RotatingWriter::new(path.to_path_buf(), DEFAULT_MAX_BYTES, DEFAULT_ROTATED_FILES)
+            .map_err(|error| io_error(&error))?;
     let (sender, receiver) = sync_channel(DEFAULT_LOG_QUEUE_CAPACITY);
     let dropped = Arc::new(AtomicU64::new(0));
     let write_errors = Arc::new(AtomicU64::new(0));
@@ -181,8 +182,8 @@ fn non_blocking_writer(path: &Path) -> Result<(LogMakeWriter, LogWorkerGuard), P
     );
     let worker = thread::Builder::new()
         .name(thread_name)
-        .spawn(move || log_worker(receiver, writer, &thread_errors))
-        .map_err(io_error)?;
+        .spawn(move || log_worker(&receiver, &mut writer, &thread_errors))
+        .map_err(|error| io_error(&error))?;
     let make_writer = LogMakeWriter {
         sender: sender.clone(),
         dropped: Arc::clone(&dropped),
@@ -311,8 +312,8 @@ impl Drop for LogWorkerGuard {
 }
 
 fn log_worker(
-    receiver: Receiver<LogMessage>,
-    mut writer: RotatingWriter,
+    receiver: &Receiver<LogMessage>,
+    writer: &mut RotatingWriter,
     write_errors: &AtomicU64,
 ) {
     while let Ok(message) = receiver.recv() {
@@ -449,11 +450,11 @@ fn open_private_append(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn filter_error(error: tracing_subscriber::filter::ParseError) -> PublicError {
+fn filter_error(error: &tracing_subscriber::filter::ParseError) -> PublicError {
     PublicError::new(ErrorCode::InvalidArgument, "invalid tracing filter").detail(error.to_string())
 }
 
-fn io_error(error: io::Error) -> PublicError {
+fn io_error(error: &std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "log file operation failed").detail(error.to_string())
 }
 

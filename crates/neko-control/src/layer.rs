@@ -1662,9 +1662,12 @@ pub(crate) fn restore_outcome(
         format!("; warned: {warned_text}")
     };
     if !skipped.is_empty() {
+        let remedy_clause = remedy(skipped)
+            .map(|text| format!("; fix: {text}"))
+            .unwrap_or_default();
         let message = format!(
             "snapshot restored in part: {raised} connections and {zapret_raised} zapret raised; \
-             skipped: {}{warned_clause}",
+             skipped: {}{warned_clause}{remedy_clause}",
             skipped_text(skipped)
         );
         return RestoreOutcome {
@@ -1686,6 +1689,39 @@ pub(crate) fn restore_outcome(
         message,
         complete: true,
     }
+}
+
+/// What the reader can **do** about a partial restore, or `None` when nothing is actionable.
+///
+/// A skip the reader cannot act on costs them the signal (iteration 66): the reader's report was
+/// *"пишет docker ps failed"* — true, unhelpful, and identical whether the carrier was stopped, the
+/// context was missing or the daemon could not see its own CLI. Two skips have one command each, and
+/// naming it here puts the remedy on the same line as the loss, where it is read.
+///
+/// Pure, and separate from the message builder, so the rule is testable without a restore.
+#[must_use]
+fn remedy(skipped: &[Skipped]) -> Option<String> {
+    // One sentence per distinct reason, in the plan's order, de-duplicated: two exits that failed for
+    // the same reason must not print the same command twice. The sentences themselves are
+    // `neko_domain::skip_remedy`, so the confirmation and the outcome cannot disagree — and they are
+    // platform-specific there, once.
+    let mut parts: Vec<&'static str> = Vec::new();
+    for entry in skipped {
+        let reason = match entry {
+            Skipped::Tun { reason }
+            | Skipped::Exit { reason, .. }
+            | Skipped::Primary { reason, .. }
+            | Skipped::Aux { reason, .. }
+            | Skipped::SystemProxy { reason }
+            | Skipped::Chain { reason } => reason,
+        };
+        if let Some(text) = neko_domain::skip_remedy(reason)
+            && !parts.contains(&text)
+        {
+            parts.push(text);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// The skipped list as one line, for the operation's message.
@@ -2274,5 +2310,89 @@ mod tests {
             !bare.message.contains("warned:"),
             "no warning, no warned clause: {bare:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod remedy_tests {
+    use super::*;
+
+    fn tun(reason: neko_domain::SkipReason) -> Skipped {
+        Skipped::Tun { reason }
+    }
+
+    fn exit(reason: neko_domain::SkipReason) -> Skipped {
+        Skipped::Exit {
+            strategy: "general ALT9 [flowseal]".into(),
+            reason,
+        }
+    }
+
+    /// Iteration 66: a partial restore names the command that fixes it, and names nothing when the
+    /// skip has no command (a lost server is not a missing daemon).
+    #[test]
+    fn a_partial_restore_names_the_command_that_fixes_it() {
+        let unauthorised = remedy(&[tun(neko_domain::SkipReason::NotAuthorized)])
+            .expect("TUN without the helper has a command");
+        assert!(unauthorised.contains("nekotui helper install"));
+
+        // The carrier is named for the platform the test is built for: `colima start` on macOS,
+        // the native WSL2 carrier on Windows, the distribution's daemon elsewhere. Asserting one
+        // platform's command here would fail the gate on the other two.
+        let carrier_command = if cfg!(target_os = "macos") {
+            "colima start"
+        } else if cfg!(target_os = "windows") {
+            "just zapret-ctr-carrier"
+        } else {
+            "systemctl start docker"
+        };
+        let no_runtime = remedy(&[exit(neko_domain::SkipReason::ContainerMissing)])
+            .expect("a missing carrier has a command");
+        assert!(
+            no_runtime.contains(carrier_command),
+            "the remedy names this platform's carrier, not another one: {no_runtime}"
+        );
+        assert!(no_runtime.contains("zapret-ctr-doctor"));
+        if cfg!(target_os = "macos") {
+            assert!(no_runtime.contains("docker context ls"));
+        }
+
+        let both = remedy(&[
+            tun(neko_domain::SkipReason::NotAuthorized),
+            exit(neko_domain::SkipReason::ContainerMissing),
+        ])
+        .expect("both are actionable");
+        assert!(both.contains("nekotui helper install"));
+        assert!(both.contains(carrier_command));
+
+        assert_eq!(remedy(&[exit(neko_domain::SkipReason::ServerGone)]), None);
+        assert_eq!(remedy(&[]), None);
+    }
+
+    /// The clause rides the same line as the loss, after the skipped list, so the remedy is read
+    /// with the fact it belongs to.
+    #[test]
+    fn the_outcome_line_carries_the_remedy_after_the_skipped_list() {
+        let outcome = restore_outcome(
+            1,
+            0,
+            &[exit(neko_domain::SkipReason::ContainerMissing)],
+            &[],
+        );
+        assert!(!outcome.complete);
+        assert!(
+            outcome
+                .message
+                .contains("skipped: zapret general ALT9 [flowseal]")
+        );
+        let fix_at = outcome
+            .message
+            .find("; fix: ")
+            .expect("the remedy is on the line");
+        let skipped_at = outcome
+            .message
+            .find("skipped: ")
+            .expect("the skipped list is on the line");
+        assert!(fix_at > skipped_at);
     }
 }

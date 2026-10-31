@@ -97,7 +97,13 @@ impl AppPaths {
         ))
     }
 
-    fn under(root: PathBuf) -> Self {
+    /// The five directories under `root`, with the root borrowed rather than taken.
+    ///
+    /// `impl AsRef<Path>` because every caller already has the root in some form — an owned
+    /// `PathBuf`, a `&Path`, an `entry.path()` from a directory walk — and none of them needs the
+    /// value back: the five paths are all this function makes from it.
+    fn under(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
         Self {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -115,7 +121,7 @@ impl AppPaths {
             &self.runtime_dir,
             &self.log_dir,
         ] {
-            std::fs::create_dir_all(dir).map_err(io_error)?;
+            std::fs::create_dir_all(dir).map_err(|error| io_error(&error))?;
             set_private_dir(dir)?;
         }
         Ok(())
@@ -420,7 +426,7 @@ impl AppPaths {
     /// not. `neko-runtime::warp::engine` redacts every line on the way in (handbook §15.1).
     ///
     /// Named for the **sidecar**, not for an engine: which binary wrote it depends on the profile's
-    /// transport (`usque` for MASQUE, `xray` for WireGuard — `ADR-0099`). The name is a const here
+    /// transport (`usque` for MASQUE, `xray` for `WireGuard` — `ADR-0099`). The name is a const here
     /// and in `neko-runtime::warp::engine::LOG_NAME` rather than a string literal in both, because
     /// the two paths must agree and a disagreement is a diagnostic that cannot find its log.
     ///
@@ -440,7 +446,7 @@ fn current_uid() -> Result<u32, PublicError> {
         .ok_or_else(|| PublicError::new(ErrorCode::IoError, "cannot resolve user directories"))?;
     std::fs::metadata(dirs.home_dir())
         .map(|metadata| metadata.uid())
-        .map_err(io_error)
+        .map_err(|error| io_error(&error))
 }
 
 fn absolute_without_io(path: PathBuf) -> Result<PathBuf, PublicError> {
@@ -449,7 +455,7 @@ fn absolute_without_io(path: PathBuf) -> Result<PathBuf, PublicError> {
     }
     std::env::current_dir()
         .map(|cwd| cwd.join(path))
-        .map_err(io_error)
+        .map_err(|error| io_error(&error))
 }
 
 /// Restrict a NekoTUI-owned directory to the current user where the platform supports it. Shared by
@@ -458,7 +464,8 @@ fn absolute_without_io(path: PathBuf) -> Result<PathBuf, PublicError> {
 #[cfg(unix)]
 pub(crate) fn set_private_dir(path: &Path) -> Result<(), PublicError> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_error(&error))
 }
 /// The Windows half: the caller's ACL already restricts the directory, so there is nothing to set.
 ///
@@ -469,7 +476,7 @@ pub(crate) fn set_private_dir(path: &Path) -> Result<(), PublicError> {
 pub(crate) fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
     Ok(())
 }
-fn io_error(err: std::io::Error) -> PublicError {
+fn io_error(err: &std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "filesystem operation failed").detail(err.to_string())
 }
 

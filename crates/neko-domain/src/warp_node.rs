@@ -27,7 +27,7 @@ pub const WARP_GROUP_NAME: &str = "WARP";
 /// The protocol a WARP node's tunnel speaks.
 ///
 /// The transport is a property of the **registration** (Cloudflare stores one key type per device),
-/// and it decides which engine renders the tunnel: WireGuard rides the xray sidecar that already
+/// and it decides which engine renders the tunnel: `WireGuard` rides the xray sidecar that already
 /// carries xhttp, MASQUE rides `usque` (`ADR-0099`).
 ///
 /// It is a *request* type as well as a stored one: the acquire modal's second row picks it, and
@@ -35,7 +35,7 @@ pub const WARP_GROUP_NAME: &str = "WARP";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarpTunnelKind {
-    /// WireGuard, with the node's decoy chain rendered as Xray `finalmask` noise.
+    /// `WireGuard`, with the node's decoy chain rendered as Xray `finalmask` noise.
     ///
     /// Spelled out rather than derived: `rename_all = "snake_case"` renders `WireGuard` as
     /// `wire_guard`, and the wire name is a value stored on the node — it is not a display string to
@@ -160,18 +160,18 @@ impl MasqueAccount {
     }
 }
 
-/// A WireGuard device: everything the Xray renderer needs and nothing it does not.
+/// A `WireGuard` device: everything the Xray renderer needs and nothing it does not.
 ///
-/// Field names follow the *WireGuard* vocabulary rather than Xray's, because the registrar and the
+/// Field names follow the *`WireGuard`* vocabulary rather than Xray's, because the registrar and the
 /// importer write this type and only the renderer reads it — one translation, in one place.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WgAccount {
     /// The device's private key, standard base64 of 32 raw bytes. A secret.
     pub private_key: SecretString,
-    /// The IPv4 address assigned inside the tunnel, without a prefix length.
+    /// The `IPv4` address assigned inside the tunnel, without a prefix length.
     #[serde(default)]
     pub address_v4: String,
-    /// The IPv6 address inside the tunnel, without a prefix length. May be empty.
+    /// The `IPv6` address inside the tunnel, without a prefix length. May be empty.
     #[serde(default)]
     pub address_v6: String,
     /// The peer's public key. Public by definition; equals [`WARP_PEER_PUBLIC_KEY`] for WARP.
@@ -179,7 +179,7 @@ pub struct WgAccount {
     /// The tunnel MTU. 1280 in every profile in the corpus.
     #[serde(default = "default_mtu")]
     pub mtu: u16,
-    /// The WireGuard `client_id` — Xray's `reserved`. Three bytes when present.
+    /// The `WireGuard` `client_id` — Xray's `reserved`. Three bytes when present.
     ///
     /// Present only on a profile this product registered (`config.client_id` in the API answer) or
     /// on one whose `.conf` carries a `Reserved` line. Its absence is ordinary.
@@ -215,7 +215,7 @@ pub struct WgAccount {
     pub created_at_ms: i64,
 }
 
-/// The MTU every profile in the corpus uses; also Xray's own default for the WireGuard outbound.
+/// The MTU every profile in the corpus uses; also Xray's own default for the `WireGuard` outbound.
 ///
 /// Public because the importer defaults a `.conf` that carries no `MTU` line to the same number: one
 /// definition, so a change here cannot leave the two paths quietly disagreeing about the tunnel.
@@ -233,7 +233,7 @@ fn empty_secret() -> SecretString {
     SecretString::new("")
 }
 
-/// The peer public key every WARP WireGuard profile dials: Cloudflare's stable gateway key.
+/// The peer public key every WARP `WireGuard` profile dials: Cloudflare's stable gateway key.
 pub const WARP_PEER_PUBLIC_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 
 impl std::fmt::Debug for WgAccount {
@@ -527,7 +527,7 @@ fn looks_like_quic_initial(bytes: &[u8]) -> bool {
 
 /// Decode a hex string, with the reason on failure.
 fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(format!("{text} carries an odd number of hex digits"));
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -539,7 +539,7 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
         let lo = (pair[1] as char)
             .to_digit(16)
             .ok_or_else(|| format!("{:?} is not a hex digit", pair[1] as char))?;
-        out.push(((hi << 4) | lo) as u8);
+        out.push(u8::try_from((hi << 4) | lo).expect("a hex nibble pair fits in one byte"));
     }
     Ok(out)
 }
@@ -553,7 +553,7 @@ fn truncate(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// A Cloudflare WARP tunnel over WireGuard, as a self-contained ordinary node (`ADR-0117`).
+/// A Cloudflare WARP tunnel over `WireGuard`, as a self-contained ordinary node (`ADR-0117`).
 ///
 /// The node **is** the tunnel: `tunnel` is what [`crate::server::ServerSpec::endpoint`] answers and
 /// what the table's `address` column, the search key and the geo lookup are all about. The
@@ -563,7 +563,7 @@ fn truncate(text: &str) -> std::borrow::Cow<'_, str> {
 pub struct WgWarpSpec {
     /// What the node is: the Cloudflare endpoint the tunnel is built to.
     pub tunnel: Endpoint,
-    /// The WireGuard device: keys, addresses, MTU, `reserved`.
+    /// The `WireGuard` device: keys, addresses, MTU, `reserved`.
     pub account: WgAccount,
     /// The measured `finalmask` recipe. Part of the node, not of the engine: dropping it turns a
     /// working tunnel into a hard hang (iteration 35).
@@ -589,7 +589,7 @@ pub struct MasqueWarpSpec {
     pub tunnel: Endpoint,
     /// The MASQUE device: the ten-field `usque` account.
     pub account: MasqueAccount,
-    /// The measured `finalmask` recipe; same rule as the WireGuard side.
+    /// The measured `finalmask` recipe; same rule as the `WireGuard` side.
     pub decoy: WarpDecoy,
     pub source: SourceMeta,
 }

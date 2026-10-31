@@ -19,7 +19,7 @@
 //! without limit, so the compressed payload is refused above [`MAX_ENCODED_BYTES`] and the
 //! decompressor is read through a hard [`MAX_DECOMPRESSED_BYTES`] ceiling — the deflate-bomb case,
 //! where a few kilobytes inflate to gigabytes, is caught before the allocation rather than after.
-//! The 64 KiB decompressed ceiling is the one §1 п.3 names.
+//! The 64 `KiB` decompressed ceiling is the one §1 п.3 names.
 
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use neko_domain::{ErrorCode, IR_SCHEMA_VERSION, PublicError, ZapretStrategySpec};
@@ -38,7 +38,7 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024;
 /// Largest base64 payload accepted, in bytes.
 ///
 /// A strategy that compresses to more than this is not a strategy; it is either a mistake or an
-/// attempt to make the importer allocate. 4 MiB is far above the largest real link.
+/// attempt to make the importer allocate. 4 `MiB` is far above the largest real link.
 pub const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
 /// `true` when `input` looks like a `zapret://` link.

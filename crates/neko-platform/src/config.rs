@@ -154,7 +154,7 @@ impl AppConfig {
             cfg.store(paths)?;
             return cfg.with_environment_overrides();
         }
-        let bytes = std::fs::read(&path).map_err(io_error)?;
+        let bytes = std::fs::read(&path).map_err(|error| io_error(&error))?;
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(cfg) => {
                 cfg.validate()?;
@@ -162,7 +162,7 @@ impl AppConfig {
             }
             Err(err) => {
                 let corrupt = path.with_extension(format!("corrupt.{}", unix_ms()));
-                std::fs::rename(&path, &corrupt).map_err(io_error)?;
+                std::fs::rename(&path, &corrupt).map_err(|error| io_error(&error))?;
                 let cfg = Self::default();
                 cfg.store(paths)?;
                 eprintln!("warning: malformed config was quarantined: {err}");
@@ -242,7 +242,7 @@ impl AppConfig {
     ) -> Result<(), PublicError> {
         let path = paths.config_file();
         let mut stored = if path.exists() {
-            let bytes = std::fs::read(&path).map_err(io_error)?;
+            let bytes = std::fs::read(&path).map_err(|error| io_error(&error))?;
             // A file that does not parse is **refused**, not replaced: `load_or_create` quarantines a
             // malformed file at startup, so reaching this arm means something changed the file
             // underneath a running product, and overwriting it here would throw away settings this
@@ -278,7 +278,7 @@ impl AppConfig {
         // failing with `ENOENT` once it is gone (for example after the state directory was removed
         // underneath a running process).
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(io_error)?;
+            std::fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
             crate::paths::set_private_dir(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
@@ -291,17 +291,17 @@ impl AppConfig {
             .truncate(true)
             .write(true)
             .open(&tmp)
-            .map_err(io_error)?;
+            .map_err(|error| io_error(&error))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(io_error)?;
+                .map_err(|error| io_error(&error))?;
         }
-        file.write_all(&bytes).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
+        file.write_all(&bytes).map_err(|error| io_error(&error))?;
+        file.sync_all().map_err(|error| io_error(&error))?;
         drop(file);
-        std::fs::rename(tmp, path).map_err(io_error)
+        std::fs::rename(tmp, path).map_err(|error| io_error(&error))
     }
 }
 fn unix_ms() -> i64 {
@@ -309,7 +309,7 @@ fn unix_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |v| i64::try_from(v.as_millis()).unwrap_or(i64::MAX))
 }
-fn io_error(err: std::io::Error) -> PublicError {
+fn io_error(err: &std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "config filesystem operation failed")
         .detail(err.to_string())
 }

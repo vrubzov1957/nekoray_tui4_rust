@@ -164,39 +164,36 @@ pub(crate) fn insert_warp_node(
 
     // Compliant already: answer the id and write nothing, so a reader holding this group's revision
     // is not invalidated by a call that changed nothing.
-    if let Some((id, existing_spec)) = existing.as_ref() {
-        if existing_spec == &spec_json {
-            return parse_id(id.clone()).map_err(db_error);
-        }
+    if let Some((id, existing_spec)) = existing.as_ref()
+        && existing_spec == &spec_json
+    {
+        return parse_id(id.clone()).map_err(db_error);
     }
 
     let tx = conn.unchecked_transaction().map_err(db_error)?;
-    let server_id = match &existing {
-        Some((id, _)) => {
-            // Re-acquired node: same key, different material. An `UPDATE`, not a delete-and-insert:
-            // the traffic counters are the only record that the old tunnel carried a byte.
-            tx.execute(
-                "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
+    let server_id = if let Some((id, _)) = &existing {
+        // Re-acquired node: same key, different material. An `UPDATE`, not a delete-and-insert:
+        // the traffic counters are the only record that the old tunnel carried a byte.
+        tx.execute(
+            "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
                  spec_json=?6,search_key=?7,update_rev=update_rev+1,updated_at=?8 WHERE id=?9",
-                params![
-                    stored.summary.name.as_ref(),
-                    protocol_to_db(stored.summary.protocol),
-                    backend_to_db(stored.summary.required_backend),
-                    stored.summary.address.as_ref(),
-                    i64::from(stored.summary.port),
-                    spec_json,
-                    stored.summary.search_key.as_ref(),
-                    now_ms(),
-                    id
-                ],
-            )
-            .map_err(db_error)?;
-            parse_id(id.clone()).map_err(db_error)?
-        }
-        None => {
-            crate::actor::insert_server(&tx, &stored)?;
-            stored.summary.id
-        }
+            params![
+                stored.summary.name.as_ref(),
+                protocol_to_db(stored.summary.protocol),
+                backend_to_db(stored.summary.required_backend),
+                stored.summary.address.as_ref(),
+                i64::from(stored.summary.port),
+                spec_json,
+                stored.summary.search_key.as_ref(),
+                now_ms(),
+                id
+            ],
+        )
+        .map_err(db_error)?;
+        parse_id(id.clone()).map_err(db_error)?
+    } else {
+        crate::actor::insert_server(&tx, &stored)?;
+        stored.summary.id
     };
     tx.execute(
         "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
@@ -221,7 +218,7 @@ pub(crate) fn fold_warp_node(
     spec: ServerSpec,
 ) -> Result<ServerId, PublicError> {
     let stored = StoredServer::from_draft(
-        server_id.unwrap_or_else(ServerId::new),
+        server_id.unwrap_or_default(),
         group_id,
         0,
         ServerDraft {
@@ -239,32 +236,29 @@ pub(crate) fn fold_warp_node(
         )
         .detail(error.to_string())
     })?;
-    match server_id {
-        Some(id) => {
-            conn.execute(
-                "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
+    if let Some(id) = server_id {
+        conn.execute(
+            "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
                  spec_json=?6,search_key=?7,updated_at=?8 WHERE id=?9",
-                params![
-                    stored.summary.name.as_ref(),
-                    protocol_to_db(stored.summary.protocol),
-                    backend_to_db(stored.summary.required_backend),
-                    stored.summary.address.as_ref(),
-                    i64::from(stored.summary.port),
-                    spec_json,
-                    stored.summary.search_key.as_ref(),
-                    now_ms(),
-                    id.to_string()
-                ],
-            )
-            .map_err(db_error)?;
-            Ok(id)
-        }
-        None => {
-            let tx = conn.unchecked_transaction().map_err(db_error)?;
-            crate::actor::insert_server(&tx, &stored)?;
-            tx.commit().map_err(db_error)?;
-            Ok(stored.summary.id)
-        }
+            params![
+                stored.summary.name.as_ref(),
+                protocol_to_db(stored.summary.protocol),
+                backend_to_db(stored.summary.required_backend),
+                stored.summary.address.as_ref(),
+                i64::from(stored.summary.port),
+                spec_json,
+                stored.summary.search_key.as_ref(),
+                now_ms(),
+                id.to_string()
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(id)
+    } else {
+        let tx = conn.unchecked_transaction().map_err(db_error)?;
+        crate::actor::insert_server(&tx, &stored)?;
+        tx.commit().map_err(db_error)?;
+        Ok(stored.summary.id)
     }
 }
 

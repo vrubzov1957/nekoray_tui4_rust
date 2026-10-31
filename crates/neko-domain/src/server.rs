@@ -25,11 +25,11 @@ pub enum ProtocolKind {
     /// It is not a Trojan variant even though both are "password over TLS": the wire protocol, the
     /// padding scheme and the UDP-over-TCP treatment are `AnyTLS`'s own.
     AnyTls,
-    /// Cloudflare WARP over WireGuard, built by the `xray` sidecar (`ADR-0113`).
+    /// Cloudflare WARP over `WireGuard`, built by the `xray` sidecar (`ADR-0113`).
     ///
     /// A **node kind**, not a subsystem's private state: a node of this kind can live in any group,
     /// exactly as a `Vless` one can, and the group it happens to be in is not what makes it what it
-    /// is. The label is the one the maintainer asked for — `WGx`, for WireGuard through the `xray`
+    /// is. The label is the one the maintainer asked for — `WGx`, for `WireGuard` through the `xray`
     /// sidecar — and it is spelled here rather than composed from a transport and a backend, because
     /// it is a name a user reads in the `proto` column.
     Wgx,
@@ -665,7 +665,7 @@ pub enum ServerSpec {
     Naive(NaiveSpec),
     /// An `AnyTLS` node (`ADR-0153`).
     AnyTls(AnyTlsSpec),
-    /// A Cloudflare WARP tunnel over WireGuard (`ADR-0117`).
+    /// A Cloudflare WARP tunnel over `WireGuard` (`ADR-0117`).
     ///
     /// Two variants rather than one with a transport field, because the transport is what the user
     /// reads in the `proto` column and what the plan's own vocabulary is keyed on: `Wgx` and `Mu`

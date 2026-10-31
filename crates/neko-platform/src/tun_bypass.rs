@@ -266,16 +266,30 @@ mod tests {
         );
     }
 
-    /// A machine with no container router gets no rules, and a machine that cannot express the rule
+    /// A machine with no container router gets no rules, and a platform that cannot express the rule
     /// gets `None` — the two are different answers and the caller treats them differently.
+    ///
+    /// The machine half is asked of the same facts [`rule_set`] reads, and not of "another mechanism":
+    /// a macOS host with Colima stopped has no container router to redirect, so it answers `None`
+    /// while the mechanism is still the packet filter. Asserting `None ⇒ another mechanism` made this
+    /// test depend on the host having a runtime up — it failed after a reboot with Colima stopped
+    /// (iteration 66), which is the ordinary state of the machine, not a platform defect.
     #[test]
     fn the_rule_set_answers_the_platform_and_the_machine_separately() {
+        if mechanism() != BypassMechanism::PacketFilterRoute {
+            assert_eq!(
+                rule_set(),
+                None,
+                "a platform without the packet filter builds no rules"
+            );
+            return;
+        }
         match rule_set() {
-            None => assert_ne!(
-                mechanism(),
-                BypassMechanism::PacketFilterRoute,
-                "on a packet-filter platform a rule set is built or the reason is a missing fact, \
-                 never silence"
+            None => assert!(
+                net::lan_interface().is_none()
+                    || net::default_gateway_v4().is_none()
+                    || net::container_router_networks().is_empty(),
+                "`None` names a missing machine fact, never silence about the mechanism"
             ),
             Some(rules) => {
                 assert_eq!(mechanism(), BypassMechanism::PacketFilterRoute);

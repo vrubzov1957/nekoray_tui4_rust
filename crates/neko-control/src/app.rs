@@ -34,7 +34,7 @@ use neko_domain::{ChainHop, ChainRoute, ServerSpec};
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
 use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
-use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
+use neko_store::{DbHandle, SpeedSample, StoredServer, SystemProxyPersistedState};
 
 // The WARP subsystem's control-layer types. Imported separately from the groups above rather than
 // nested inside them because an attribute on a nested `use`-tree item is not accepted by rustc — the
@@ -3689,13 +3689,15 @@ impl AppService {
         ) {
             self.patch_speed_result(
                 server_id,
-                TestStatus::Error,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                SpeedSample {
+                    status: TestStatus::Error,
+                    latency_ms: None,
+                    down_mbps: None,
+                    up_mbps: None,
+                    geo_country_code: None,
+                    geo_city: None,
+                    measured_via_chain: None,
+                },
             )
             .await?;
             return Ok(Some(TestStatus::Error));
@@ -3723,13 +3725,15 @@ impl AppService {
         };
         self.patch_speed_result(
             server_id,
-            TestStatus::Running,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            SpeedSample {
+                status: TestStatus::Running,
+                latency_ms: None,
+                down_mbps: None,
+                up_mbps: None,
+                geo_country_code: None,
+                geo_city: None,
+                measured_via_chain: None,
+            },
         )
         .await?;
         // The same prerequisite as the latency path's, for the same reason: a speed test against a
@@ -3758,13 +3762,15 @@ impl AppService {
                     .await;
                 self.patch_speed_result(
                     server_id,
-                    TestStatus::Error,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    SpeedSample {
+                        status: TestStatus::Error,
+                        latency_ms: None,
+                        down_mbps: None,
+                        up_mbps: None,
+                        geo_country_code: None,
+                        geo_city: None,
+                        measured_via_chain: None,
+                    },
                 )
                 .await?;
                 return Ok(Some(TestStatus::Error));
@@ -3786,13 +3792,15 @@ impl AppService {
         if cancellation.is_cancelled() {
             self.patch_speed_result(
                 server_id,
-                previous_status,
-                None,
-                previous_down,
-                previous_up,
-                None,
-                None,
-                None,
+                SpeedSample {
+                    status: previous_status,
+                    latency_ms: None,
+                    down_mbps: previous_down,
+                    up_mbps: previous_up,
+                    geo_country_code: None,
+                    geo_city: None,
+                    measured_via_chain: None,
+                },
             )
             .await?;
             return Ok(None);
@@ -3826,13 +3834,15 @@ impl AppService {
         // patch. This avoids a transient latency-status write racing the authoritative speed result.
         self.patch_speed_result(
             server_id,
-            result_status,
-            result.latency_ms,
-            result.speed_down_mbps,
-            result.speed_up_mbps,
-            result.geo_country_code,
-            result.geo_city,
-            Some(result.measured_via_chain),
+            SpeedSample {
+                status: result_status,
+                latency_ms: result.latency_ms,
+                down_mbps: result.speed_down_mbps,
+                up_mbps: result.speed_up_mbps,
+                geo_country_code: result.geo_country_code,
+                geo_city: result.geo_city,
+                measured_via_chain: Some(result.measured_via_chain),
+            },
         )
         .await?;
         // The sidecar this measurement needed goes with it (`ADR-0118`), unless the node is in the
@@ -3845,14 +3855,17 @@ impl AppService {
     async fn patch_speed_result(
         &self,
         server_id: ServerId,
-        status: TestStatus,
-        latency_ms: Option<u32>,
-        down_mbps: Option<f32>,
-        up_mbps: Option<f32>,
-        geo_country_code: Option<String>,
-        geo_city: Option<String>,
-        measured_via_chain: Option<bool>,
+        sample: SpeedSample,
     ) -> Result<(), PublicError> {
+        let SpeedSample {
+            status,
+            latency_ms,
+            down_mbps,
+            up_mbps,
+            geo_country_code,
+            geo_city,
+            measured_via_chain,
+        } = sample;
         let geo_observed = geo_country_code.is_some();
         let patch = ServerPatch {
             test_status: Some(status),
@@ -3869,13 +3882,15 @@ impl AppService {
             .db
             .patch_speed(
                 server_id,
-                status,
-                latency_ms,
-                down_mbps,
-                up_mbps,
-                geo_country_code,
-                geo_city,
-                measured_via_chain,
+                SpeedSample {
+                    status,
+                    latency_ms,
+                    down_mbps,
+                    up_mbps,
+                    geo_country_code,
+                    geo_city,
+                    measured_via_chain,
+                },
             )
             .await?;
         self.inner

@@ -1622,14 +1622,16 @@ pub(crate) fn authorize_macos_sudo(
              take (or `nekotui helper install`) will request the one authorization",
         ));
     }
-    fs::create_dir_all(runtime_dir).map_err(io_error)?;
-    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    fs::create_dir_all(runtime_dir).map_err(|error| io_error(&error))?;
+    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_error(&error))?;
     let askpass = runtime_dir.join("nekotui-askpass");
     let script = format!(
         "#!/bin/sh\nexec /usr/bin/osascript -e 'display dialog \"NekoTUI needs administrator authorization to {purpose}\" default answer \"\" with hidden answer buttons {{\"Cancel\",\"OK\"}} default button \"OK\"' -e 'text returned of result'\n"
     );
-    fs::write(&askpass, script).map_err(io_error)?;
-    fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    fs::write(&askpass, script).map_err(|error| io_error(&error))?;
+    fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_error(&error))?;
     // The askpass script is removed whatever the outcome, including a failure to spawn `sudo` at all.
     // It used to be removed only after a successful spawn, so a machine where `sudo` could not be
     // executed — a sandbox, a hardened profile, a broken install — accumulated a copy of the script on
@@ -1647,7 +1649,7 @@ pub(crate) fn authorize_macos_sudo(
         .stderr(std::process::Stdio::piped())
         .output();
     let _ = fs::remove_file(&askpass);
-    let status = status.map_err(io_error)?;
+    let status = status.map_err(|error| io_error(&error))?;
     if status.status.success() {
         start_macos_sudo_keepalive_once();
         Ok(())
@@ -1660,7 +1662,7 @@ pub(crate) fn authorize_macos_sudo(
 }
 
 #[cfg(target_os = "macos")]
-fn io_error(err: std::io::Error) -> PublicError {
+fn io_error(err: &std::io::Error) -> PublicError {
     PublicError::new(
         ErrorCode::IoError,
         "TUN authorization filesystem operation failed",

@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — iteration 66
+
+### A Colima carrier is the context the CLI knows, not the binary on `PATH` (`ADR-0175`)
+
+- **Reported**: after a reboot with the product running as a service daemon, `f` (restore snapshot)
+  raised the connections but no zapret container, and said `docker ps failed` — while the container was
+  healthy in a terminal, because the carrier is Colima.
+- **The cause was a binary lookup standing in for a configuration fact.** `colima_carrier` required
+  `find_program("colima")` before it would name the context, and a launchd agent has
+  `PATH=/usr/bin:/bin:/usr/sbin:/sbin`: the Homebrew `colima` is not there, detection returned `None`,
+  `Carrier::detect_with` fell through to the `docker` on `PATH` (another context), and `restore_facts`
+  recorded `container_runtime: false`. `plan_restore` then skipped every exit with `ContainerMissing`.
+- **Using a context needs the docker CLI, not the program that registered it.** The carrier is now
+  recognised by a registered context read from the CLI's own configuration
+  (`<docker config>/contexts/meta/*/meta.json`, `DOCKER_CONFIG` honoured), never by running
+  `docker context …` — `ADR-0150` forbids that subcommand and `verify-static.py` enforces it. A
+  registered context with a stopped VM still counts: starting it is `ensure_daemon`'s bounded repair,
+  and only that path still needs the `colima` and `limactl` binaries.
+- **Measured**: `cargo test -p neko-runtime --lib carrier --locked` 24 passed (the new test pins the
+  `meta.json` reader, the directory rule and that the detector no longer spells `find_program` in
+  `colima_carrier`); `verify-static.py` 238 passed / 0 failed / 1 warned, including both carrier guards.
+
+### A partial restore names the command that fixes it (`ADR-0176`)
+
+- **Reported**: a snapshot with TUN enabled restored without the TUN, no password was asked for, and the
+  only sentence was either absent or `no zapret container runtime is available` / `TUN is not authorized
+  (no helper)` — true, and unusable.
+- **Why no password**: the restore transaction runs in the daemon, and every daemon path passes
+  `Prompt::Never` (a background reconcile must not raise a dialog), so `tun_ready: false` became
+  `Skipped::Tun { NotAuthorized }` and the window was never consulted. That design is unchanged.
+- **The line now carries the remedy**: `remedy(skipped)` maps the two actionable reasons to one command
+  each — `NotAuthorized` → `nekotui helper install`, `ContainerMissing` → start the carrier
+  (`colima start`), `docker context ls`, `just zapret-ctr-doctor` — and `restore_outcome` appends it as a
+  `; fix: …` clause after the skipped list. The confirmation's per-reason sentence spells the same
+  commands, so the loss is actionable before it is accepted.
+- **Measured**: `neko-control` `layer` 28 passed (including `remedy_tests`: each reason, the combined
+  sentence, and that a lost server has no command); `neko-tui` `layer_view` 8 passed (the confirmation
+  names `nekotui helper install`); `cargo check --workspace --all-targets --locked` clean; `fmt` clean.
+
 ## Unreleased — iteration 65
 
 ### A recycled pid is a dead engine, not a foreign owner (`ADR-0174`)

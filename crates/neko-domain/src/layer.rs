@@ -595,6 +595,42 @@ impl LayerWarning {
 
 // ── The decision (handbook §8.2) ─────────────────────────────────────────────────────────────────
 
+/// The command that fixes a skip, when one does.
+///
+/// Platform-specific on purpose (iteration 66). The carrier differs by platform and a single sentence
+/// would be wrong on two of the three: on macOS the container's egress rides Colima's VM, on Windows it
+/// is a native `dockerd` inside WSL2 (Docker Desktop cannot desynchronise), and on Linux it is the
+/// distribution's own daemon. The reader is looking at the restore line, so the line carries the command
+/// for **their** machine rather than a link to a runbook.
+///
+/// `None` for a skip no command can undo — a server that left the catalogue is not a daemon that is
+/// stopped, and offering `docker start` for it would teach the reader to distrust the line.
+#[must_use]
+pub fn skip_remedy(reason: &SkipReason) -> Option<&'static str> {
+    match reason {
+        SkipReason::NotAuthorized => Some(
+            "run `nekotui helper install` (in a checkout, `just helper-install`), then restore again",
+        ),
+        SkipReason::ContainerMissing => Some(container_runtime_remedy()),
+        _ => None,
+    }
+}
+
+/// How to bring the zapret container carrier up on this platform.
+fn container_runtime_remedy() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "start the carrier: `colima start` — the container's egress rides the TUN, so the VM has to be \
+         up before restoring; `docker context ls` shows which daemon holds the exits, and \
+         `just zapret-ctr-doctor` reports what this machine can do"
+    } else if cfg!(target_os = "windows") {
+        "start the native carrier: `just zapret-ctr-carrier` (a dockerd inside WSL2; Docker Desktop \
+         cannot desynchronise), and `just zapret-ctr-doctor` reports what this machine can do"
+    } else {
+        "start the runtime: `sudo systemctl start docker` (or the podman socket), and \
+         `just zapret-ctr-doctor` reports what this machine can do"
+    }
+}
+
 /// Decide whether `layer` can be restored against `facts` (§8.2).
 ///
 /// Pure and deterministic: the same three inputs give the same verdict, and `skipped`/`aux` are in
@@ -895,6 +931,48 @@ fn protocol_hint(facts: &RestoreFacts, server_id: ServerId, block: ChainBlock) -
 mod tests {
     use super::*;
     use crate::server::ProtocolKind;
+
+    /// Iteration 66: the remedy names the carrier of the machine that reads it, and never another
+    /// platform's. A Windows reader told to run `colima start` is being told to install a macOS VM,
+    /// which is worse than no advice: it sends them to a command that cannot exist for them.
+    #[test]
+    fn a_skip_remedy_speaks_for_the_platform_that_prints_it() {
+        let carrier =
+            skip_remedy(&SkipReason::ContainerMissing).expect("a missing carrier is actionable");
+        let (own, foreign): (&str, &[&str]) = if cfg!(target_os = "macos") {
+            (
+                "colima start",
+                &["just zapret-ctr-carrier", "systemctl start docker"],
+            )
+        } else if cfg!(target_os = "windows") {
+            ("WSL2", &["colima start", "systemctl start docker"])
+        } else {
+            (
+                "systemctl start docker",
+                &["colima start", "just zapret-ctr-carrier"],
+            )
+        };
+        assert!(
+            carrier.contains(own),
+            "the remedy names this platform's carrier: {carrier}"
+        );
+        for other in foreign {
+            assert!(
+                !carrier.contains(other),
+                "another platform's carrier must not appear: {carrier}"
+            );
+        }
+        assert!(
+            skip_remedy(&SkipReason::NotAuthorized)
+                .is_some_and(|text| text.contains("nekotui helper install")),
+            "an unauthorized TUN names the command that authorizes it"
+        );
+        assert_eq!(
+            skip_remedy(&SkipReason::ServerGone),
+            None,
+            "a lost server is not a stopped daemon"
+        );
+    }
 
     fn profile() -> ProfileId {
         ProfileId::new()

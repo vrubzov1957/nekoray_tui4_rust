@@ -21,7 +21,7 @@ pub fn save_private_json_export(contents: &str) -> Result<PathBuf, PublicError> 
         directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf));
     let fallback = downloads.is_none();
     let base = downloads.unwrap_or_else(|| paths.data_dir.join("exports"));
-    std::fs::create_dir_all(&base).map_err(io_error)?;
+    std::fs::create_dir_all(&base).map_err(|error| io_error(&error))?;
     if fallback {
         crate::paths::set_private_dir(&base)?;
     }
@@ -36,12 +36,13 @@ pub fn save_private_json_export(contents: &str) -> Result<PathBuf, PublicError> 
         let path = base.join(name);
         match create_private_file(&path) {
             Ok(mut file) => {
-                file.write_all(contents.as_bytes()).map_err(io_error)?;
-                file.sync_all().map_err(io_error)?;
+                file.write_all(contents.as_bytes())
+                    .map_err(|error| io_error(&error))?;
+                file.sync_all().map_err(|error| io_error(&error))?;
                 return Ok(path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_error(error)),
+            Err(error) => return Err(io_error(&error)),
         }
     }
     Err(PublicError::new(
@@ -80,7 +81,7 @@ pub fn read_json_import_source(raw: &str) -> Result<JsonImportSource, PublicErro
             "full configuration import requires a .json file",
         ));
     }
-    let metadata = std::fs::metadata(&path).map_err(io_error)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| io_error(&error))?;
     if !metadata.is_file() {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
@@ -155,7 +156,7 @@ fn unix_ms() -> i64 {
         })
 }
 
-fn io_error(error: std::io::Error) -> PublicError {
+fn io_error(error: &std::io::Error) -> PublicError {
     PublicError::new(
         ErrorCode::IoError,
         "JSON transfer filesystem operation failed",

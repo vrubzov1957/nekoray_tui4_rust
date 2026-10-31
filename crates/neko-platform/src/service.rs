@@ -96,7 +96,7 @@ pub fn install(exe: &Path) -> Result<(), PublicError> {
     {
         let path = linux_unit_path()?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent).map_err(|error| io(&error))?;
         }
         let body = format!(
             "[Unit]\nDescription=NekoTUI user daemon\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} run\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
@@ -110,7 +110,7 @@ pub fn install(exe: &Path) -> Result<(), PublicError> {
     {
         let path = mac_plist_path()?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent).map_err(|error| io(&error))?;
         }
         let body = mac_plist_body(exe);
         atomic_write(&path, body.as_bytes())?;
@@ -139,7 +139,7 @@ pub fn uninstall() -> Result<(), PublicError> {
     {
         let path = linux_unit_path()?;
         if path.exists() {
-            std::fs::remove_file(path).map_err(io)?;
+            std::fs::remove_file(path).map_err(|error| io(&error))?;
         }
         let _ = command("/usr/bin/systemctl", &["--user", "daemon-reload"]);
         return Ok(());
@@ -148,7 +148,7 @@ pub fn uninstall() -> Result<(), PublicError> {
     {
         let path = mac_plist_path()?;
         if path.exists() {
-            std::fs::remove_file(path).map_err(io)?;
+            std::fs::remove_file(path).map_err(|error| io(&error))?;
         }
         return Ok(());
     }
@@ -309,7 +309,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), PublicError> {
         let file = path.to_string_lossy().into_owned();
         let _ = command("/bin/launchctl", &["bootout", &domain, &file]);
         if path.exists() {
-            std::fs::remove_file(&path).map_err(io)?;
+            std::fs::remove_file(&path).map_err(|error| io(&error))?;
         }
         return Ok(());
     }
@@ -435,7 +435,7 @@ fn default_service_program() -> Result<PathBuf, PublicError> {
 pub const DAEMON_EXE_ENV: &str = "NEKOTUI_DAEMON_EXE";
 
 pub fn default_daemon_exe() -> Result<PathBuf, PublicError> {
-    let current = std::env::current_exe().map_err(io)?;
+    let current = std::env::current_exe().map_err(|error| io(&error))?;
     let configured = std::env::var_os(DAEMON_EXE_ENV);
     resolve_daemon_exe(&current, configured.as_deref())
 }
@@ -446,7 +446,9 @@ fn resolve_daemon_exe(current: &Path, configured: Option<&OsStr>) -> Result<Path
         let candidate = if configured.is_absolute() {
             configured
         } else {
-            std::env::current_dir().map_err(io)?.join(configured)
+            std::env::current_dir()
+                .map_err(|error| io(&error))?
+                .join(configured)
         };
         if candidate.is_file() {
             return Ok(candidate);
@@ -638,7 +640,7 @@ fn install_windows(exe: &Path) -> Result<(), PublicError> {
     let user = current_user()?;
     let xml = windows_task_xml(&user, exe);
     let path = task_xml_path();
-    std::fs::write(&path, utf16_with_bom(&xml)).map_err(io)?;
+    std::fs::write(&path, utf16_with_bom(&xml)).map_err(|error| io(&error))?;
     let path_text = path.to_string_lossy().into_owned();
     let result = command(
         "C:\\Windows\\System32\\schtasks.exe",
@@ -914,8 +916,8 @@ fn command(bin: &str, args: &[&str]) -> Result<(), PublicError> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), PublicError> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).map_err(io)?;
-    std::fs::rename(tmp, path).map_err(io)
+    std::fs::write(&tmp, data).map_err(|error| io(&error))?;
+    std::fs::rename(tmp, path).map_err(|error| io(&error))
 }
 #[cfg(target_os = "linux")]
 fn systemd_escape_path(path: &Path) -> String {
@@ -936,7 +938,7 @@ fn xml_escape(v: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
-fn io(e: std::io::Error) -> PublicError {
+fn io(e: &std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "service operation failed").detail(e.to_string())
 }
 

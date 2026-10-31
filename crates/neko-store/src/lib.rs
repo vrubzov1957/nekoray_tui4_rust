@@ -13,7 +13,8 @@ mod warp;
 mod zapret;
 
 pub use actor::{
-    DbHandle, StoreMetrics, ZapretInsertOutcome, ZapretPackInstallOutcome, ZapretPackRow,
+    DbHandle, SpeedSample, StoreMetrics, ZapretInsertOutcome, ZapretPackInstallOutcome,
+    ZapretPackRow,
 };
 pub use backup::{
     ConfigRestorePlan, ConfigRestoreResult, RestoreGroup, RestoreProfile, RestoreSubscription,

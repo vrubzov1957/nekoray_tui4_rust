@@ -139,8 +139,9 @@ pedantic = "warn"
 
 # Advisory lints this workspace deliberately does not enforce.
 #
-# Both are volume/style policy rather than correctness signals, and both were measured against the
-# tree at the moment of the decision (402 `clippy` findings under `all` + `pedantic`):
+# These are volume/style policy rather than correctness signals, and each was measured against the
+# tree at the moment of the decision (402 `clippy` findings under `all` + `pedantic` in iteration 61;
+# the third was measured in iteration 66 on the tree as it stands, under the pinned toolchain):
 #
 # - `missing_errors_doc` — 235 of the 402 findings. Every public fallible entry point already carries
 #   its contract in the `neko_domain::ErrorCode` it returns, which is a closed enum callers match on.
@@ -151,6 +152,14 @@ pedantic = "warn"
 #   the config compiler, the import sanitiser) whose length *is* the number of states they make
 #   visible. Splitting them into `step_7`-style helpers moves those states out of sight and makes
 #   the invariants harder to check, which is the opposite of what the limit is for.
+# - `needless_pass_by_value` — 34 findings, all of one of two shapes the data flow creates. A value
+#   that crosses the store's actor boundary is owned by construction: `DbMsg` payloads, the geo hints
+#   and the imported server lists are moved into a message and the sender never touches them again,
+#   so taking `&` there would force every caller to keep the value alive across an `await` it does
+#   not need. The other shape is an error adapter used as a function pointer — `map_err(db_error)`
+#   220 times in `neko-store/src/actor.rs` alone — where the advice to borrow would turn every one
+#   of those into a closure for a value that is rendered into one sentence and dropped.
+#   (`ADR-0178`.)
 #
 # Everything else under `all` + `pedantic` is enforced, and CI runs the workspace with `-D warnings`,
 # so a new finding in any other lint fails the build.
@@ -160,6 +169,7 @@ pedantic = "warn"
 # rustc reports `clippy::lint_groups_priority` because the outcome would depend on emission order.
 missing_errors_doc = { level = "allow", priority = 1 }
 too_many_lines = { level = "allow", priority = 1 }
+needless_pass_by_value = { level = "allow", priority = 1 }
 
 [profile.release]
 lto = "thin"

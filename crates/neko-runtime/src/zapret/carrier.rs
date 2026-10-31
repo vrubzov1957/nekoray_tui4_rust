@@ -1755,17 +1755,25 @@ pub fn runtime_from_env() -> Option<String> {
 
 /// The Colima carrier on macOS, pinned to the context Colima registers, or `None`.
 ///
-/// `None` means *Colima is not installed*, which is the only case that sends [`Carrier::detect`] on
-/// to the CLI's own context: a machine whose exits deliberately live on another runtime keeps working
-/// exactly as before, and a machine with Colima does not have to have the right context active.
+/// `None` means *the Colima context is not registered*, which is the only case that sends
+/// [`Carrier::detect`] on to the CLI's own context: a machine whose exits deliberately live on
+/// another runtime keeps working exactly as before, and a machine with Colima does not have to have
+/// the right context active.
 ///
-/// No daemon is asked about here — installing Colima and starting its VM are different questions, and
-/// the second is [`Carrier::ensure_daemon`]'s, which is bounded and only ever runs from a path the
-/// user asked for. What is asked is whether the CLI exists at all, because without it a context names
-/// nothing.
+/// The `colima` binary is deliberately **not** part of the answer (iteration 66). It used to be
+/// required here, on the reasoning that a context is meaningless without the program that made it;
+/// that is true for *starting* the VM ([`Carrier::ensure_daemon`], which still needs `colima` and
+/// `limactl`) and false for *using* it. A daemon started by launchd has no login `PATH`, so
+/// `find_program("colima")` returned `None` on a machine where `docker --context colima` answered,
+/// and every zapret exit of the snapshot was reported as "no container runtime" after a reboot.
+///
+/// No daemon is asked about here either — a registered context with a stopped VM is the state
+/// `ensure_daemon` exists for, and detection must not confuse it with a machine that has no Colima.
 #[cfg(target_os = "macos")]
 async fn colima_carrier(image: &str) -> Option<Carrier> {
-    find_program(COLIMA_PROGRAM)?;
+    if !colima_context_registered() {
+        return None;
+    }
     for program in runtime_candidates("docker") {
         let carrier = Carrier {
             cli: "docker".to_owned(),
@@ -1779,6 +1787,68 @@ async fn colima_carrier(image: &str) -> Option<Carrier> {
         }
     }
     None
+}
+
+/// Whether the docker CLI has a context named `colima` registered.
+///
+/// Read from the CLI's own **configuration**, not by running `docker context …`, which the product
+/// never does (`ADR-0150`): a subcommand that reads or rewrites the user's global docker
+/// configuration is not a question this product may ask. The configuration is data, and one file per
+/// context names it — `<docker config>/contexts/meta/<hash>/meta.json`.
+///
+/// This is the fact that had to be separated from "is `colima` on `PATH`" (iteration 66). A daemon
+/// started by launchd has `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, so the binary lookup failed on a
+/// machine whose `docker --context colima` answered perfectly well — and a restore then skipped every
+/// zapret exit of the snapshot with "no container runtime", the reader's `docker ps failed`.
+///
+/// A registered context with a **stopped** VM still counts, deliberately: starting it is
+/// [`Carrier::ensure_daemon`]'s job, and reporting it as "no carrier" would tell a reader to install
+/// what they already have.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn colima_context_registered() -> bool {
+    let config = std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")));
+    config.is_some_and(|config| colima_context_registered_in(&config))
+}
+
+/// [`colima_context_registered`] against a given docker configuration directory.
+///
+/// The directory is a parameter so the rule can be held by a test without a docker installation and
+/// without mutating the process environment, which this workspace forbids.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn colima_context_registered_in(docker_config: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(docker_config.join("contexts/meta")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        std::fs::read_to_string(entry.path().join("meta.json"))
+            .is_ok_and(|meta| docker_context_name(&meta).as_deref() == Some(COLIMA_CONTEXT))
+    })
+}
+
+/// The name a context's `meta.json` declares, read without a JSON parser.
+///
+/// One field of one file this product does not own: a full parse would add a dependency for a string
+/// that is always `"Name": "<name>"` at the top level, and a panic on a document that lacks it would
+/// turn a foreign configuration into a crash.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn docker_context_name(meta: &str) -> Option<String> {
+    let key = "\"Name\"";
+    let after = &meta[meta.find(key)? + key.len()..];
+    let after = after.trim_start().strip_prefix(':')?.trim_start();
+    let mut chars = after.strip_prefix('"')?.chars();
+    let mut name = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(name),
+            '\\' => name.push(chars.next()?),
+            ch => name.push(ch),
+        }
+    }
 }
 
 /// The WSL2 daemon to use on Windows, from the environment or by discovery.
@@ -2351,6 +2421,60 @@ zapret-exit: a child exited; stopping the other
             spec.labels()
                 .contains(&format!("{}=probe", exit::LABEL_ROLE))
         );
+    }
+
+    /// Iteration 66: the Colima carrier is named by a **registered context**, read from the CLI's own
+    /// configuration — never by running `docker context …` (`ADR-0150`) and never by requiring the
+    /// `colima` binary, which a launchd daemon's `PATH` does not contain. This is the regression that
+    /// made a restore skip every zapret exit after a reboot, so it is pinned three ways: the parser,
+    /// the directory rule, and the shape of the detector.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_colima_context_is_found_in_the_cli_configuration() {
+        assert_eq!(
+            docker_context_name(r#"{"Name":"colima","Metadata":{},"Endpoints":{}}"#),
+            Some("colima".to_owned())
+        );
+        assert_eq!(
+            docker_context_name(r#"{ "Name" : "desktop-linux" }"#),
+            Some("desktop-linux".to_owned())
+        );
+        assert_eq!(docker_context_name(r#"{"Metadata":{}}"#), None);
+
+        let root = std::env::temp_dir().join(format!("nekotui-context-{}", std::process::id()));
+        let colima = root.join("contexts/meta/abc123");
+        std::fs::create_dir_all(&colima).expect("create context dir");
+        std::fs::write(
+            colima.join("meta.json"),
+            r#"{"Name":"colima","Metadata":{}}"#,
+        )
+        .expect("write meta");
+        assert!(
+            colima_context_registered_in(&root),
+            "a registered context is the carrier without any binary lookup"
+        );
+        std::fs::remove_dir_all(&colima).expect("remove the colima context");
+        assert!(!colima_context_registered_in(&root));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let source = include_str!("carrier.rs");
+        let production = source.split("mod tests").next().unwrap_or(source);
+        assert!(
+            !production.contains("\"context\", \""),
+            "the product never runs a `context` subcommand (`ADR-0150`)"
+        );
+        let body = production
+            .split("async fn colima_carrier")
+            .nth(1)
+            .expect("colima_carrier exists")
+            .split("\n}\n")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            !body.contains("find_program"),
+            "the carrier is named by the context the CLI knows, not by the `colima` binary"
+        );
+        assert!(body.contains("colima_context_registered"));
     }
 
     #[test]
