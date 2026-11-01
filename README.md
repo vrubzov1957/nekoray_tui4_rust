@@ -9,7 +9,7 @@
 <br/>
 
 [![Latest Release](https://img.shields.io/github/v/release/OWNER/THIS_REPO?style=for-the-badge&color=2563EB&logo=github&logoColor=white)](https://github.com/OWNER/THIS_REPO/releases)
-[![Rust Version](https://img.shields.io/badge/Rust-1.98%2B_(2024)-E43716?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Rust Version](https://img.shields.io/badge/Rust-1.99%2B_(2024)-E43716?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![TUI Framework](https://img.shields.io/badge/TUI-Ratatui-F25D94?style=for-the-badge&logo=gnometerminal&logoColor=white)](https://ratatui.rs)
 [![Platform Support](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-10B981?style=for-the-badge)](#-установка)
 [![License](https://img.shields.io/badge/License-MIT-8B5CF6?style=for-the-badge)](LICENSE)

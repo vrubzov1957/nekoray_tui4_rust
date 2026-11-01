@@ -20,7 +20,7 @@ default-members = ["bins/nekotui", "bins/nekotuid", "bins/nekotui-helper"]
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
-rust-version = "1.98.0"
+rust-version = "1.99.0"
 license = "MIT"
 authors = ["NekoTUI Rust contributors"]
 repository = "https://example.invalid/nekotui-rs"
@@ -74,7 +74,13 @@ if-addrs = "0.15.0"
 # bytes come from the workspace's existing `rand`, converted with `SecretKey::from_slice` and retried
 # while the scalar is invalid. That is deliberate rather than incidental — it is what keeps X5's promise
 # that this subsystem adds no second `rand_core` version to a graph `deny.toml` watches.
-p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+# `0.14` rather than `0.13`: the `0.13` line pulls `crypto-bigint 0.5.5`, which carries
+# RUSTSEC-2026-0387 (timing variability in operations intended to be constant-time). `elliptic-curve
+# 0.14` no longer depends on `crypto-bigint` at all, so the advisory leaves the graph rather than being
+# suppressed. The API this file actually uses is unchanged across the line — `SecretKey::from_slice`,
+# `to_bytes`, `public_key().to_encoded_point(false)`, `pkcs8::EncodePublicKey::to_public_key_der` — and
+# the SEC1 private key is written by hand (`warp::register`), so no wire format is affected.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 percent-encoding = "2.3.2"
 # The QR code the Share modal draws for a LAN address (`nekotui-lan-share-implementation-handbook-v1.md`
 # `D-10`). A pure-Rust encoder with no build script and no C, and the **only** dependency this feature
@@ -126,7 +132,12 @@ uuid = { version = "1.18.1", features = ["v7", "serde"] }
 # existing `rand`, which is what keeps X5's promise that this subsystem adds no second `rand_core`.
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 yaml_serde = "0.10.7"
-zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
+# `4.6.1` carried RUSTSEC-2026-0367/0368/0369 (an extraction that applies Unix modes through a
+# symlink, and one that preserves SUID/SGID bits — severity 9.1), so the floor is the release that
+# fixes them. The only call site is `tools/xtask`'s subscription-archive reader, which builds a
+# `ZipArchive` from an in-memory buffer and extracts members itself, so the major jump is checked by
+# that one reader and by `cargo test -p xtask` rather than by an application-wide migration.
+zip = { version = "9.2.1", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

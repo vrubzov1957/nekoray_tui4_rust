@@ -25,8 +25,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install 1.98.1 --profile minimal
-          rustup default 1.98.1
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
       - name: Verify external runtime manifests against upstream releases
         run: cargo run -p xtask --locked -- upstream-check
       - name: Install pinned cargo-deny
@@ -44,8 +44,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install 1.98.1 --profile minimal
-          rustup default 1.98.1
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
       - name: Generate 100k deterministic catalog fixture
         run: cargo run -p xtask --locked -- generate-perf --count 100000
       - name: Run ignored virtual-row performance test
@@ -68,8 +68,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install 1.98.1 --profile minimal
-          rustup default 1.98.1
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
       - name: Install `just`
         uses: taiki-e/install-action@899b013517f9e7774591216672bf75a46bb9a481 # v2.9.4
         with:

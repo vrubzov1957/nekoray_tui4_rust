@@ -1167,7 +1167,9 @@ fn extract_member(bytes: &[u8], archive: &str, member: &str, out: &Path) -> Resu
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
             for index in 0..archive.len() {
                 let mut file = archive.by_index(index)?;
-                if file.name().ends_with(member) {
+                // `zip` 9 returns the member name as a `Result` (the entry's stored name may not be
+                // valid UTF-8), so an unreadable name is an error here rather than a silent miss.
+                if file.name()?.ends_with(member) {
                     let mut out_file = File::create(out)?;
                     std::io::copy(&mut file, &mut out_file)?;
                     return Ok(());
@@ -1452,7 +1454,7 @@ mod tests {
         assert!(
             legacy
                 .url
-                .ends_with("sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz")
+                .ends_with("sing-box-1.14.4-darwin-amd64-legacy-macos-10.13.tar.gz")
         );
 
         let xray: Manifest = toml::from_str(include_str!("../../../upstream/xray.toml"))

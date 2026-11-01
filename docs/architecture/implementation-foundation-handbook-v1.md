@@ -33,7 +33,7 @@
 
 | Область | Решение |
 |---|---|
-| Язык | Rust `1.98.1`, edition 2024, pinned `rust-toolchain.toml` |
+| Язык | Rust `1.99.1`, edition 2024, pinned `rust-toolchain.toml` |
 | TUI | Ratatui `0.30.2` + Crossterm `0.29` |
 | Async | Tokio `1.53.1` multi-thread runtime |
 | DB | SQLite через `rusqlite 0.40.1`, feature `bundled`, WAL, STRICT |

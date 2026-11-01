@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased — iteration 67
+
+### The container exit is rebuilt from a clean image and both engines are run
+
+- **The exit ecosystem was recreated from nothing, not patched.** No exit container was running
+  (`nekotui zapret exit status` → `exits none`), and the local `nekotui-zapret-exit:latest` carried no
+  stamp from the current pins — `zapret-ctr-doctor` said so explicitly. The image was removed and
+  `just zapret-ctr-setup` rebuilt the whole chain: carrier check (L3 forwarding **confirmed**), registry
+  reachability from the daemon, image from the Linux engines, then all four catalog suppliers.
+- **The image is the new pins, verified inside the container**: `nfqws` v72.13, `nfqws2` **v1.0.6** with
+  `lua_compat_ver 6` (the banner check the build performs), `sing-box` **1.14.4**, six Lua modules, and
+  the entrypoint. `just zapret-ctr-status` reports the same two digests the build stamped.
+- **The strategy catalog is complete from an empty home.** The packaged home ends at **192 strategies
+  (171 `nfqws` + 21 `nfqws2`)**, and a from-scratch run into `dev` builds the identical 192 from the four
+  suppliers in order — 22 (Flowseal z1) + 19 (Flowseal z2 pack) + 149 (other suppliers' z1) + 2
+  (ZapretGUI z2) — so a fresh machine is not relying on rows a previous import left behind.
+- **Both engines were started and stopped through the product**, not just built: a z1 strategy ran
+  `nfqws` on `127.0.0.1:2081` and a z2 strategy ran `nfqws2` (LuaJIT) on `127.0.0.1:2082`, each bound to
+  queue 200 inside its own netns; `zapret exit down --all` removed both containers and left no rule and
+  no process behind. The entrypoint contract suite is **18/18**.
+- No source code changed in this round: it is a rebuild-and-run verification of the iteration-67 pins.
+
+### The pins move to the releases that exist, and the compiler to 1.99.1 (`ADR-0179`)
+
+- **Moved**: sing-box `1.14.3` → **`1.14.4`** (2026-10-24, stable; `1.15.0-alpha.13` is a pre-release
+  and is not taken), Xray `26.3.27` → **`26.10.31`** (the 2026-10-31 security release), zapret2
+  `1.0.5.2` → **`1.0.6`**. usque `4.2.1` and zapret `72.13` are already `releases/latest`.
+- **Every edit site the runbook names moved with them**, because the gates refuse a half-done bump:
+  the five sing-box digests (including the separate legacy-macOS asset), every Xray target, both
+  zapret2 engines and all six Lua module digests, `THIRD_PARTY_NOTICES`, the two legacy-macOS literals
+  in `scripts/verify-static.py` (and its Xray version assertion), and the `tools/xtask` asset test.
+- **Xray's digests are literal now.** The empty `sha256` fields were the stable-release blocker
+  `ADR-0102` recorded; `26.10.31` closes it, and `verify-static.py` fails on a `sha256 = ""`
+  reappearing, so the pin no longer depends on the release API answering.
+- **zapret2 moves as one unit with its Lua.** Four of the six modules changed content, so all six
+  per-file digests are new; `LUA_COMPAT_VER` is still **6** (`nfq2/nfqws.h` in the v1.0.6 tree), so the
+  embedded index keeps its header number, and the committed strategy pack is rebuilt from the
+  fixtures so its header names the pin it was built against (`pack-v1.jsonl.deflate`, 19 strategies,
+  0 excluded, 110273 bytes).
+- **The compiler moves to 1.99.1 everywhere at once**: `rust-toolchain.toml`, the workspace
+  `rust-version` and `clippy.toml` `msrv` (`1.99.0`), and the nine `rustup` lines across
+  `.github/workflows/{ci,extended,native,release}.yml`. `scripts/lib/toolchain.sh` needs no edit: it
+  resolves `rustup which cargo` from the pin rather than carrying a number.
+- **Libraries moved inside semver** (`cargo update`: tokio `1.53.1` → `1.54.1`, reqwest `0.13.4` →
+  `0.13.5`, clap `4.6.6` → `4.6.7`, thiserror `2.0.20` → `2.0.21`, uuid `1.26.0` → `1.29.0`, and the
+  rest of the patch line), and one advisory needed a major: **`zip 4.6.1` → `9.2.1`** for
+  RUSTSEC-2026-0367/0368/0369 (extraction through symlinks, SUID/SGID preservation; the last is 9.1).
+  Its one call site — `xtask`'s subscription-archive reader — moves from `file.name()` to
+  `file.name()?`, which zip 9 made fallible.
+- **The last advisory is closed by moving `p256` 0.13 → 0.14**, which pulls `crypto-bigint 0.7.10`
+  (≥ 0.7.6) and drops RUSTSEC-2026-0387 from the graph — `cargo audit` now reports no vulnerability for
+  this project, and nothing was suppressed in `deny.toml`. The move is not cosmetic: `p256` 0.14's
+  `to_sec1_der` now emits the `[0]` curve element Go's `x509.ParseECPrivateKey` requires, byte-identical
+  to the Go vector, so the hand-written SEC1 encoder this repository carried as a workaround was
+  deleted and the golden test now pins the crate's bytes instead of asserting they differ.
+- **Measured**: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets --locked`
+  clean; `cargo test -p xtask` 22 passed; `cargo test -p neko-runtime --lib warp::register` 18 passed;
+  `python3 scripts/verify-static.py` 238 passed / 0 failed / 1 warned; `just chain-check` green on the
+  new engines (including S3 `finalmask` beside `dialerProxy` on Xray 26.10.31); a live Cloudflare
+  registration through the pinned `usque`. The iteration-67 report carries the exact outcomes.
+
 ## Unreleased — iteration 66
 
 ### A Colima carrier is the context the CLI knows, not the binary on `PATH` (`ADR-0175`)

@@ -518,12 +518,12 @@ fn parse_tuic(url: &Url, source: SourceMeta) -> Result<TuicSpec, String> {
 /// The refusal shared by the URI and structured importers.
 ///
 /// Mieru and Juicity are real protocols with real share links, and the pinned runtimes implement
-/// neither (checked against sing-box `1.14.3` and Xray `26.3.27`). The honest outcome is a named
+/// neither (checked against sing-box `1.14.4` and Xray `26.10.31`). The honest outcome is a named
 /// refusal: a profile that is accepted and packed into a config sing-box cannot parse would fail
 /// later with a message about an unknown outbound type, which reads like a bug in the import.
 pub(crate) fn unsupported_protocol_message(name: &str, scheme: &str) -> String {
     format!(
-        "{name} ({scheme}://) is not supported by the pinned sing-box 1.14.3 or Xray 26.3.27 runtimes; the profile was refused instead of being packed into a config that cannot run"
+        "{name} ({scheme}://) is not supported by the pinned sing-box 1.14.4 or Xray 26.10.31 runtimes; the profile was refused instead of being packed into a config that cannot run"
     )
 }
 

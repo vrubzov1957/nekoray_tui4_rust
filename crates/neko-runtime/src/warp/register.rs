@@ -34,7 +34,8 @@ use crate::warp::redact;
 use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount, WgRegistration};
 use neko_domain::MasqueAccount;
 use neko_domain::{ErrorCode, PublicError, SecretString};
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+// No SEC1 trait import: `p256` 0.14's `SecretKey::to_sec1_der` writes the encoding itself, and the
+// 0.13 workaround that needed `ToEncodedPoint` (renamed `ToSec1Point` in 0.14) is gone with it.
 use p256::{SecretKey, pkcs8::EncodePublicKey as _};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
@@ -366,26 +367,18 @@ impl RegistrationKeys {
     /// back; the two encodings of one scalar are different objects to a Go decoder, and a tunnel that
     /// cannot parse its own key reports no error at registration time (`ADR-0078` decision 2).
     ///
-    /// Encoded here rather than taken from `p256::SecretKey::to_sec1_der`, because **that function's
-    /// output the engine cannot read**: it omits the `[0] parameters` element that names the curve, and
-    /// Go's `x509.ParseECPrivateKey` — the function `usque` calls on this very file — rejects the
-    /// result with `x509: unknown elliptic curve`. Measured, not inferred: see
-    /// `the_sec1_encoding_matches_what_go_marshals` and `ADR-0078` decision 2.
+    /// **`p256` 0.14 fixed the encoder this used to work around.** On 0.13, `SecretKey::to_sec1_der`
+    /// omitted the `[0] parameters` element naming the curve, and Go's `x509.ParseECPrivateKey` — the
+    /// function `usque` calls on this file — rejected it with `x509: unknown elliptic curve`. This
+    /// module therefore hand-wrote the DER. On `p256` 0.14 the crate emits the `[0]` element, and its
+    /// output is byte-for-byte the Go vector (`sec1_matches_go_byte_for_byte` asserts that, so the claim
+    /// is measured rather than assumed). The hand-written encoder is gone: one encoder is better than a
+    /// transcription that has to track upstream's bug.
     fn private_sec1(&self) -> Result<String, String> {
-        let scalar: [u8; 32] = self
-            .secret
-            .to_bytes()
-            .as_slice()
-            .try_into()
-            .map_err(|_| "the P-256 scalar is not 32 bytes".to_owned())?;
-        let point: [u8; 65] = self
-            .secret
-            .public_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .try_into()
-            .map_err(|_| "the P-256 point is not 65 bytes".to_owned())?;
-        Ok(base64_encode(&sec1_der_p256(&scalar, &point)))
+        self.secret
+            .to_sec1_der()
+            .map(|document| base64_encode(document.as_slice()))
+            .map_err(|error| format!("cannot encode the MASQUE private key: {error}"))
     }
 }
 
@@ -394,6 +387,7 @@ impl RegistrationKeys {
 /// The bytes are the DER content of the OID minus its own tag and length; they are what `p256`'s
 /// associated-OID table carries too, and the one number that makes a SEC1 blob parseable on the other
 /// side.
+#[cfg(test)]
 const P256_OID: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 
 /// The DER `ECPrivateKey` of RFC 5915, as Go's `x509.MarshalECPrivateKey` writes it.
@@ -407,44 +401,9 @@ const P256_OID: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 /// }
 /// ```
 ///
-/// Written out rather than delegated to `p256::SecretKey::to_sec1_der` for the reason recorded on
-/// [`RegistrationKeys::private_sec1`]: that encoder leaves the `[0]` element out, and the engine's
-/// decoder needs it. Every length here is derived from the parts, so a change in the scalar or the
-/// point cannot leave a stale length behind — the bug that hand-written DER usually has.
-///
-/// [`sec1_matches_go_byte_for_byte`] pins the output against a vector produced by Go itself, so this
-/// is a transcription of a measured format and not a reading of a specification.
-fn sec1_der_p256(scalar: &[u8; 32], point: &[u8; 65]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(119);
-    body.extend_from_slice(&der_tlv(0x02, &[0x01])); // INTEGER 1, the SEC1 version
-    body.extend_from_slice(&der_tlv(0x04, scalar));
-    body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x06, &P256_OID)));
-    // A BIT STRING of 65 point bytes: the leading `0x00` is the count of unused trailing bits, and
-    // omitting it is the second way this encoding is got wrong.
-    let mut bits = Vec::with_capacity(67);
-    bits.push(0x00);
-    bits.extend_from_slice(point);
-    body.extend_from_slice(&der_tlv(0xa1, &der_tlv(0x03, &bits)));
-    der_tlv(0x30, &body)
-}
-
-/// One DER tag-length-value triple.
-///
-/// DER lengths under 128 are a single byte and the two parts here never exceed that for P-256, so the
-/// long form is a refusal rather than an untested branch.
-fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    assert!(
-        value.len() < 0x80,
-        "a P-256 encoding never needs DER's long length form"
-    );
-    let mut out = Vec::with_capacity(2 + value.len());
-    out.push(tag);
-    out.push(
-        u8::try_from(value.len()).expect("a P-256 encoding never exceeds 127 bytes in one element"),
-    );
-    out.extend_from_slice(value);
-    out
-}
+/// The DER `ECPrivateKey` above is what `p256`'s own `SecretKey::to_sec1_der` now writes, so the
+/// hand-written encoder that used to live here is gone. `P256_OID` stays: the tests use it to prove the
+/// curve element is present in what we send, which is the property Go's decoder checks first.
 
 /// The scalar both golden vectors were produced from: the bytes `01 02 … 20`, chosen because it is
 /// obviously not a real key and obviously below the group order.
@@ -1083,37 +1042,24 @@ mod tests {
         // with a stray colon.
         assert_eq!(host_of("2606:4700:110::1"), None);
     }
-    /// The private key encoding is byte-for-byte what Go writes for the same scalar.
+    /// The account's private key is byte-for-byte what Go writes for the same scalar.
     ///
-    /// This is the assertion that caught the defect, so it is worth stating what it protects. Sending
-    /// Go the 12 bytes shorter encoding `p256` produces gets
-    /// `x509: unknown elliptic curve` from `ParseECPrivateKey` — the exact call `usque` makes on
-    /// `account.json`. The account would be written, reported as registered, and the tunnel would come
-    /// up never. Nothing upstream reports the parse failure: it happens before the socket is bound.
+    /// This is the assertion that caught the original defect, so it is worth stating what it protects.
+    /// Go's `ParseECPrivateKey` — the exact call `usque` makes on `account.json` — rejects a SEC1 blob
+    /// without the `[0]` curve element (`x509: unknown elliptic curve`). The account would be written,
+    /// reported as registered, and the tunnel would come up never, with no error from upstream: the
+    /// parse happens before the socket is bound.
+    ///
+    /// On `p256` 0.13 the crate's encoder had exactly that omission, which is why this module used to
+    /// write the DER by hand. On `p256` 0.14 it emits the element, and this test pins the crate's bytes
+    /// against the Go vector — so an upstream regression fails here rather than in the tunnel.
     #[test]
     fn sec1_matches_go_byte_for_byte() {
         let secret = SecretKey::from_slice(&GOLDEN_SCALAR).expect("a scalar below the group order");
-        let point: [u8; 65] = secret
-            .public_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .try_into()
-            .expect("an uncompressed P-256 point");
-        let ours = hex::encode(sec1_der_p256(&GOLDEN_SCALAR, &point));
+        let encoded = hex::encode(secret.to_sec1_der().expect("SEC1").as_slice());
         assert_eq!(
-            ours, GOLDEN_SEC1,
+            encoded, GOLDEN_SEC1,
             "the SEC1 encoding drifted from what the engine's decoder accepts"
-        );
-        // And the difference from `p256`'s own encoder, which is the whole reason this function exists.
-        let upstream = hex::encode(secret.to_sec1_der().expect("sec1").as_slice());
-        assert_ne!(
-            upstream, ours,
-            "if these ever agree, this function can be deleted in favour of the crate's"
-        );
-        assert_eq!(
-            (ours.len() - upstream.len()) / 2,
-            12,
-            "the `[0]` curve element Go needs and `p256` omits is twelve bytes"
         );
     }
 

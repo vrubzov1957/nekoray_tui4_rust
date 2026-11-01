@@ -1,4 +1,4 @@
-version = "1.0.5.2"
+version = "1.0.6"
 source_repository = "https://github.com/bol-van/zapret2"
 github_repository = "bol-van/zapret2"
 license = "MIT"
@@ -24,7 +24,7 @@ license = "MIT"
 # desynchronises nothing. Measured on this very binary (ADR-0076, handbook §19.2):
 #
 #     $ nfqws2 --dry-run … --lua-desync=totally_nonexistent_function
-#     github version v1.0.5.2 (…) lua_compat_ver 6
+#     github version v1.0.5.2 (…) lua_compat_ver 6      ← measured on v1.0.5.2; v1.0.6 reports 6 too
 #     we have 2 user defined desync profile(s) and default low priority profile 0
 #     exit=0
 #
@@ -40,7 +40,7 @@ license = "MIT"
 # index.
 #
 # `lua_compat_ver` is the number the binary prints in `--version`
-# (`github version v1.0.5.2 (…) lua_compat_ver 6`) and the number recorded in
+# (`github version v1.0.6 (…) lua_compat_ver 6`) and the number recorded in
 # `packaging/zapret-pack/lua-index.txt`, which `neko-runtime::zapret::lua_index` embeds and the
 # compiler gates every `--lua-desync` name against. It lives here rather than in Rust because it is
 # a property of the pin: `upstream-check` reports it, `zapret-ctr-build` verifies the banner against
@@ -55,34 +55,34 @@ license = "MIT"
 compat = 6
 
 [target.x86_64-unknown-linux-gnu]
-url = "https://github.com/bol-van/zapret2/releases/download/v1.0.5.2/zapret2-v1.0.5.2.tar.gz"
-sha256 = "fb3bcf69e7d86b9fa2d60bd53c956ac06d9dcc3adf9392afd84865f1d94b1158"
+url = "https://github.com/bol-van/zapret2/releases/download/v1.0.6/zapret2-v1.0.6.tar.gz"
+sha256 = "eb412aebc82cdef1f09b6aa9df45c8ff60fb88683b6663e6c4a9275d87ea2db4"
 archive = "tar.gz"
 member = "/binaries/linux-x86_64/nfqws2"
-member_sha256 = "de1414b1e0f9a5659d438cddcb0c7e9099b4533bf5c8a3cf841c7bc7e5aa1473"
+member_sha256 = "25049b2bff954c02051e1102a06d34f2f0f946b069d350c9065a86ecd88267c1"
 # The six modules. Every one is listed by hand rather than by glob so that a file *added* upstream
 # without a pin update is a fetch failure ("no member matched") instead of a silently un-pinned file
 # entering the image.
 lua_members = [
-  { from = "/lua/zapret-lib.lua", sha256 = "b67a470f23b00a8d6e732c4e5135a39b224511e0b71809d5f4616adf62674980" },
-  { from = "/lua/zapret-antidpi.lua", sha256 = "31c9dd75b0bd55e98e5306293f2be81e9d2ecadcbbf9157394ff37dcff7dc85a" },
-  { from = "/lua/zapret-auto.lua", sha256 = "c2028f544134b0dec33f054ac54fe4f2315d969ba034601456f72017fd5f8528" },
-  { from = "/lua/zapret-obfs.lua", sha256 = "e9581bfbca846630ada78193641d834e25abc11337ba85467d642c2d8c6fa47f" },
+  { from = "/lua/zapret-lib.lua", sha256 = "6bf528fef1f0fc3c65e189216fc8a06bb873f6e25d1c29d2bfa4695a09b73440" },
+  { from = "/lua/zapret-antidpi.lua", sha256 = "6d1fa9168e5de1682fef91fd174f68b58c50f6739ef00f42ca7db2b940b6246d" },
+  { from = "/lua/zapret-auto.lua", sha256 = "23a9b99a776d868d92f4cc0ee5110f5c1f12fe746620d9c0337022dbc2f52df0" },
+  { from = "/lua/zapret-obfs.lua", sha256 = "e2d75840a9f1e3bfb74fa7463886932e03eb02ab33c6146d6392d6a231d1cfd5" },
   { from = "/lua/zapret-tests.lua", sha256 = "82664cb50a751a531b63dce094ac03de5045b16b489e726ff32a9a1034811459" },
   { from = "/lua/zapret-pcap.lua", sha256 = "6866c37c92fbc62075accf94228da48af618c7f416edc682eba99b2196e05f45" },
 ]
 
 [target.aarch64-unknown-linux-gnu]
-url = "https://github.com/bol-van/zapret2/releases/download/v1.0.5.2/zapret2-v1.0.5.2.tar.gz"
-sha256 = "fb3bcf69e7d86b9fa2d60bd53c956ac06d9dcc3adf9392afd84865f1d94b1158"
+url = "https://github.com/bol-van/zapret2/releases/download/v1.0.6/zapret2-v1.0.6.tar.gz"
+sha256 = "eb412aebc82cdef1f09b6aa9df45c8ff60fb88683b6663e6c4a9275d87ea2db4"
 archive = "tar.gz"
 member = "/binaries/linux-arm64/nfqws2"
-member_sha256 = "8788877cd4b3140357dd10524832ca508d47055efae072bc426b887bfea253a7"
+member_sha256 = "13de150f596193ac3acea07584e5281e37c0732c9275f1ead98bce6732bdc724"
 lua_members = [
-  { from = "/lua/zapret-lib.lua", sha256 = "b67a470f23b00a8d6e732c4e5135a39b224511e0b71809d5f4616adf62674980" },
-  { from = "/lua/zapret-antidpi.lua", sha256 = "31c9dd75b0bd55e98e5306293f2be81e9d2ecadcbbf9157394ff37dcff7dc85a" },
-  { from = "/lua/zapret-auto.lua", sha256 = "c2028f544134b0dec33f054ac54fe4f2315d969ba034601456f72017fd5f8528" },
-  { from = "/lua/zapret-obfs.lua", sha256 = "e9581bfbca846630ada78193641d834e25abc11337ba85467d642c2d8c6fa47f" },
+  { from = "/lua/zapret-lib.lua", sha256 = "6bf528fef1f0fc3c65e189216fc8a06bb873f6e25d1c29d2bfa4695a09b73440" },
+  { from = "/lua/zapret-antidpi.lua", sha256 = "6d1fa9168e5de1682fef91fd174f68b58c50f6739ef00f42ca7db2b940b6246d" },
+  { from = "/lua/zapret-auto.lua", sha256 = "23a9b99a776d868d92f4cc0ee5110f5c1f12fe746620d9c0337022dbc2f52df0" },
+  { from = "/lua/zapret-obfs.lua", sha256 = "e2d75840a9f1e3bfb74fa7463886932e03eb02ab33c6146d6392d6a231d1cfd5" },
   { from = "/lua/zapret-tests.lua", sha256 = "82664cb50a751a531b63dce094ac03de5045b16b489e726ff32a9a1034811459" },
   { from = "/lua/zapret-pcap.lua", sha256 = "6866c37c92fbc62075accf94228da48af618c7f416edc682eba99b2196e05f45" },
 ]

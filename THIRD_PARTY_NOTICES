@@ -3,7 +3,7 @@ NekoTUI Rust bootstrap uses third-party Rust crates as recorded by Cargo.toml/Ca
 sing-box
 --------
 Upstream: https://github.com/SagerNet/sing-box
-Pinned bootstrap version: 1.14.3
+Pinned bootstrap version: 1.14.4
 License: GPL-3.0-or-later (see LICENSES/GPL-3.0.txt)
 Runtime model: external executable; not linked into the Rust application.
 Public release packaging must retain upstream notices/source-compliance information and must not imply upstream affiliation.
@@ -14,8 +14,8 @@ downloads the exact version and verifies the target-specific literal SHA-256 pin
 Xray-core
 ---------
 Upstream: https://github.com/XTLS/Xray-core
-Pinned bootstrap version: 26.3.27
-License: MPL-2.0 (upstream license: https://github.com/XTLS/Xray-core/blob/v26.3.27/LICENSE)
+Pinned bootstrap version: 26.10.31
+License: MPL-2.0 (upstream license: https://github.com/XTLS/Xray-core/blob/v26.10.31/LICENSE)
 Runtime model: external executable; not linked into the Rust application.
 The release package includes Xray only as a side backend candidate. Runtime selection remains
 compatibility-driven; arbitrary sing-box failures must not cause an Xray fallback.
@@ -53,7 +53,7 @@ release and all pinned by content:
 
 zapret2 (Linux `nfqws2`, `lua/*.lua`)
 Upstream: https://github.com/bol-van/zapret2
-Pinned bootstrap version: 1.0.5.2
+Pinned bootstrap version: 1.0.6
 License: MIT. Read out of the pinned release rather than asserted: the tarball carries
          `docs/LICENSE.txt`, whose first lines are "MIT License" / "Copyright (c) 2016-2026 bol-van".
 Runtime model: external executable plus its Lua modules, loaded by the container exit at run time;

@@ -67,11 +67,11 @@ the Flowseal corpus is committed test data, so nothing fetches it and nothing re
 At the time of writing it reports:
 
 ```
-sing-box: pinned=1.14.3 latest=v1.14.3
-xray: pinned=26.3.27 latest=v26.3.27      <- 26.9.x is a pre-release; ADR-0102 pins this exact version
+sing-box: pinned=1.14.4 latest=v1.14.4      <- 1.15.0-alpha.13 is a pre-release; the pin stays on 1.14 stable
+xray: pinned=26.10.31 latest=v26.10.31     <- the 2026-10-31 security release (ADR-0179)
 zapret: pinned=72.13 latest=v72.13
 zapret-for-mac: pinned=0.2.0 latest=v0.2.0
-zapret2: pinned=1.0.5.2 lua_compat=6 latest=v1.0.5.2
+zapret2: pinned=1.0.6 lua_compat=6 latest=v1.0.6
 usque: pinned=4.2.1 latest=v4.2.1
 adguardhome: pinned=v0.107.79 (adguard/adguardhome@sha256:aba9e3bf…) latest=v0.107.79
 ```
@@ -240,16 +240,18 @@ Out of scope for the zapret track, but recorded here so this document is the who
 ### Xray-core
 
 1. `just upstream-check`.
-2. Edit `upstream/xray.toml`: `version` and every target's `url`.
+2. Edit `upstream/xray.toml`: `version`, every target's `url`, and every `sha256` (the digests are
+   literals now, not API-derived).
 3. Edit `THIRD_PARTY_NOTICES`: the pinned version, and the licence URL, which embeds the tag.
-4. Edit `scripts/verify-static.py`, which asserts the literal `version = "26.3.27"` in the manifest.
+4. Edit `scripts/verify-static.py`, which asserts the literal `version = "26.10.31"` in the manifest
+   and that no `sha256 = ""` survives there (the empty-digest state is closed, `ADR-0179`).
 5. `just xray`, then `just verify`.
 
-**The `sha256` fields in `upstream/xray.toml` are empty on purpose.** An empty pin means "verify
-against the digest the GitHub release API reports" rather than "unpinned", and it is recorded in
-`docs/release.md` and `THIRD_PARTY_NOTICES` as an explicit stable-release blocker: copy reviewed
-literal hashes in before calling Xray a stable pinned dependency. Bumping Xray is a good moment to
-close that, or to decide not to.
+**The `sha256` fields in `upstream/xray.toml` are literal now.** They were empty while Xray was a
+pre-stable fallback (an empty pin meant "verify against the digest the release API reports"), which
+`docs/release.md` and `THIRD_PARTY_NOTICES` recorded as a stable-release blocker. The move to the
+26.10.31 security release closed it: every target carries the asset digest the release API reports,
+and `scripts/verify-static.py` fails if a `sha256 = ""` reappears (`ADR-0179`).
 
 ## The one deliberate duplication, and the guard that makes it safe
 

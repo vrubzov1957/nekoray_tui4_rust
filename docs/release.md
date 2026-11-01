@@ -15,13 +15,12 @@ is done wrong.
 
 Shipped in the release bundle:
 
-- sing-box `1.14.3` from `SagerNet/sing-box`; every supported target has a literal SHA-256 in
+- sing-box `1.14.4` from `SagerNet/sing-box`; every supported target has a literal SHA-256 in
   `upstream/sing-box.toml`;
-- Xray `26.3.27` from `XTLS/Xray-core`; target asset names match the Go reference. During the current
-  pre-stable integration, `xtask` checks the downloaded archive against the SHA-256 `digest` from the
-  exact tagged GitHub release API. The empty `sha256` fields in `upstream/xray.toml` are an explicit
-  stable-release blocker: copy reviewed literal hashes there before calling Xray a stable pinned
-  dependency.
+- Xray `26.10.31` from `XTLS/Xray-core`; target asset names match the Go reference. `xtask` checks the
+  downloaded archive against the literal SHA-256 in `upstream/xray.toml`. Those fields used to be
+  empty and were the stable-release blocker this document named; the 26.10.31 security release filled
+  them (`ADR-0179`), and `scripts/verify-static.py` fails if an empty pin reappears.
 
 Optional, and deliberately absent from every bundle:
 
@@ -71,7 +70,7 @@ runtime-error fallback and remain fail-closed until their typed migration is imp
 
 ## Local release preflight
 
-On a machine with Rust 1.98.1 and `just`:
+On a machine with Rust 1.99.1 and `just`:
 
 ```sh
 just verify

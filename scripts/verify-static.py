@@ -232,7 +232,7 @@ def check_upstream_manifest_schema() -> None:
                     "legacy macOS target is not a flat target key; quote target keys containing dots"
                 )
             elif not str(spec.get("url", "")).endswith(
-                "sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz"
+                "sing-box-1.14.4-darwin-amd64-legacy-macos-10.13.tar.gz"
             ):
                 malformed.append("legacy macOS target has unexpected URL")
 
@@ -983,8 +983,8 @@ def check_architecture_constants() -> None:
         (
             "sing-box bootstrap selects upstream legacy Darwin amd64 asset on old local macOS",
             '[target."x86_64-apple-darwin-legacy-macos-10.13"]' in singbox_manifest
-            and 'sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz' in singbox_manifest
-            and '5deb29edfa07ff7a9db7be084ef90f661cc483136e797daa2c14d4479995d112' in singbox_manifest
+            and 'sing-box-1.14.4-darwin-amd64-legacy-macos-10.13.tar.gz' in singbox_manifest
+            and '4591d9641e4cfda5de331414e8447aac56d10e43e01e413ef1cb8cf0e711a460' in singbox_manifest
             and "select_asset_target_for_macos_major" in xtask
             and "host_macos_major" in xtask
             and 'x86_64-apple-darwin-legacy-macos-10.13' in xtask
@@ -1010,7 +1010,10 @@ def check_architecture_constants() -> None:
             and "RequiredBackend::Xray" in runtime
             and "protocol_badge" in table
             and "label.push('x')" in table
-            and 'version = "26.3.27"' in xray_manifest
+            # ADR-0102 named empty Xray digests a stable-release blocker; the 26.10.31 bump closed it,
+            # so a manifest that loses its literal pins is a regression rather than a pre-stable state.
+            and 'version = "26.10.31"' in xray_manifest
+            and 'sha256 = ""' not in xray_manifest
             and 'github_repository = "XTLS/Xray-core"' in xray_manifest
             and "Command::Xray" in xtask
             and "fetch_xray" in xtask
@@ -1811,14 +1814,21 @@ def check_dns_subsystem() -> None:
         ),
         (
             "the SEC1 key encoding is the one Go's decoder accepts",
-            # Measured: `p256::SecretKey::to_sec1_der` omits the `[0]` curve element and
-            # `x509.ParseECPrivateKey` rejects the result with "unknown elliptic curve". The assertion
-            # is on the encoder's own call, not on the golden vector — the vector necessarily contains
-            # the same bytes, so a check on the file's text would pass with the element removed from
-            # the code that writes it.
-            "sec1_der_p256" in warp_register
-            and "der_tlv(0xa0, &der_tlv(0x06, &P256_OID))" in warp_register
-            and "sec1_matches_go_byte_for_byte" in warp_register,
+            # The invariant is the **bytes**, not who writes them. On `p256` 0.13 the crate's
+            # `to_sec1_der` omitted the `[0]` curve element and Go's `x509.ParseECPrivateKey` — the
+            # call `usque` makes on `account.json` — rejected the key with "unknown elliptic curve",
+            # so this module hand-wrote the DER. `p256` 0.14 emits the element and its output equals
+            # the Go vector byte-for-byte, so the workaround was deleted and the golden test now
+            # compares the crate's encoder with `GOLDEN_SEC1`.
+            #
+            # Both halves are asserted: the crate's encoder is used, and no hand-written DER has
+            # crept back. The second half is the one that would have passed the previous wording
+            # while reintroducing the risk.
+            "to_sec1_der()" in warp_register
+            and "sec1_der_p256" not in warp_register
+            and "der_tlv" not in warp_register
+            and "sec1_matches_go_byte_for_byte" in warp_register
+            and "encoded, GOLDEN_SEC1" in warp_register,
         ),
         # W-2 / handbook §18.2. Four groups, each failing for its own reason: the archive member
         # three scripts must agree on, the boundary rule over *every* file of the subsystem, the

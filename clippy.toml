@@ -1,4 +1,4 @@
-msrv = "1.98.0"
+msrv = "1.99.0"
 
 # Names `clippy::doc_markdown` would otherwise want in backticks. The lint is right by default, and
 # this list is not a way to silence it: every entry is a spelling its own documentation uses in prose

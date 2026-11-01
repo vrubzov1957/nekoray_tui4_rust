@@ -34,7 +34,7 @@ is a private `target/dev-home/` rather than the developer's real `NEKOTUI_HOME`.
 | | |
 |---|---|
 | Host | macOS on Apple silicon. `zapretd` is published for `darwin-arm64` only — upstream ships no Intel-macOS asset, and the capability probe reports that absence rather than failing |
-| Toolchain | Rust 1.98.1 (`rust-toolchain.toml`), `just`, and `cargo` on `PATH` |
+| Toolchain | Rust 1.99.1 (`rust-toolchain.toml`), `just`, and `cargo` on `PATH` |
 | Network | Only for `just upstreams` and `just zapret-dev-engines`, which fetch and SHA-256-verify pinned releases. Nothing else here reaches the network |
 | Privilege | One administrator authorization, at step 4 only. Steps 1–3 and 5–7 need none |
 
