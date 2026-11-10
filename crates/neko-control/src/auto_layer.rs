@@ -644,6 +644,7 @@ mod tests {
         let mut other = first.clone();
         other.zapret.push(neko_domain::LayerExit {
             strategy: "general".into(),
+            engine: None,
             name_hint: "General".into(),
             slot: Some(2),
             share_lan: false,

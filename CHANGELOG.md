@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased — iteration 68
+
+### The exit starts on the carrier that forwards, so the desync reaches the wire again
+
+- **The reported symptom was the carrier, not the strategy or the image.** Every strategy measured
+  `2/9` — only Cloudflare and Google, the endpoints no strategy modifies — because the exit was
+  running in **Docker Desktop's** engine, whose userspace stack inserts the fake hostname segment
+  into the container's stream: the server builds its handshake from it and the client fails with
+  `SEC_E_DECRYPT_FAILURE`. The identical bundle on a native `dockerd` inside WSL2 answers
+  `www.youtube.com` **200** and `i.ytimg.com` **404**, exactly as the macOS reference does.
+- **`Carrier::ensure_daemon` no longer settles for a carrier that merely answers.** On Windows a
+  daemon naming `Docker Desktop` is not ready, so the native WSL2 `dockerd` is started before it
+  (`ADR-0180`) — the branch `ADR-0165` promised but the early return made unreachable. If the native
+  daemon cannot start, the Desktop carrier is still used and the log says the desync cannot reach the
+  wire.
+- **The live exit was re-created on the native daemon** with the same bundle, labels and published
+  port, and re-measured from the host.
+
+### A snapshot names the exit's engine, and a boot restore stops refusing itself
+
+- **`f` restored four connections and skipped `general ALT [flowseal]`** with `it names 2
+  strategies`: the snapshot stored only a display name, which the catalog holds once per engine
+  (`ADR-0086`). `LayerExit` now carries the container's own engine label, and the restore passes the
+  engine-qualified selector (`1:…`/`2:…`) to `enable_at`/`exit_share` — in the plan, in the rollback
+  that re-raises the exits the transaction stopped, and in the LAN re-share (`ADR-0181`). An older
+  row without the field keeps the bare-name path.
+- **A reboot with `NEKOTUI_RESTORE=full` failed with `the composition changed; try again`** because
+  the restore's `T1` re-planned from the *manual* snapshot while a start restores the *auto* one.
+  The transaction now takes the row it was planned from: the automatic restore compares against it,
+  and `f` still re-reads its own saved snapshot, which is the race `T1` exists for (`ADR-0182`).
+- **The automatic branch has a regression test.** `auto_restore_re_plans_from_the_auto_snapshot`
+  saves an auto row and a deliberately different manual row and drives the crate-private
+  `restore_auto_layer`; with the old `T1` restored it fails with the reported `StaleRevision: the
+  snapshot's composition changed after the confirmation`, and with the fix it finishes cleanly.
+- **The `run-package` home's strategy catalog was wiped and rebuilt from the ecosystem script, to
+  check that seeding works from an empty table.** All 192 `zapret_strategies` rows were deleted and
+  the engine slot cleared the way `zapret_delete` clears it; `just net-ctr-setup` rebuilt the image
+  and the rows (`import` 22, `pack-install` 19, `import-suppliers` 149, `pack-install-zapretgui` 2)
+  back to the same 192/171+21 split with no duplicate names, and an exit started from that catalog
+  answers YouTube 200. A second run of the recipe is idempotent.
+
 ## Unreleased — iteration 67
 
 ### The container exit is rebuilt from a clean image and both engines are run

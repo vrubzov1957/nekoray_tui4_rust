@@ -1034,6 +1034,38 @@ impl Carrier {
             .is_ok()
     }
 
+    /// Whether this carrier forwards packets at L3, or terminates the container's TCP in userspace.
+    ///
+    /// Only Windows has a carrier that answers every question and cannot desynchronise: `docker` on
+    /// `PATH` is Docker Desktop, which reassembles the container's stream and reopens the connection
+    /// from its own address, so the fake and split segments an exit produces never reach the wire
+    /// (`zapret-container-carrier-verdict.md` §2). The daemon names itself in `OperatingSystem` —
+    /// Docker Desktop on every platform, the distribution for a native `dockerd` — which is the same
+    /// distinction [`wsl_docker_answers`] uses.
+    ///
+    /// Every other platform answers `false`, because the carriers the product selects there
+    /// (Colima with `--network-address`, a Linux `dockerd`, Podman) are L3 forwarders, and Colima
+    /// without the address flags is a different instance the doctor rejects by name rather than by
+    /// this question.
+    async fn forwards_at_l3(&self) -> bool {
+        #[cfg(windows)]
+        {
+            match self
+                .output(&["info", "--format", "{{.OperatingSystem}}"])
+                .await
+            {
+                Ok(output) => !output.contains("Docker Desktop"),
+                // A daemon that cannot even name its operating system is not one to trust with a
+                // desync; the caller's start path still has the native one to try.
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     /// The carrier to use, having brought it up — or `None` when it cannot be made to answer.
     ///
     /// The **returned carrier is the one that answered**, not necessarily `self`: on Windows the
@@ -1070,7 +1102,16 @@ impl Carrier {
     /// a plain probe would have produced, so a recovery that fails changes nothing a user sees.
     #[must_use]
     pub async fn ensure_daemon(&self) -> Option<Self> {
-        if self.daemon_answers().await {
+        let answers = self.daemon_answers().await;
+        // Answering is not forwarding. Docker Desktop answers every question and reassembles the
+        // container's TCP, so accepting it here is how an exit came to be started on the one runtime
+        // the verdict rules out while the native `dockerd` prepared for this machine sat stopped —
+        // the exit answered, served the hosts no strategy touches, and failed every desynced one
+        // (`ADR-0165`). Only a carrier that forwards short-circuits the start below.
+        // A carrier this process built from the native WSL2 socket has already been classified by
+        // `wsl_docker_answers`, so the question is only worth a second `docker info` when the answer
+        // came from a daemon found some other way — `docker` on `PATH`, which on Windows is Desktop.
+        if answers && (self.wsl.is_some() || self.forwards_at_l3().await) {
             return Some(self.clone());
         }
         // Windows: the carrier that forwards at L3 is a native `dockerd` inside WSL2, and the ecosystem
@@ -1087,6 +1128,17 @@ impl Carrier {
                 context: None,
                 wsl: Some(wsl),
             });
+        }
+        // A machine whose native daemon cannot be started keeps its previous behaviour rather than
+        // losing the only carrier it has. The exit is then a Desktop exit, and it cannot
+        // desynchronise: that is a limit the status reports, not one this may hide.
+        if answers {
+            tracing::warn!(
+                target: "runtime",
+                "the container carrier terminates TCP in userspace (Docker Desktop), so a desync \
+                 started on it will not reach the wire; no native WSL2 dockerd could be started"
+            );
+            return Some(self.clone());
         }
         if !cfg!(target_os = "macos") {
             return None;

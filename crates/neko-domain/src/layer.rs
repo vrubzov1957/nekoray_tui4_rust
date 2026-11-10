@@ -37,6 +37,7 @@ use crate::chain::{ChainBlock, ChainSupport};
 use crate::ids::{GroupId, ProfileId, ServerId};
 use crate::ports::{self, AUX_SLOTS};
 use crate::server::ProtocolKind;
+use crate::zapret::EngineFamily;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -185,6 +186,17 @@ pub struct LayerMember {
 pub struct LayerExit {
     /// The strategy slug (`ADR-0085`). A strategy's identity.
     pub strategy: String,
+    /// The engine the exit ran, when the container said so (`ADR-0086`).
+    ///
+    /// A strategy name is identity only within one engine, so a snapshot that stores the name alone
+    /// cannot name an exit on a catalog that holds the same name on both engines: the restore's
+    /// selector resolves by name, finds two rows and refuses the exit as ambiguous — the reported
+    /// `general ALT [flowseal] was not restored: it names 2 strategies`, on a snapshot that was
+    /// captured from a running exit and could have known which one it was. `None` is an older
+    /// snapshot, or a container started before the engine label existed; the restore then falls back
+    /// to the bare name, which is the old behaviour.
+    #[serde(default)]
+    pub engine: Option<EngineFamily>,
     pub name_hint: String,
     /// `Some(1..=AUX_SLOTS)` when the exit was published on a port of the block; `None` otherwise.
     pub slot: Option<u16>,
@@ -200,8 +212,22 @@ impl LayerExit {
     /// again rather than reused, because there is no port to recognise it by and reusing "an exit
     /// running this strategy" would silently adopt a container that may be on a different port.
     #[must_use]
-    pub fn matches(&self, base: u16, current_strategy: &str, current_host_port: u16) -> bool {
+    pub fn matches(
+        &self,
+        base: u16,
+        current_strategy: &str,
+        current_engine: Option<EngineFamily>,
+        current_host_port: u16,
+    ) -> bool {
         self.strategy == current_strategy
+            // The engine is compared only when both sides know it: a snapshot written before the
+            // field, and a container started before the label, both mean "unknown" rather than "the
+            // other engine", and treating unknown as a mismatch would re-create an exit that is
+            // already running exactly as asked.
+            && match (self.engine, current_engine) {
+                (Some(saved), Some(running)) => saved == running,
+                _ => true,
+            }
             && self
                 .slot
                 .and_then(|slot| ports::aux_port(base, slot))
@@ -992,6 +1018,7 @@ mod tests {
     fn exit(strategy: &str, slot: Option<u16>) -> LayerExit {
         LayerExit {
             strategy: strategy.into(),
+            engine: None,
             name_hint: strategy.into(),
             slot,
             share_lan: false,
@@ -1608,11 +1635,29 @@ mod tests {
     #[test]
     fn unpinned_exit_is_never_matched() {
         let unpinned = exit("general ALT9", None);
-        assert!(!unpinned.matches(ports::DEFAULT_BASE_PORT, "general ALT9", 2081));
+        assert!(!unpinned.matches(ports::DEFAULT_BASE_PORT, "general ALT9", None, 2081));
         let pinned = exit("general ALT9", Some(1));
-        assert!(pinned.matches(ports::DEFAULT_BASE_PORT, "general ALT9", 2081));
-        assert!(!pinned.matches(ports::DEFAULT_BASE_PORT, "general ALT9", 2082));
-        assert!(!pinned.matches(ports::DEFAULT_BASE_PORT, "other", 2081));
+        assert!(pinned.matches(ports::DEFAULT_BASE_PORT, "general ALT9", None, 2081));
+        assert!(!pinned.matches(ports::DEFAULT_BASE_PORT, "general ALT9", None, 2082));
+        assert!(!pinned.matches(ports::DEFAULT_BASE_PORT, "other", None, 2081));
+        // `ADR-0086`: the same name on the other engine is a different exit, so a snapshot that
+        // knows its engine does not adopt the container running its namesake.
+        let mut second = exit("general ALT9", Some(1));
+        second.engine = Some(EngineFamily::Nfqws2);
+        assert!(!second.matches(
+            ports::DEFAULT_BASE_PORT,
+            "general ALT9",
+            Some(EngineFamily::Nfqws1),
+            2081
+        ));
+        assert!(second.matches(
+            ports::DEFAULT_BASE_PORT,
+            "general ALT9",
+            Some(EngineFamily::Nfqws2),
+            2081
+        ));
+        // Unknown on either side is "as before", not "the other engine".
+        assert!(second.matches(ports::DEFAULT_BASE_PORT, "general ALT9", None, 2081));
     }
 
     /// P8: a gone AUX is a named partial, not a refusal.

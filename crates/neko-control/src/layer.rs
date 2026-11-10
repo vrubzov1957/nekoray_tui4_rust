@@ -31,9 +31,9 @@
 use crate::app::{AppService, LayerStage};
 use crate::zapret::{ZapretExitRow, ZapretExitTarget};
 use neko_domain::{
-    ChainOutcome, DesiredRuntime, ErrorCode, LAYER_LOG_CANCELLED, LAYER_LOG_CAPTURE_REFUSED,
-    LAYER_LOG_CAPTURED, LAYER_LOG_LEGACY_TUN, LAYER_LOG_PARTIAL, LAYER_LOG_PREVIEWED,
-    LAYER_LOG_RECOVERY_NEEDED, LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED,
+    ChainOutcome, DesiredRuntime, EngineFamily, ErrorCode, LAYER_LOG_CANCELLED,
+    LAYER_LOG_CAPTURE_REFUSED, LAYER_LOG_CAPTURED, LAYER_LOG_LEGACY_TUN, LAYER_LOG_PARTIAL,
+    LAYER_LOG_PREVIEWED, LAYER_LOG_RECOVERY_NEEDED, LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED,
     LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET, LAYER_SCHEMA_VERSION, LayerExit, LayerMember,
     LayerPreview, LayerSummary, LayerWarning, OperationId, OperationKind, OperationSnapshot,
     PublicError, RestoreCapabilities, RestoreFacts, RestorePlan, RestoreRefusal, RestoreVerdict,
@@ -554,6 +554,10 @@ impl AppService {
                 let strategy = exit.strategy.clone()?;
                 Some(LayerExit {
                     strategy,
+                    // The engine the container itself reports. Without it the restore has only a
+                    // name, and a catalog that holds that name on both engines refuses the exit as
+                    // ambiguous (`ADR-0086`) — the reported "names 2 strategies".
+                    engine: exit.engine,
                     name_hint: exit.name.clone(),
                     slot: exit.host_port.and_then(|port| slot_for_port(port, base)),
                     share_lan: exit.share_lan,
@@ -811,6 +815,22 @@ fn probe_address(port: u16, share_lan: bool) -> SocketAddr {
 
 // ── The restore transaction (§9) ─────────────────────────────────────────────────────────────────
 
+/// The selector that names one exit's strategy unambiguously.
+///
+/// A strategy name alone is identity only within one engine (`ADR-0086`), and the catalog this
+/// product ships holds the Flowseal names on both engines — so a restore that passes the bare name
+/// to [`AppService::enable_at`] is refused as ambiguous and the exit is skipped, which is the
+/// reported `general ALT [flowseal] was not restored: it names 2 strategies`. The engine is written
+/// as the badge `1`/`2`, which is the spelling the selector parser already accepts, rather than its
+/// diagnostic name (`nfqws`): a prefix has to be one the parser knows, and this way a row written by
+/// an older build is still read by the bare-name path below.
+fn exit_selector(strategy: &str, engine: Option<EngineFamily>) -> String {
+    match engine {
+        Some(engine) => format!("{}:{strategy}", engine.badge()),
+        None => strategy.to_owned(),
+    }
+}
+
 impl AppService {
     /// Start a restore (`§9.2` T0) and answer with the operation immediately.
     ///
@@ -934,8 +954,18 @@ impl AppService {
         );
         let service = self.clone();
         let operation_id = operation.id;
+        // `T1` re-plans from the **same row** this plan came from. For the auto snapshot that is
+        // the row handed in, not a fresh read: the observation loop owns that row and rewrites it
+        // as the runtime changes, so a re-read during a boot restore compares the plan of what was
+        // running against a half-observed live runtime and refuses it as "the composition changed"
+        // (`ADR-0163`, iteration 63). The manual snapshot is a user's own statement and is re-read
+        // deliberately — a server deleted behind the confirmation is exactly the race `T1` exists
+        // for.
+        let auto = expected_generation.is_none();
         tokio::spawn(async move {
-            service.run_restore(operation_id, plan, cancellation).await;
+            service
+                .run_restore(operation_id, layer, auto, plan, cancellation)
+                .await;
             // The gate is released by the guard falling out of scope — including on a panic in the
             // task, which is why it is moved in rather than cloned (`G-5`).
             drop(gate);
@@ -951,12 +981,19 @@ impl AppService {
     pub(crate) async fn run_restore(
         &self,
         operation: OperationId,
+        t0_layer: RuntimeLayer,
+        auto: bool,
         t0_plan: RestorePlan,
         cancellation: CancellationToken,
     ) {
         self.set_layer_stage(LayerStage::Planning);
-        // T1 — re-plan.
-        let replan = match self.inner.db.load_runtime_layer().await {
+        // T1 — re-plan, from the row this restore was planned against (see `begin_restore`).
+        let reloaded = if auto {
+            Ok(Some(t0_layer))
+        } else {
+            self.inner.db.load_runtime_layer().await
+        };
+        let replan = match reloaded {
             Ok(Some(layer)) => match self.restore_facts(&layer).await {
                 Ok(facts) => neko_domain::plan_restore(&layer, &facts, RESTORE_CAPS),
                 Err(error) => {
@@ -1212,7 +1249,10 @@ impl AppService {
                     continue;
                 }
             };
-            if let Err(error) = service.enable_at(&exit.strategy, port).await {
+            if let Err(error) = service
+                .enable_at(&exit_selector(&exit.strategy, exit.engine), port)
+                .await
+            {
                 self.inner
                     .events
                     .log(
@@ -1227,7 +1267,9 @@ impl AppService {
                 continue;
             }
             if exit.share_lan
-                && let Err(error) = service.exit_share(&exit.strategy, true).await
+                && let Err(error) = service
+                    .exit_share(&exit_selector(&exit.strategy, exit.engine), true)
+                    .await
             {
                 self.inner
                     .events
@@ -1346,10 +1388,12 @@ impl AppService {
             if let Some(target) = plan
                 .zapret
                 .iter()
-                .find(|target| target.matches(base, strategy, current_port))
+                .find(|target| target.matches(base, strategy, exit.engine, current_port))
             {
                 if target.share_lan != exit.share_lan
-                    && let Err(error) = service.exit_share(strategy, target.share_lan).await
+                    && let Err(error) = service
+                        .exit_share(&exit_selector(strategy, exit.engine), target.share_lan)
+                        .await
                 {
                     self.inner.events.log("warn", error.message).await;
                 }
@@ -1380,14 +1424,17 @@ impl AppService {
             return;
         };
         for port in stopped {
-            let Some(exit) = prev_exits
+            let Some((exit, engine)) = prev_exits
                 .iter()
                 .find(|exit| exit.host_port == Some(*port))
-                .and_then(|exit| exit.strategy.clone())
+                .and_then(|exit| exit.strategy.clone().map(|name| (name, exit.engine)))
             else {
                 continue;
             };
-            if let Err(error) = service.enable_at(&exit, Some(*port)).await {
+            if let Err(error) = service
+                .enable_at(&exit_selector(&exit, engine), Some(*port))
+                .await
+            {
                 self.inner
                     .events
                     .log(
@@ -1400,7 +1447,9 @@ impl AppService {
             if prev_exits
                 .iter()
                 .any(|row| row.host_port == Some(*port) && row.share_lan)
-                && let Err(error) = service.exit_share(&exit, true).await
+                && let Err(error) = service
+                    .exit_share(&exit_selector(&exit, engine), true)
+                    .await
             {
                 self.inner.events.log("warn", error.message).await;
             }
@@ -2106,6 +2155,26 @@ mod tests {
     /// in-crate half of it — the file must not name the function at all. `verify-static.py` asserts
     /// the same property across the source, this one keeps the failure local to the crate.
     #[test]
+    fn a_restored_exit_is_named_with_its_engine() {
+        // `ADR-0086`: the same display name exists once per engine, and `enable_at` resolves by
+        // name — so the restore has to say which one, or the catalog's two rows make it ambiguous
+        // and the exit is skipped (the reported `general ALT [flowseal] was not restored`).
+        assert_eq!(
+            exit_selector("general ALT [flowseal]", Some(EngineFamily::Nfqws1)),
+            "1:general ALT [flowseal]"
+        );
+        assert_eq!(
+            exit_selector("general ALT [flowseal]", Some(EngineFamily::Nfqws2)),
+            "2:general ALT [flowseal]"
+        );
+        // An older snapshot, and a container started before the engine label, have no engine to
+        // add — the bare name is the old behaviour, not a refusal.
+        assert_eq!(
+            exit_selector("general ALT [flowseal]", None),
+            "general ALT [flowseal]"
+        );
+    }
+
     fn restore_never_calls_ensure_primary() {
         // Only the production half of the file: this test's own literals are part of the source, and
         // a needle that matched them would be checking itself.
@@ -2394,5 +2463,170 @@ mod remedy_tests {
             .find("skipped: ")
             .expect("the skipped list is on the line");
         assert!(fix_at > skipped_at);
+    }
+
+    /// `ADR-0182`: an auto restore re-plans from the **auto** row, not from the manual snapshot.
+    ///
+    /// The two rows here are deliberately different compositions: what was live had SOCKS off, and
+    /// the user's own snapshot has it on. That is the shape a reboot produces — the observation loop
+    /// wrote the first at shutdown, and the second was taken at whatever moment the user pressed the
+    /// key — and it is enough to make the two plans differ. Re-planning from the manual row is the
+    /// bug the ADR records: `T1` compares the plan of the auto row with the plan of the manual one
+    /// and refuses with "the composition changed; try again" although nothing changed. Re-planning
+    /// from the row `T0` was given succeeds, and it succeeds on the **empty** plan, so no engine has
+    /// to be installed to watch it happen.
+    #[tokio::test]
+    async fn auto_restore_re_plans_from_the_auto_snapshot() {
+        use crate::app::AppServiceConfig;
+        use neko_domain::{
+            BackendMode, InstanceId, OperationState, ProfileMode, RuleAction, RuntimeOwner,
+        };
+        use neko_platform::{AppConfig, AppPaths};
+        use neko_runtime::{RuntimeManager, SingBoxInfo, ZapretEngineResolver, ZapretPlacement};
+        use neko_store::DbHandle;
+
+        let root =
+            std::env::temp_dir().join(format!("nekotui-auto-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+            log_dir: root.join("logs"),
+        };
+        paths.ensure().expect("create the temporary root");
+
+        let db = DbHandle::open(paths.db_file()).expect("open the catalog database");
+        db.create_profile(
+            "default".to_owned(),
+            ProfileMode::GlobalProxy,
+            RuleAction::Proxy,
+        )
+        .await
+        .expect("create a profile");
+        let profile = db
+            .active_profile()
+            .await
+            .expect("read the active profile")
+            .expect("a profile exists")
+            .id;
+
+        let cfg = AppConfig {
+            // A block nothing on this machine is using. The empty restore binds no port; the port is
+            // only here because the service insists on one.
+            socks_port: 30_000 + (std::process::id() % 20_000) as u16,
+            ..AppConfig::default()
+        };
+        let runtime = RuntimeManager::spawn(
+            paths.clone(),
+            SingBoxInfo {
+                path: root.join("install/bin/sing-box"),
+                version: "1.14.3".to_owned(),
+                capabilities: Default::default(),
+            },
+            None,
+            #[cfg(feature = "warp")]
+            None,
+            ZapretEngineResolver::new(root.join("install"), false),
+            ZapretPlacement::Embed,
+            RuntimeOwner::EmbeddedTui,
+            InstanceId::new(),
+            cfg.socks_port,
+            cfg.controller_port,
+            false,
+        );
+        let service = AppService::new(
+            AppServiceConfig {
+                mode: BackendMode::Embedded,
+                app_version: "0.1.2".to_owned(),
+                sing_box_version: Some("1.14.3".to_owned()),
+                xray_version: None,
+                instance_id: InstanceId::new(),
+                paths: paths.clone(),
+                app_config: cfg,
+                #[cfg(feature = "warp")]
+                warp_resolver: neko_runtime::warp::resolver::UsqueResolver {
+                    install_root: root.join("install"),
+                    release_mode: false,
+                },
+                #[cfg(feature = "warp")]
+                warp_xray_resolver: neko_runtime::XrayResolver {
+                    install_root: root.join("install"),
+                    release_mode: false,
+                },
+                recover_runtime: false,
+                // No container runtime, for the reason the slice fixture gives: a restore tears
+                // down the exits it does not name, and reaching a live daemon here would delete
+                // exits this test has nothing to do with (`ADR-0150`).
+                zapret_runtime: Some(neko_runtime::zapret::NO_RUNTIME.to_owned()),
+            },
+            db.clone(),
+            runtime,
+        )
+        .await
+        .expect("the service starts over an empty root");
+
+        let layer = |socks: bool| RuntimeLayer {
+            schema_version: LAYER_SCHEMA_VERSION,
+            saved_at_ms: 1_700_000_000_000,
+            profile_id: profile,
+            profile_name_hint: "default".into(),
+            socks,
+            tun: false,
+            tun_slot: None,
+            system_proxy: false,
+            chain: false,
+            tier_armed: false,
+            primary: None,
+            aux: Vec::new(),
+            zapret: Vec::new(),
+            saved_base_port: neko_domain::ports::DEFAULT_BASE_PORT,
+            saved_running: 0,
+            saved_planned: 0,
+        };
+        // What was live at shutdown, and the user's snapshot taken at another moment.
+        db.save_auto_layer(layer(false))
+            .await
+            .expect("save the auto snapshot");
+        db.save_runtime_layer(layer(true))
+            .await
+            .expect("save the manual snapshot");
+
+        let operation = service
+            .restore_auto_layer()
+            .await
+            .expect("the auto restore starts");
+        let mut state = operation.state;
+        for _ in 0..200 {
+            let snapshot = service
+                .operation(operation.id)
+                .await
+                .expect("read the operation");
+            state = snapshot.state;
+            if matches!(
+                state,
+                OperationState::Finished | OperationState::Failed | OperationState::Cancelled
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let finished = service
+            .operation(operation.id)
+            .await
+            .expect("read the operation");
+        assert_eq!(
+            state,
+            OperationState::Finished,
+            "the auto row must be re-planned from, not the manual one: {:?}",
+            finished.error
+        );
+        assert!(
+            finished.error.is_none(),
+            "an empty auto snapshot has nothing to skip: {:?}",
+            finished.error
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
