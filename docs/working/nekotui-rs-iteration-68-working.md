@@ -106,6 +106,32 @@ The first run of the recipe crashed `just` itself with SIGSEGV right after the i
 139); the same command then completed to exit 0, and the steps run individually through the same
 PowerShell script gave identical results. Recorded as an environment one-off, not a seeding defect.
 
+### 5.5 The boot restore without the interface (follow-up)
+
+1. The question was whether the restore that appears a few seconds after opening
+   `start_nekotui_sticky.cmd` is the daemon's own or a reaction to the interface. The logs answer it:
+   the ONLOGON task started `nekotuid-background.exe` at 18:58:13, `layer.restore_started auto=true`
+   ran at 19:00:05, and `nekotui.exe` — the interface — started at 19:00:06. The restore was already
+   in flight; the interface only watched it. Nothing to add there: `NEKOTUI_RESTORE=full` already is
+   the lazy, daemon-side behaviour, and the TUI opens nothing that starts it.
+2. Same logs, different defect: the restore finished `zapret=1` at 19:02:11 but created the exit on
+   **Docker Desktop** and YouTube through 2082 answered `000`. Three causes, all Windows-only:
+   `ensure_wsl_daemon` knew a distribution only from `NEKOTUI_CTR_WSL_DISTRO` (absent in a Task
+   Scheduler action) or from the *running* list (empty after a boot); the bootstrap script was passed
+   as an `wsl.exe` argument and arrived mangled (`sh: 7: [: Illegal number:`, measured with the same
+   argument); and the script backgrounded `dockerd` and exited at once, so WSL tore the session — and
+   the still-initialising daemon — down (empty log, no socket, no process).
+3. Fixed in `carrier.rs` (`ADR-0183`): the default distribution from `wsl -l -v` (the `*` row) is a
+   single last candidate; the bootstrap is written to `sh -s` on stdin, and it polls the socket for up
+   to 20 s before exiting, which is what keeps the session alive long enough for `dockerd` to attach.
+   `CARRIER_WAIT` in `auto_layer.rs` gained `60` and `90` seconds for a cold login.
+4. Verified twice against the reference machine, with no `NEKOTUI_CTR_*` variables set: with Ubuntu
+   running but its native daemon stopped, and with **every** distribution stopped. Both times the log
+   says `the native WSL dockerd is up distro=Ubuntu`, the exit is created on the native daemon, and
+   the host measures YouTube **200** / `i.ytimg` **404** through 2082.
+5. New unit test `the_default_wsl_distro_is_the_starred_row` covers the parser (a localized header is
+   not a name; Docker Desktop's distribution is refused; a stopped default is still the default).
+
 ## 6. Evidence
 
 ### 6.1 The carrier, measured
@@ -129,12 +155,13 @@ v72.13, `nfqws2` 1.0.6, `sing-box` 1.14.4).
 | `cargo check -p neko-control --locked` | pass |
 | `cargo fmt --all -- --check` | pass |
 | `cargo test -p neko-domain --lib` | 145 passed |
-| `cargo test -p neko-runtime --lib zapret::` | 213 passed |
+| `cargo test -p neko-runtime --lib zapret::` | 214 passed |
 | `cargo test -p neko-control --lib` | 173 passed, 1 ignored |
 | `cargo test -p neko-control --test layer_slice` | 19 passed |
 | `python3 scripts/verify-static.py` | 238 passed, 0 failed, 1 warned (no build caches) |
 | `just net-ctr-setup` (cold re-seed) | exit 0 — 192 strategies, then a second run idempotent |
 | `just zapret-ctr-exit-up` from the re-seeded catalog | exit started, YouTube 200 / `i.ytimg` 404 |
+| `nekotui zapret exit up` with no `NEKOTUI_CTR_*` and Ubuntu stopped | native `dockerd` started by the product, YouTube 200 / `i.ytimg` 404 |
 
 ## 7. Limitations
 
@@ -146,3 +173,6 @@ v72.13, `nfqws2` 1.0.6, `sing-box` 1.14.4).
   and the strategy's Discord profile, not this iteration.
 - The native `dockerd` is started by the product only on a path that starts an exit (`ADR-0165`);
   a machine that only reads status still sees whatever carrier answers.
+- A WSL distribution that is **not** the default is still found only when something runs there or
+  when `NEKOTUI_CTR_WSL_DISTRO` names it (`ADR-0183`). Persisting the ecosystem's choice in the
+  configuration is the next step if a machine ever needs it.

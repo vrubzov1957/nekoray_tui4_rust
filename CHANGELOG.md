@@ -41,6 +41,25 @@
   back to the same 192/171+21 split with no duplicate names, and an exit started from that catalog
   answers YouTube 200. A second run of the recipe is idempotent.
 
+### A boot with no interface restores on the carrier that forwards
+
+- **The restore after a reboot is the daemon's own, and it was landing the exit on Docker Desktop.**
+  The logs put `layer.restore_started auto=true` one second *before* the interface's process, so
+  nothing had to be added for the daemon to restore by itself — but the exit it created could not
+  desynchronise (YouTube `000` through it), which is the failure `ADR-0180` is about.
+- **A cold boot now finds the distribution the ecosystem was set up with.** `ensure_wsl_daemon` knew
+  one only from `NEKOTUI_CTR_WSL_DISTRO` (a Task Scheduler action carries no environment) or from the
+  *running* distributions (empty after a boot); the default distribution from `wsl -l -v`'s `*` row is
+  now one last candidate, and nothing else is started (`ADR-0183`).
+- **The bootstrap survives the trip.** Passed as an `wsl.exe` argument it arrived mangled (measured:
+  `sh: 7: [: Illegal number:`), so it goes on standard input to `sh -s`; and it now polls the socket
+  for up to twenty seconds before exiting, because WSL tears the session down and killed the
+  still-initialising `dockerd` with it (empty log, no socket, no process).
+- **The startup carrier wait covers a cold login**: `60` and `90` seconds added to the schedule.
+- Verified with no `NEKOTUI_CTR_*` set, twice: with Ubuntu running and its daemon stopped, and with
+  every distribution stopped. Both times `the native WSL dockerd is up distro=Ubuntu`, the exit lands
+  on the native daemon and the host measures YouTube 200 / `i.ytimg` 404.
+
 ## Unreleased — iteration 67
 
 ### The container exit is rebuilt from a clean image and both engines are run

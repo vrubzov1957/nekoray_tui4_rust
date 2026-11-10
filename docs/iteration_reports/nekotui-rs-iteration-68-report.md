@@ -1,14 +1,16 @@
 # Iteration 68 — the desync platform on Windows, and two restore bugs
 
 **Status:** `SUCCESS` (the desync works on this Windows machine through the container exit, both
-restore defects are fixed, and both follow-ups asked for afterwards are done: the automatic restore
-has a dedicated regression test, and the package home's strategy catalog was wiped and re-seeded
-from scratch through the ecosystem script).
+restore defects are fixed, and the follow-ups asked for afterwards are done: the automatic restore
+has a dedicated regression test, the package home's strategy catalog was wiped and re-seeded from
+scratch through the ecosystem script, and the restore that runs on a boot with no interface now lands
+its exit on the carrier that forwards instead of Docker Desktop).
 **Base:** `e1e932f` (iteration 67).
 **Branch:** none — the changes are in the working tree, uncommitted.
 **Working document:** `docs/working/nekotui-rs-iteration-68-working.md`
 **Records:** `ADR-0180` (the carrier that forwards outranks the one that answers), `ADR-0181` (a
-snapshot names the exit's engine), `ADR-0182` (a boot restore re-plans from the row it started from).
+snapshot names the exit's engine), `ADR-0182` (a boot restore re-plans from the row it started from),
+`ADR-0183` (a cold boot finds the carrier it was set up with).
 **Artifact:** none — this iteration changes three source files and adds records; no image, no pin and
 no strategy was changed, and §3 explains why none was due.
 
@@ -22,6 +24,7 @@ no strategy was changed, and §3 explains why none was due.
 | 2 | `f` must restore a zapret strategy whose name exists on both engines | **done** — the snapshot now records the engine and the restore names it; the `names 2 strategies` skip is gone for captured exits |
 | 3 | `NEKOTUI_RESTORE=full` must restore after a reboot in daemon mode | **done** — the automatic restore re-planned from the manual snapshot and refused itself as "changed"; it now re-plans from the row it started from |
 | 4 | Follow-up: a dedicated test for the automatic restore; wipe and re-seed the `run-package` home's zapret strategies through the ecosystem script | **done** — the test fails on the old `T1` with the user's own error and passes now; the catalog was deleted from the database and rebuilt to the same 192 rows by `just net-ctr-setup` (§8) |
+| 5 | Is the restore that appears after a reboot the daemon's own, or a reaction to opening the TUI? If only the latter, make the daemon restore lazily by itself | **the daemon's own, already** — the logs put the restore one second *before* the interface's process; but it landed the exit on Docker Desktop, which is fixed (§9) |
 
 ## 2. The zapret finding
 
@@ -96,7 +99,7 @@ confirmation modal is the race `T1` exists for (`ADR-0182`).
 | `cargo check -p neko-control --locked` | pass |
 | `cargo fmt --all -- --check` | pass |
 | `cargo test -p neko-domain --lib` | **145 passed**, 0 failed |
-| `cargo test -p neko-runtime --lib zapret::` | **213 passed**, 0 failed |
+| `cargo test -p neko-runtime --lib zapret::` | **214 passed**, 0 failed |
 | `cargo test -p neko-control --lib` | **173 passed**, 1 ignored, 0 failed (172 before this iteration's test) |
 | `cargo test -p neko-control --test layer_slice` | **19 passed**, 0 failed |
 | `python3 scripts/verify-static.py` | **238 passed**, 0 failed, 1 warned (no generated build caches in the tree — the check's own environment note) |
@@ -119,6 +122,9 @@ The full workspace suite was not run in this iteration; the crates whose code ch
 4. **The native `dockerd` is started only on a path that starts an exit** (`ADR-0165`). A restart
    restores exits through that path, so this is the one that matters; a status read still starts
    nothing.
+5. **A WSL distribution that is not the default** is still discovered only from its environment
+   variable or because it is running (`ADR-0183`). Persisting the ecosystem's choice in the
+   configuration is the documented next step; no measured machine needs it today.
 
 ---
 
@@ -154,3 +160,41 @@ to exit 0, and `just zapret-ctr-status` was healthy in between; nothing in the l
 product, and the recipe steps were then run individually through the same PowerShell script with
 identical results. It reads as a one-off crash of `just` itself (a Node process on this machine), not
 as a seeding defect; it is recorded rather than papered over.
+
+---
+
+## 9. Follow-up: the boot restore does not need the interface, but it needed a carrier
+
+**The question.** After a reboot, `start_nekotui_sticky.cmd` opens the interface with nothing connected
+and a restore starts a few seconds later. Is that the daemon, or a reaction to opening the TUI?
+
+**The daemon, already.** `spawn_startup_restore` is called from `AppService::new` in daemon mode
+(`crates/neko-control/src/app.rs`), and `run_startup_restore` is spawned there — not on an API call
+from an interface. The machine's own logs line up to the second: the ONLOGON task started
+`nekotuid-background.exe` at 18:58:13, `layer.restore_started auto=true` ran at 19:00:05, and
+`nekotui.exe` started at 19:00:06. Nothing in the TUI starts a restore; the interface only watched one
+already in flight. So there was nothing to add for the "lazy daemon" behaviour.
+
+**What the same logs did show.** The restore finished `zapret=1`, but it had created the exit on
+**Docker Desktop**, and YouTube through 2082 answered `000` — the exact failure `ADR-0180` is about. A
+restore that completes and leaves the desync dead is worse than one that reports a failure, so this was
+fixed in this iteration (`ADR-0183`).
+
+| Cause | Fix |
+|---|---|
+| `ensure_wsl_daemon` knew a distribution only from `NEKOTUI_CTR_WSL_DISTRO` (a Task Scheduler action has no environment) or from the **running** list (empty after a boot) | the default distribution from `wsl -l -v`'s `*` row is one last candidate; nothing else is started |
+| the bootstrap script arrived mangled when passed as an `wsl.exe` argument (measured: `sh: 7: [: Illegal number:`, the loop's `i=0` gone) | the script goes on **stdin** to `sh -s` |
+| the bootstrap backgrounded `dockerd` and exited at once; WSL tears the session down and the initialising daemon died with it (empty log, no socket, no process) | the script polls the socket for up to 20 s before exiting, which keeps the session long enough for the daemon to attach |
+| the startup carrier wait was ~95 s of sleeps, shorter than a cold WSL service start | `CARRIER_WAIT` gains `60` and `90` seconds (~245 s total) |
+
+**Verified on the reference machine**, with no `NEKOTUI_CTR_*` variables in the environment:
+
+| State before `nekotui zapret exit up 'general ALT9 [flowseal]' 2082` | Result |
+|---|---|
+| Ubuntu running, its native `dockerd` stopped | `the native WSL dockerd is up distro=Ubuntu`; exit on the native daemon; YouTube **200**, `i.ytimg` **404** |
+| **every** distribution stopped (only `docker-desktop` in `wsl -l --running`) | same line, same result — discovery and bootstrap both ran from cold |
+
+A machine that genuinely cannot start a native daemon still falls back to Docker Desktop with the
+warning; that is now the last resort it was meant to be. A distribution that is not the default is
+still found only from its environment variable or because it runs — stated in §7 rather than built
+speculatively.

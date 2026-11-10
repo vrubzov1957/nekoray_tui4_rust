@@ -56,7 +56,15 @@ const CAPTURE_HEARTBEAT: Duration = Duration::from_secs(60);
 /// starting from cold (`colima start` on a fresh boot) can take a minute. After this the restore does
 /// not wait any more — it proceeds and reports what it could not raise, which is a state the user can
 /// act on, rather than a start that never finishes.
-const CARRIER_WAIT: [u64; 5] = [0, 5, 15, 30, 45];
+///
+/// The last two passes are for a **Windows** boot, and they are later than the rest on purpose. The
+/// login item runs seconds after Explorer, while the WSL service is still cold: the first `wsl` call
+/// of the boot can spend most of a minute in service start-up before it even lists a distribution, so
+/// the early passes answer "nothing yet" for reasons that say nothing about the machine. Measured on
+/// a reboot: the old schedule ran out about a minute and a half after the login, the restore fell
+/// back to Docker Desktop and started the exit on the carrier that cannot forward. A restore that
+/// waits is cheap; one that lands the exit on the wrong runtime is not.
+const CARRIER_WAIT: [u64; 7] = [0, 5, 15, 30, 45, 60, 90];
 
 /// The wait schedule for the resolver's re-arm, in seconds.
 ///

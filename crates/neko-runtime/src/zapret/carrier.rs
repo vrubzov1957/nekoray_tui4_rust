@@ -269,6 +269,41 @@ async fn run_program(
         .ok()
 }
 
+/// [`run_program`] with a document on standard input, for the one script that has to arrive intact.
+///
+/// The bootstrap is a multi-line shell script, and passing it as an **argument** to `wsl.exe` does not
+/// survive the trip: the Windows command line is re-parsed on the Linux side, and a measured run
+/// arrived with the loop's `i=0` gone (`sh: 7: [: Illegal number:`). Standard input has no quoting
+/// to lose, so the script is written there and `sh` reads it with `-s`.
+#[cfg(windows)]
+async fn run_program_with_stdin(
+    program: &std::path::Path,
+    args: &[&str],
+    stdin_text: &str,
+    limit: Duration,
+) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(neko_platform::process::console_hiding_flags());
+    let mut child = command.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Closing the handle (dropping it) is what makes `sh -s` start running instead of waiting.
+        let _ = stdin.write_all(stdin_text.as_bytes()).await;
+        drop(stdin);
+    }
+    tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()
+}
+
 /// The first `<name> <status>` line of `limactl list`, or `None`.
 ///
 /// Split on the **first** space, because instance names are file names and cannot contain one, while
@@ -1998,6 +2033,14 @@ const NATIVE_DOCKERD_SOCKET: &str = "unix:///run/nekotui-docker/docker.sock";
 /// the command line and nothing else decides it — a daemon that silently binds the distribution's
 /// default socket would displace Docker Desktop's integration and, measured, take the whole WSL
 /// integration down with it.
+///
+/// The script then **waits** for the socket, up to twenty seconds, instead of exiting the moment the
+/// background job is spawned. That wait is not politeness: WSL tears the distribution's session down
+/// when its last client leaves, and a `dockerd` that has not finished initialising is killed with it.
+/// Measured on a windowless start (the daemon's own `wsl.exe`, which has no console): backgrounding
+/// and exiting immediately left an empty log, no socket and no process, every time; backgrounding and
+/// staying connected until the socket answered left the daemon running after the session ended. The
+/// caller's own poll loop still decides — this one only keeps the session alive while it can.
 #[cfg(windows)]
 fn dockerd_bootstrap_script() -> String {
     let socket_path = NATIVE_DOCKERD_SOCKET.trim_start_matches("unix://");
@@ -2010,7 +2053,12 @@ fn dockerd_bootstrap_script() -> String {
          --data-root /var/lib/nekotui-docker --exec-root /run/nekotui-docker/exec \\\n\
          --pidfile /run/nekotui-docker/docker.pid \\\n\
          --bip 172.31.240.1/24 --iptables=true --ip-forward=true \\\n\
-         > /var/log/nekotui-dockerd.log 2>&1 < /dev/null &\n"
+         > /var/log/nekotui-dockerd.log 2>&1 < /dev/null &\n\
+         i=0\n\
+         while [ \"$i\" -lt 20 ]; do\n\
+         if docker -H \"unix://$sock\" info >/dev/null 2>&1; then exit 0; fi\n\
+         i=$((i + 1)); sleep 1\n\
+         done\n"
     )
 }
 
@@ -2035,43 +2083,84 @@ async fn ensure_wsl_daemon() -> Option<WslCarrier> {
             distros.push(distro);
         }
     }
-    for distro in distros {
-        if wsl_docker_answers(&distro, Some(NATIVE_DOCKERD_SOCKET)).await {
+    for distro in distros.iter() {
+        if let Some(carrier) = start_wsl_daemon(distro).await {
+            return Some(carrier);
+        }
+    }
+    // Cold boot: **nothing** is running, so the list above is empty — and the daemon's Task
+    // Scheduler action carries no environment, so `NEKOTUI_CTR_WSL_DISTRO` is absent there too.
+    // That is the one state in which a restore after a reboot found no native daemon, fell back to
+    // Docker Desktop and produced an exit that could not desynchronise (`ADR-0180`). The default
+    // distribution is the single candidate worth starting: it is what `wsl` itself would start, and
+    // it costs one distribution rather than booting every one the user has installed.
+    if let Some(default) = default_wsl_distro().await
+        && !distros.contains(&default)
+    {
+        return start_wsl_daemon(&default).await;
+    }
+    None
+}
+
+/// Bring the native `dockerd` up inside `distro`, or answer [`None`] when it would not answer.
+#[cfg(windows)]
+async fn start_wsl_daemon(distro: &str) -> Option<WslCarrier> {
+    if wsl_docker_answers(distro, Some(NATIVE_DOCKERD_SOCKET)).await {
+        return Some(WslCarrier {
+            distro: distro.to_owned(),
+            docker_host: Some(NATIVE_DOCKERD_SOCKET.to_owned()),
+        });
+    }
+    // The answer is deliberately not required: a bootstrap that reports failure while the daemon
+    // comes up a moment later is a false negative, and the poll below is the real question.
+    let _ = run_program_with_stdin(
+        std::path::Path::new("wsl"),
+        &["-d", distro, "-u", "root", "--", "sh", "-s"],
+        &dockerd_bootstrap_script(),
+        CARRIER_START_TIMEOUT,
+    )
+    .await;
+    for _ in 0..DAEMON_START_POLLS {
+        if wsl_docker_answers(distro, Some(NATIVE_DOCKERD_SOCKET)).await {
+            tracing::info!(target: "runtime", distro = %distro, "the native WSL dockerd is up");
             return Some(WslCarrier {
-                distro,
+                distro: distro.to_owned(),
                 docker_host: Some(NATIVE_DOCKERD_SOCKET.to_owned()),
             });
         }
-        // The answer is deliberately not required: a bootstrap that reports failure while the daemon
-        // comes up a moment later is a false negative, and the poll below is the real question.
-        let _ = run_program(
-            std::path::Path::new("wsl"),
-            &[
-                "-d",
-                &distro,
-                "-u",
-                "root",
-                "--",
-                "sh",
-                "-c",
-                &dockerd_bootstrap_script(),
-            ],
-            None,
-            CARRIER_START_TIMEOUT,
-        )
-        .await;
-        for _ in 0..DAEMON_START_POLLS {
-            if wsl_docker_answers(&distro, Some(NATIVE_DOCKERD_SOCKET)).await {
-                tracing::info!(target: "runtime", distro = %distro, "the native WSL dockerd is up");
-                return Some(WslCarrier {
-                    distro,
-                    docker_host: Some(NATIVE_DOCKERD_SOCKET.to_owned()),
-                });
-            }
-            tokio::time::sleep(DAEMON_START_INTERVAL).await;
-        }
+        tokio::time::sleep(DAEMON_START_INTERVAL).await;
     }
     None
+}
+
+/// The distribution `wsl -l -v` marks with `*` — the one `wsl` starts when no `-d` names another.
+///
+/// Read only when nothing is running: on a cold boot this is the one piece of knowledge the daemon
+/// has about a machine it is restoring onto, and it is cheaper and narrower than enumerating every
+/// installed distribution (which *starts* each one, the reason `scripts/zapret-ctr.ps1` asks only
+/// about the running ones).
+#[cfg(windows)]
+async fn default_wsl_distro() -> Option<String> {
+    let mut command = Command::new("wsl");
+    command.args(["-l", "-v"]);
+    command.creation_flags(neko_platform::process::console_hiding_flags());
+    let output = command.output().await.ok()?;
+    parse_default_wsl_distro(&decode_wsl_text(&output.stdout))
+}
+
+/// The name on the `*` row of `wsl -l -v`, and nothing else.
+///
+/// The table's columns and its header are localized, but the marker is not: only the default row
+/// starts with `*`. Docker Desktop's own distribution is refused here for the same reason
+/// [`running_wsl_distros`] filters it — it is not a native carrier.
+#[cfg(any(windows, test))]
+fn parse_default_wsl_distro(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim_start)
+        .find_map(|line| line.strip_prefix('*'))
+        .and_then(|rest| rest.split_whitespace().next())
+        .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
+        .map(str::to_owned)
 }
 
 /// How many seconds the native daemon is given to answer after its bootstrap returned.
@@ -2100,15 +2189,14 @@ async fn running_wsl_distros() -> Vec<String> {
         .collect()
 }
 
-/// The distribution names in `wsl -l -q` output.
+/// The text of a `wsl` listing.
 ///
 /// `wsl` writes UTF-16LE on Windows, so the bytes arrive with a NUL after almost every character and
-/// decoding them as UTF-8 would produce a string no `wsl -d` accepts; a localized error line can also
-/// be present as a line of its own. Both are handled by noticing the NULs, decoding accordingly, and
-/// keeping only strings that can be a distribution name.
+/// decoding them as UTF-8 would produce a string no `wsl -d` accepts. Noticing the NULs is what makes
+/// the same reader work for `-l -q` and for the `-l -v` table.
 #[cfg(windows)]
-fn decode_wsl_names(bytes: &[u8]) -> Vec<String> {
-    let text = if bytes.contains(&0) {
+fn decode_wsl_text(bytes: &[u8]) -> String {
+    if bytes.contains(&0) {
         let units: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
@@ -2116,8 +2204,17 @@ fn decode_wsl_names(bytes: &[u8]) -> Vec<String> {
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
-    };
-    text.split(['\r', '\n'])
+    }
+}
+
+/// The distribution names in `wsl -l -q` output.
+///
+/// A localized error line can be present as a line of its own, so only strings that can be a
+/// distribution name are kept.
+#[cfg(windows)]
+fn decode_wsl_names(bytes: &[u8]) -> Vec<String> {
+    decode_wsl_text(bytes)
+        .split(['\r', '\n'])
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .filter(|line| {
@@ -2615,6 +2712,28 @@ zapret-exit: a child exited; stopping the other
         assert_eq!(
             over_wsl.mount_path(Path::new(r"C:\state\exits\2082")),
             "/mnt/c/state/exits/2082"
+        );
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn the_default_wsl_distro_is_the_starred_row() {
+        // The header and the columns are localized; the marker is not. A localized header row must
+        // not be read as a name, and Docker Desktop's own distribution is not a native carrier.
+        let table = "  NAME                   STATE           VERSION\n\
+                     * Ubuntu                 Running         2\n\
+                       rancher-desktop-data   Stopped         2\n";
+        assert_eq!(parse_default_wsl_distro(table), Some("Ubuntu".to_owned()));
+        // A table where the default is the only stopped distribution is still the default: the
+        // caller is about to start it.
+        assert_eq!(
+            parse_default_wsl_distro("  NAME  STATE  VERSION\n* Ubuntu  Stopped  2\n"),
+            Some("Ubuntu".to_owned())
+        );
+        assert_eq!(parse_default_wsl_distro("  NAME  STATE  VERSION\n"), None);
+        assert_eq!(
+            parse_default_wsl_distro("* docker-desktop  Running  2\n"),
+            None
         );
     }
 
