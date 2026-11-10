@@ -176,3 +176,11 @@ v72.13, `nfqws2` 1.0.6, `sing-box` 1.14.4).
 - A WSL distribution that is **not** the default is still found only when something runs there or
   when `NEKOTUI_CTR_WSL_DISTRO` names it (`ADR-0183`). Persisting the ecosystem's choice in the
   configuration is the next step if a machine ever needs it.
+
+### 5.6 Version = finished iteration
+
+`[workspace.package] version` is now `0.1.68` (`0.1.<iteration>`, `ADR-0184`). One edit: every crate
+inherits it (`version.workspace = true`), binaries embed `CARGO_PKG_VERSION`, `Cargo.lock` and
+`project.json` follow. Test fixtures (`app_version: "0.1.2"` in the slice tests,
+`test-install-sh.sh`) were intentionally not touched — they test the mechanism, not the number.
+Measured: `nekotui --version` and `nekotuid --version` both `0.1.68`; verify-static 238/0/1.

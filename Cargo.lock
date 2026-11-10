@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "neko-api"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "async-stream",
  "axum",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "neko-control"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "futures-util",
  "hex",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "neko-domain"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "serde",
  "serde_json",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "neko-import"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "neko-platform"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "clipboard-win",
  "crossterm_winapi",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "neko-runtime"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "neko-store"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "neko-domain",
  "rusqlite",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "neko-tui"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "chrono",
  "crossterm",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "nekotui"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "anyhow",
  "clap",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "nekotui-helper"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "anyhow",
  "clap",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "nekotui-win-helper"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "anyhow",
  "clap",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "nekotuid"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "anyhow",
  "clap",
@@ -4164,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.2"
+version = "0.1.68"
 dependencies = [
  "anyhow",
  "clap",

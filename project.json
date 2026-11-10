@@ -14,7 +14,7 @@
     "edition": "2024",
     "rustVersion": "1.98.0",
     "toolchainPinned": "rust-toolchain.toml (1.98.1)",
-    "workspaceVersion": "0.1.2",
+    "workspaceVersion": "0.1.68",
     "workspaceMembers": 13,
     "members": [
       "crates/neko-domain",

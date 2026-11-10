@@ -198,3 +198,28 @@ A machine that genuinely cannot start a native daemon still falls back to Docker
 warning; that is now the last resort it was meant to be. A distribution that is not the default is
 still found only from its environment variable or because it runs — stated in §7 rather than built
 speculatively.
+
+---
+
+## 10. Follow-up: the workspace version is now the iteration
+
+The workspace had been at `0.1.2` for sixty-five iterations, so a binary from `dist/` could not say
+which tree produced it. The version is now `0.1.68` — `0.1.<iteration>` while the project is counted
+in iterations (`ADR-0184`).
+
+**One place, as asked.** `[workspace.package] version` in the root `Cargo.toml` is the only edit.
+Every member declares `version.workspace = true`, the three reporters embed the value at compile time
+through `env!("CARGO_PKG_VERSION")` (`bins/nekotui`, `bins/nekotuid`,
+`crates/neko-domain/src/build_meta.rs`), `cargo` rewrote the member versions in `Cargo.lock` itself,
+and `project.json`'s `workspaceVersion` mirrors it. No packaging script, installer or workflow spells
+the number — the release workflow already takes it as an input and checks it against the manifest.
+
+**Measured, not assumed:** `cargo build -p nekotui -p nekotuid` finished clean, `nekotui --version`
+and `nekotuid --version` both print `0.1.68`, and `verify-static.py` is 238 passed / 0 failed / 1
+warned — nothing in the tree pinned the old number.
+
+**Deliberately untouched:** `app_version: "0.1.2"` in the layer, chain, LAN and TUI slice tests and
+the fake `v0.1.2` release `scripts/test-install-sh.sh` builds. They assert that *whatever the build
+reports* travels into the record and the release layout; an arbitrary constant is correct there, and
+editing it every iteration would test today's value instead of the mechanism. Documents that quote
+`0.1.2` as the baseline of `nekotui.zip` are history and were left as written.

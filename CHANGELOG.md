@@ -41,6 +41,18 @@
   back to the same 192/171+21 split with no duplicate names, and an exit started from that catalog
   answers YouTube 200. A second run of the recipe is idempotent.
 
+### The version counts finished iterations
+
+- **The workspace is `0.1.68`** — `0.1.<iteration>` while the project is counted in iterations. The
+  number is written once, in `[workspace.package] version` of the root `Cargo.toml`; every member
+  inherits it (`version.workspace = true`) and the binaries report it through
+  `env!("CARGO_PKG_VERSION")`, so a rebuild bumps `nekotui --version`, `nekotuid` and the
+  connection's `app_version` with no other edit (`ADR-0184`).
+- `project.json`'s `workspaceVersion` mirrors the manifest; nothing reads it at build time.
+- Test fixtures and test-only scripts keep their own constants (`app_version: "0.1.2"` in the slice
+  tests, `test-install-sh.sh`'s fake release): they check that whatever the build reports travels
+  into the record and the release layout, not that the number is today's.
+
 ### A boot with no interface restores on the carrier that forwards
 
 - **The restore after a reboot is the daemon's own, and it was landing the exit on Docker Desktop.**
