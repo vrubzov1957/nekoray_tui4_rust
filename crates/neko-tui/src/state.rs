@@ -4,7 +4,8 @@ use neko_domain::{
     ProfileMode, PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot,
     RuntimeSnapshot, RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind,
     SplitRule, StatusSnapshot, Subscription, SystemProxyStatus, TestOutcome, TrafficPoint,
-    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategySummary, ZapretTestDegree,
+    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId, ZapretStrategySummary,
+    ZapretTestDegree,
 };
 use std::{
     cmp::Ordering,
@@ -1046,6 +1047,16 @@ pub struct UiState {
     /// The zapret catalog, loaded lazily. Needed to pick a strategy for the `z` toggle, because that
     /// button has no selection of its own until the virtual group exists (§4.2).
     pub zapret_catalog: neko_control::ZapretCatalog,
+    /// The row a running sweep is measuring **right now**, TUI-local and never persisted.
+    ///
+    /// `TestOutcome::Testing` is an event, not a store row: `zapret_record_test` never writes it, so
+    /// every full catalog re-read (`OperationFinished`, a restore, a late `PendingZapret`) arrives
+    /// without it and the row falls back to its previous verdict while the probe is still running.
+    /// That is the "status testing disappears" regression `ADR-0197` records. The id is remembered
+    /// by the one function that applies patches, and [`Self::replace_zapret_catalog`] re-applies the
+    /// transient verdict to that row after every replacement. One owner, one writer: no second
+    /// place decides which row is in flight.
+    pub zapret_in_flight: Option<ZapretStrategyId>,
     /// The container exits, or `None` before anything has asked for them.
     ///
     /// `Option` rather than an empty list, because "we have not looked" and "there are none" are
@@ -1333,6 +1344,7 @@ impl UiState {
             zapret: ZapretEngineSnapshot::default(),
             dns: neko_domain::DnsSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
+            zapret_in_flight: None,
             zapret_exits: None,
             // A rebuild cannot be mid-transaction: the operations list comes from the bootstrap's
             // own status, so the hold is re-taken by `upsert_operation` the moment a running
@@ -1858,7 +1870,55 @@ impl UiState {
         row.last_test = outcome;
         row.last_test_degree = degree;
         row.update_rev = update_rev;
+        // The one place that knows which row is in flight. An announcement sets it; any later
+        // observation of that row (the step's patch, a restore, or a re-emitted row) clears it. A
+        // refused patch returns above and moves nothing, so a stale announcement cannot win.
+        if outcome == Some(TestOutcome::Testing) {
+            self.zapret_in_flight = Some(*id);
+        } else if self.zapret_in_flight == Some(*id) {
+            self.zapret_in_flight = None;
+        }
         true
+    }
+
+    /// Replace the whole catalog and keep the in-flight row visible (`ADR-0197`).
+    ///
+    /// Every full re-read goes through here. A plain assignment silently drops
+    /// [`TestOutcome::Testing`], because the store never persists it and a freshly read row therefore
+    /// holds only its previous verdict. Re-applying the transient verdict at the row's **own**
+    /// revision keeps the step's later patch — which carries the bumped revision — able to replace
+    /// it, and keeps the revision out of the business of a value no store wrote.
+    pub fn replace_zapret_catalog(&mut self, catalog: neko_control::ZapretCatalog) {
+        self.zapret_catalog = catalog;
+        self.reapply_zapret_in_flight();
+    }
+
+    fn reapply_zapret_in_flight(&mut self) {
+        let Some(id) = self.zapret_in_flight else {
+            return;
+        };
+        let Some(row) = self
+            .zapret_catalog
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.strategies.iter_mut())
+            .find(|strategy| strategy.id == id)
+        else {
+            // The row is gone. A marker for a row no step patch can ever name would be re-applied
+            // forever, so the replacement that removed the row also ends the in-flight state.
+            self.zapret_in_flight = None;
+            return;
+        };
+        row.last_test = Some(TestOutcome::Testing);
+        row.last_test_degree = None;
+    }
+
+    /// Forget the in-flight row when the operation that owned it has finished.
+    ///
+    /// A cancelled or failed sweep can end between the announcement and the step that would have
+    /// replaced it. The step's patch normally clears the marker; this is the path that has no step.
+    pub fn clear_zapret_in_flight(&mut self) {
+        self.zapret_in_flight = None;
     }
 
     /// The strategy the `Zapret` view's cursor is on.
@@ -4467,6 +4527,90 @@ mod group_view_tests {
             state.zapret_strategies()[0].last_test,
             Some(TestOutcome::Reachable)
         );
+    }
+}
+
+/// The in-flight row is TUI-local state, not a store row (`ADR-0197`).
+#[cfg(test)]
+mod zapret_in_flight_tests {
+    use super::*;
+
+    /// A catalog read while a probe is running does not carry `testing…` — the store never writes
+    /// that verdict — so a plain assignment used to make the status vanish mid-step.
+    #[test]
+    fn an_in_flight_row_survives_a_full_catalog_replacement() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", false), ("second", false)]);
+        let id = state.zapret_strategies()[0].id;
+        assert!(state.apply_zapret_strategy_patch(&id, 4, Some(TestOutcome::Testing), None));
+        assert_eq!(state.zapret_in_flight, Some(id));
+
+        // A replacement whose rows carry their previous verdicts and the *same* revision.
+        let mut fresh = test_zapret_catalog(&[("first", false), ("second", false)]);
+        fresh.groups[0].strategies[0].id = id;
+        fresh.groups[0].strategies[0].last_test = Some(TestOutcome::Unreachable);
+        fresh.groups[0].strategies[0].update_rev = 4;
+        state.replace_zapret_catalog(fresh);
+
+        assert_eq!(
+            state.zapret_strategies()[0].last_test,
+            Some(TestOutcome::Testing),
+            "the overlay is re-applied after the catalog is replaced"
+        );
+        assert!(
+            state.zapret_strategies()[0].last_test_degree.is_none(),
+            "and the previous run's numbers are still gone"
+        );
+        assert_eq!(
+            state.zapret_strategies()[0].update_rev,
+            4,
+            "no revision was invented for a value the store never wrote"
+        );
+        assert_eq!(
+            state.zapret_strategies()[1].last_test,
+            None,
+            "only the row actually in flight is marked"
+        );
+        assert_eq!(state.zapret_in_flight, Some(id));
+
+        // The step's patch arrives on the bumped revision and replaces the announcement.
+        assert!(state.apply_zapret_strategy_patch(&id, 5, Some(TestOutcome::Reachable), None));
+        assert_eq!(state.zapret_in_flight, None);
+        assert_eq!(
+            state.zapret_strategies()[0].last_test,
+            Some(TestOutcome::Reachable)
+        );
+    }
+
+    /// A finished or cancelled sweep has no step patch coming, so the operation's end must clear
+    /// the marker. A replacement of the row the sweep never reported must not resurrect it.
+    #[test]
+    fn a_finished_sweep_clears_the_in_flight_row() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", false)]);
+        let id = state.zapret_strategies()[0].id;
+        assert!(state.apply_zapret_strategy_patch(&id, 2, Some(TestOutcome::Testing), None));
+
+        state.clear_zapret_in_flight();
+        let mut fresh = test_zapret_catalog(&[("first", false)]);
+        fresh.groups[0].strategies[0].id = id;
+        fresh.groups[0].strategies[0].update_rev = 2;
+        state.replace_zapret_catalog(fresh);
+
+        assert_eq!(state.zapret_strategies()[0].last_test, None);
+    }
+
+    /// A catalog that no longer holds the announced row ends the in-flight state instead of
+    /// keeping a marker no step patch could ever clear.
+    #[test]
+    fn a_replacement_that_removes_the_row_ends_the_in_flight_state() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", false)]);
+        let id = state.zapret_strategies()[0].id;
+        assert!(state.apply_zapret_strategy_patch(&id, 2, Some(TestOutcome::Testing), None));
+
+        state.replace_zapret_catalog(neko_control::ZapretCatalog::default());
+        assert_eq!(state.zapret_in_flight, None);
     }
 }
 

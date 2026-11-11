@@ -1058,7 +1058,10 @@ fn refresh_zapret_engine(client: &Client, rt: &tokio::runtime::Handle, state: &m
 /// just acted already holds the authoritative one.
 fn refresh_zapret_catalog(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
     if let Ok(catalog) = rt.block_on(client.zapret_catalog()) {
-        state.zapret_catalog = catalog;
+        // Through the funnel, not a plain assignment: a catalog read while a sweep is mid-step does
+        // not carry `testing…` (the store never persists it), and the row would otherwise fall back
+        // to its previous verdict while the probe is still running (`ADR-0197`).
+        state.replace_zapret_catalog(catalog);
     }
 }
 
@@ -1094,7 +1097,7 @@ fn apply_pending_zapret(state: &mut UiState, joined: Result<ZapretReads, tokio::
         return;
     };
     if let Some(catalog) = reads.catalog {
-        state.zapret_catalog = catalog;
+        state.replace_zapret_catalog(catalog);
     }
     if let Some(engine) = reads.engine {
         state.zapret = engine;
@@ -1727,7 +1730,7 @@ fn apply_pending_plane(
         state.zapret = zapret;
     }
     if let Some(catalog) = outcome.catalog {
-        state.zapret_catalog = catalog;
+        state.replace_zapret_catalog(catalog);
     }
     if let Some(exits) = outcome.exits {
         // Recorded rather than adopted, so a transition that re-read the list cannot be the moment an
@@ -6119,6 +6122,11 @@ fn apply_backend_event(
             // outside the view. The per-strategy observations arrive on their own event, so this is
             // only about the flag the sweep moved as a side effect of measuring.
             if snapshot.kind == OperationKind::ZapretTest {
+                // No future step patch can clear an in-flight row now. A cancelled or failed sweep
+                // may have ended between the announcement and the step that would have replaced it,
+                // so clearing **before** the read-back is what stops the overlay from painting
+                // `testing…` onto a sweep that is over (`ADR-0197`).
+                state.clear_zapret_in_flight();
                 refresh_zapret_catalog(client, rt, state);
             }
             // A finished **restore** moved the raw tier and told nobody. Its whole zapret half is

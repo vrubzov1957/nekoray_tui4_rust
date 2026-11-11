@@ -1,0 +1,204 @@
+# Near-duplicate zapret strategies — a DOCUMENTATION-ONLY registry.
+#
+# STATUS: not read by any seeding, import, pack or filter path. `neko_import::zapret::known_duplicates`
+# parses this file at build time (and a test parses `EMBEDDED`) so a malformed entry fails the gates,
+# but the parsed list has no production caller. Nothing here is skipped, hidden or de-duplicated.
+# By contrast, `known-bad.toml` is a real `SeedFilter` input: adding an entry there REMOVES a row.
+# See ADR-0198 for the decision to keep the two apart.
+#
+# The question this file answers
+# ------------------------------
+# The `zapretgui` supplier ships 140 nfqws1 rows and 2 nfqws2 rows, and the maintainer's note said
+# they were "different versions of Flowseal under different masks". Command-line comparison does NOT
+# support that reading: the best raw argv-line Jaccard against any Flowseal preset is 0.681 and that
+# overlap is boilerplate (`--blob=`, `--lua-init`, `--wf-*`) — only 2 of 19 `--lua-desync` lines are
+# shared. IR token Jaccard over all 140x22 z1 and 2x19 z2 pairs peaks at 0.349. There is therefore
+# NO strict near-duplicate between a zapretgui row and a Flowseal row in the shipped catalog.
+#
+# What is true is a lineage: 21 `general ... 1.9.9a game filter [zapretgui]` rows share the Flowseal
+# `general ...` names and the same desync families, but carry a 40-profile game-filter preamble the
+# Flowseal originals do not have, and the two z2 ALT9 rows are ZapretGUI's own zapret2 presets of the
+# ALT9 family. The strict near-duplicate that does exist is INSIDE zapretgui: 1.9.4 vs 1.9.5 of z2
+# ALT9 differ by one header line and fifteen identical substitutions.
+#
+# Each entry is one claim, with the evidence that claim rests on. A pair whose names merely resemble
+# each other is recorded with `relationship = "name-only"` so a future pass does not promote it to a
+# duplicate on the strength of the name. Entries without a measurement or a file-level comparison are
+# opinions and are deliberately NOT entries: the 21-row lineage is described in this header, and only
+# the pairs with concrete counts below are listed.
+#
+# Schema
+# ------
+# [[duplicate]]
+# source            = "zapretgui" | "flowseal" | "bolvan"   # upstream supplier, NOT the display suffix
+# engine            = "z1" | "z2"                          # nfqws1 / nfqws2
+# name              = "<upstream name, without the [source] suffix>"
+# analogue_source   = "<supplier of the strategy it is compared with>"
+# analogue_engine   = "z1" | "z2"
+# analogue_name     = "<upstream name>"
+# relationship      = "strict-near-duplicate" | "same-lineage" | "name-only"
+# differences       = "<what actually differs, including whether it is functional or cosmetic>"
+# evidence          = "<file paths, digests, counts or a measured comparison>"
+#
+# `strict-near-duplicate` = same mechanism with only cosmetic/parameter edits;
+# `same-lineage`          = shared ancestry and family, with meaningful functional differences;
+# `name-only`             = NOT a duplicate: recorded so the shared name is not mistaken for one.
+
+# ---------------------------------------------------------------------------------------------
+# The one genuine near-duplicate: two zapret2 ALT9 releases from the same supplier.
+# ---------------------------------------------------------------------------------------------
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z2"
+name = "general ALT9 1.9.5"
+analogue_source = "zapretgui"
+analogue_engine = "z2"
+analogue_name = "general ALT9 1.9.4"
+relationship = "strict-near-duplicate"
+differences = """Only 16 of 241 lines differ: the `# Preset:` header, and fifteen identical
+`--lua-desync=hostfakesplit` substitutions that change
+`host=ozon.ru:tcp_ts=-1000:tcp_md5:repeats=4` to
+`host=www.google.com:repeats=4:tcp_ts=-600000`. Every other line — all eight `--lua-init` modules,
+all 19 prose `--name` lines, all 18 profile boundaries — is byte-identical. The substitution is a
+functional change (target host, timestamp value and the `tcp_md5` fooling marker), not a cosmetic
+one, but the two command lines are otherwise the same strategy."""
+evidence = """`diff fixtures/zapret2/presets/zapretgui/general ALT9 1.9.4.txt \
+fixtures/zapret2/presets/zapretgui/general ALT9 1.9.5.txt`: 30 changed lines = 15 pairs; both
+files are 241 lines. sha256 bdd979605ba24845e14aa3ed988862264c705c4de6eae070371190ab75dc2327 (1.9.4)
+and 5df47e9292b255d8b8d7bf68bd819c15ad71f5aecbcf3aedee670fde72875933 (1.9.5). Both are installed
+as `general ALT9 1.9.4/1.9.5 [zapretgui]` at sort 4000/4010 and both measured `reachable 9/9`."""
+
+# ---------------------------------------------------------------------------------------------
+# The ALT9 lineage: ZapretGUI's zapret2 presets vs Flowseal's zapret1 original.
+# ---------------------------------------------------------------------------------------------
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z2"
+name = "general ALT9 1.9.4"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general ALT9"
+relationship = "same-lineage"
+differences = """Shared ancestry (`hostfakesplit`, `www.google.com`/`ozon.ru`, `ts`/`md5sig`
+fooling), but a different engine dialect and a much larger recipe: ZapretGUI carries 19 profiles,
+8 `--lua-init` modules, `BuiltinVersion: 2.25` and 19 prose `--name` lines; Flowseal's
+`general (ALT9).bat` (tag 1.10.3) has 9 profiles, no `--name` lines and a window of `12`. Sixteen
+`tcp_ts=-1000` occurrences are ZapretGUI-specific, while the Flowseal corpus uses `-600000`."""
+evidence = """`fixtures/zapret2/presets/zapretgui/general ALT9 1.9.4.txt` (241 lines,
+18 `--new`, 8 `--lua-init`, 19 `--name`) vs `fixtures/zapret/bat/general-alt9.bat` (38 lines,
+8 `--new`); `docs/zapret-z1-to-z2-adaptation.md` §7.1 counts 16 x `-1000` in ZapretGUI against
+80 x `-600000` in Flowseal. Iteration 26 report §26 describes the 21 ZapretGUI `general*` presets
+as Flowseal lineage, not copies."""
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z2"
+name = "general ALT9 1.9.5"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general ALT9"
+relationship = "same-lineage"
+differences = """Same lineage as `1.9.4`, with the fifteen `hostfakesplit` substitutions above.
+Its `tcp_ts=-600000` now matches the Flowseal default recorded in the adaptation document, so this
+release is closer on that one parameter — but the 19-profile zapret2 recipe, the eight Lua modules
+and the `BuiltinVersion: 2.25` dialect are still ZapretGUI's own, not a port of the 9-profile
+Flowseal `.bat`."""
+evidence = """`fixtures/zapret2/presets/zapretgui/general ALT9 1.9.5.txt`; the `diff` quoted in
+the `1.9.5`/`1.9.4` entry above; `docs/zapret-z1-to-z2-adaptation.md` §7.1. Note the Flowseal z2
+pack (`packaging/zapret-pack/curated.toml`, 19 presets) contains NO ALT9 at all — the only z2 ALT9
+rows in the catalog are these two ZapretGUI entries."""
+
+# ---------------------------------------------------------------------------------------------
+# The `1.9.9a game filter` family: 21 rows sharing Flowseal names, with a large extra preamble.
+# Four representative pairs with measured counts are listed; the remaining family members share the
+# same 48-vs-8 `--new` shape and are described in the header rather than asserted one by one.
+# ---------------------------------------------------------------------------------------------
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z1"
+name = "general ALT2 1.9.9a game filter"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general ALT2"
+relationship = "same-lineage"
+differences = """49 profiles (48 `--new`) against 9 (8 `--new`): the ZapretGUI release prefixes the
+family recipe with a roughly 40-profile game-filter block, uses a `1024-65535` window where
+Flowseal's is `12`, and is a different upstream release. IR token Jaccard is 0.200. These are not
+cosmetic differences — the extra profiles change which flows the strategy claims."""
+evidence = """`fixtures/zapret/corpus/winws1/general ALT2 1.9.9a (game filter).txt` (48 `--new`)
+vs `fixtures/zapret/bat/general-alt2.bat` (8 `--new`); iteration 70 argv/IR comparison."""
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z1"
+name = "general ALT9 1.9.9a game filter"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general ALT9"
+relationship = "same-lineage"
+differences = """Same 49-vs-9 profile split and the same game-filter window as the ALT2 member;
+the `1.9.9a` score is what the whole family shares, not a copy of the Flowseal `general ALT9`
+command line. Not to be confused with the two z2 `general ALT9 1.9.4/1.9.5` rows above."""
+evidence = """`fixtures/zapret/corpus/winws1/general ALT9 1.9.9a (game filter).txt` (48 `--new`)
+vs `fixtures/zapret/bat/general-alt9.bat` (8 `--new`); iteration 70 argv/IR comparison."""
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z1"
+name = "general FAKE TLS AUTO ALT2 1.9.9a game filter"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general FAKE TLS AUTO ALT2"
+relationship = "same-lineage"
+differences = """The `FAKE TLS AUTO` mechanisms survive, but the game-filter preamble makes it
+49 profiles against 9. Iteration 70 measured the same 1.9.9a score for this pair as for ALT9."""
+evidence = """`fixtures/zapret/corpus/winws1/general FAKE TLS AUTO ALT2 1.9.9a (game filter).txt`
+(48 `--new`) vs `fixtures/zapret/bat/general-fake-tls-auto-alt2.bat` (8 `--new`)."""
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z1"
+name = "general SIMPLE FAKE ALT2 1.9.9a game filter"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general SIMPLE FAKE ALT2"
+relationship = "same-lineage"
+differences = """Same family shape: 49 profiles against 9, with the game-filter block in front.
+The shared `SIMPLE FAKE` name is the whole of the resemblance at command-line level."""
+evidence = """`fixtures/zapret/corpus/winws1/general SIMPLE FAKE ALT2 1.9.9a (game filter).txt`
+(48 `--new`) vs `fixtures/zapret/bat/general-simple-fake-alt2.bat` (8 `--new`)."""
+
+# ---------------------------------------------------------------------------------------------
+# Name-only pairs: explicitly NOT duplicates, recorded so a later sweep does not promote them.
+# ---------------------------------------------------------------------------------------------
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z1"
+name = "alt9_190b"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general ALT9"
+relationship = "name-only"
+differences = """NOT a duplicate. `alt9_190b` is a 28-profile, 264-line preset imported from its
+own `bat/alt9_190b.txt`; `general ALT9 [flowseal]` is a 9-profile, 38-line `.bat` from tag 1.10.3.
+Only the `ALT9` token is shared. IR token Jaccard 0.333."""
+evidence = """`fixtures/zapret/corpus/winws1/alt9_190b.txt` (27 `--new`, 264 lines) vs
+`fixtures/zapret/bat/general-alt9.bat` (8 `--new`, 38 lines); iteration 70 argv/IR comparison."""
+
+[[duplicate]]
+source = "zapretgui"
+engine = "z1"
+name = "alt_190b"
+analogue_source = "flowseal"
+analogue_engine = "z1"
+analogue_name = "general ALT"
+relationship = "name-only"
+differences = """NOT a duplicate: 27 profiles / 266 lines against 9 / 38, IR token Jaccard
+0.349. The `190b/191/181/182/161` rows, `YTDisBystro_*`, `mgts*`, `discordfake` and `valorant`
+have no Flowseal command-line analogue in the shipped corpus."""
+evidence = """`fixtures/zapret/corpus/winws1/alt_190b.txt` (26 `--new`, 266 lines) vs
+`fixtures/zapret/bat/general-alt.bat` (8 `--new`, 38 lines); iteration 70 argv/IR comparison."""

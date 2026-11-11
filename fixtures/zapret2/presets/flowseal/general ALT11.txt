@@ -96,7 +96,7 @@
 --filter-tcp=2053,2083,2087,2096,8443
 --hostlist-domains=discord.media
 --lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000
---lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8:tcp_ts=-600000
+--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8
 
 --new
 
@@ -105,7 +105,7 @@
 --out-range=-d8
 --lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000
 --payload=tls_client_hello,http_req
---lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8:tcp_ts=-600000
+--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8
 
 --new
 
@@ -114,7 +114,7 @@
 --out-range=-d8
 --lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000
 --payload=tls_client_hello,http_req
---lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8:tcp_ts=-600000
+--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8
 
 --new
 
@@ -132,7 +132,7 @@
 --hostlist=lists/whatsapp.txt
 --out-range=-d10
 --lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000
---lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8:tcp_ts=-600000
+--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:repeats=8
 
 --new
 
@@ -141,7 +141,7 @@
 --payload=tls_client_hello
 --lua-desync=fake:blob=tls_max:repeats=8:tcp_ts=-600000
 --payload=tls_client_hello,http_req
---lua-desync=multisplit:pos=2:seqovl=664:seqovl_pattern=tls_max:repeats=8:tcp_ts=-600000
+--lua-desync=multisplit:pos=2:seqovl=664:seqovl_pattern=tls_max:repeats=8
 
 --new
 
@@ -159,4 +159,4 @@
 --payload=tls_client_hello
 --lua-desync=fake:blob=tls_max:repeats=8:tcp_ts=-600000
 --payload=tls_client_hello,http_req
---lua-desync=multisplit:pos=2:seqovl=664:seqovl_pattern=tls_max:repeats=8:tcp_ts=-600000
+--lua-desync=multisplit:pos=2:seqovl=664:seqovl_pattern=tls_max:repeats=8

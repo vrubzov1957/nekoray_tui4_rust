@@ -1,5 +1,227 @@
 # Changelog
 
+## Unreleased — iteration 70
+
+### A TLS mod follows the blobs it modifies, so eleven strategies start
+
+- **`--dpi-desync-fake-tls-mod` is positional in `nfqws`, and the compiler emitted it first.** The flag
+  rewrites `tls_fake_last` — the blob the *preceding* `--dpi-desync-fake-tls` loaded — and every blob
+  after it inherits the value (`nfq/nfqws.c:3028`, `:3043`). Emitted among the profile-level flags it
+  therefore landed on **every** blob, including the four-byte literals some presets keep beside a real
+  ClientHello, and `onetime_tls_mod` refused the strategy with `could not mod tls` (`:1529`, `:3519`).
+  A second ordered list, `AFTER_FAKES_FLAG_ORDER`, now emits it after the fakes (`ADR-0191`).
+- The `FAKE TLS AUTO` family is unaffected and is now covered by a test: a profile with **no** explicit
+  fake still gets the flag, because `dp_fake_defaults` (`nfq/params.c:245`) builds the default
+  ClientHello after argv parsing and copies `tls_mod_last` into it.
+- Measured in the exit image: `original_bolvan_v2_badsum_1` dies with `could not mod tls` before the
+  change and reaches `setpcap: Operation not permitted` after it. 11 catalog rows.
+
+### A repeated `--dpi-desync` replaces instead of accumulating
+
+- **`nfqws` assigns its three desync slots on every occurrence** (`nfq/nfqws.c:2602-2615`), so a second
+  `--dpi-desync` in one profile keeps only the last. `parse_modes` appended, which turned the corpus's
+  `multidisorder` followed by `multisplit` into `multidisorder,multisplit` — a combination the engine
+  refuses with `invalid desync combo`. It now assigns (`ADR-0192`).
+- **`--dpi-desync=none` is refused rather than skipped.** `desync_mode_from_string`
+  (`nfq/desync.c:187-225`) has no `none` arm and returns `DESYNC_INVALID`, which the engine turns into
+  `invalid dpi-desync mode` + `exit_clean(1)` (`nfq/nfqws.c:2611`). Skipping it shipped the *earlier*
+  mode for a source that had switched desync off. Nothing in the corpus spells it.
+- Measured: `original_bolvan_v2_badsum_test` died with `invalid desync combo : multidisorder+multisplit`
+  and now reaches `setpcap`.
+
+### A `--dpi-desync-fakedsplit-pattern` that names a file is a blob
+
+- **The field was `Option<String>`, so the corpus's `bin/` prefix survived into the argv and the file
+  was never staged.** The engine loads the flag through `load_file_or_exit` (`nfq/nfqws.c:2930`) — the
+  same function every `--dpi-desync-fake-*` uses — so a name is a file and has to be an asset.
+  `Technique::FakedSplit::pattern` is now `Option<FakePayload>`, the importer parses it with the blob
+  parser (refusing `!`, which is special-cased only for `--dpi-desync-fake-tls`), `asset_names` registers
+  it, and the asset walk collects it (`ADR-0193`). `0x00` stays a literal — 43 of 46 occurrences.
+- Measured: `bystro292_2` and `ytdisbystro-31-2` died with `could not read bin/tls_clienthello_N.bin`
+  and now reach `setpcap`.
+
+### `known-bad.toml` is empty, because all six of its entries were our defects
+
+- The seed filter listed six `unusable` rows and one `harmful`. The six are exactly the three defects
+  above, and the file now says so and lists nothing: an entry belongs there only when a strategy
+  **cannot be launched at all**, and none of the 186 rows is in that state (`ADR-0188` unchanged).
+- The `harmful` entry, `general ALT11 [flowseal·z2]`, was removed on the maintainer's rule: `harmful` is
+  a measurement of this network on one day, not a property of a strategy that runs. It stays in the
+  catalog and stays visible.
+- The header no longer calls itself a proposal — it has been read by `SeedFilter` since iteration 69 —
+  and the test that asserted "seven entries" now asserts that every entry is complete instead, so a
+  legitimately empty file is not a test failure.
+
+### The z1→z2 adaptation contract is written down, and the z2 bundles are audited
+
+- **`docs/zapret-z1-to-z2-adaptation.md`**: both pinned engines (`nfqws` v72.13, `nfqws2` v1.0.6 /
+  `lua_compat 6`) and the corpus pins, one row per zapret1 knob with its zapret2 spelling and the source
+  line that justifies it, the three mechanism differences a naive port gets wrong, a ten-line checklist,
+  and the deviations the vendored corpus already carries.
+- **The one that matters is `tcp_ts_up`**: `nfqws1` put the TCP timestamp option first, `nfqws2` does
+  not, and Linux then *accepts* a forged bad-ack segment — so a port of a `fooling=ts` strategy must
+  carry `tcp_ts_up` on the step that forges the ack (`zapret2/docs/manual.md:3629`,
+  `lua/zapret-lib.lua:924`).
+- **`lab/z2/z2_bundle_audit.py`** checks every zapret2 bundle the product exports: each `--blob`,
+  hostlist, ipset and `--lua-init` resolves; each `--lua-desync` names a function the pinned lua or the
+  bundle defines; `--qnum` agrees with the nftables rule. **21/21 clean** — the zapret2 load path has no
+  reference defect, so a "blue" row is not explained by loading.
+
+### One ported preset violated the contract, and a lint now refuses that class
+
+- **`general FAKE TLS AUTO v2` forged `tcp_ack=-66000` on twelve steps and carried no `tcp_ts_up`**,
+  while its sibling `general FAKE TLS AUTO` carries it on all twelve — the golden IR says it in one
+  line: the sibling has `tcp_ack: 12, tcp_ts_up: 12`, `v2` has `tcp_ack: 12`. That is the `tcp_ts_up`
+  rule broken in a strategy the pack ships. Twelve `:tcp_ts_up` tokens were added; nothing else was
+  touched. `rawsend_dissect_segmented` applies the step's own arguments as fooling when no explicit set
+  is passed (`lua/zapret-lib.lua:1235-1236`), so the flag is consumed by `multidisorder` exactly as by
+  `fake` — the omission was consequential on all twelve, not only on the six `fake` steps.
+- **`scripts/zapret-z2-port-lint.py`** enforces the four structural rules of the adaptation contract —
+  no zapret1 flag in a zapret2 preset, `tcp_ts_up` on every step that forges `tcp_ack`, every `blob=`
+  resolves, `zapret-lib` loads first. **22/22 presets pass** after the correction, and the mutation
+  probe (removing the twelve tokens again) fails with twelve findings. It is step 2 of the re-vendor
+  procedure, so the defect fails a command instead of shipping.
+- **The pack's revision moved `2026.10.6` → `2026.11.2`**, because `pack_install` reconciles by slug and
+  an unchanged id would report the previous bytes as "19 unchanged". `fixtures/zapret2/README.md` gains
+  a correction table with the new digest, so its "verbatim" claim stays true.
+- Verified end-to-end: `nekotui zapret export` of the corrected strategy writes
+  `tcp_ack=-66000:tcp_ts_up` on all twelve steps of the `argv.txt` a container is started from.
+
+### The z1↔z2 parity is measured, and the ports are not rewritten (`ADR-0194`)
+
+- **Measured on real video, wave-aware**: 16 blocks, 10 open, one shared media URL per block (a per-arm
+  `yt-dlp -g` compares CDN nodes, not strategies — run 2 proved it), randomised order inside a block.
+  The z2 port of `ALT13` and the two hand-ports of `SIMPLE FAKE` behave like their zapret1 sources:
+  `alt13z1` 9/10, `bobr`/`sfz1`/`sfz2`/`sfz2nots` 8/10, no systematic loser.
+- **Discord, as far as it can be measured without an account**: `discord.com/api/v9/gateway`,
+  `cdn.discordapp.com` and `media.discordapp.net` all fail from a direct connection on this network
+  (`000`) and are answered by **every** arm — 200, 403 and 401, the last two being Discord's own answers
+  to an unsigned request. The z1 and z2 arms are indistinguishable. A media *stream* stays unmeasured:
+  it needs a signed URL.
+- **The `tcp_ts_up` experiment was mis-designed and the run said so**: `general SIMPLE FAKE` forges
+  `tcp_ts` and no `tcp_ack`, so `sfz2` and `sfz2nots` are identical by construction. Their agreement in
+  all ten blocks is a negative control that behaved as predicted, not evidence about the rule. Both
+  defects of the design are written into §5.2 rather than quietly fixed.
+- **The ports stay text.** Rewriting the 19, or generating them from the Flowseal `.bat` corpus, would
+  produce a corpus only this project can regenerate — the next upstream release could not be ported by
+  anyone else. The format stays the community's, the structure is linted, the meaning is measured
+  (`ADR-0194`).
+- No zapret1 equivalent is written for a zapret2 Lua module: `nfqws` has no Lua, so the mapping is
+  one-way. What a port owes is that a module is declared, carried and hashed — which `ADR-0186` already
+  does and the bundle audit already checks.
+- The two seeding-filter integration tests no longer pin `known-bad.toml`'s contents. They derive their
+  expectation from the list, so an empty list reads as "149 of 149 install" — the regression test for the
+  three compiler fixes — and the filter's wiring is tested separately against a list the test owns.
+
+### The live catalog is re-seeded, the lab is unloaded, and a placeholder is reported at import
+
+- **A closed TUI, a backup, then a user-shaped seed.** All zapret rows were deleted from the platform
+  home (`~/Library/Application Support/NekoTUI/catalog-v1.sqlite3`) and the pipeline run in the user's
+  order: `import` → `pack install` → `pack-install-bobr` → `import-suppliers` →
+  `pack-install-zapretgui`. **193 rows** (171 zapret 1 + 22 zapret2), no duplicate names, no active, no
+  `unusable`, `integrity_check` ok. `NEKOTUI_HOME` is not a way to name that home — `AppPaths::under`
+  adds a `data/` segment — and `scripts/zapret-ctr.sh` already unsets it for the `package` home.
+- **Only `pack-v1.jsonl.deflate` moves.** Three packs, three allowlists, three golden IR directories,
+  three `pack_id`s. All 19 `fixtures/zapret2/ir/` files change because `pack_id` is in every strategy's
+  provenance; only one has a content change. `bobr-v1` and `zapretgui-z2-v1` are untouched, all three
+  `zapret-pack-check` runs are byte-for-byte "up to date", and only `pack-v1` is `include_bytes!`-ed
+  into the binary. `fixtures/zapret2/README.md` now says so.
+- **A fill-in placeholder is reported rather than discovered at launch.** `bystro292_1/2` ship
+  `--ipset-ip=XXX.XXX.XXX.XXX/XX`; nfqws1's `parse_ip_list` cannot read it and exits 1 before it
+  touches a packet. The raw option is still emitted verbatim — the preset is a template the user edits —
+  but the import now raises `placeholder_value` naming the flag and the startup failure. Three tests pin
+  the rule, its false-positive boundary and the two corpus files. Nothing goes into `known-bad.toml`.
+- The twelve test containers are stopped, removed and pruned; ports 2080–3030 are free. The packaged
+  binary was rebuilt and its `zapret export` of three strategies is byte-identical to the debug build's,
+  so the three compiler fixes travel into `dist/`.
+- The workspace version moves to **0.1.70** (`ADR-0184`: `0.1.<iteration>`), in `Cargo.toml`,
+  `Cargo.lock` and `project.json`'s `workspaceVersion`. Final gates: fmt / both checks clean,
+  **1694 passed / 13 failed / 6 ignored** (the 13 are the standing sandbox refusals), verify-static
+  238 passed.
+
+### A tester verdict explains itself, a sweep re-measures, and duplicates are only documented
+
+- **`harmful` and `error` now write the comparison that decided them into `test_reason`.** Iteration 69
+  wired that column to `unusable` only, so the seven `harmful` rows in the live catalog held `''`
+  beside an empty `0/0` degree — a one-word verdict nobody could check. `verdict_reason()` builds the
+  sentence from the run's own probes and baseline (`0/9 … while 2/2 control endpoints answered on the
+  machine's own path`), and the CLI's `why` line now prints it for every non-numeric verdict. Numeric
+  verdicts still clear the column. `ADR-0195` amends `ADR-0190`'s two decisions; the TUI stays one word.
+- **The seven rows are re-measured, not backfilled.** They were measured at 17:36–17:45, before the
+  `tcp_ts_up` correction to `general FAKE TLS AUTO v2` was packed, so at least that verdict described an
+  argv the catalog no longer holds. A known-good control (`general ALT9 1.9.4 [zapretgui]`, 9/9 over
+  h1 and h2) proved the tier and the network healthy first; then each row was re-run with
+  `--refresh`. No DB row was edited by hand. `alt11` on zapret1 was already documented as harmful in
+  `tester.rs` (2026-10-07): its last profile claims every flow, and `fake:blob=tls_max:tcp_ts=-600000`
+  is fatal to unblocked traffic on this network. The re-seed simply measured it again — `harmful` is a
+  measurement of this network on this day, not a property written into the strategy.
+- **The z2 ALT9 rows were never lost.** `general ALT9 1.9.4 / 1.9.5 [zapretgui]` sit at sort 4000/4010
+  and both measure `reachable 9/9`. What does not exist is a **Flowseal** z2 port of `general ALT9`:
+  the pinned 19-preset `zapret2-youtube-discord` corpus never ported it, and versioned names were
+  excluded from that allowlist in iteration 26. `known-bad.toml` held seven entries, none of them an
+  ALT9; iteration 70 emptied it and all seven strategies are present in the live catalog again. There
+  is nothing to restore.
+- **Pressing `l` again measures every row from the cursor.** `sweep_step` passed `refresh = false`, so
+  a row inside §9.4's 60-second window was answered from the database in the same tick as its
+  `testing…` announcement — it looked skipped although the selector list always included it. The sweep
+  now uses the service's existing `refresh` bypass; the single-strategy `test` keeps the window, and
+  `begin_test`'s mutual exclusion still means a second `l` cancels rather than double-probing
+  (`ADR-0196`).
+- **`testing…` survives another reader replacing the catalog.** `TestOutcome::Testing` is an event, not
+  a store row, so a full re-read on `OperationFinished`, a `LayerRestore` or a late `PendingZapret`
+  used to drop it mid-probe. `UiState` now remembers the in-flight row id, all three catalog
+  assignments go through `replace_zapret_catalog`, and the sweep's end clears the marker before the
+  read-back. The store and daemon are unchanged (`ADR-0197`).
+- **`known-duplicates.toml` documents the zapretgui lineage and filters nothing.** Command-line
+  comparison does **not** support "different versions of Flowseal under different masks": the best IR
+  token Jaccard against a Flowseal row is 0.349, and the `1.9.9a game filter` family carries 48
+  `--new` markers against Flowseal's 8. The one strict near-duplicate is inside zapretgui — z2 ALT9
+  `1.9.4` vs `1.9.5`, 241 lines each, 16 different. Nine pairs are recorded with a closed
+  relationship vocabulary and file-level evidence; a validation-only loader has no production caller,
+  and a mutation-probe guard fails if anyone ever wires it into `SeedFilter` (`ADR-0198`).
+- Four more ADRs (`ADR-0195`…`ADR-0198`), four new report sections (§14–§17), and two stale claims
+  repointed: `known_bad.rs`'s module doc and §1 of `docs/zapret-z1-to-z2-adaptation.md`.
+
+
+### Six `nfqws2` presets cannot work on the pinned engine, and are corrected
+
+- **The z1/z2 asymmetry the maintainer reported has two causes, both in the preset text.** Every
+  `nfqws1` row that failed measured `unreachable`; six of nineteen `nfqws2` rows measured `harmful` —
+  traffic broken by the strategy that was supposed to fix it. Reading the pinned engine (`ADR-0199`)
+  and bisecting each row through a live container exit named them.
+- **Cause 1: a header field forged on the real payload.** `multisplit` and `multidisorder` transmit
+  `desync.dis.payload` and call `rawsend_payload_segmented` with no options, so
+  `rawsend_dissect_segmented` applies the whole `desync_opts()` fooling set to the **real** segments
+  (`lua/zapret-lib.lua:1233`, `lua/zapret-antidpi.lua:483`); `fakedsplit` passes `opts_orig` for
+  exactly this reason (`:826`) and `hostfakesplit` says «FOOLING AND REPEATS APPLIED ONLY TO FAKES»
+  (`:699`). `general ALT11` and `general FAKE TLS AUTO ALT3` carried `repeats=8:tcp_ts=-600000` on six
+  `multisplit` steps, `general FAKE TLS AUTO v2` carried `tcp_ack=-66000:tcp_ts_up:repeats=11` on six
+  `multidisorder` steps. Only the header-forging argument was removed — `repeats` measured harmless
+  (kept, `google 200` three times) and `general FAKE TLS AUTO ALT2` ships `repeats=8` and measures
+  `reachable 9/9`.
+- **Cause 2: a fake parked inside the stream.** `general ALT8`, `general FAKE TLS AUTO ALT` and
+  `general SIMPLE FAKE ALT` carried `tcp_seq=2`; the receiver keeps whichever segment arrives first, so
+  a fake shifted by two bytes overlaps the real payload by all but two and *is* the payload. They now
+  carry `tcp_seq=1000`. The corpus is a natural experiment: every preset using `2` measured `harmful`,
+  every preset using `1000` (`general ALT4`, `general FAKE TLS AUTO ALT2`) measured `reachable 9/9`.
+- **Measured end-to-end after the rebuild and re-seed:** `general FAKE TLS AUTO ALT`, `…ALT3` and
+  `…v2` went `harmful 0/9` → `reachable 9/9`; `general ALT11` → `unreachable 8/9`, `general ALT8` and
+  `general SIMPLE FAKE ALT` → `unreachable 7/9`. The catalog now holds **zero** `harmful` rows, from
+  six.
+- **The lint refuses both shapes.** `scripts/zapret-z2-port-lint.py` gains **P5** (no
+  `tcp_ts`/`tcp_ack`/`tcp_seq`/`tcp_md5` on a step that sends the real payload) and **P6** (a fake's
+  `tcp_seq` shift ≥ 1000); a mutation probe over a copy of the corpus with the corrections reverted
+  yields 29 findings across five presets (16 P5, 13 P6) and moves the summary from `22 of 22` to
+  `17 of 22`, so neither rule is vacuous.
+- **The pack records the deviation.** `pack_id` `2026.11.2` → `2026.11.3`, a correction table in
+  `curated.toml` with the reason per preset, six new digests in `fixtures/zapret2/README.md`, the two
+  causes in the pack README, and §4.5 + §7 in `docs/zapret-z1-to-z2-adaptation.md`. The allowlist's
+  ALT9 exclusion is now stated where the entries are: the `flowseal·z2` band is nineteen rows by
+  design, and the two z2 ALT9 presets are the ZapretGUI pack's (sort 4000/4010).
+- One new ADR (`ADR-0199`), a re-seeded live catalog (193 rows: 171 `nfqws1`, 22 `nfqws2`, pack
+  `2026.11.3` for nineteen of them), and report §20 with the before/after pairs.
+
+
 ## Unreleased — iteration 69
 
 ### A capture window has a direction, so a strategy's inbound half can run

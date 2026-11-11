@@ -22,6 +22,8 @@ pub mod assets;
 pub mod batconv;
 pub mod codec;
 pub mod known_bad;
+/// Documentation-only registry of near-duplicate strategies; deliberately NOT a seed filter.
+pub mod known_duplicates;
 pub mod pack;
 pub mod z2preset;
 

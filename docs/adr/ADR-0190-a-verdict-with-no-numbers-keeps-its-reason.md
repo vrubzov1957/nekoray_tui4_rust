@@ -1,6 +1,7 @@
 # ADR-0190 — a verdict with no numbers keeps its reason in the row
 
-**Status:** Accepted (iteration 69).
+**Status:** Accepted (iteration 69); decisions 1 and 4 **amended** by `ADR-0195` (iteration 70), which
+extends the reason to verdicts a run decides rather than only to `unusable`.
 **Date:** 2026-11-11
 **Related:** `ADR-0092` (a run that reached no endpoint is not a verdict), `ADR-0094` (a strategy that
 cannot be run is an observation), `ADR-0095` (a run cannot decide "harmful" by itself),

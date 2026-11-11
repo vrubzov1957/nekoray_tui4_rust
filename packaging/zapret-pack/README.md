@@ -35,11 +35,75 @@ fresh clone.
 |---|---|
 | strategies | 19, all `flowseal-z2-*` |
 | asset lines | 59 — 41 payloads, 16 hostlists, 2 ipsets |
-| deflated size | 110 275 bytes (the cap is 8 MiB; raising it is an ADR) |
+| deflated size | 111 193 bytes (the cap is 8 MiB; raising it is an ADR) |
 | `sort_order` | 1010–1190, inside the `flowseal-z2` band |
-| `pack_id` | `2026.10.6` |
+| `pack_id` | `2026.11.2` |
 | source | `zapret2-youtube-discord@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5`, MIT |
-| Lua pin | `1.0.5.2`, `lua_compat 6` |
+| Lua pin | `1.0.6`, `lua_compat 6` |
+
+### The one local correction (`2026.11.2`)
+
+`2026.10.6` → `2026.11.2` is a **content** revision: the pinned source is unchanged, and one preset
+was corrected here. `general FAKE TLS AUTO v2` forged `tcp_ack=-66000` on twelve steps and carried no
+`tcp_ts_up`, while its sibling `general FAKE TLS AUTO` carries it on all twelve.
+
+That is not cosmetic. `nfqws1` did not preserve TCP option order, so the timestamp option always came
+first and Linux dropped a valid-seq/invalid-ack segment; `nfqws2` preserves the order, and the drop
+happens only when the option leads — which is the whole reason `tcp_ts_up` exists
+(`docs/manual.md:3616,3629`, `lua/zapret-lib.lua:923`). Without it the forged segment is accepted and
+the split it is meant to protect is defeated. `rawsend_dissect_segmented` applies the desync's own
+arguments as fooling when no explicit set is passed (`zapret-lib.lua:1235-1236`), so the flag is
+consumed by `multidisorder` exactly as it is by `fake`.
+
+The correction is twelve `:tcp_ts_up` tokens in the community's own dialect, and it is held in place
+by `scripts/zapret-z2-port-lint.py` rule **P2**, which fails on any preset that forges an ack without
+it — including a preset arriving from a future re-vendor. The deviation is listed in
+`fixtures/zapret2/README.md` with the new digest, because the corpus README's "verbatim" claim has to
+stay true.
+
+The id is bumped rather than kept because `pack_install` reconciles by slug: with the old id a
+catalog holding the previous bytes would be told `19 unchanged` while the artifact in hand says
+something else.
+
+## `2026.11.2` → `2026.11.3`: six presets corrected, and what they had in common
+
+The first correction above fixed a preset that *fooled nothing*. This one fixes six that **broke the
+traffic they were meant to unblock**: all six measured `harmful 0/9` — every probe answered on the
+machine's own path and none through the strategy — and all six answered `google 200` once the
+argument below was removed or changed. The pairs are in
+`docs/iteration_reports/nekotui-rs-iteration-70-report.md` §20 and the decision is `ADR-0199`.
+
+**Three presets forged a header field on the real payload.** `general ALT11` and
+`general FAKE TLS AUTO ALT3` carried `repeats=8:tcp_ts=-600000` on six `multisplit` steps;
+`general FAKE TLS AUTO v2` carried `tcp_ack=-66000:tcp_ts_up:repeats=11` on six `multidisorder`
+steps. Both functions transmit `desync.dis.payload` — the real bytes — and both call
+`rawsend_payload_segmented` with no options argument, so `rawsend_dissect_segmented` applies
+`desync_opts(desync)`, the whole fooling set, to them (`zapret-lib.lua:1233`,
+`zapret-antidpi.lua:483`). `tcp_ts` rewrote the real segment's timestamp, `tcp_ack` forged its
+acknowledgement; the flow stalled or was reset. Only that one argument was removed in each case:
+`repeats` on a real step measured harmless, both in `general FAKE TLS AUTO ALT2` (which carries
+`repeats=8` on six `multisplit` steps and measures `reachable 9/9`) and in `general ALT11` itself
+(`repeats=8` kept, `tcp_ts` removed, `google 200` three times).
+
+**Three presets parked a fake inside the stream.** `general ALT8`, `general FAKE TLS AUTO ALT` and
+`general SIMPLE FAKE ALT` carried `tcp_seq=2`; they now carry `tcp_seq=1000`. The receiver keeps
+whichever segment arrives first, so a fake shifted by two bytes overlaps the real payload by all but
+two and *is* the payload. The corpus contains both values and both outcomes — every preset using `2`
+measured `harmful`, every preset using `1000` (`general ALT4`, `general FAKE TLS AUTO ALT2`) measured
+`reachable 9/9` — so the threshold is a measurement rather than a theory.
+
+Rules **P5** and **P6** in `scripts/zapret-z2-port-lint.py` refuse both shapes. A mutation probe over
+a copy of the corpus with the corrections reverted produces 29 findings across five presets (16 P5,
+13 P6) and turns the summary line from `22 of 22` to `17 of 22`, so the rules are not vacuous.
+
+The same bump records the two presets the allowlist leaves out. `general ALT9 1.9.4` and
+`general ALT9 1.9.5` are the only members of the 21 that pass every gate which this pack does not
+ship, and the reason is a **naming** rule (§1.2: «no version in the name») rather than a gate. They
+are not missing from the catalog: `curated-zapretgui-z2.toml` installs the same two names on the same
+engine at sort 4000/4010, `known-duplicates.toml` records that the pair is one lineage, and both
+measured `reachable 9/9`. So the `flowseal·z2` band is nineteen rows with no ALT9 by design, and ALT9
+on `nfqws2` appears under `[zapretgui]`.
+
 
 ## The format
 
@@ -48,7 +112,7 @@ every strategy. The order is fixed so that a rebuild is comparable byte-for-byte
 re-run is empty when nothing changed.
 
 ```jsonl
-{"pack":"zapret-pack","format":1,"id":"2026.10.6","source":{"repo":"…","commit":"…","license":"MIT"},"lua":{"version":"1.0.5.2","compat":6}}
+{"pack":"zapret-pack","format":1,"id":"2026.11.2","source":{"repo":"…","commit":"…","license":"MIT"},"lua":{"version":"1.0.6","compat":6}}
 {"t":"asset","sha256":"…","kind":"payload","name":"tls_clienthello_www_google_com.bin","b64":"…"}
 {"t":"strategy","slug":"flowseal-z2-general-alt","name":"general ALT","sort":1010,"label":"flowseal","spec":{…}}
 ```
@@ -79,9 +143,12 @@ live in `curated.toml` as data and every entry is checked against its own band:
 | Band | `sort_order` | Filled by |
 |---|---|---|
 | `flowseal-z1` | 0–999 | the `.bat` corpus, converted by `nekotui zapret import` |
-| `flowseal-z2` | 1000–1999 | **this pack** |
-| `curated-z2` | 2000–2999 | hand-picked non-Flowseal presets — **empty, and that is a measurement** |
-| user/imported | 3000+ | `Manual`, `Imported`, `BatConvert` |
+| `flowseal-z2` | 1000–1199 | **this pack** |
+| `bobr-z2` | 1200–1299 | `curated-bobr.toml` |
+| (appended) | 1300–2999 | `import-suppliers` — the other suppliers' z1, at `MAX(sort_order)+10` |
+| `curated-z2` | 3000–3999 | hand-picked non-Flowseal presets — **empty, and that is a measurement** |
+| `zapretgui-z2` | 4000–4099 | `curated-zapretgui-z2.toml` |
+| user/imported | 4100+ | `Manual`, `Imported`, `BatConvert` |
 
 An entry is refused, not dropped, when its slug does not match its own `<source>-<engine>-<name>`, when
 two entries share a slug, or when its `sort` falls outside its band. A strategy whose assets do not
@@ -99,7 +166,7 @@ The counts, measured with the real gate code:
 | ZapretGUI `winws2` | 129 | 30 fail G2 (Lua functions the pin does not have), 3 fail G3 (direction), 75 fail G4 (the «game filter» window) — and the 21 survivors are all `general*`, i.e. this pack |
 | ZapretGUI candidacy | 21 | all 21 also need 3 lists that exist only inside ZapretGUI's installer — see `upstream/zapret2-youtube-discord.toml` |
 | netzapret `presets/` | 17 | 13 fail G2, 3 fail G4, 2 fail G1 (flags the parser does not know) |
-| `07-zapret2-youtube-discord` | 70 | 49 fail G2/G4; the 21 that pass are the `general*` family, of which 19 are the MVP allowlist |
+| `07-zapret2-youtube-discord` | 70 | 49 fail G2/G4; the 21 that pass are the `general*` family, of which 19 are the MVP allowlist — the two left out are `general ALT9 1.9.4`/`1.9.5`, excluded by §1.2's naming rule and shipped by the ZapretGUI pack instead |
 
 To show it for one file — the largest and most interesting, netzapret's `Universal V10`:
 

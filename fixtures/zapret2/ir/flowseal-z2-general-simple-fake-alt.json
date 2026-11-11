@@ -87,7 +87,7 @@
   ],
   "provenance": {
     "kind": "pack",
-    "pack_id": "2026.10.6",
+    "pack_id": "2026.11.3",
     "slug": "flowseal-z2-general-simple-fake-alt",
     "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5",
     "license": "MIT",
@@ -844,7 +844,7 @@
                 },
                 {
                   "key": "tcp_seq",
-                  "value": "2"
+                  "value": "1000"
                 }
               ]
             }
@@ -883,7 +883,7 @@
                 },
                 {
                   "key": "tcp_seq",
-                  "value": "2"
+                  "value": "1000"
                 }
               ]
             }
@@ -926,7 +926,7 @@
                 },
                 {
                   "key": "tcp_seq",
-                  "value": "2"
+                  "value": "1000"
                 }
               ]
             }
@@ -1025,7 +1025,7 @@
                 },
                 {
                   "key": "tcp_seq",
-                  "value": "2"
+                  "value": "1000"
                 }
               ]
             }
@@ -1064,7 +1064,7 @@
                 },
                 {
                   "key": "tcp_seq",
-                  "value": "2"
+                  "value": "1000"
                 }
               ]
             }
@@ -1151,7 +1151,7 @@
                 },
                 {
                   "key": "tcp_seq",
-                  "value": "2"
+                  "value": "1000"
                 }
               ]
             }

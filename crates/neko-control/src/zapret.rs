@@ -413,6 +413,26 @@ impl SeedFilter {
         }
     }
 
+    /// A filter over a list the caller supplies.
+    ///
+    /// Every seeding path uses [`Self::embedded`]; this exists so the *wiring* — that a corpus file
+    /// and a packed strategy are both answered from a list, with the entry's verdict and evidence
+    /// carried into the report — can be tested against a list the test controls. A test that pinned
+    /// the committed file's contents instead would make the file unfixable: emptying it, which is
+    /// what fixing the defects it recorded requires, would read as a regression. Iteration 70 is
+    /// that case — the file went to zero entries and two tests failed for saying "five".
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new(
+        known: neko_import::zapret::known_bad::KnownBad,
+        include_skipped: bool,
+    ) -> Self {
+        Self {
+            known,
+            include_skipped,
+        }
+    }
+
     /// `true` when nothing can be skipped, so a caller may say so instead of reporting an empty list.
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -1940,7 +1960,8 @@ impl ZapretService {
     /// `refresh` bypasses the rate-limit. Without it, a test inside
     /// `min_interval_per_strategy` returns the persisted observation and performs no network I/O —
     /// including across processes, because the persisted observation is seeded into the tester
-    /// before the call.
+    /// before the call. [`Self::sweep_step`] passes it deliberately: an explicit sweep re-measures
+    /// every row it walks (`ADR-0196`), while the single-strategy `test` keeps the window.
     ///
     /// # Where the probes go, which is the whole point of the route
     ///
@@ -2035,9 +2056,11 @@ impl ZapretService {
     /// The outcome §9.4's window already holds for `strategy`, after seeding it from the row.
     ///
     /// One method rather than the seeding and the lookup at each call site, because the two are one
-    /// rule and the callers that need them — [`Self::test`] and [`Self::sweep_step`] — both have to
-    /// ask *before* they do anything with a side effect. A caller that asked afterwards would have
-    /// started an engine to answer a question the database had already answered.
+    /// rule and the call that needs it — [`Self::test`] — has to ask *before* it does anything with a
+    /// side effect. A caller that asked afterwards would have started an engine to answer a question
+    /// the database had already answered. [`Self::sweep_step`] reaches it through `test` and passes
+    /// `refresh = true`: a sweep is a deliberate re-measurement (`ADR-0196`), while a bare `test`
+    /// keeps §9.4's 60-second window.
     ///
     /// `refresh` is the caller's bypass, and it forgets the in-memory observation rather than
     /// skipping the seeding: a refresh must override what this process remembers *and* what the row
@@ -2222,12 +2245,14 @@ impl ZapretService {
         // Resolved once and then addressed by id, because re-resolving a name could pick a different
         // row if the catalog changed between the two calls.
         let id = self.resolve(selector).await?.id.to_string();
-        // `refresh = false` on purpose. §9.4's rate-limit is not a UI hint that a sweep may bypass —
-        // handbook §9.4 says the opposite in as many words ("rate-limit **не** обходится повторным
-        // нажатием") — and a persisted observation from the last minute is a legitimate answer. A
-        // re-sweep therefore costs nothing for the strategies already measured, which is what makes
-        // the control safe to press twice.
-        let report = self.test(&id, false, cancellation).await?;
+        // An explicit sweep is a **re-measurement**, so `refresh = true`. §9.4's window still governs
+        // the single-strategy `test` and every programmatic caller, but a sweep is the user asking
+        // for a new observation of each row it walks — and with `refresh = false` a row measured a
+        // minute ago is answered from the database in the same tick as its `testing…` announcement.
+        // The walk then *looks* as though it skipped that row, which is the regression `ADR-0196`
+        // records. Repeated presses do not re-probe either: `begin_test` refuses a second sweep on
+        // the same scope, and the TUI's `l` cancels the running one instead of starting another.
+        let report = self.test(&id, true, cancellation).await?;
         // Re-read the row rather than patching the summary in hand: the degree lives in the database
         // (migration `0006`), and a step that reported the pre-test row would tell the caller the
         // observation was not recorded.
@@ -4799,5 +4824,114 @@ mod tests {
                 "{code:?} is about the machine or the call, and a sweep must still stop on it"
             );
         }
+    }
+
+    /// The seeding filter answers from the list it was given, and carries the verdict and the
+    /// measurement into the report.
+    ///
+    /// This is the half of the filter that the two `zapret_slice` integration tests can no longer
+    /// state, because the committed list is empty by design (ADR-0191…0193 fixed the six defects it
+    /// recorded). The wiring is still the thing that has to be true, so it is tested here against a
+    /// list this test owns: a corpus file whose `(supplier, engine, upstream name)` is listed is
+    /// skipped, and the skip says *why* rather than only *that*.
+    #[test]
+    fn the_filter_answers_from_the_list_it_was_given() {
+        use neko_import::zapret::known_bad::KnownBad;
+
+        let list = r#"
+[[skip]]
+source = "flowseal"
+engine = "z1"
+name = "general ALT11"
+verdict = "broken-by-conversion"
+reason = "the blob it names was dropped"
+evidence = "2026-11-11 13:54 MSK"
+"#;
+        let known = KnownBad::parse(list).expect("a valid one-entry list");
+        let request = ZapretImportRequest {
+            source_file: "general ALT11.bat".to_owned(),
+            text: "winws.exe --dpi-desync=multisplit\n".to_owned(),
+            path: Some(std::path::PathBuf::from("general ALT11.bat")),
+            name: Some("general ALT11".to_owned()),
+            group: None,
+            upstream_tag: None,
+            extra_asset_dirs: Vec::new(),
+            source: None,
+        };
+
+        let skip = SeedFilter::new(known.clone(), false)
+            .check_request(&request)
+            .expect("the list names this strategy");
+        assert_eq!(
+            skip.verdict,
+            neko_import::zapret::known_bad::Verdict::BrokenByConversion
+        );
+        assert_eq!(skip.engine, EngineFamily::Nfqws1);
+        assert_eq!(skip.reason, "the blob it names was dropped");
+        assert!(
+            skip.evidence.contains("2026-11-11"),
+            "a skip without its measurement is an opinion: {:?}",
+            skip.evidence
+        );
+
+        // The override is the way back, and it is the only difference between the two calls: the
+        // list is the same, so a second run that still skipped would mean the flag is not read.
+        assert!(
+            SeedFilter::new(known, true)
+                .check_request(&request)
+                .is_none(),
+            "`include_skipped` must put the row back without touching the list"
+        );
+    }
+
+    /// A documented near-duplicate is still installed (`ADR-0198`).
+    ///
+    /// The registry is documentation only; `known-bad.toml` is the sole input that removes a row.
+    /// This is a guard with a mutation probe: a synthetic one-entry skip list naming one of the
+    /// registry's rows **must** produce a skip, so the assertion that the committed list produces
+    /// none is not vacuous. A future change that starts filtering duplicates has to come here and
+    /// make the decision explicit.
+    #[test]
+    fn the_duplicate_registry_does_not_remove_a_row() {
+        use neko_import::zapret::known_bad::KnownBad;
+        use neko_import::zapret::known_duplicates::KnownDuplicates;
+
+        let registry = KnownDuplicates::embedded();
+        assert!(
+            !registry.is_empty(),
+            "the guard needs at least one documented pair"
+        );
+        let entry = &registry.entries()[0];
+        let decide = |filter: &SeedFilter| {
+            filter.check(
+                &entry.source,
+                entry.engine,
+                &entry.name,
+                format!("{}.txt", entry.name),
+                entry.name.clone(),
+            )
+        };
+        let engine = if entry.engine == EngineFamily::Nfqws1 {
+            "z1"
+        } else {
+            "z2"
+        };
+        let poisoned = format!(
+            "[[skip]]\nsource = \"{}\"\nengine = \"{engine}\"\nname = \"{}\"\n\
+             verdict = \"unusable\"\nreason = \"probe\"\nevidence = \"probe\"\n",
+            entry.source, entry.name
+        );
+        assert!(
+            decide(&SeedFilter::new(
+                KnownBad::parse(&poisoned).expect("a valid one-entry list"),
+                false
+            ))
+            .is_some(),
+            "the guard is vacuous: a listed row must be detectable"
+        );
+        assert!(
+            decide(&SeedFilter::embedded(false)).is_none(),
+            "a documented duplicate is still seeded"
+        );
     }
 }

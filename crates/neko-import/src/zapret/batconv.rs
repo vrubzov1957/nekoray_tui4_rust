@@ -268,6 +268,9 @@ pub enum ConvertWarningCode {
     /// means the profile was assembled by hand and one of the two halves is not doing what it looks
     /// like it does.
     UnconsumedKnob,
+    /// A value upstream left as a fill-in placeholder. The option is a raw passthrough, so the
+    /// converter cannot repair it, but the engine cannot parse it either and exits at startup.
+    PlaceholderValue,
 }
 
 impl ConvertWarningCode {
@@ -277,6 +280,7 @@ impl ConvertWarningCode {
         match self {
             Self::GameFilterDisabled => "game_filter_disabled",
             Self::UnconsumedKnob => "unconsumed_knob",
+            Self::PlaceholderValue => "placeholder_value",
         }
     }
 }
@@ -968,7 +972,11 @@ struct ProfileFlags {
     tls_mod: Option<String>,
     badseq_increment: Option<u32>,
     host_mod: Option<String>,
-    faked_pattern: Option<String>,
+    /// `--dpi-desync-fakedsplit-pattern`. A blob, not a raw string: `nfqws` reads this flag through
+    /// `load_file_or_exit` (`nfq/nfqws.c:2930`), so `0x…` is bytes and a name is a file — and the
+    /// difference decides whether the name has to be staged as an asset. Kept as a [`BlobRef`] until
+    /// projection because the file has to be registered in [`ProfileFlags::asset_names`] first.
+    faked_pattern: Option<BlobRef>,
     split_pos: Vec<String>,
     seqovl: Option<u32>,
     seqovl_pattern: Option<String>,
@@ -1010,6 +1018,13 @@ impl ProfileFlags {
             out.push((AssetKind::Ipset, name.clone()));
         }
         if let Some(name) = &self.seqovl_pattern {
+            out.push((AssetKind::Payload, name.clone()));
+        }
+        // The fakedsplit pattern is a blob too, and the two `.bat` files that spell it as a file
+        // (`bystro292_1`, `ytdisbystro-31-2`) were the ones whose strategy could not start: the name
+        // never reached the asset store, so the engine was handed `bin/tls_clienthello_5.bin` with
+        // nothing staged under it.
+        if let Some(BlobRef::File(name)) = &self.faked_pattern {
             out.push((AssetKind::Payload, name.clone()));
         }
         for (_, values) in self.fakes.kinds() {
@@ -1277,7 +1292,9 @@ fn apply_desync_flag(
         }
         "--dpi-desync-fake-tls-mod" => profile.tls_mod = Some(value.to_owned()),
         "--dpi-desync-hostfakesplit-mod" => profile.host_mod = Some(value.to_owned()),
-        "--dpi-desync-fakedsplit-pattern" => profile.faked_pattern = Some(value.to_owned()),
+        "--dpi-desync-fakedsplit-pattern" => {
+            profile.faked_pattern = Some(pattern_ref(value, flag, token, options)?);
+        }
         "--dpi-desync-split-pos" => profile.split_pos.extend(csv(value)),
         // Deprecated in `nfqws` itself, and it appends to the same `dp->splits[]` array that
         // `--dpi-desync-split-pos` does — so it is a *spelling* of a split position, not a mode.
@@ -1520,24 +1537,57 @@ fn push_ports(
     Ok(())
 }
 
+/// `--dpi-desync=<mode>[,<mode>[,<mode>]]`.
+///
+/// # Assignment, not accumulation
+///
+/// `nfqws` **assigns** `dp->desync_mode0`/`desync_mode`/`desync_mode2` every time it sees the flag
+/// (`nfq/nfqws.c:2602-2615`), so a second `--dpi-desync` in one profile replaces the first. This
+/// used to append, which turned the corpus's `--dpi-desync=multidisorder` followed by
+/// `--dpi-desync=multisplit` into `multidisorder,multisplit` — a two-stage combination the engine
+/// refuses with `invalid desync combo`, while the source's own argv ran `multisplit` alone.
+///
+/// # `none` is not a mode
+///
+/// `desync_mode_from_string` (`nfq/desync.c:187-225`) has no `none` arm and returns
+/// `DESYNC_INVALID`, which `nfqws` turns into `invalid dpi-desync mode` + `exit_clean(1)`
+/// (`nfq/nfqws.c:2611`). A profile that spells it therefore cannot start at all. It used to be
+/// skipped, which shipped the *earlier* mode for a source that says "none" — a strategy the source
+/// never described, running a desync it had switched off. Refused now, with the reason.
 fn parse_modes(
     profile: &mut ProfileFlags,
     value: &str,
     token: &Token,
     options: &ConvertOptions<'_>,
 ) -> Result<(), ConvertError> {
+    let mut modes = Vec::with_capacity(3);
     for item in csv(value) {
-        if item == "none" {
-            continue;
-        }
         let mode = Mode::from_token(&item).ok_or_else(|| ConvertError::BadValue {
             file: options.source_file.to_owned(),
             line: token.line,
             flag: "--dpi-desync".to_owned(),
-            detail: format!("{item:?} is not a desync mode"),
+            detail: if item == "none" {
+                "`none` is not a desync mode — `desync_mode_from_string` (nfq/desync.c) has no such \
+                 arm, so nfqws exits at startup with `invalid dpi-desync mode`"
+                    .to_owned()
+            } else {
+                format!("{item:?} is not a desync mode")
+            },
         })?;
-        profile.modes.push(mode);
+        modes.push(mode);
     }
+    if modes.is_empty() {
+        return Err(ConvertError::BadValue {
+            file: options.source_file.to_owned(),
+            line: token.line,
+            flag: "--dpi-desync".to_owned(),
+            detail: "the value names no desync mode, and nfqws exits at startup rather than \
+                     running the profile without one"
+                .to_owned(),
+        });
+    }
+    // Assignment, which is what makes the last `--dpi-desync` in a profile the one that counts.
+    profile.modes = modes;
     Ok(())
 }
 
@@ -1828,6 +1878,34 @@ fn blob_ref(
     Ok(BlobRef::File(asset_name(stripped, flag, token, options)?))
 }
 
+/// `--dpi-desync-fakedsplit-pattern`: a blob, but never the engine's built-in template.
+///
+/// `load_file_or_exit` (`nfq/nfqws.c:751`) understands exactly two spellings — `0x…` bytes and a
+/// file name — and `!` is special-cased only for `--dpi-desync-fake-tls` (`nfq/nfqws.c:3024`). For
+/// this flag `!` would be a *file* called `!`, so accepting it as [`BlobRef::BuiltIn`] would produce
+/// a strategy that dies in `load_file_nonempty`. Refused here instead, where the diagnostic can name
+/// the flag and the line.
+fn pattern_ref(
+    value: &str,
+    flag: &str,
+    token: &Token,
+    options: &ConvertOptions<'_>,
+) -> Result<BlobRef, ConvertError> {
+    let blob = blob_ref(value, flag, token, options)?;
+    if matches!(blob, BlobRef::BuiltIn) {
+        return Err(ConvertError::Unrepresentable {
+            file: options.source_file.to_owned(),
+            line: token.line,
+            flag: flag.to_owned(),
+            detail:
+                "`!` is the built-in ClientHello only for --dpi-desync-fake-tls; here the engine \
+                     would read it as a file name and fail to open it"
+                    .to_owned(),
+        });
+    }
+    Ok(blob)
+}
+
 fn csv(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -2079,6 +2157,9 @@ fn build_profile(
     if let Some(warning) = game_filter_warning(flags, &filter) {
         warnings.push(warning);
     }
+    if let Some(warning) = placeholder_warning(flags) {
+        warnings.push(warning);
+    }
     Ok((
         ZapretProfile {
             name: profile_name(index, &filter),
@@ -2175,11 +2256,7 @@ fn project_mode(
             fooling: take_vec(&flags.fooling, consumed, Consumed::FOOLING),
             any_protocol: flags.any_protocol,
             badseq_increment: take(flags.badseq_increment.as_ref(), consumed, Consumed::BADSEQ),
-            pattern: take(
-                flags.faked_pattern.as_ref(),
-                consumed,
-                Consumed::FAKED_PATTERN,
-            ),
+            pattern: project_faked_pattern(flags, refs, consumed)?,
             split_pos: take_vec(&flags.split_pos, consumed, Consumed::SPLIT_POS),
         },
         Mode::FakedDisorder => Technique::FakedDisorder {
@@ -2292,6 +2369,25 @@ fn project_seqovl_pattern(
     }
 }
 
+/// `--dpi-desync-fakedsplit-pattern` as the IR's [`FakePayload`].
+///
+/// The flag is a blob like any `--dpi-desync-fake-*`, so it projects through the same
+/// [`project_blob`] the seven fake lists use. That is what puts the file through the asset store
+/// (and therefore strips the corpus's `bin/` prefix) while leaving `0x00` a literal.
+fn project_faked_pattern(
+    flags: &ProfileFlags,
+    refs: &HashMap<AssetKey, AssetRef>,
+    consumed: &mut Consumed,
+) -> Result<Option<FakePayload>, ConvertError> {
+    match &flags.faked_pattern {
+        None => Ok(None),
+        Some(blob) => {
+            consumed.claim(Consumed::FAKED_PATTERN);
+            Ok(Some(project_blob(blob, refs)?))
+        }
+    }
+}
+
 /// Every knob this profile sets that no op in it reads, as `(flag, value)`.
 ///
 /// # Why this is passed through instead of refused
@@ -2326,7 +2422,7 @@ fn unconsumed_knobs(flags: &ProfileFlags, consumed: &Consumed) -> Vec<(String, S
         (Consumed::TLS_MOD.to_owned(), flags.tls_mod.clone()),
         (
             Consumed::FAKED_PATTERN.to_owned(),
-            flags.faked_pattern.clone(),
+            flags.faked_pattern.as_ref().map(render_blob),
         ),
         (
             Consumed::SPLIT_POS.to_owned(),
@@ -2378,18 +2474,17 @@ fn render_fooling(fooling: &[Fooling]) -> Option<String> {
 }
 
 /// Non-empty fake-payload values as the engine's spelling: `!`, literal bytes or an asset name.
+/// One blob in the spelling the engines read, which is also what the passthrough has to print.
+fn render_blob(value: &BlobRef) -> String {
+    match value {
+        BlobRef::BuiltIn => "!".to_owned(),
+        BlobRef::Literal(bytes) => bytes.clone(),
+        BlobRef::File(name) => name.clone(),
+    }
+}
+
 fn render_blobs(values: &[BlobRef]) -> Option<String> {
-    (!values.is_empty()).then(|| {
-        values
-            .iter()
-            .map(|value| match value {
-                BlobRef::BuiltIn => "!".to_owned(),
-                BlobRef::Literal(bytes) => bytes.clone(),
-                BlobRef::File(name) => name.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    })
+    (!values.is_empty()).then(|| values.iter().map(render_blob).collect::<Vec<_>>().join(","))
 }
 
 /// A note when a profile exists only to serve a switched-off game filter.
@@ -2402,6 +2497,33 @@ fn game_filter_warning(flags: &ProfileFlags, filter: &FilterSet) -> Option<Conve
         code: ConvertWarningCode::GameFilterDisabled,
         message: format!(
             "profile matches only port {GAME_FILTER_DISABLED_PORTS} (the game-filter placeholder), because that game-filter side is switched off; enable it in service.bat or pass GameFilter::enabled_*"
+        ),
+        line: flags.line,
+    })
+}
+
+/// A value upstream left as a fill-in placeholder, which the engine rejects before it starts.
+///
+/// bolvan's `bystro292_*` presets ship `--ipset-ip=XXX.XXX.XXX.XXX/XX` and expect the user to
+/// substitute the addresses their `googlevideo` CDN nodes resolve to. The option is a raw
+/// passthrough (IR v1 has no field for an inline address list), so nothing here can repair it —
+/// but `parse_ip_list` in nfqws cannot parse `XXX` either: the process exits 1 with "failed to add
+/// subnets to anonymous ipset" before it touches a packet. A strategy that cannot start has to say
+/// so when it is imported, not when the user presses start.
+///
+/// Three consecutive `X` is the whole test. It is deliberately narrow: every hex payload
+/// (`0x0F0F`), every `sni=` value and every file name is free of it, and the placeholder spelling
+/// upstream uses is exactly this.
+fn placeholder_warning(flags: &ProfileFlags) -> Option<ConvertWarning> {
+    let (flag, value) = flags
+        .raw_flags
+        .iter()
+        .find(|(_, value)| value.contains("XXX"))?;
+    Some(ConvertWarning {
+        code: ConvertWarningCode::PlaceholderValue,
+        message: format!(
+            "{flag}={value} is a fill-in placeholder rather than an address: the engine cannot \
+             parse it and exits at startup, so this strategy needs the real value before it can run"
         ),
         line: flags.line,
     })
@@ -2906,6 +3028,73 @@ mod tests {
     }
 
     #[test]
+    fn a_placeholder_address_is_reported_rather_than_discovered_at_launch() {
+        // `bystro292_*` ships `--ipset-ip=XXX.XXX.XXX.XXX/XX`, which nfqws exits 1 on. The option
+        // stays a raw passthrough — there is nothing to repair it with — so the only honest thing
+        // the converter can do is say so at import time.
+        let converted = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n\
+             --ipset-ip=XXX.XXX.XXX.XXX/XX,XXX.XXX.XXX.XXX/XX\n",
+        )
+        .expect("the placeholder is representable, just not runnable");
+        let warning = converted
+            .warnings
+            .iter()
+            .find(|warning| warning.code == ConvertWarningCode::PlaceholderValue)
+            .expect("a placeholder value is reported");
+        assert!(
+            warning.message.contains("--ipset-ip") && warning.message.contains("XXX"),
+            "{}",
+            warning.message
+        );
+        assert!(
+            converted.spec.profiles[0]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Technique::Unknown { key, .. } if key == "ipset-ip")),
+            "the option is still emitted verbatim: {:?}",
+            converted.spec.profiles[0].ops
+        );
+    }
+
+    #[test]
+    fn an_ordinary_address_list_is_not_mistaken_for_a_placeholder() {
+        // The rule keys on three consecutive `X`. Hex payloads, `sni=` values and asset names are
+        // the neighbours it must not touch.
+        let converted = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=fake\n\
+             --dpi-desync-fake-tls=0x0F0F0F0F\n--ipset-ip=1.1.1.1/32\n",
+        )
+        .expect("converts");
+        assert!(
+            converted
+                .warnings
+                .iter()
+                .all(|warning| warning.code != ConvertWarningCode::PlaceholderValue),
+            "{:?}",
+            converted.warnings
+        );
+    }
+
+    #[test]
+    fn the_shipped_bystro_preset_carries_the_placeholder() {
+        // The unit test above proves the rule; this proves the corpus actually contains the value
+        // it exists for. `bystro292_1` and `_2` are the only two files in the pinned corpus with a
+        // placeholder, and they are imported, so a re-pin that drops the line should be noticed.
+        for name in ["bystro292_1.txt", "bystro292_2.txt"] {
+            let converted = convert_corpus_profile(name).expect("converts");
+            assert!(
+                converted
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == ConvertWarningCode::PlaceholderValue),
+                "{name} no longer reports a placeholder: {:?}",
+                converted.warnings
+            );
+        }
+    }
+
+    #[test]
     fn a_profile_file_names_its_strategy_from_its_preset_header() {
         // The `.txt` corpus states its published name in a header rather than in the file name,
         // which is a renormalised version of it — the same relationship the `.bat` fixtures have.
@@ -3194,7 +3383,8 @@ mod tests {
     }
 
     /// `general (ALT).bat` carries `--dpi-desync-fakedsplit-pattern=0x00`, which is a byte pattern
-    /// rather than a file, so it lands on `FakedSplit::pattern` and not in the asset store.
+    /// rather than a file, so it lands on `FakedSplit::pattern` as a literal and not in the asset
+    /// store.
     #[test]
     fn a_fakedsplit_pattern_stays_a_literal() {
         let converted = convert_fixture("general-alt.bat").expect("convert");
@@ -3208,7 +3398,50 @@ mod tests {
                 _ => None,
             })
             .expect("a fakedsplit pattern");
-        assert_eq!(pattern, "0x00");
+        assert_eq!(
+            pattern,
+            FakePayload::Literal {
+                bytes: "0x00".into()
+            }
+        );
+    }
+
+    /// The same flag spelled as a **file** (`bystro292_1` writes `bin/tls_clienthello_5.bin`) has to
+    /// resolve through the asset store. It used to stay a raw string, so the `bin/` prefix survived
+    /// into the argv, nothing was staged under that name, and `nfqws` exited at startup with
+    /// `could not read bin/tls_clienthello_5.bin` — the `unusable` verdict on 3 catalog rows.
+    #[test]
+    fn a_fakedsplit_pattern_that_names_a_file_becomes_an_asset() {
+        let source = "\
+--wf-tcp=443
+--dpi-desync=fakedsplit
+--dpi-desync-fakedsplit-pattern=bin/tls_clienthello_11.bin
+";
+        let mut assets = golden_assets();
+        let converted = convert_profile(
+            source,
+            &ConvertOptions::new("probe.txt", FLOWSEAL_TAG),
+            &mut assets,
+        )
+        .expect("convert");
+        let Technique::FakedSplit { pattern, .. } = &converted.spec.profiles[0].ops[0] else {
+            panic!("expected a fakedsplit op");
+        };
+        let Some(FakePayload::Asset { asset }) = pattern else {
+            panic!("expected an asset reference, got {pattern:?}");
+        };
+        assert_eq!(
+            asset.name, "tls_clienthello_11.bin",
+            "the corpus's `bin/` prefix is a path into the release, not part of the name"
+        );
+        assert!(
+            converted
+                .spec
+                .payloads
+                .iter()
+                .any(|listed| listed.name == "tls_clienthello_11.bin"),
+            "an asset missing from the manifest is an asset nothing stages"
+        );
     }
 
     #[test]
@@ -3608,11 +3841,45 @@ mod tests {
         );
     }
 
+    /// `nfqws` assigns the three desync slots on every `--dpi-desync` (`nfq/nfqws.c:2602-2615`), so
+    /// a second flag replaces the first rather than extending it. Appending produced
+    /// `multidisorder,multisplit`, which the engine refuses with `invalid desync combo` — one
+    /// catalog row, and it was the only profile in the corpus that spells the flag twice.
     #[test]
-    fn a_none_desync_mode_produces_no_op() {
-        let converted = inline("--wf-tcp=443 --filter-tcp=443 --dpi-desync=fake --dpi-desync=none")
-            .expect("convert");
-        assert_eq!(converted.spec.profiles[0].ops.len(), 1);
+    fn the_last_dpi_desync_in_a_profile_wins() {
+        let converted = inline(
+            "--wf-tcp=443 --filter-tcp=443 --dpi-desync=multidisorder --dpi-desync=multisplit",
+        )
+        .expect("convert");
+        assert_eq!(
+            converted.spec.profiles[0].ops,
+            [Technique::Multisplit {
+                split_pos: Vec::new(),
+                seqovl: None,
+                seqovl_pattern: None,
+                any_protocol: false,
+            }],
+            "the engine keeps the last assignment, so the IR must too"
+        );
+    }
+
+    /// `none` looks like "switch desync off", but `desync_mode_from_string` (`nfq/desync.c:187-225`)
+    /// has no arm for it and returns `DESYNC_INVALID`, which `nfqws` turns into
+    /// `invalid dpi-desync mode` + `exit_clean(1)`. A source that spells it cannot start, so skipping
+    /// it — which is what this converter used to do — shipped the *earlier* mode instead: a desync
+    /// the source had switched off.
+    #[test]
+    fn a_none_desync_mode_is_refused_because_the_engine_rejects_it() {
+        let error = inline("--wf-tcp=443 --filter-tcp=443 --dpi-desync=fake --dpi-desync=none")
+            .expect_err("`none` is not a mode");
+        let ConvertError::BadValue { flag, detail, .. } = &error else {
+            panic!("expected a bad value, got {error:?}");
+        };
+        assert_eq!(flag, "--dpi-desync");
+        assert!(
+            detail.contains("desync_mode_from_string"),
+            "the diagnostic has to cite the reason: {detail}"
+        );
     }
 
     /// `--ip-id` or `--wssize` alone is a valid profile, because both become their own op.

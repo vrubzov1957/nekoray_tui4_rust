@@ -333,7 +333,9 @@ fn tcp_profile() -> ZapretProfile {
                 fooling: vec![Fooling::BadSum],
                 any_protocol: false,
                 badseq_increment: Some(64),
-                pattern: Some("0x00".into()),
+                pattern: Some(FakePayload::Literal {
+                    bytes: "0x00".into(),
+                }),
                 split_pos: vec!["sniext+1".into()],
             },
             Technique::HostFakeSplit {

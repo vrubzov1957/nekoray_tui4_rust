@@ -28,11 +28,14 @@
 //! # Why a verdict has to carry evidence
 //!
 //! An entry without a measurement is an opinion, and an opinion must not decide what a user can see.
-//! The file therefore holds seven measured entries and a commented list of nineteen candidates that
-//! share a family and a verdict but were never re-measured; the candidates are not entries. One of the
-//! twenty `unusable` rows turned out to be a different class when re-measured
-//! (`broken-by-conversion`), which is the concrete reason "same family, same verdict" is not a
-//! measurement.
+//! The file originally held seven measured entries; iteration 70 found that six of them were defects
+//! in **our** compiler and importer rather than properties of the strategies (`ADR-0191`…`ADR-0193`)
+//! and that the seventh was a `harmful` measurement of one network on one day, not a strategy that
+//! cannot run. The list is therefore **empty now**, and that emptiness is the result: each entry needs
+//! the engine's own refusal plus the measurement that produced it, and today there is none. The
+//! nineteen same-family candidates that were never re-measured stayed comments, not entries — one of
+//! the twenty `unusable` rows turned out to be `broken-by-conversion` only when re-measured, which is
+//! the concrete reason "same family, same verdict" is not a measurement.
 
 use neko_domain::{EngineFamily, TestOutcome};
 use serde::{Deserialize, Serialize};
@@ -269,9 +272,19 @@ evidence = "2026-11-11 13:54 MSK"
     fn the_committed_file_parses() {
         // The file is `include_str!`d, so a malformed one is a build that compiles and a seed that
         // refuses at the first run. This test is where that becomes a test failure instead.
+        //
+        // It does **not** assert a count. It used to assert seven, which made "how many strategies
+        // cannot be launched" a constant in a test — so emptying the file after iteration 70 fixed
+        // the last six would have looked like a regression rather than like the result. What has to
+        // stay true is the shape: the file parses, and every entry it does carry is complete enough
+        // to act on.
         let known = KnownBad::embedded();
-        assert!(!known.is_empty());
-        assert_eq!(known.entries().len(), 7);
+        for entry in known.entries() {
+            assert!(
+                !entry.name.is_empty() && !entry.reason.is_empty() && !entry.evidence.is_empty(),
+                "an entry without a name, a reason or evidence is an opinion: {entry:?}"
+            );
+        }
     }
 
     #[test]

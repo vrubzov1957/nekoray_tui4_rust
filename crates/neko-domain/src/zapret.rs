@@ -25,6 +25,7 @@
 //! | [`FakePayload`] | 2 of 22 `.bat` files spell a fake as literal bytes (`--dpi-desync-fake-tls=0x00000000`) or as winws' built-in template (`=^!`); a bare [`AssetRef`] covers only the `@file` spelling |
 //! | [`Technique::Fake`] `fooling`/`tls_mod`/`badseq_increment` | `--dpi-desync-fooling`, `--dpi-desync-fake-tls-mod`, `--dpi-desync-badseq-increment` all attach to `op = "fake"` in the reference TOML |
 //! | [`Technique::FakedSplit`] `pattern`/`split_pos`/`fooling`/`badseq_increment`/`any_protocol` | `--dpi-desync-fakedsplit-pattern=0x00` and friends in `general (ALT).bat`; the reference TOML puts all five on `op = "fakedsplit"` |
+//! | [`Technique::FakedSplit::pattern`] as a [`FakePayload`], not a `String` | the same flag is spelled `0x00` in `general (ALT).bat` and `bin/tls_clienthello_5.bin` in `bystro292_1.bat`; the engine reads both through `load_file_or_exit`, so the IR has to say which one it holds |
 //! | [`Technique::SynData`] `any_protocol` | `op = "syndata"` in the reference TOML always carries it |
 //! | [`Technique::Multisplit`] `split_pos` as tokens | `--dpi-desync-split-pos` takes `1`, `2`, `midsld`, `sniext+1` — not a `u32` |
 //! | [`Proto::Any`] | `proto = "any"` in one reference profile |
@@ -924,9 +925,22 @@ pub enum Technique {
         any_protocol: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         badseq_increment: Option<u32>,
-        /// Raw `--dpi-desync-fakedsplit-pattern` byte pattern (for example `"0x00"`).
+        /// `--dpi-desync-fakedsplit-pattern` — the bytes the fake segments carry.
+        ///
+        /// Typed as [`FakePayload`] rather than a `String` because `nfqws` reads this flag through
+        /// the very same `load_file_or_exit` (`nfq/nfqws.c:2930`) it reads every
+        /// `--dpi-desync-fake-*` through: `0x…` is literal bytes and anything else is a **file
+        /// name**. A bare `String` could not say which of the two it held, so the corpus's
+        /// `bin/tls_clienthello_5.bin` reached the engine with the repository prefix still on it and
+        /// the strategy died at startup with `could not read bin/tls_clienthello_5.bin` — measured,
+        /// 3 catalog rows, iteration 70. [`AssetRef`] alone would not do either: `general (ALT).bat`
+        /// spells this flag `0x00`, and that has to survive as a literal.
+        ///
+        /// [`FakePayload::BuiltIn`] cannot occur here. `!` is special-cased only for
+        /// `--dpi-desync-fake-tls` (`nfq/nfqws.c:3024`); for this flag it would be a file name, so
+        /// `neko-import` refuses it instead of emitting a strategy that cannot start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pattern: Option<String>,
+        pattern: Option<FakePayload>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         split_pos: Vec<String>,
     },
@@ -2012,7 +2026,9 @@ mod tests {
                     fooling: vec![Fooling::BadSum],
                     any_protocol: false,
                     badseq_increment: Some(64),
-                    pattern: Some("0x00".into()),
+                    pattern: Some(FakePayload::Literal {
+                        bytes: "0x00".into(),
+                    }),
                     split_pos: vec!["sniext+1".into()],
                 },
                 Technique::HostFakeSplit {

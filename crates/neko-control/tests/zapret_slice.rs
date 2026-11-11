@@ -284,7 +284,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
 
     // What the pack says it is, before anything is written.
     let preview = ZapretPackPreview::decode(&bytes).expect("decode the pack");
-    assert_eq!(preview.pack_id, "2026.10.6");
+    assert_eq!(preview.pack_id, "2026.11.3");
     assert_eq!(preview.format, 1);
     // The Lua compatibility level is the one thing that makes a pack installable at all: a pack built
     // for another Lua names functions this image does not have.
@@ -300,7 +300,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         .pack_install_filtered(&bytes, true)
         .await
         .expect("install the pack");
-    assert_eq!(first.pack_id, "2026.10.6");
+    assert_eq!(first.pack_id, "2026.11.3");
     assert_eq!(first.group_name, "zapret");
     assert!(
         !first.group_created,
@@ -616,14 +616,19 @@ async fn the_profile_corpus_imports_as_its_own_format() {
 // The seeding filter (`packaging/zapret-pack/known-bad.toml`)
 // =============================================================================================
 
-/// The filter leaves out what the project has measured, and says which verdict it was.
+/// The filter is consulted for every corpus file, and it leaves out exactly what the list names.
 ///
-/// Two things are being pinned at once, and they are the two halves of one report. **Which** five of
-/// the 149-file corpus are gone: a filter that quietly covered three of them would read exactly like a
-/// filter that worked. And **whose fault** each one is: `bystro292_1` is `broken-by-conversion`, which
-/// says the strategy is sound and our importer dropped its blob — a row that printed `unusable` over
-/// that would be a measurement of the wrong thing, and the entry has to be deletable the day the
-/// defect is fixed.
+/// The expectation is **derived from the list**, not written down here. It used to name five
+/// strategies, which made "which strategies cannot be launched" a constant in a test — so iteration
+/// 70, which fixed the six defects those entries recorded and therefore emptied the file
+/// (ADR-0191…0193), failed this test for being right. A test that pins a data file's contents makes
+/// the file unfixable; the wiring is what has to stay true.
+///
+/// The wiring is three statements: every `.bat` in the corpus is read, nothing is reported as a
+/// *failure* (a skip is a decision, not an error), and the rows the list names are absent from the
+/// catalog while every other row is present. Today the list is empty, so the count assertions say
+/// "149 of 149 install" — which is the regression test for the three compiler fixes, and the reason
+/// the file can be empty at all.
 #[tokio::test]
 async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
     let temp = TempRoot::new("seeding-filter");
@@ -643,48 +648,50 @@ async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
         .await
         .expect("import the complete z1 corpus in one batch");
 
-    // A skip is not a missing file: the batch read all 149 and installed 144 of them.
+    // What the committed list names for the z1 corpus, spelled the way the batch reports it: the
+    // file stores the upstream name, a display name adds the supplier it was imported from.
+    let mut expected: Vec<String> = neko_import::zapret::known_bad::KnownBad::embedded()
+        .entries()
+        .iter()
+        .filter(|entry| entry.engine == neko_domain::EngineFamily::Nfqws1)
+        .map(|entry| format!("{} [{}]", entry.name, entry.source))
+        .collect();
+    expected.sort_unstable();
+
+    // A skip is not a missing file: the batch reads every file it finds, and installs the rest.
     assert_eq!(batch.total(), 149, "every file is accounted for");
     assert!(
         batch.failed.is_empty(),
         "a skip is not a failure; failures: {:?}",
         batch.failed
     );
-    assert_eq!(batch.imported.len(), 144);
-
-    let mut skipped: Vec<&str> = batch
-        .skipped
-        .iter()
-        .map(|skip| skip.name.as_str())
-        .collect();
-    skipped.sort_unstable();
-    let mut expected = vec![
-        "YTDisBystro_31_1 [zapretgui]",
-        "bystro292_1 [zapretgui]",
-        "general FAKE TLS AUTO 1.9.9a game filter [zapretgui]",
-        "original_bolvan_v2_badsum [bolvan]",
-        "original_bolvan_v2_badsum_3 [bolvan]",
-    ];
-    expected.sort_unstable();
-    assert_eq!(skipped, expected);
-
-    // The verdict the outcome vocabulary cannot carry, on the one entry where it is the whole point.
-    let ours = batch
-        .skipped
-        .iter()
-        .find(|skip| skip.source_file == "bystro292_1.txt")
-        .expect("bystro292_1 is the entry we broke ourselves");
-    assert_eq!(ours.verdict.as_str(), "broken-by-conversion");
-    assert_eq!(ours.engine, neko_domain::EngineFamily::Nfqws1);
-    assert!(
-        ours.evidence.contains("2026-11-11"),
-        "a verdict without its measurement is an opinion: {:?}",
-        ours.evidence
+    assert_eq!(
+        batch.imported.len(),
+        149 - expected.len(),
+        "the batch installed every file the list does not name"
     );
+
+    let mut skipped: Vec<String> = batch.skipped.iter().map(|skip| skip.name.clone()).collect();
+    skipped.sort_unstable();
+    assert_eq!(
+        skipped, expected,
+        "the batch skipped what the list names and nothing else"
+    );
+
+    // Every skip carries its verdict, its reason and the measurement behind it — a skip that says
+    // only "no" is an opinion, and an opinion must not decide what a user can see.
+    for skip in &batch.skipped {
+        assert!(
+            !skip.reason.is_empty() && !skip.evidence.is_empty(),
+            "{} was skipped without saying why or when: {skip:?}",
+            skip.name
+        );
+        assert_eq!(skip.engine, neko_domain::EngineFamily::Nfqws1);
+    }
 
     // And the rows really are absent, not merely reported as absent.
     let catalog = service.catalog().await.expect("read the catalog");
-    assert_eq!(catalog.strategy_count(), 144);
+    assert_eq!(catalog.strategy_count(), 149 - expected.len());
     for name in &skipped {
         assert!(
             !catalog.strategies().iter().any(|row| row.name == *name),
@@ -693,12 +700,16 @@ async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
     }
 }
 
-/// The pack's own half of the filter: the one strategy measured `harmful`, and the way back.
+/// The pack's own half of the filter: a packed strategy is answered from the same list, and there is
+/// a way back.
 ///
-/// `general ALT11` is the pair the whole duplicate-name discussion turns on — reachable on `nfqws1`,
-/// harmful on `nfqws2`. It is also the one entry in `known-bad.toml` that lives in the pack rather
-/// than in a corpus directory, so this is the test that would catch a filter wired into the importer
-/// and forgotten here.
+/// This is the test that would catch a filter wired into the importer and forgotten here — the pack
+/// installer is the second seeding path, and it reads its rows out of an artifact rather than a corpus
+/// directory, so nothing about the importer's test exercises it. The expectation is derived from the
+/// list for the same reason as the corpus half: the entry it used to name (`general ALT11`, reachable
+/// on `nfqws1` and harmful on `nfqws2` on the day it was measured) was removed in iteration 70,
+/// because `harmful` is a measurement of one network on one day and the file is for what cannot be
+/// launched at all.
 ///
 /// The second half is not decoration: the list is a **seeding filter, not a corpus edit**, and the
 /// only proof of that is that one flag puts the row back without touching a committed file.
@@ -710,37 +721,57 @@ async fn the_pack_does_not_install_the_strategy_measured_harmful() {
     let service = temp.service();
     let bytes = std::fs::read(pack_file()).expect("read the committed pack");
 
+    // What the list names that the pack carries: the z2 entries of the Flowseal supplier, which is
+    // the only supplier `curated.toml` draws from.
+    let expected: Vec<String> = neko_import::zapret::known_bad::KnownBad::embedded()
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry.engine == neko_domain::EngineFamily::Nfqws2
+                && entry.source.eq_ignore_ascii_case("flowseal")
+        })
+        .map(|entry| entry.name.clone())
+        .collect();
+
     let filtered = service
         .pack_install(&bytes)
         .await
         .expect("install the pack through the filter");
-    assert_eq!(filtered.added, 18, "nineteen allowlisted, one measured");
-    assert_eq!(filtered.skipped.len(), 1);
-    let skip = &filtered.skipped[0];
     assert_eq!(
-        skip.name, "general ALT11 [flowseal·z2]",
-        "the name says both which engine and which strategy, which is what made it addressable"
+        filtered.added,
+        19 - expected.len(),
+        "nineteen allowlisted, less whatever the list names"
     );
-    assert_eq!(skip.verdict.as_str(), "harmful");
-    assert_eq!(skip.engine, neko_domain::EngineFamily::Nfqws2);
-    assert_eq!(skip.source_file, "flowseal-z2-general-alt11");
+    assert_eq!(filtered.skipped.len(), expected.len());
+    for skip in &filtered.skipped {
+        assert_eq!(skip.engine, neko_domain::EngineFamily::Nfqws2);
+        assert!(
+            !skip.source_file.is_empty() && !skip.reason.is_empty() && !skip.evidence.is_empty(),
+            "{} was skipped without saying where it lives, why, or when: {skip:?}",
+            skip.name
+        );
+    }
 
     let catalog = service.catalog().await.expect("read the catalog");
-    assert_eq!(catalog.strategy_count(), 18);
-    assert!(
-        !catalog
-            .strategies()
-            .iter()
-            .any(|row| row.name == "general ALT11 [flowseal·z2]"),
-        "the harmful row must not be in the catalog"
-    );
+    assert_eq!(catalog.strategy_count(), 19 - expected.len());
+    for skip in &filtered.skipped {
+        assert!(
+            !catalog.strategies().iter().any(|row| row.name == skip.name),
+            "{} was reported skipped and is in the catalog anyway",
+            skip.name
+        );
+    }
 
-    // `--include-skipped`: the row comes back, and nothing else changes.
+    // `--include-skipped`: the rows come back, and nothing else changes.
     let restored = service
         .pack_install_filtered(&bytes, true)
         .await
         .expect("install the whole allowlist");
-    assert_eq!(restored.added, 1, "only the skipped one was missing");
+    assert_eq!(
+        restored.added,
+        expected.len(),
+        "only the skipped ones were missing"
+    );
     assert_eq!(
         restored.skipped,
         Vec::new(),

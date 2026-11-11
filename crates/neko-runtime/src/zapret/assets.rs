@@ -167,16 +167,35 @@ fn collect_filter_assets<'a>(filter: &'a FilterSet, out: &mut Vec<&'a AssetRef>)
     out.extend(filter.ipset_exclude.iter());
 }
 
-/// Collect the assets one technique references. Only [`Technique::Fake`] and the two sequence-overlap
-/// techniques can carry a file reference; every other variant is a knob.
+/// Collect the assets one technique references. Only [`Technique::Fake`], the two sequence-overlap
+/// techniques and [`Technique::FakedSplit`]'s pattern can carry a file reference; every other
+/// variant is a knob.
+///
+/// `FakedSplit`'s pattern belongs here for the same reason the fakes do: `nfqws` reads
+/// `--dpi-desync-fakedsplit-pattern` through `load_file_or_exit` (`nfq/nfqws.c:2930`), so a file
+/// spelling has to be staged under the name the argv will carry. It was missing from this walk,
+/// which is why the strategy could be compiled and still not start.
 fn collect_op_assets<'a>(op: &'a Technique, out: &mut Vec<&'a AssetRef>) {
     match op {
         Technique::Fake { fake, .. } => collect_fake_assets(fake, out),
+        Technique::FakedSplit { pattern, .. } => collect_payload_assets(pattern.iter(), out),
         Technique::Multisplit { seqovl_pattern, .. }
         | Technique::Multidisorder { seqovl_pattern, .. } => {
             out.extend(seqovl_pattern.iter());
         }
         _ => {}
+    }
+}
+
+/// The file-shaped payloads of an iterator of [`FakePayload`].
+fn collect_payload_assets<'a>(
+    payloads: impl Iterator<Item = &'a FakePayload>,
+    out: &mut Vec<&'a AssetRef>,
+) {
+    for payload in payloads {
+        if let FakePayload::Asset { asset } = payload {
+            out.push(asset);
+        }
     }
 }
 
@@ -192,11 +211,7 @@ fn collect_fake_assets<'a>(fake: &'a FakePayloads, out: &mut Vec<&'a AssetRef>) 
         &fake.unknown,
         &fake.unknown_udp,
     ] {
-        for payload in list {
-            if let FakePayload::Asset { asset } = payload {
-                out.push(asset);
-            }
-        }
+        collect_payload_assets(list.iter(), out);
     }
 }
 
@@ -452,14 +467,16 @@ mod tests {
 
     #[test]
     fn every_position_an_asset_can_hide_in_is_found() {
-        // Four filter fields, seven fake-payload lists, and `seqovl_pattern` on two techniques. A
-        // scan that missed one of these would only fail on a live host.
+        // Four filter fields, seven fake-payload lists, `seqovl_pattern` on two techniques, and
+        // `FakedSplit`'s pattern. A scan that missed one of these would only fail on a live host —
+        // which is exactly how the missing `FakedSplit` arm reached a release.
         let hostlist = asset("host.txt", b"host");
         let exclude = asset("exclude.txt", b"exclude");
         let ipset = asset("set.txt", b"set");
         let ipset_exclude = asset("set-exclude.txt", b"set-exclude");
         let fake = asset("fake.bin", b"fake");
         let seqovl = asset("seqovl.bin", b"seqovl");
+        let faked_split = asset("fsplit.bin", b"fsplit");
 
         let mut with_filter = profile(vec![Technique::Rst { ack: false }]);
         with_filter.filter.hostlist.push(hostlist.clone());
@@ -488,8 +505,24 @@ mod tests {
             seqovl_pattern: Some(seqovl.clone()),
             any_protocol: false,
         }]);
+        let faked_split_op = profile(vec![Technique::FakedSplit {
+            repeats: None,
+            fooling: Vec::new(),
+            any_protocol: false,
+            badseq_increment: None,
+            pattern: Some(FakePayload::Asset {
+                asset: faked_split.clone(),
+            }),
+            split_pos: Vec::new(),
+        }]);
 
-        let mut spec = spec(vec![with_filter, with_fake, multisplit, multidisorder]);
+        let mut spec = spec(vec![
+            with_filter,
+            with_fake,
+            multisplit,
+            multidisorder,
+            faked_split_op,
+        ]);
         spec.hostlists.push(hostlist.clone());
         spec.payloads.push(fake.clone());
 
@@ -507,7 +540,8 @@ mod tests {
                 "exclude.txt",
                 "set.txt",
                 "set-exclude.txt",
-                "seqovl.bin"
+                "seqovl.bin",
+                "fsplit.bin"
             ]
         );
     }

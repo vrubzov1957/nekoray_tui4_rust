@@ -6712,9 +6712,9 @@ impl AppService {
     /// Push one sweep step's observation to every reader of the strategy rows.
     ///
     /// The values come from the row `sweep_step` re-read rather than from the report, so the event
-    /// says what the catalog now holds: a step the rate-limit answered from cache writes nothing, and
-    /// an event built from the report would announce a revision and a timestamp that were never
-    /// stored.
+    /// says what the catalog now holds: a step whose run produced no observation (a cancellation)
+    /// writes nothing, and an event built from the report would announce a revision and a timestamp
+    /// that were never stored.
     async fn emit_zapret_step(&self, step: &ZapretSweepStep) {
         self.inner
             .events
@@ -6748,13 +6748,15 @@ impl AppService {
     /// announcement through at all, and the step's own patch then arrives with the bumped revision
     /// and replaces it.
     ///
-    /// # A row the rate-limit answers is announced too
+    /// # Every row is announced, and the event layer does not ask why
     ///
-    /// Deliberately. Whether §9.4's window will answer a given step is a decision only the service
-    /// makes, and asking it in advance here would be a second implementation of that rule in the
-    /// event layer — the drift `cached_outcome`'s own doc warns against. The announcement names the
-    /// row the sweep is *on*; for a step the window answers, the announcement and the result land in
-    /// the same tick and the row settles immediately on the observation it already had.
+    /// Deliberately unconditional. Whether §9.4's window would answer a given step is a decision
+    /// only the service makes, and asking it in advance here would be a second implementation of
+    /// that rule in the event layer — the drift `cached_outcome`'s own doc warns against. Since
+    /// `ADR-0196` the sweep passes `refresh`, so a step is measured rather than answered from the
+    /// cache; announcing unconditionally means the event layer neither knows nor needs to know that.
+    /// The announcement names the row the sweep is *on*, and the step's own patch replaces it with
+    /// the fresh observation.
     async fn announce_zapret_test(&self, strategy: &ZapretStrategySummary) {
         self.inner.events.emit(zapret_testing_patch(strategy)).await;
     }
@@ -8180,6 +8182,38 @@ mod tests {
 
         let from_last = zapret_sweep_selectors(&catalog, Some(ids[3])).expect("one row");
         assert_eq!(from_last.len(), 1);
+    }
+
+    /// A row that already carries a verdict stays in the walk.
+    ///
+    /// The regression the maintainer reported as `l` "skipping" rows was not a hole in this list —
+    /// it was §9.4's window answering those rows from the database in the same tick as their
+    /// `testing…` announcement. Both halves are now pinned: the list never drops a measured row, and
+    /// `ZapretService::sweep_step` passes `refresh = true` so the row is actually measured again
+    /// (`ADR-0196`). A filter here would be a second, quieter way to skip.
+    #[test]
+    fn a_sweep_keeps_rows_that_were_already_tested() {
+        let mut catalog = sweep_catalog(&["fresh", "tested", "harmful"]);
+        let now = 1_700_000_000_000_i64;
+        let rows = &mut catalog.groups[0].strategies;
+        rows[1].last_test = Some(neko_domain::TestOutcome::Reachable);
+        rows[1].last_test_at_ms = Some(now);
+        rows[1].last_test_degree = Some(neko_domain::ZapretTestDegree {
+            answered: 9,
+            total: 9,
+            clear_groups: Vec::new(),
+            partial_groups: Vec::new(),
+        });
+        rows[2].last_test = Some(neko_domain::TestOutcome::Harmful);
+        rows[2].last_test_at_ms = Some(now);
+        let ids: Vec<ZapretStrategyId> = rows.iter().map(|strategy| strategy.id).collect();
+
+        let selected = zapret_sweep_selectors(&catalog, Some(ids[1])).expect("from the cursor");
+        assert_eq!(
+            selected,
+            ids[1..].iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "the measured row and the harmful row are both walked, in order"
+        );
     }
 
     /// A sweep of an empty catalog is a named state, not a silent no-op: pressing the key on a fresh

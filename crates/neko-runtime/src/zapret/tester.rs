@@ -612,10 +612,12 @@ pub struct ZapretTestReport {
     pub baseline: Vec<TargetProbe>,
     /// Why this verdict, when the verdict is not a number.
     ///
-    /// Only [`TestOutcome::Unusable`] sets it today: a strategy that cannot be compiled, whose bundle
-    /// cannot be written, or that names an asset this build did not materialise is refused by the
-    /// engine in words, and those words are the whole content of the observation. The three numeric
-    /// verdicts leave it `None` — their explanation *is* their number.
+    /// Three constructors set it. [`ZapretTester::unusable_report`] carries the engine's own refusal
+    /// (`could not mod tls`, a bundle that would not compile); a real run carries the comparison that
+    /// decided [`TestOutcome::Harmful`] or [`TestOutcome::Error`], built by [`verdict_reason`] from
+    /// the same probes [`overall_outcome`] read. The numeric verdicts leave it `None` — their
+    /// explanation *is* their number. `ADR-0190` recorded the column for the first of these;
+    /// `ADR-0195` is why the other two are not left blank.
     ///
     /// It rides on the report because the alternative is losing it. The refusal arrives as a
     /// `PublicError`, and the caller that must swallow it (a sweep walks past a strategy it cannot
@@ -849,6 +851,47 @@ pub fn controls_answered_directly(baseline: &[TargetProbe]) -> bool {
             .all(|probe| probe.outcome == ProbeOutcome::Answered)
 }
 
+/// The sentence a verdict with no numbers needs in order to mean anything in the database.
+///
+/// [`ZapretTestReport::degree`] deliberately returns an **empty** degree for `Error`, `Unusable` and
+/// `Harmful` (`ADR-0092`): a number beside those verdicts says something other than what happened.
+/// `Unusable` carries the engine's own refusal from [`ZapretTester::unusable_report`]; the two
+/// verdicts a **run** decides are explained here, in words, with the counts the row no longer shows.
+/// Nothing is invented — both sentences are built from the same probes [`overall_outcome`] read, and
+/// `harmful` names both halves of the comparison (`ADR-0095`) rather than just asserting the result.
+///
+/// Numeric verdicts return `None`: repeating their numbers beside `9/9` would be a second answer to
+/// a question the row already answered. The store writes the column on every observation anyway
+/// (`ADR-0190`), so `None` is what clears yesterday's reason from a row that works today.
+fn verdict_reason(
+    probes: &[TargetProbe],
+    baseline: &[TargetProbe],
+    outcome: TestOutcome,
+) -> Option<String> {
+    let answered = probes
+        .iter()
+        .filter(|probe| probe.outcome == ProbeOutcome::Answered)
+        .count();
+    let total = probes.len();
+    let controls_answered = baseline
+        .iter()
+        .filter(|probe| probe.outcome == ProbeOutcome::Answered)
+        .count();
+    match outcome {
+        TestOutcome::Harmful => Some(format!(
+            "{answered}/{total} endpoints answered through the strategy, while \
+             {controls_answered}/{} control endpoints answered on the machine's own path with no \
+             strategy in the way: the strategy breaks traffic that works without it (ADR-0095)",
+            baseline.len()
+        )),
+        TestOutcome::Error => Some(format!(
+            "{answered}/{total} endpoints answered and none was cut: no probe reached an endpoint, \
+             so the run measured nothing of the strategy"
+        )),
+        _ => None,
+    }
+}
+
 // =============================================================================================
 // The tester
 // =============================================================================================
@@ -1028,6 +1071,11 @@ impl<P: ZapretProbe> ZapretTester<P> {
         }
         let baseline = self.probe_baseline(route, &probes, cancellation).await;
         let outcome = overall_outcome(&probes, &baseline);
+        // Built here, while both halves of the comparison are still in hand, and from the same
+        // probes the verdict was decided on. The store clears `test_reason` on every observation,
+        // so a verdict whose explanation is not a number must put it on the report *in this run* —
+        // a later reader has neither the baseline nor the counts (`ADR-0195`).
+        let reason = verdict_reason(&probes, &baseline, outcome);
         // The second pass, and the three conditions that keep it cheap and attributable.
         //
         // **Only on a full house.** A strategy that answered eight of nine has a lower-case letter
@@ -1066,10 +1114,10 @@ impl<P: ZapretProbe> ZapretTester<P> {
             probes,
             http2,
             baseline,
-            // A run that measured something explains itself with its numbers. `unusable` is the one
-            // verdict a run cannot reach — it is decided before any probe is issued — so this
-            // constructor never has a reason to carry.
-            reason: None,
+            // `None` for the numeric verdicts, the measured comparison for `harmful`/`error`.
+            // `unusable` is decided before any probe is issued and gets its reason from the other
+            // constructor.
+            reason,
         }
     }
 
@@ -2152,6 +2200,11 @@ mod tests {
             "`harmful` shows its verdict, not `0/9`: {:?}",
             report.degree()
         );
+        // The row's `test_reason` is written from this field, so the run must carry both halves of
+        // the comparison in words — an empty degree leaves nothing else for a reader of the DB.
+        let reason = report.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("0/9"), "the strategy's count: {reason}");
+        assert!(reason.contains("2/2"), "the reference's count: {reason}");
 
         // The routes are the evidence that the two halves were measured on different paths — and
         // that the reference was measured *after* the strategy, on the machine's own route, once per
@@ -2685,6 +2738,68 @@ mod tests {
                 .reason
                 .is_none(),
             "a cached answer carries the reason of the run that produced it, which the row still holds"
+        );
+    }
+
+    /// The two verdicts a run decides without numbers carry the comparison that decided them.
+    ///
+    /// `degree()` is empty for both (`ADR-0092`), so the database row would otherwise say one word
+    /// and nothing else — the exact question the maintainer asked about the seven `harmful` rows in
+    /// iteration 70. The reason has to be built from the same probes that decided the verdict, and
+    /// it must name **both** halves of `harmful`: a sentence that only said "nothing answered" would
+    /// be indistinguishable from an all-cut strategy.
+    #[test]
+    fn a_verdict_without_numbers_records_why_the_row_has_no_numbers() {
+        use ProbeOutcome::{Answered, Cut, Failed};
+
+        let line = |outcome: ProbeOutcome, control: bool| TargetProbe {
+            target: TestTarget {
+                key: "probe",
+                group: "Test",
+                url: "https://example.test",
+                control,
+            },
+            outcome,
+            status: None,
+            bytes: 0,
+            elapsed_ms: 1,
+            attempts: 1,
+            detail: None,
+        };
+        let probes = vec![line(Cut, false), line(Failed, false)];
+        let baseline = vec![line(Answered, true), line(Answered, true)];
+
+        let harmful = verdict_reason(&probes, &baseline, TestOutcome::Harmful)
+            .expect("harmful has a reason the row can keep");
+        assert!(
+            harmful.contains("0/2"),
+            "the strategy's own count: {harmful}"
+        );
+        assert!(
+            harmful.contains("2/2 control endpoints"),
+            "the reference that licensed the claim: {harmful}"
+        );
+        assert!(harmful.contains("ADR-0095"), "the rule: {harmful}");
+
+        let error = verdict_reason(
+            &[line(Failed, false), line(Failed, false)],
+            &[],
+            TestOutcome::Error,
+        )
+        .expect("error has a reason the row can keep");
+        assert!(error.contains("0/2"), "the empty run: {error}");
+        assert!(
+            error.contains("measured nothing"),
+            "what the verdict means: {error}"
+        );
+
+        // A numeric verdict explains itself with its numbers; a second answer beside them is what
+        // `ADR-0190` refused to create.
+        assert!(verdict_reason(&baseline, &[], TestOutcome::Reachable).is_none());
+        assert!(verdict_reason(&probes, &[], TestOutcome::Unreachable).is_none());
+        assert!(
+            verdict_reason(&[], &[], TestOutcome::Unusable).is_none(),
+            "unusable gets the engine's words from its own constructor, not from a run"
         );
     }
 

@@ -1520,15 +1520,6 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
             "test     {outcome} — the strategy could not be put in the path, so nothing was \
              measured; it will fail the same way until the strategy or this machine changes"
         );
-        // The engine's own words, on their own line. They are the whole content of this verdict —
-        // `could not mod tls` names a strategy that is incompatible with this build, while `could not
-        // read bin/tls_clienthello_1.bin` names a defect in how the bundle was packed, and the remedy
-        // differs — so a reader must be able to tell the two apart. The same text is now stored in
-        // `zapret_strategies.test_reason`, which is what keeps it readable after the daemon's log has
-        // rotated past it.
-        if let Some(reason) = &report.reason {
-            println!("why      {reason}");
-        }
     } else if report.outcome == neko_domain::TestOutcome::Harmful {
         // The two halves of the claim, printed as the two measurements they are: what the strategy
         // did, and what the same endpoints did with nothing in the path. A reader who is going to
@@ -1547,6 +1538,14 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
             report.probes.len(),
             report.cut()
         );
+    }
+    // Every verdict whose explanation is not a number prints its reason here — the engine's refusal
+    // for `unusable`, the measured comparison for `harmful`, and the empty run for `error`. The same
+    // text is stored in `zapret_strategies.test_reason`, which is what keeps it readable after the
+    // daemon's log has rotated past it (`ADR-0190`, `ADR-0195`). Numeric verdicts carry no reason:
+    // `9/9` is already the explanation.
+    if let Some(reason) = &report.reason {
+        println!("why      {reason}");
     }
     println!(
         "probes   {} endpoints, {} KiB ranged GET, {}s budget, up to {} at once, up to {} \

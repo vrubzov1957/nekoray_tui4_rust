@@ -943,7 +943,12 @@ fn apply_knobs(
             op.repeats = *repeats;
             op.fooling = fooling_tokens(fooling);
             op.badseq_increment = badseq_token(*badseq_increment, at, label, report)?;
-            op.pattern.clone_from(pattern);
+            // `pattern` is a blob, so it renders through the same spelling the fakes do — which is
+            // also what `rebase_assets` expects of this field.
+            op.pattern = match pattern {
+                Some(payload) => Some(fake_value(payload, at, label, report)?),
+                None => None,
+            };
             op.pos.clone_from(split_pos);
         }
         Technique::HostFakeSplit {
@@ -1369,7 +1374,6 @@ const ONCE_FLAG_ORDER: &[&str] = &[
     "--dpi-desync-split-seqovl-pattern",
     "--dpi-desync-fakedsplit-pattern",
     "--dpi-desync-hostfakesplit-mod",
-    "--dpi-desync-fake-tls-mod",
     "--dpi-desync-badseq-increment",
     "--wssize",
     "--ip-id",
@@ -1385,6 +1389,27 @@ const ONCE_FLAG_ORDER: &[&str] = &[
     "--dup-cutoff",
     "--dup-fooling",
 ];
+
+/// The single-valued flags that go out **after** the repeatable fakes, and the one flag that lives
+/// here goes here because the engine's parser is positional.
+///
+/// `--dpi-desync-fake-tls-mod` is not a profile setting. `nfq/nfqws.c:3028` gives every
+/// `--dpi-desync-fake-tls` its own `fake_tls_mod`, copied from `dp->tls_mod_last`, and `:3043`
+/// rewrites that struct on `tls_fake_last` — **the blob loaded most recently before the mod flag**.
+/// So the option modifies the fake that precedes it on the command line, and the mod value is
+/// inherited by every fake that follows.
+///
+/// Emitting it in `ONCE_FLAG_ORDER` (which goes out first) therefore gave the mod to **every** blob
+/// of the profile, including the raw four-byte literals some presets keep beside a real ClientHello
+/// (`--dpi-desync-fake-tls=0x0F0F0E0F`). `onetime_tls_mod` (`nfq/nfqws.c:1529`) then refused the
+/// strategy at startup with `could not mod tls` — measured, see `ADR-0191` and the iteration 70
+/// report. The source presets put the mod **last** (616 of 622 profiles in the vendored corpus;
+/// the other six have a single fake, where the order cannot matter), and so do we.
+///
+/// A profile with no explicit fake is unaffected: `dp_fake_defaults` (`nfq/params.c:245`) creates
+/// the default ClientHello after argv parsing and copies `tls_mod_last` into it, which is what makes
+/// the `FAKE TLS AUTO` family work.
+const AFTER_FAKES_FLAG_ORDER: &[&str] = &["--dpi-desync-fake-tls-mod"];
 
 fn compile_argv(
     spec: &ZapretStrategySpec,
@@ -1884,13 +1909,12 @@ fn collect_faked_split(
     set_fooling(flags, fooling, at, op, report);
     set_badseq(flags, *badseq_increment, at, op, report);
     if let Some(pattern) = pattern {
-        flags.set(
-            "--dpi-desync-fakedsplit-pattern",
-            pattern.clone(),
-            at,
-            op,
-            report,
-        );
+        // A blob, like the fakes: `0x…` goes out as bytes and a file as the staged name. That is the
+        // whole point of the field being a `FakePayload` — a raw string let the corpus's `bin/`
+        // prefix reach the engine, which then failed to open it.
+        if let Ok(value) = fake_value(pattern, at, op, report) {
+            flags.set("--dpi-desync-fakedsplit-pattern", value, at, op, report);
+        }
     }
     flags.set_csv("--dpi-desync-split-pos", split_pos, at, op, report);
 }
@@ -2163,6 +2187,11 @@ fn emit_flags(
         push_value(argv, "--dpi-desync-any-protocol", "1");
     }
     flags.fakes.emit(argv);
+    for flag in AFTER_FAKES_FLAG_ORDER {
+        if let Some(value) = flags.once.get(flag) {
+            push_value(argv, flag, value);
+        }
+    }
 
     for (key, value) in &flags.passthrough {
         if flags.emitted.contains(key) {
@@ -4086,11 +4115,12 @@ mod tests {
 
     #[test]
     fn every_single_valued_flag_the_emitter_can_set_reaches_the_argv() {
-        // `ONCE_FLAG_ORDER` is what `emit_flags` iterates, so a knob that set a flag missing from
-        // that list would be dropped from the argv with no warning. This drives every knob the
-        // emitter knows about and asserts each flag comes out — which is what makes the list
-        // trustworthy rather than decorative. It is driven by the IR's variants, not by the list, so
-        // adding a knob without extending the list fails here.
+        // `emit_flags` iterates two ordered lists — `ONCE_FLAG_ORDER` before the fakes and
+        // `AFTER_FAKES_FLAG_ORDER` after them — so a knob that set a flag missing from both would be
+        // dropped from the argv with no warning. This drives every knob the emitter knows about and
+        // asserts each flag comes out of whichever list owns it, which is what makes the lists
+        // trustworthy rather than decorative. It is driven by the IR's variants, not by the lists,
+        // so adding a knob without extending one of them fails here.
         let ops = vec![
             Technique::Fake {
                 repeats: Some(3),
@@ -4105,7 +4135,9 @@ mod tests {
                 fooling: vec![Fooling::BadSeq],
                 any_protocol: false,
                 badseq_increment: Some(1),
-                pattern: Some("0x00".to_owned()),
+                pattern: Some(FakePayload::Literal {
+                    bytes: "0x00".to_owned(),
+                }),
                 split_pos: vec!["1".to_owned()],
             },
             Technique::HostFakeSplit {
@@ -4137,7 +4169,7 @@ mod tests {
         ];
         let argv = argv_of(&spec_of(ops), CompileTarget::NfqwsArgv);
         let names = flag_names(&argv);
-        for flag in ONCE_FLAG_ORDER {
+        for flag in ONCE_FLAG_ORDER.iter().chain(AFTER_FAKES_FLAG_ORDER) {
             assert!(
                 names.contains(flag),
                 "{flag} never reached the argv: {argv:?}"
@@ -4152,6 +4184,83 @@ mod tests {
         assert!(
             argv.contains(&"--dup=2".to_owned()) && argv.contains(&"--dup-cutoff=n3".to_owned()),
             "the repeat count and the cutoff both travel: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn the_tls_mod_is_emitted_after_the_fakes_it_modifies() {
+        // `--dpi-desync-fake-tls-mod` is **positional** in `nfqws`, not a profile setting.
+        // `nfq/nfqws.c:3043` rewrites `tls_fake_last` — the blob the *preceding*
+        // `--dpi-desync-fake-tls` loaded — and `:3028` gives every later blob that same mod. Emitted
+        // among the profile-level flags (where a setting belongs) it therefore landed on *every*
+        // blob, and a preset that keeps a four-byte literal beside a real ClientHello died in
+        // `onetime_tls_mod` (`:1529`, `IsTLSClientHello` on `0x0F0F0E0F`) with `could not mod tls`
+        // at `:3519`. Measured: 11 catalog rows, iteration 70.
+        let spec = spec_of(vec![Technique::Fake {
+            repeats: None,
+            fooling: vec![Fooling::BadSum],
+            any_protocol: false,
+            tls_mod: Some("rnd,dupsid".to_owned()),
+            badseq_increment: None,
+            fake: FakePayloads {
+                tls: vec![
+                    FakePayload::Asset {
+                        asset: asset("tls_clienthello_www_google_com.bin"),
+                    },
+                    FakePayload::Literal {
+                        bytes: "0x0F0F0E0F".to_owned(),
+                    },
+                ],
+                ..FakePayloads::default()
+            },
+        }]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        let mod_at = argv
+            .iter()
+            .position(|arg| arg == "--dpi-desync-fake-tls-mod=rnd,dupsid")
+            .unwrap_or_else(|| panic!("the mod never reached the argv: {argv:?}"));
+        let last_fake = argv
+            .iter()
+            .rposition(|arg| arg.starts_with("--dpi-desync-fake-tls="))
+            .unwrap_or_else(|| panic!("the spec's tls fakes never reached the argv: {argv:?}"));
+        assert!(
+            mod_at > last_fake,
+            "the mod binds to the blob before it, so it must follow every fake: {argv:?}"
+        );
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| arg.starts_with("--dpi-desync-fake-tls-mod"))
+                .count(),
+            1,
+            "the engine keeps one mod per profile: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn the_tls_mod_survives_a_profile_with_no_explicit_fake() {
+        // `dp_fake_defaults` (`nfq/params.c:245`) builds the default ClientHello *after* argv
+        // parsing and copies `tls_mod_last` into it, which is what makes the `FAKE TLS AUTO` family
+        // work. Emitting the mod after the fakes must therefore not make it conditional on one being
+        // present — there is nothing to follow, and the flag still has to go out.
+        let spec = spec_of(vec![Technique::Fake {
+            repeats: None,
+            fooling: Vec::new(),
+            any_protocol: false,
+            tls_mod: Some("rnd".to_owned()),
+            badseq_increment: None,
+            fake: FakePayloads::default(),
+        }]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(
+            argv.iter()
+                .any(|arg| arg == "--dpi-desync-fake-tls-mod=rnd"),
+            "the default ClientHello inherits the mod: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.starts_with("--dpi-desync-fake-tls=")),
+            "the default blob is the engine's, not ours: {argv:?}"
         );
     }
 

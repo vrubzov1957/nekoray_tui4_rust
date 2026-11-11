@@ -47,7 +47,7 @@ choice; `packaging/zapret-pack/README.md` records what it costs.
 
 | Directory | Contents |
 |---|---|
-| `presets/flowseal/` | the 19 allowlisted `general*` presets, verbatim (CRLF→LF only) |
+| `presets/flowseal/` | the 19 allowlisted `general*` presets, verbatim (CRLF→LF only, plus the one correction below) |
 | `assets/bin/` | the payload blobs those presets declare and open |
 | `assets/lists/` | the hostlists and ipsets they reference |
 | `ir/` | the **golden IR**: one `<slug>.json` per packed strategy, produced by `xtask zapret-pack` |
@@ -63,7 +63,57 @@ Every `general*` preset of the pinned revision that the handbook's MVP criterion
 filter` in the name, no version number in the name. Two further candidates are excluded by that same
 criterion — `general ALT9 1.9.4.txt` and `general ALT9 1.9.5.txt` carry versions in their names.
 
-The only normalisation applied is CRLF → LF. No flag was reordered, renamed or dropped.
+The only normalisation applied is CRLF → LF, **plus the corrections in the table below**. No other
+flag was reordered, renamed or dropped.
+
+### The corrections
+
+Six presets are not byte-for-byte what `7d5aec1` ships. Every one of them was measured through a
+container exit before and after the change, and every one of them measured `harmful 0/9` before and
+answered `google 200` after (`docs/iteration_reports/nekotui-rs-iteration-70-report.md` §20,
+`ADR-0199`).
+
+**Two shapes, one cause each.**
+
+`general ALT11` and `general FAKE TLS AUTO ALT3` put `repeats=8:tcp_ts=-600000` on six `multisplit`
+steps. `multisplit` transmits the **real** payload, and it calls `rawsend_payload_segmented` with no
+options argument, so `rawsend_dissect_segmented` hands it the whole `desync_opts()` fooling set
+(`lua/zapret-antidpi.lua:483`, `lua/zapret-lib.lua:1233`). The real ClientHello therefore went out
+with a rewritten timestamp, eight times. Only `:tcp_ts=-600000` was removed: `repeats` on a real step
+measured harmless both here (`google 200` three times with `repeats=8` kept) and in
+`general FAKE TLS AUTO ALT2`, which carries `repeats=8` on six `multisplit` steps and measures
+`reachable 9/9`. `fakedsplit` is the shape the engine documents — it passes an explicit `opts_orig`
+and its own comment says «do not apply fooling to original parts except tcp_ts_up»
+(`lua/zapret-antidpi.lua:826`), and `hostfakesplit` says «FOOLING AND REPEATS APPLIED ONLY TO FAKES»
+(`:699`).
+
+`general FAKE TLS AUTO v2` had the same shape on `multidisorder`, with `tcp_ack=-66000` instead of
+`tcp_ts`. A forged acknowledgement on a real segment is answered with a reset, so `:tcp_ack=-66000`
+was removed and `tcp_ts_up:repeats=11` kept — measured `google 200` three times. The twelve `fake`
+steps still carry `tcp_ack=-66000:tcp_ts_up`, which is the earlier correction and rule **P2**.
+
+`general ALT8`, `general FAKE TLS AUTO ALT` and `general SIMPLE FAKE ALT` carried `tcp_seq=2` on
+`fake` (and `fakedsplit`) steps; all three now carry `tcp_seq=1000`. This one is not an engine
+contract but TCP's: the receiver keeps whichever segment arrives first, so a fake shifted by two
+bytes overlaps the real payload by all but two and **is** the payload — the server reads a TLS record
+whose length field is off by two and resets the connection. The corpus contains both values and both
+outcomes: every preset using `2` measured `harmful`, every preset using `1000` (`general ALT4`,
+`general FAKE TLS AUTO ALT2`) measured `reachable 9/9`.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `general ALT11.txt` (corrected) | 5206 | `32149336bad9bb9aa02df781b6d0b88d5b79a9c11900dd0bd798bfc1b6597c13` |
+| `general ALT8.txt` (corrected) | 4638 | `ec7d81eff301ab3e99fb74bd8422f8be2532711e8e8ff5dc90cf152bff8b4486` |
+| `general FAKE TLS AUTO ALT.txt` (corrected) | 5095 | `62f4b4e0e6b5cca4f756f99bb29810214e0c8342091b1a959127100fcd558a84` |
+| `general FAKE TLS AUTO ALT3.txt` (corrected) | 5254 | `b45eac25f8cdf684660a5f158cd6513a390590eaecc9b59ffdb7f9327dd473e0` |
+| `general FAKE TLS AUTO v2.txt` (corrected twice) | 5263 | `63d1a6e7b02b1e2073caea90156a567ea3771ddbf7f57d1e800430596ad323f2` |
+| `general SIMPLE FAKE ALT.txt` (corrected) | 4507 | `d039ecd7e6740932b0213ca36368f05bdac9eb23cf87b767d00359fdd4ced324` |
+
+`scripts/zapret-z2-port-lint.py` rules **P5** and **P6** refuse both shapes, including one arriving
+from a future re-vendor. Rule **P2** refuses the earlier one.
+
+The table below records the digests of the **pinned revision**, so the six corrected files' rows are
+superseded by the ones above; everything else is byte-for-byte what `7d5aec1` ships.
 
 | File | Bytes | sha256 |
 |---|---|---|
@@ -81,7 +131,7 @@ The only normalisation applied is CRLF → LF. No flag was reordered, renamed or
 | `general FAKE TLS AUTO ALT.txt` | 5059 | `111cf4e177402f49a10d2b1094679da290d18e6e228624da1a7a7571a9d7ad15` |
 | `general FAKE TLS AUTO ALT2.txt` | 5241 | `62452a23812adfa19218f24c4b1811521957f7ac3e6e9a5208324e75634253ad` |
 | `general FAKE TLS AUTO ALT3.txt` | 5344 | `7bda6d60a78b84411d8b7782577268c4b56f9ee36299383faa9e1eb54c88cbdf` |
-| `general FAKE TLS AUTO v2.txt` | 5233 | `9550c97fa007f3a15bcc69bd501fdb9a885250fd6b3523b2802079c3f64f0a17` |
+| `general FAKE TLS AUTO v2.txt` | 5233 | `9550c97fa007f3a15bcc69bd501fdb9a885250fd6b3523b2802079c3f64f0a17` (superseded — see above) |
 | `general FAKE TLS AUTO.txt` | 5665 | `a1aebcea40d0d5feabb314f574010c46928fe220e2755d88d04b11b82d3daa93` |
 | `general SIMPLE FAKE ALT.txt` | 4489 | `7a646d7b9ae388e54785ba9fa53eb4d78b86799cee598df4216809dfba45e38b` |
 | `general SIMPLE FAKE ALT2.txt` | 4922 | `951f31a2363643011ab1321b555be235a3f7203ddc1dacfbb0bbbfc63ce7537d` |
@@ -214,6 +264,14 @@ The strategy `id` inside each file is derived from the slug (SHA-256, first 16 b
 UUID), not minted per run: a UUIDv7 would differ on every build and make the pack unreproducible for a
 reason no reviewer could see in a diff.
 
+`pack_id` is in **every** strategy's `provenance`, so bumping it (step 5 below) rewrites all 19 golden
+files even when only one preset's bytes changed. That is expected. Each of the three packs has its own
+`pack_id`, curated allowlist and IR directory — `curated.toml`/`ir/`/`pack-v1.jsonl.deflate`,
+`curated-bobr.toml`/`ir-bobr/`/`bobr-v1.jsonl.deflate` and
+`curated-zapretgui-z2.toml`/`ir-zapretgui/`/`zapretgui-z2-v1.jsonl.deflate` — so a change to one never
+requires rebuilding the other two. `zapret-pack-check` with the matching `--curated`/`--ir-dir`/`--out`
+is what proves it.
+
 ## What is deliberately absent
 
 * **`general ALT9 1.9.4/1.9.5`** and every non-`general*` preset of the revision — outside the MVP
@@ -235,12 +293,20 @@ To refresh by hand:
 
 1. Check out the candidate revision of `zapret2-youtube-discord` and re-copy the `general*` presets that
    pass the MVP criterion into `presets/flowseal/`, CRLF → LF only.
-2. Re-copy every blob those presets declare into `assets/bin/` and every list they reference into
+2. Run `scripts/zapret-z2-port-lint.py` over the copy **before** anything else. It enforces the four
+   structural rules of `docs/zapret-z1-to-z2-adaptation.md` §6 (no zapret1 flag, `tcp_ts_up` on every
+   forged ack, every `blob=` resolves, `zapret-lib` first). A rule that fires is either a port to
+   correct — as `general FAKE TLS AUTO v2` was — or a correction in the table above that upstream has
+   since made itself, in which case the local edit and its row both go.
+3. Re-copy every blob those presets declare into `assets/bin/` and every list they reference into
    `assets/lists/`, keeping upstream's own file names.
-3. Update `upstream/zapret2-youtube-discord.toml` (`revision`, and `version` for the reader) and the
+4. Update `upstream/zapret2-youtube-discord.toml` (`revision`, and `version` for the reader) and the
    digest tables in this file.
-4. Update `packaging/zapret-pack/curated.toml`: one `[[strategy]]` per preset, `sort` inside the
-   `flowseal-z2` band, with the slug `<source>-<engine>-<name>` and nothing else in it.
-5. Run `cargo run -p xtask -- zapret-pack`, then `cargo run -p xtask -- zapret-pack-check`, then
+5. Update `packaging/zapret-pack/curated.toml`: one `[[strategy]]` per preset, `sort` inside the
+   `flowseal-z2` band, with the slug `<source>-<engine>-<name>` and nothing else in it. Bump `pack_id`
+   if the bytes change, or an install will report the previous content as unchanged. Only **this**
+   pack moves: only `pack-v1.jsonl.deflate` is embedded in the binary (`include_bytes!` in
+   `neko-control/src/zapret.rs`), so only it needs a binary rebuild after step 6.
+6. Run `cargo run -p xtask -- zapret-pack`, then `cargo run -p xtask -- zapret-pack-check`, then
    `cargo test -p neko-import -p neko-control`. Commit the pack, the golden IR and the fixtures
    together: the check fails if any of them is stale, which is the point.
