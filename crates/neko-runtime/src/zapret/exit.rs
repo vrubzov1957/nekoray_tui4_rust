@@ -810,6 +810,7 @@ mod tests {
         WindowSpec {
             tcp: ports(tcp),
             udp: ports(udp),
+            inbound: false,
         }
     }
 
@@ -979,6 +980,7 @@ mod tests {
             engine_compat: Vec::new(),
             engine: EngineFamily::Nfqws2,
             nfqws2: Some(Nfqws2Program {
+                lua: Vec::new(),
                 globals: Vec::new(),
                 blobs: Vec::new(),
                 profiles: vec![Nfqws2Profile {

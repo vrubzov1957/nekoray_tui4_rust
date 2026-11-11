@@ -29,7 +29,7 @@
 //! |---|---|---|
 //! | G1 syntax | allowlist flags, V1–V6 | refuse with the line |
 //! | G2 functions | every `--lua-desync` name is in the pinned index and not a debug module | refuse |
-//! | G3 direction | no `--in-range` but `x`, no `--wf-*-in`, no `circular` | refuse |
+//! | G3 direction | no `--wf-*-in` (one port set for both directions), no `circular` | refuse |
 //! | G4 window | non-empty; ≤ 10 000 ports per transport | refuse |
 //! | G5 names | slug unique, upstream name non-empty | refuse |
 //! | G6 assets | every reachable asset resolves; each ≤ 1 `MiB` | **exclude the strategy** |
@@ -127,6 +127,31 @@ pub struct CuratedEntry {
     pub sort: i64,
     /// A short label for the list (`"stable"`, `"experimental"`).
     pub label: String,
+    /// A **strategy-owned Lua module**, as the asset file name in `--assets-dir` (`"stallaware.lua"`).
+    ///
+    /// Absent for every preset whose desyncs are all defined by the pinned Lua, which is every
+    /// Flowseal and `ZapretGUI` preset in the corpus. Present when the strategy brings its own
+    /// functions — the `--lua-desync` names the pinned index does not know — because the alternative
+    /// is a strategy that cannot be expressed at all: the compiler refuses an unresolvable name.
+    ///
+    /// Only the **file** is named here. The module's name is the file stem and its exported functions
+    /// are read out of the bytes by [`lua_functions`], so there is one source of truth for what the
+    /// module defines — the module. A hand-written list of function names in this file would be a
+    /// second one, and it would drift the first time somebody renamed a function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lua: Option<String>,
+    /// A display name of the curator's choosing, instead of `"<upstream name> [<source>]"`.
+    ///
+    /// Set only where the derived name is **ambiguous**: seventeen upstream names ship twice, once per
+    /// engine, and a bare name cannot address one of them (`nekotui zapret test` refuses with
+    /// `names 2 strategies`). The pack carries it because the row's `name` is what a user types, and
+    /// the pack is what writes that row — a rename applied at install time would need an idempotency
+    /// rule, and would recompute a suffix from a name that already carries one.
+    ///
+    /// It does **not** feed `slug`: the slug is the reconciliation key (`ADR-0081`), so a cosmetic
+    /// rename must not orphan the row a previous install wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
 }
 
 /// Everything `curated.toml` holds.
@@ -192,6 +217,33 @@ pub struct PackStrategy {
     pub sort: i64,
     pub label: String,
     pub spec: ZapretStrategySpec,
+    /// Where this row came from, in the **corpus's** vocabulary — see [`PackOrigin`].
+    ///
+    /// Optional in the format so that a pack built before the field existed still decodes. No such
+    /// pack can be committed here: `zapret-pack-check` rebuilds every pack from its committed inputs
+    /// and diffs the bytes, so a pack without this field is one this build did not produce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PackOrigin>,
+}
+
+/// The corpus coordinates of a packed strategy: who wrote it and what they called it.
+///
+/// Both facts are already known to the builder and neither survives in the other fields. The display
+/// name (`PackStrategy::name`) is what a *user* reads and is allowed to change for cosmetic reasons —
+/// it carries the source in a bracket and, for the seventeen names that exist on two engines, the
+/// engine as well. The slug is lowercase and hyphenated, so the upstream spelling is gone. The
+/// seeding filter needs the pair **exactly as the corpus spells it**, because that is the vocabulary
+/// `packaging/zapret-pack/known-bad.toml` is written in.
+///
+/// A struct rather than two `Option<String>`s on [`PackStrategy`]: the two are one fact — "which
+/// corpus row is this" — and a pack that carried one without the other would be unfilterable in a
+/// way no compiler would notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackOrigin {
+    /// The vendor token (`"flowseal"`), the same one the display name is bracketed with.
+    pub source: String,
+    /// The upstream name, before [`PresetSource::display_name`] wrapped it in a bracket.
+    pub upstream: String,
 }
 
 /// A decoded pack.
@@ -398,6 +450,7 @@ pub fn build(
     index: &dyn LuaIndex,
 ) -> Result<PackBuild, PublicError> {
     let mut slugs: BTreeSet<String> = BTreeSet::new();
+    let mut displays: BTreeSet<String> = BTreeSet::new();
     let mut absent: Vec<String> = Vec::new();
     let mut exclusions: Vec<PackExclusion> = Vec::new();
     let mut collected: Vec<(CuratedEntry, ZapretStrategySpec)> = Vec::new();
@@ -409,6 +462,7 @@ pub fn build(
             upstream_name: entry.name.clone(),
             upstream_ref: format!("{}@{}", curated.source.repo, curated.source.commit),
             license: curated.source.license.clone(),
+            display_override: entry.display.clone(),
         };
         let expected = source.slug();
         if expected != entry.slug {
@@ -425,6 +479,27 @@ pub fn build(
             return Err(PublicError::new(
                 ErrorCode::InvalidArgument,
                 format!("curated slug {:?} appears twice", entry.slug),
+            ));
+        }
+        // The display name is what a user types to address a row, so two of them inside one pack is
+        // the defect this field exists to remove — a `display` that collides with a derived name
+        // would put it straight back. Checked here rather than in `zapret_insert`, which reconciles
+        // on the slug and would happily write both.
+        let display = source.display_name();
+        if display.trim().is_empty() {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!("curated slug {:?} has an empty display name", entry.slug),
+            ));
+        }
+        if !displays.insert(display.clone()) {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!("curated display name {display:?} appears twice"),
+            )
+            .detail(
+                "a display name is how a strategy is addressed by name, so it has to be unique \
+                 within the catalog; give one of the two a `display`",
             ));
         }
         if let Some([low, high]) = curated.bands.get(&CuratedPack::band_for(entry)).copied()
@@ -461,7 +536,46 @@ pub fn build(
         let requirements = z2preset::scan(&text, &entry.name)
             .map_err(|error: PresetError| error.to_public())
             .map_err(add_slug(&entry.slug))?;
-        if let Some(reason) = gate_g2(&requirements, index) {
+        // The strategy's own Lua, resolved before the gates because G2 has to know which names the
+        // module defines: a preset that calls `stall_arm` is only buildable when the module that
+        // defines it is part of the same entry.
+        let lua_module = match entry.lua.as_deref() {
+            None => None,
+            Some(file) => {
+                let bytes = assets.read_asset(file).map_err(|error| {
+                    PublicError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{}: its Lua module {file:?} cannot be read", entry.slug),
+                    )
+                    .detail(error.detail.unwrap_or(error.message))
+                })?;
+                let functions = lua_functions(&bytes).map_err(|reason| {
+                    PublicError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{}: its Lua module {file:?} {reason}", entry.slug),
+                    )
+                })?;
+                let Some(stem) = file.strip_suffix(".lua") else {
+                    return Err(PublicError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "{}: its Lua module must be a `.lua` file, not {file:?}",
+                            entry.slug
+                        ),
+                    ));
+                };
+                Some(neko_domain::Nfqws2LuaModule {
+                    name: stem.to_owned(),
+                    asset: neko_domain::AssetRef {
+                        sha256: crate::zapret::assets::digest(&bytes),
+                        name: file.to_owned(),
+                        size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                    },
+                    functions,
+                })
+            }
+        };
+        if let Some(reason) = gate_g2(&requirements, index, lua_module.as_ref()) {
             return Err(gate_failure(&entry.slug, "G2", reason));
         }
         if let Some(reason) = gate_g3(&requirements, &text) {
@@ -490,9 +604,10 @@ pub fn build(
             license: source.license.clone(),
             superseded: false,
         };
-        let parsed = z2preset::parse(&text, &entry.name, &source, provenance, assets)
-            .map_err(|error: PresetError| error.to_public())
-            .map_err(add_slug(&entry.slug))?;
+        let parsed =
+            z2preset::parse_with_lua(&text, &entry.name, &source, provenance, assets, lua_module)
+                .map_err(|error: PresetError| error.to_public())
+                .map_err(add_slug(&entry.slug))?;
         // G1's structural half: V1–V6 on the built spec.
         let mut spec = parsed.spec;
         // The id is **derived from the slug**, not minted. `ZapretStrategyId::new()` is a UUIDv7 and
@@ -559,6 +674,10 @@ pub fn build(
             name: spec.name.clone(),
             sort: entry.sort,
             label: entry.label.clone(),
+            origin: Some(PackOrigin {
+                source: entry.source.clone(),
+                upstream: entry.name.clone(),
+            }),
             spec,
         });
     }
@@ -664,7 +783,14 @@ fn gate_failure(slug: &str, gate: &str, reason: String) -> PublicError {
 /// failure would otherwise appear at run time as an engine whose desync refers to a global that does
 /// not exist. It is reported here for the same reason the function half is: the fix is a pin, not a
 /// strategy.
-fn gate_g2(requirements: &z2preset::PresetRequirements, index: &dyn LuaIndex) -> Option<String> {
+fn gate_g2(
+    requirements: &z2preset::PresetRequirements,
+    index: &dyn LuaIndex,
+    lua: Option<&neko_domain::Nfqws2LuaModule>,
+) -> Option<String> {
+    // A name the strategy's own module defines is a resolution, not an unknown: the compiler emits
+    // `--lua-init` for that module and the engine finds the function there. Everything else is
+    // checked against the pinned index exactly as before.
     if !requirements.lua_defined_blobs.is_empty() {
         return Some(format!(
             "{} is created by `lua/custom_funcs.lua`, which is not in the image's pinned Lua ({}); \
@@ -686,6 +812,9 @@ fn gate_g2(requirements: &z2preset::PresetRequirements, index: &dyn LuaIndex) ->
                     "`{function}` lives in a debug module and a strategy may not depend on it"
                 ));
             }
+            // The strategy's own module is a resolution, not an unknown name.
+            None if lua
+                .is_some_and(|module| module.functions.iter().any(|own| own == function)) => {}
             None => {
                 return Some(format!(
                     "`{function}` is not in the pinned zapret2 Lua index (lua_compat_ver {})",
@@ -697,17 +826,88 @@ fn gate_g2(requirements: &z2preset::PresetRequirements, index: &dyn LuaIndex) ->
     None
 }
 
-/// G3 — no inbound direction and no `circular` orchestrator.
-fn gate_g3(requirements: &z2preset::PresetRequirements, text: &str) -> Option<String> {
-    if !requirements.directed_in_range.is_empty() {
-        return Some(format!(
-            "--in-range={} asks for a direction the IR cannot express",
-            requirements.directed_in_range.join(", ")
-        ));
+/// The global function names a strategy-owned Lua module defines.
+///
+/// # Why the bytes are the source of truth
+///
+/// The alternative is a list in `curated.toml` naming what the module exports, and it would be a
+/// second copy of a fact the file already carries — one that goes stale the moment the module is
+/// edited, in the direction that hurts (G2 would keep accepting a name the module no longer defines,
+/// and the strategy would fail at activation with the pack installed and nothing to point at).
+///
+/// # What counts as an export
+///
+/// A statement starting with `function <identifier>(`. That deliberately excludes:
+///
+/// * `local function f(` — a file-local helper, which `--lua-desync` cannot reach;
+/// * `function a.b(` / `function a:b(` — a field on a table, likewise not a global name;
+/// * `function<something>` with no separating space, which is not a definition at all.
+///
+/// Comments are skipped, so a module may document a function it does not define.
+///
+/// # Errors
+///
+/// `Err` with a reason to append to the caller's message: the bytes are not UTF-8, or no global
+/// function was found. The second is not pedantry — an entry that names a module and exports nothing
+/// is a maintainer error, and failing here names it, whereas the alternative is a G2 refusal for each
+/// `--lua-desync` in turn that says nothing about the module.
+fn lua_functions(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "is not UTF-8 text")?;
+    let mut found: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_start();
+        if line.starts_with("--") {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("function") else {
+            continue;
+        };
+        // `functionfoo` is an identifier, not a definition.
+        let Some(rest) = rest.strip_prefix([' ', '\t']) else {
+            continue;
+        };
+        let Some((name, _)) = rest.trim_start().split_once('(') else {
+            continue;
+        };
+        let name = name.trim_end();
+        if is_lua_identifier(name) {
+            found.push(name.to_owned());
+        }
     }
+    found.sort();
+    found.dedup();
+    if found.is_empty() {
+        return Err("defines no global function".to_owned());
+    }
+    Ok(found)
+}
+
+/// `true` when `name` is a Lua identifier: a letter or `_`, then letters, digits or `_`.
+fn is_lua_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// G3 — no `circular` orchestrator, and no inbound window this IR cannot express.
+///
+/// `--in-range` used to be refused here, because the capture steered outbound packets only and an
+/// inbound instance would have been dead weight the author could not see. That is no longer true:
+/// [`neko_domain::WindowSpec::inbound`] exists and `capture::ruleset` renders a second chain from it,
+/// so a directed `--in-range` is a requirement this pipeline **meets** — refusing it now would refuse
+/// the vendored `bobr` strategy for a reason that stopped applying.
+///
+/// `--wf-*-in` is still refused, and for a reason that did not change: it declares an inbound *port
+/// set* that may differ from the outbound one, and the IR carries a single set. Accepting it would
+/// steer the wrong ports and look like success.
+fn gate_g3(requirements: &z2preset::PresetRequirements, text: &str) -> Option<String> {
     if !requirements.wf_in.is_empty() {
         return Some(format!(
-            "{} filters the inbound direction, which the container's capture rule does not cover",
+            "{} declares an inbound window of its own, and the IR carries one port set for both \
+             directions",
             requirements.wf_in.join(", ")
         ));
     }
@@ -791,6 +991,14 @@ fn pack_assets(spec: &ZapretStrategySpec) -> Vec<neko_domain::AssetRef> {
                 out.push(asset.clone());
             }
         }
+        // A strategy-owned Lua module travels with the strategy for the same reason a blob does: the
+        // pack is what a machine that has never seen the upstream corpus installs from, and the
+        // compiler's `--lua-init=@/zapret/<file>` names a file this list materialises.
+        for module in &program.lua {
+            if !out.contains(&module.asset) {
+                out.push(module.asset.clone());
+            }
+        }
     }
     out
 }
@@ -848,6 +1056,7 @@ mod tests {
     use super::*;
     use crate::zapret::assets::InMemoryAssets;
     use base64::Engine as _;
+    use neko_domain::Nfqws2Step;
     use std::collections::HashMap;
 
     /// The pinned Lua index, as a test sees it: the names this pack is allowed to call.
@@ -926,12 +1135,17 @@ mod tests {
     const OK: &str = "--lua-desync=send:repeats=2";
 
     fn entry(name: &str) -> CuratedEntry {
+        entry_with_display(name, None)
+    }
+
+    fn entry_with_display(name: &str, display: Option<&str>) -> CuratedEntry {
         let source = z2preset::PresetSource {
             source: "flowseal".to_owned(),
             engine: "z2".to_owned(),
             upstream_name: name.to_owned(),
             upstream_ref: String::new(),
             license: String::new(),
+            display_override: display.map(str::to_owned),
         };
         CuratedEntry {
             source: "flowseal".to_owned(),
@@ -940,6 +1154,8 @@ mod tests {
             slug: source.slug(),
             sort: 1010,
             label: "flowseal".to_owned(),
+            lua: None,
+            display: display.map(str::to_owned),
         }
     }
 
@@ -966,6 +1182,15 @@ mod tests {
         text: &str,
         assets: &[(&str, &[u8])],
     ) -> Result<PackBuild, PublicError> {
+        build_one_named_displayed(name, None, text, assets)
+    }
+
+    fn build_one_named_displayed(
+        name: &str,
+        display: Option<&str>,
+        text: &str,
+        assets: &[(&str, &[u8])],
+    ) -> Result<PackBuild, PublicError> {
         let mut assets = {
             let mut table = InMemoryAssets::new();
             for (asset, bytes) in assets {
@@ -975,7 +1200,7 @@ mod tests {
         };
         let mut presets = TestPresets::default().with(name, text);
         build(
-            &curated(vec![entry(name)]),
+            &curated(vec![entry_with_display(name, display)]),
             &mut presets,
             &mut assets,
             &TestIndex::runtime(),
@@ -1042,18 +1267,45 @@ mod tests {
         );
     }
 
-    /// G3 — the inbound direction, which the container's capture rule does not cover.
+    /// G3 — an inbound *window* of its own, which a single port set cannot carry.
     #[test]
     fn g3_refuses_an_inbound_window() {
         let text = format!("--wf-tcp-in=443\n{}", preset(OK));
         assert_refused(build_one(&text, &[]), "G3", "inbound");
     }
 
-    /// G3 — `--in-range` with anything but `x`.
+    /// G3 — `--in-range` other than `x` is **accepted**, and it turns the inbound half of the
+    /// capture on.
+    ///
+    /// This is the gate that used to refuse the vendored `bobr` strategy. It refused for a reason
+    /// that has stopped being true: the IR now carries the direction (`WindowSpec::inbound`) and the
+    /// capture renders a second chain from it. The assertion is therefore about the *window*, not
+    /// about the build succeeding — a gate that let the strategy through but left `inbound` false
+    /// would install a watchdog that resets every healthy connection three seconds in.
     #[test]
-    fn g3_refuses_a_directed_in_range() {
+    fn g3_accepts_a_directed_in_range_and_records_the_direction() {
         let text = preset(OK).replace("--out-range=-d8", "--in-range=-d8\n--out-range=-d8");
-        assert_refused(build_one(&text, &[]), "G3", "--in-range=-d8");
+        let built = build_one(&text, &[]).expect("a directed --in-range is expressible now");
+        let spec = &built.strategies[0].spec;
+        assert!(spec.window.inbound, "{:?}", spec.window);
+        // The step survives as well: the direction is the engine's filter, the window only decides
+        // which packets reach it, and a build that set the flag while dropping the step would steer
+        // inbound traffic into a profile that cannot use it.
+        let program = spec.nfqws2.as_ref().expect("a program");
+        assert!(
+            program.profiles.iter().any(|profile| profile
+                .steps
+                .iter()
+                .any(|step| matches!(step, Nfqws2Step::InRange { .. }))),
+            "{program:?}"
+        );
+    }
+
+    /// The default stays outbound-only, so no existing strategy silently gains a second chain.
+    #[test]
+    fn a_preset_without_a_directed_in_range_stays_outbound_only() {
+        let built = build_one(&preset(OK), &[]).expect("builds");
+        assert!(!built.strategies[0].spec.window.inbound);
     }
 
     /// G3 — the `circular` orchestrator, excluded in the MVP by §3.2.
@@ -1113,6 +1365,57 @@ mod tests {
             &TestIndex::runtime(),
         )
         .expect_err("the same slug twice is refused");
+        assert!(detail(&error).contains("appears twice"));
+    }
+
+    /// A curated `display` is the name the row carries, and the slug is untouched by it.
+    ///
+    /// The two halves are one decision: seventeen upstream names ship once per engine, so the name has
+    /// to be able to say *which* one — while the slug, which is what a reinstall reconciles on, must
+    /// not move when a curator makes a name prettier. A rename that moved the slug would write a
+    /// second row beside the one already installed, and the catalog would grow a twin per release.
+    #[test]
+    fn a_curated_display_name_is_what_the_row_is_called() {
+        let pack = build_one_named_displayed(
+            "general ALT11",
+            Some("general ALT11 [flowseal\u{b7}z2]"),
+            &preset(OK),
+            &[],
+        )
+        .expect("the entry builds");
+
+        let strategy = &pack.strategies[0];
+        assert_eq!(strategy.name, "general ALT11 [flowseal\u{b7}z2]");
+        assert_eq!(strategy.spec.name, strategy.name, "record and spec agree");
+        assert_eq!(
+            strategy.slug, "flowseal-z2-general-alt11",
+            "the slug is derived from the upstream name and ignores the display override"
+        );
+    }
+
+    /// Two rows a user cannot tell apart by name is the defect the `display` field exists to remove.
+    ///
+    /// A pack that shipped a `display` colliding with another entry's derived name would put the
+    /// ambiguity straight back — and `zapret_insert` would not notice, because it reconciles on the
+    /// slug. So the check lives here, where the whole pack is in one hand.
+    #[test]
+    fn two_entries_with_one_display_name_are_refused() {
+        let entries = vec![
+            entry("general ALT"),
+            entry_with_display("general ALT11", Some("general ALT [flowseal]")),
+        ];
+        let mut presets = TestPresets::default()
+            .with("general ALT", &preset(OK))
+            .with("general ALT11", &preset(OK));
+        let mut assets = InMemoryAssets::new();
+        let error = build(
+            &curated(entries),
+            &mut presets,
+            &mut assets,
+            &TestIndex::runtime(),
+        )
+        .expect_err("one display name twice is refused");
+        assert!(detail(&error).contains("general ALT [flowseal]"));
         assert!(detail(&error).contains("appears twice"));
     }
 

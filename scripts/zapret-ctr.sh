@@ -27,7 +27,7 @@
 # The three tiers, and the two things that must never cross:
 #
 #   ecosystem (here)      carrier · doctor · build · status   what this machine can do, and the image
-#   catalog (here)        import · pack-install · import-suppliers · pack-install-zapretgui
+#   catalog (here)        import · pack-install · pack-install-bobr · import-suppliers · pack-install-zapretgui
 #   the product (nekotui) exit up · exit down · status        which strategy, which port, which container
 #   the container (image) entrypoint.sh                        the rule, the resolver, nfqws
 #
@@ -59,6 +59,7 @@
 #   import [source]     convert the Flowseal corpus into the home `NEKOTUI_CTR_HOME` names
 #   pack-install        install Flowseal's vendored zapret2 pack into the home
 #   import-suppliers    convert the complete other-supplier z1 corpus, after `pack-install` has run
+#   pack-install-bobr   install the one-strategy bobr pack, before the other suppliers' corpus
 #   pack-install-zapretgui install ZapretGUI's accepted z2 pack after its z1 corpus
 #   dns-setup           prepare the DNS resolver's ecosystem — fetch the pinned image, start nothing
 #   status              the carrier, the image, and the exits the **product** is running
@@ -90,7 +91,8 @@
 #             to be the one those commands read.
 #   <path>    anything else is a directory.
 #
-# Only `import`, `pack-install`, `import-suppliers`, `pack-install-zapretgui`, `dns-setup` and
+# Only `import`, `pack-install`, `pack-install-bobr`, `import-suppliers`, `pack-install-zapretgui`,
+# `dns-setup` and
 # `nekotui` use it. The other commands are about the *ecosystem* — the carrier and the image — which
 # has no home: a docker image is global to the daemon, so `build` writes its receipt into this script's
 # own default and nothing about the image belongs to a run. `dns-setup` is the mixed case and worth
@@ -1378,10 +1380,32 @@ cmd_import_suppliers() {
     in_home zapret list
 }
 
+# Install the one strategy of the `bobr` pack: `general ALT13 mod+TIMER [bobr]`.
+#
+# A pack of its own because its provenance is not Flowseal's: the preset is the Flowseal `general ALT13`
+# body plus a Lua module authored in this repository (`upstream/bobr.toml` states both halves). It is
+# **not** embedded in the binary — only the Flowseal pack is — so it needs `--file`, exactly like the
+# ZapretGUI pack, and it runs *before* `import-suppliers` so that its band (1200–1299) is still free
+# when it is installed: `zapret_insert` appends an imported row at `MAX(sort_order)+10`, so a pack
+# installed after the 149 supplier rows would land on top of them.
+#
+# The strategy carries `--in-range=a` in its first profile, which makes `WindowSpec::inbound` true and
+# the container's capture rule steer inbound packets too. Without that half the idle watchdog arms a
+# timer it can never cancel, and every healthy connection is reset three seconds in — the reason this
+# strategy could not be shipped before the IR carried a direction.
+cmd_pack_install_bobr() {
+    pack=${NEKOTUI_BOBR_Z2_PACK:-packaging/zapret-pack/bobr-v1.jsonl.deflate}
+    [ -f "$pack" ] || die "bobr pack is missing: $pack (run just bobr-pack-build)"
+    describe_home
+    say "database $(product_path db)"
+    say ""
+    in_home zapret pack install --file "$pack"
+}
+
 # Install the two z2 presets selected from the ZapretGUI installer. This is a separate pack because
 # its source is an installer archive, not the Flowseal git source in the embedded pack. It runs after
-# `import-suppliers`, preserving the requested supplier order: Flowseal z1 -> Flowseal z2 -> other
-# supplier z1 -> other supplier z2.
+# `import-suppliers`, preserving the requested supplier order: Flowseal z1 -> Flowseal z2 -> bobr ->
+# other supplier z1 -> other supplier z2.
 cmd_pack_install_zapretgui() {
     pack=${NEKOTUI_ZAPRETGUI_Z2_PACK:-packaging/zapret-pack/zapretgui-z2-v1.jsonl.deflate}
     [ -f "$pack" ] || die "ZapretGUI z2 pack is missing: $pack (run just zapretgui-z2-pack-build)"
@@ -1603,6 +1627,9 @@ case "$command" in
     # of the calls (ADR-0090): this one has to run *after* `pack-install` for Flowseal's z1 and z2 to
     # come first, which folding it into `import` would prevent.
     import-suppliers) cmd_import_suppliers "$@" ;;
+    # The one-strategy pack whose preset is the Flowseal body plus a local Lua module. Runs before
+    # `import-suppliers` for the band reason in its own comment.
+    pack-install-bobr) cmd_pack_install_bobr "$@" ;;
     pack-install-zapretgui) cmd_pack_install_zapretgui "$@" ;;
     # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
     # other half of `just net-ctr-setup`.

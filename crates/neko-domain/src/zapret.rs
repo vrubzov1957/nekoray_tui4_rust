@@ -233,13 +233,60 @@ pub struct Nfqws2Profile {
     pub steps: Vec<Nfqws2Step>,
 }
 
-/// A whole `nfqws2` program: globals, blobs and an ordered `--new` chain of profiles.
+/// A Lua module a **strategy brings with it**, as opposed to one the pinned image ships.
+///
+/// The pinned modules are a closed set ([`crate::zapret::LuaModule`] in the runtime): the image
+/// carries six files, the compiler emits `--lua-init` for the ones a program uses, and the function
+/// index is generated from exactly those files. A strategy that needs a function of its own — a
+/// stall detector, a bespoke splitter — has nowhere to put it in that model, and the engine's failure
+/// mode is the silent one: `nfqws2` resolves `--lua-desync=<func>` at start and, for a name no loaded
+/// module defines, starts anyway, holds the queue and desynchronises nothing.
+///
+/// So the module is **data**, in three parts that have to travel together:
+///
+/// * `name` — the file stem. The file is `<name>.lua` and the compiler emits
+///   `--lua-init=@<asset dir>/<name>.lua` for it, which is the same directory the blobs are
+///   materialised into (the container's working directory, `/zapret`).
+/// * `asset` — the bytes, content-addressed like every other asset, so a pack carries them and a
+///   fixture import writes them.
+/// * `functions` — the global names the module defines, **extracted when the module was vendored**
+///   rather than parsed at compile time. This is what lets the compiler keep its one guarantee: a
+///   name in `--lua-desync` resolves to a module that will actually define it, or the strategy is
+///   refused with [`crate::ErrorCode::ZapretLuaUnknownFunction`].
+///
+/// The alternative — making this a new variant of the pinned [`LuaModule`] enum — cannot work: the
+/// enum is `Copy`, is a `BTreeSet` key, and every variant maps to one file the image ships at a fixed
+/// path. A strategy-owned module is per-strategy by definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2LuaModule {
+    /// The file stem, `[A-Za-z0-9_]+`; the asset is `<name>.lua`.
+    pub name: String,
+    /// The module's bytes.
+    pub asset: AssetRef,
+    /// The global function names the module defines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
+}
+
+impl Nfqws2LuaModule {
+    /// The file name the compiler and the materialiser agree on.
+    #[must_use]
+    pub fn file_name(&self) -> String {
+        format!("{}.lua", self.name)
+    }
+}
+
+/// A whole `nfqws2` program: globals, blobs, strategy-owned Lua and an ordered `--new` chain of
+/// profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Nfqws2Program {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub globals: Vec<Nfqws2Global>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blobs: Vec<Nfqws2Blob>,
+    /// Modules this strategy brings, loaded after the pinned ones and before `--lua-desync` steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lua: Vec<Nfqws2LuaModule>,
     /// Order is the order of the `--new` chain.
     pub profiles: Vec<Nfqws2Profile>,
 }
@@ -265,10 +312,16 @@ pub enum StrategyRule {
     BlobReference,
     /// V6: `--out-range`/`--in-range` match the manual's grammar.
     RangeGrammar,
+    /// V9: a strategy-owned Lua module is well formed — a file name of its own, identifier function
+    /// names, and no function it defines that the pinned Lua already defines.
+    ///
+    /// Numbered above V7/V8 because those two are the window rule and the tier derivation, which are
+    /// not rejections; this one is new in iteration 69 and is a rejection.
+    LuaModule,
 }
 
 impl StrategyRule {
-    /// The rule's number as the handbook spells it (`V1`…`V8`).
+    /// The rule's number as the handbook spells it (`V1`…`V9`).
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
@@ -278,6 +331,7 @@ impl StrategyRule {
             Self::BlobUnique => "V4",
             Self::BlobReference => "V5",
             Self::RangeGrammar => "V6",
+            Self::LuaModule => "V9",
         }
     }
 
@@ -291,6 +345,7 @@ impl StrategyRule {
             Self::BlobUnique => "blob uniqueness",
             Self::BlobReference => "blob reference",
             Self::RangeGrammar => "range grammar",
+            Self::LuaModule => "lua module",
         }
     }
 }
@@ -773,6 +828,35 @@ pub struct WindowSpec {
     pub tcp: Vec<PortSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub udp: Vec<PortSpec>,
+    /// `true` when the strategy processes packets **arriving from the peer** as well as the ones it
+    /// sends, on the same port set.
+    ///
+    /// This is the direction half of the window, and it exists because a strategy can ask for it:
+    /// `--in-range=<r>` with anything but the literal `x` makes a step run on inbound packets, and
+    /// nfqws only ever sees the packets a firewall rule hands it. A strategy that asks for inbound
+    /// packets while the capture steers outbound only is not a strategy with one dead instance — its
+    /// *inbound* instances never run at all, silently, with a clean startup log.
+    ///
+    /// The measured case is the idle watchdog in the vendored `bobr` strategy: `stall_arm` starts a
+    /// timer on the outgoing `ClientHello` and `stall_progress` can only cancel it on inbound bytes.
+    /// With the inbound half missing, the timer is never cancelled and every healthy connection is
+    /// reset three seconds in — a strategy that works worse than not being installed.
+    ///
+    /// # Why one bit and not two port sets
+    ///
+    /// Upstream distinguishes `--wf-tcp-in` from `--wf-tcp-out`. This IR does not, deliberately: the
+    /// ports a strategy intercepts are the same set in both directions in every corpus preset we
+    /// import, and a second set would need a second `WindowSpec`, a second cap (G4) and a second
+    /// rendering path — machinery for a case no shipped strategy has. A preset whose inbound window
+    /// differs from its outbound one is therefore refused by the pack builder (G3) rather than
+    /// silently steered on the wrong ports.
+    ///
+    /// Absent in every spec persisted before this field existed, where it defaults to `false` — which
+    /// is what those specs were: the capture steered outbound only. `false` is also **not written**,
+    /// so the golden IR of every outbound-only strategy is byte-identical to what it was before the
+    /// field existed; a flag that says "the default" is noise in a fixture that is a contract.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inbound: bool,
 }
 
 impl WindowSpec {
@@ -1350,6 +1434,52 @@ impl ZapretStrategySpec {
                 });
             }
         }
+        // V9: a strategy-owned Lua module. Every part of it is checked here rather than in the
+        // compiler because a malformed one is a malformed *strategy*: the compiler's job is to turn a
+        // well-formed program into an argv, and a module whose asset is called something other than
+        // `<name>.lua` would compile into a `--lua-init` naming a file that is never materialised —
+        // the silent-degradation shape this IR exists to make impossible.
+        let mut custom_functions: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for module in &program.lua {
+            if !is_identifier(&module.name) {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::LuaModule,
+                    reason: format!("lua module name {:?} is not [A-Za-z0-9_]+", module.name),
+                });
+            }
+            if module.asset.name != module.file_name() {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::LuaModule,
+                    reason: format!(
+                        "lua module {:?} carries asset {:?}; the asset must be {:?}",
+                        module.name,
+                        module.asset.name,
+                        module.file_name()
+                    ),
+                });
+            }
+            for function in &module.functions {
+                if !is_identifier(function) {
+                    return Err(SpecInvalid {
+                        rule: StrategyRule::LuaModule,
+                        reason: format!(
+                            "lua module {:?} exports {function:?}, which is not [A-Za-z0-9_]+",
+                            module.name
+                        ),
+                    });
+                }
+                if !custom_functions.insert(function) {
+                    return Err(SpecInvalid {
+                        rule: StrategyRule::LuaModule,
+                        reason: format!(
+                            "lua function {function:?} is exported twice; two modules defining one \
+                             name is one definition the engine picks by load order"
+                        ),
+                    });
+                }
+            }
+        }
         for profile in &program.profiles {
             if profile.name.is_empty() {
                 return Err(SpecInvalid {
@@ -1912,6 +2042,7 @@ mod tests {
             window: WindowSpec {
                 tcp: vec![port("80"), port("443"), port("8443")],
                 udp: vec![port("443"), port("50000-50100")],
+                inbound: false,
             },
             profiles: vec![udp_profile(), tcp_profile()],
             hostlists: vec![asset("list-general.txt", 1)],
@@ -2346,6 +2477,7 @@ mod tests {
         assert_eq!(EngineFamily::Nfqws2.badge(), '2');
         assert_eq!(EngineFamily::Nfqws2.column_value(), "nfqws2");
         let spec = z2_spec(Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: Vec::new(),
             profiles: vec![Nfqws2Profile {
@@ -2375,6 +2507,7 @@ mod tests {
     #[test]
     fn validate_refuses_each_shape_the_compiler_must_not_see() {
         let program = || Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: Vec::new(),
             profiles: vec![Nfqws2Profile {

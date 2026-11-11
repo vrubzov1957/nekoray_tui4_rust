@@ -21,8 +21,8 @@ default-members = ["bins/nekotui", "bins/nekotuid", "bins/nekotui-helper"]
 # The only place the product version is written (`ADR-0184`): every member says
 # `version.workspace = true`, and the binaries embed this value through
 # `env!("CARGO_PKG_VERSION")`. While the iteration convention is in force the
-# number is `0.1.<iteration>` — iteration 68 ships as 0.1.68.
-version = "0.1.68"
+# number is `0.1.<iteration>` — iteration 69 ships as 0.1.69.
+version = "0.1.69"
 edition = "2024"
 rust-version = "1.99.0"
 license = "MIT"
@@ -102,7 +102,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 # that answers 9/9 through the same exit with any platform client, on exactly the SNIs whose desync
 # matters (`www.youtube.com`, `youtu.be`, `redirector.googlevideo.com` cut on every run); with the
 # platform stack it reports 9/9 in twelve runs out of thirteen. See `ADR-0050`.
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls", "stream", "gzip", "brotli", "deflate", "socks"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls", "stream", "gzip", "brotli", "deflate", "socks", "http2"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
 serde_json = "1.0.143"

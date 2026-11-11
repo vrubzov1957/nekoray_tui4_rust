@@ -233,6 +233,7 @@ pub(crate) fn spec_fixture() -> ZapretStrategySpec {
         window: WindowSpec {
             tcp: vec![port("80"), port("443"), port("8443")],
             udp: vec![port("443"), port("50000-50100")],
+            inbound: false,
         },
         profiles: vec![udp_profile(), tcp_profile()],
         hostlists: vec![asset("list-general.txt", 1)],

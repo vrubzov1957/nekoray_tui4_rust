@@ -406,6 +406,12 @@ enum DbMsg {
         id: ZapretStrategyId,
         outcome: TestOutcome,
         degree: ZapretTestDegree,
+        /// Why this verdict, when the verdict is not a number — the engine's own words.
+        ///
+        /// `None` for a run that measured something: an ordinary `reachable`/`unreachable` observation
+        /// needs no explanation beyond its numbers, and storing an empty string for it is what keeps a
+        /// stale reason from surviving a later successful run.
+        reason: Option<String>,
         reply: Reply<u64>,
     },
     ZapretAssetKnown {
@@ -1349,6 +1355,12 @@ impl DbHandle {
 
     /// Record a connectivity probe result and return the new `update_rev`.
     ///
+    /// `reason` is the explanation a non-numeric verdict carries — `unusable` and `harmful` are the
+    /// two — and it is stored verbatim so that the answer to "why is this row not a number" survives
+    /// the daemon's log rotation. It is written on **every** call, with `''` when there is nothing to
+    /// say, so a strategy that was `unusable` and now answers cannot keep its old refusal text beside
+    /// its new green row.
+    ///
     /// # Errors
     ///
     /// Returns `NotFound` when the strategy does not exist, `DatabaseError` on a failed write.
@@ -1357,12 +1369,14 @@ impl DbHandle {
         id: ZapretStrategyId,
         outcome: TestOutcome,
         degree: ZapretTestDegree,
+        reason: Option<String>,
     ) -> Result<u64, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ZapretRecordTest {
             id,
             outcome,
             degree,
+            reason,
             reply: tx,
         })
         .await?;
@@ -1749,9 +1763,13 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             id,
             outcome,
             degree,
+            reason,
             reply,
         } => {
-            send_reply(reply, zapret_record_test(conn, id, outcome, &degree));
+            send_reply(
+                reply,
+                zapret_record_test(conn, id, outcome, &degree, reason.as_deref()),
+            );
         }
         DbMsg::ZapretAssetKnown { sha256, reply } => {
             send_reply(reply, zapret_asset_known(conn, &sha256));
@@ -4417,6 +4435,7 @@ fn zapret_record_test(
     id: ZapretStrategyId,
     outcome: TestOutcome,
     degree: &ZapretTestDegree,
+    reason: Option<&str>,
 ) -> Result<u64, PublicError> {
     let tx = conn.transaction().map_err(db_error)?;
     let current: Option<i64> = tx
@@ -4435,8 +4454,11 @@ fn zapret_record_test(
     };
     let next = u64::try_from(current).unwrap_or_default().saturating_add(1);
     let now = now_ms();
+    // `test_reason` is written unconditionally, `''` included: the column describes the **last** test,
+    // so a run with nothing to explain must clear whatever the previous run explained. A conditional
+    // write would leave yesterday's `could not mod tls` beside today's nine-of-nine.
     tx.execute(
-        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2,test_answered=?5,test_total=?6,test_clear_groups=?7,test_partial_groups=?8 WHERE id=?4",
+        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2,test_answered=?5,test_total=?6,test_clear_groups=?7,test_partial_groups=?8,test_reason=?9 WHERE id=?4",
         params![
             test_outcome_to_db(outcome),
             now,
@@ -4445,7 +4467,8 @@ fn zapret_record_test(
             i64::from(degree.answered),
             i64::from(degree.total),
             group_list_to_db(&degree.clear_groups),
-            group_list_to_db(&degree.partial_groups)
+            group_list_to_db(&degree.partial_groups),
+            reason.unwrap_or_default()
         ],
     )
     .map_err(db_error)?;
@@ -5080,6 +5103,7 @@ mod tests {
             window: neko_domain::WindowSpec {
                 tcp: vec![neko_domain::PortSpec::new("443").expect("port")],
                 udp: vec![neko_domain::PortSpec::new("443-65535").expect("port")],
+                inbound: false,
             },
             profiles: vec![neko_domain::ZapretProfile {
                 name: "udp-discord".into(),
@@ -5149,6 +5173,7 @@ mod tests {
             window: neko_domain::WindowSpec {
                 tcp: vec![neko_domain::PortSpec::new("443").expect("port")],
                 udp: Vec::new(),
+                inbound: false,
             },
             profiles: Vec::new(),
             hostlists: Vec::new(),
@@ -5163,6 +5188,7 @@ mod tests {
             engine_compat: Vec::new(),
             engine: neko_domain::EngineFamily::Nfqws2,
             nfqws2: Some(neko_domain::Nfqws2Program {
+                lua: Vec::new(),
                 globals: Vec::new(),
                 blobs: Vec::new(),
                 profiles: vec![neko_domain::Nfqws2Profile {
@@ -5252,6 +5278,7 @@ mod tests {
                 superseded: false,
             },
             nfqws2: Some(neko_domain::Nfqws2Program {
+                lua: Vec::new(),
                 globals: Vec::new(),
                 blobs: Vec::new(),
                 profiles: vec![neko_domain::Nfqws2Profile {
@@ -5565,6 +5592,7 @@ mod tests {
             spec.id,
             TestOutcome::Reachable,
             test_degree(9, 9, &["Discord", "YouTube"]),
+            None,
         )
         .await
         .expect("record");
@@ -5823,7 +5851,12 @@ mod tests {
             .revision;
 
         let next = db
-            .zapret_record_test(id, TestOutcome::Reachable, test_degree(4, 9, &["Discord"]))
+            .zapret_record_test(
+                id,
+                TestOutcome::Reachable,
+                test_degree(4, 9, &["Discord"]),
+                None,
+            )
             .await
             .expect("record test");
         assert_eq!(next, 2);
@@ -5861,6 +5894,79 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// The reason behind a verdict with no numbers is **kept**, and a later run that explains itself
+    /// with numbers clears it.
+    ///
+    /// Both halves are the point. `unusable` and `harmful` are the two verdicts `degree()` suppresses
+    /// (`ADR-0092`), so the row shows one word and nothing else; before `test_reason` the *why* lived
+    /// only in a `tracing::warn!` and in the text of one CLI invocation, and the daemon's log rotates
+    /// at 10 MB — a run from two days ago was already outside `nekotuid.log.4`
+    /// (`zapret-strategy-audit-2026-11-11` §4.3). A column that only ever accumulated would be the
+    /// other half of the defect: a strategy that was `unusable` yesterday and answers nine of nine
+    /// today must not still read `could not mod tls` beside today's green row, which is why the write
+    /// path stores `''` for a run with nothing to explain rather than skipping the column.
+    ///
+    /// The column is read here through a second connection rather than through a summary, and that is
+    /// deliberate: it is **not** on `ZapretStrategySummary`, so no UI can show it — the row stays one
+    /// word. Its reader today is `sqlite3`.
+    #[tokio::test]
+    async fn the_reason_a_verdict_carries_is_recorded_and_a_later_success_clears_it() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-reason-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Probe".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("reason");
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
+            .await
+            .expect("insert");
+
+        let stored_reason = || -> String {
+            let conn = Connection::open(&path).expect("open a reader");
+            conn.query_row(
+                "SELECT test_reason FROM zapret_strategies WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("the column exists and holds a string")
+        };
+
+        db.zapret_record_test(
+            id,
+            TestOutcome::Unusable,
+            test_degree(0, 0, &[]),
+            Some("could not mod tls".to_owned()),
+        )
+        .await
+        .expect("record the refusal");
+        assert_eq!(
+            stored_reason(),
+            "could not mod tls",
+            "the engine's own words must survive the log rotation"
+        );
+
+        db.zapret_record_test(
+            id,
+            TestOutcome::Reachable,
+            test_degree(9, 9, &["Discord"]),
+            None,
+        )
+        .await
+        .expect("record the successful run");
+        assert_eq!(
+            stored_reason(),
+            "",
+            "a run with nothing to explain must not leave yesterday's reason beside today's row"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
     /// An `error` observation keeps its verdict and stores no degree, and an all-cut one keeps both.
     ///
     /// `ADR-0092`: a run that reached no endpoint measured nothing about the strategy, so
@@ -5887,7 +5993,7 @@ mod tests {
             .await
             .expect("insert");
 
-        db.zapret_record_test(id, TestOutcome::Error, test_degree(0, 0, &[]))
+        db.zapret_record_test(id, TestOutcome::Error, test_degree(0, 0, &[]), None)
             .await
             .expect("record test");
 
@@ -5915,7 +6021,7 @@ mod tests {
         // The same zero answered with nine cut is a *measurement* — nine endpoints exercised, none
         // answering — so it keeps its count. The rule is about the empty degree, not about the
         // verdict being an unhappy one.
-        db.zapret_record_test(id, TestOutcome::Unreachable, test_degree(0, 9, &[]))
+        db.zapret_record_test(id, TestOutcome::Unreachable, test_degree(0, 9, &[]), None)
             .await
             .expect("record test");
         let row = db
@@ -5963,6 +6069,7 @@ mod tests {
             id,
             TestOutcome::Unreachable,
             test_degree_partial(8, 9, &["Discord", "Google"], &["YouTube"]),
+            None,
         )
         .await
         .expect("record test");

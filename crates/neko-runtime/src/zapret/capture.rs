@@ -38,16 +38,28 @@
 //! that window is "the strategy is not filtering yet", which is what the user asked for; without it,
 //! it is "the network is down", which is not.
 //!
-//! # Only outbound packets are steered
+//! # The direction is a property of the strategy, not of this module
 //!
-//! The rule hooks `postrouting` and matches `dport`, so it steers the packets *this host sends*.
-//! zapret's own Linux scripts do the same by default (`NFQWS_TCP_PKT_IN`/`NFQWS_UDP_PKT_IN` default
-//! to `0` in `config.default`): the desync techniques act on the client's handshake, and steering
-//! inbound traffic would push every server→client packet through a userspace process for no benefit.
-//! `WindowSpec` has no direction field — the Windows flags it mirrors do not distinguish one either
-//! — so an inbound window is not merely unimplemented here, it is **unrepresentable in the IR**.
-//! That is recorded as a gap in `docs/architecture/zapret-bootstrap-z3.md` rather than papered over
-//! with a rule nobody can author.
+//! The default rule hooks `postrouting` and matches `dport`, so it steers the packets *this host
+//! sends*. zapret's own Linux scripts do the same by default (`NFQWS_TCP_PKT_IN`/`NFQWS_UDP_PKT_IN`
+//! default to `0` in `config.default`): the classic desync techniques act on the client's handshake,
+//! and steering inbound traffic would push every server→client packet through a userspace process for
+//! no benefit.
+//!
+//! That default is not a law, and a strategy can ask for the other half: `--in-range=<r>` with
+//! anything but the literal `x` makes a step run on inbound packets, and nfqws only ever sees the
+//! packets a rule hands it. So the window carries [`WindowSpec::inbound`], and when it is set this
+//! module renders a second chain (`input`, hook priority −150 — upstream's `input_hook`) with a rule
+//! matching `sport`. Both halves feed the same queue: one engine, one queue number, two directions.
+//!
+//! The measured reason this had to exist is the vendored `bobr` strategy's idle watchdog. `stall_arm`
+//! starts a timer on the outgoing `ClientHello` and `stall_progress` cancels it on inbound bytes; with
+//! the inbound rule missing the timer is never cancelled, and every healthy connection is reset three
+//! seconds in. A strategy that is *installed* and actively harmful is worse than one that is missing,
+//! which is why the direction lives in the IR rather than in a comment here.
+//!
+//! The flag is derived once, by the preset parser, from the `--in-range` the author wrote; this
+//! module only reads it. See [`WindowSpec::inbound`] for why one bit and not two port sets.
 //!
 //! # The engine's own injections are excluded, or the rule feeds itself
 //!
@@ -95,12 +107,24 @@ pub const DESYNC_MARK: u32 = 0x4000_0000;
 /// (`postrouting`) so that a reader of `nft list table inet nekotui-zapret` sees what it steers.
 const OUTPUT_CHAIN: &str = "output";
 
+/// The chain the inbound rule is attached to, when a strategy asks for one.
+///
+/// See [`ruleset`]'s `inbound` parameter for what "asks" means and why the chain exists at all.
+const INPUT_CHAIN: &str = "input";
+
 /// The hook priority, copied from zapret's `postrouting_hook` (`common/nft.sh`).
 ///
 /// `99` runs the rule after the default `filter` priority (`0`), which is where zapret puts its own
 /// nfqws rule in the non-postnat mode. Matching it means a host that also runs zapret's scripts
 /// steers the same packets in the same order.
 const HOOK_PRIORITY: i32 = 99;
+
+/// The hook priority of the inbound chain: upstream's `input_hook` (`common/nft.sh`).
+///
+/// Negative, so it runs **before** `filter`. That is upstream's choice and it matters for the same
+/// reason as the outbound priority: a firewall that drops the packet at priority 0 would otherwise
+/// hide it from the queue, and a strategy that repairs the flow could never see the flow.
+const INPUT_HOOK_PRIORITY: i32 = -150;
 
 /// The rule comment, so that `nft list ruleset` on a host where something is misbehaving names us.
 const COMMENT: &str = "nekotui zapret capture";
@@ -138,10 +162,44 @@ pub fn ruleset(queue: u16, window: &WindowSpec) -> Option<String> {
         ),
     ];
     if !window.tcp.is_empty() {
-        lines.push(rule(queue, "tcp", &port_set(&window.tcp)));
+        lines.push(rule(
+            queue,
+            Direction::Outbound,
+            "tcp",
+            &port_set(&window.tcp),
+        ));
     }
     if !window.udp.is_empty() {
-        lines.push(rule(queue, "udp", &port_set(&window.udp)));
+        lines.push(rule(
+            queue,
+            Direction::Outbound,
+            "udp",
+            &port_set(&window.udp),
+        ));
+    }
+    // The inbound half, when the strategy asked for it. Its chain is declared after the outbound
+    // rules for readability only — nft resolves a chain reference within one batch regardless of
+    // order — but the *table* has to come first, and it does.
+    if window.inbound {
+        lines.push(format!(
+            "add chain inet {TABLE} {INPUT_CHAIN} {{ type filter hook input priority {INPUT_HOOK_PRIORITY}; }}"
+        ));
+        if !window.tcp.is_empty() {
+            lines.push(rule(
+                queue,
+                Direction::Inbound,
+                "tcp",
+                &port_set(&window.tcp),
+            ));
+        }
+        if !window.udp.is_empty() {
+            lines.push(rule(
+                queue,
+                Direction::Inbound,
+                "udp",
+                &port_set(&window.udp),
+            ));
+        }
     }
     // `nft -f -` accepts a batch with or without a trailing newline; it is added because a missing
     // final newline is the kind of thing that makes a diff of the batch look truncated.
@@ -158,15 +216,54 @@ pub fn teardown() -> String {
     format!("delete table inet {TABLE}\n")
 }
 
-/// One steering rule: match the transport's destination ports, hand the packet to `queue`, and let it
-/// through untouched when nobody is listening. One line, no trailing newline — the caller joins.
+/// Which chain a rule lives in, and therefore which end of the address tuple it matches.
+///
+/// The two facts are one fact: an outbound rule is in the `postrouting` chain and matches `dport`,
+/// an inbound rule is in the `input` chain and matches `sport`. Keeping them in one place is what
+/// stops a future rule from matching `dport` in the inbound chain — a rule that would steer nothing,
+/// because a packet arriving from the peer has the *server's* port as its source.
+#[derive(Clone, Copy)]
+enum Direction {
+    /// Packets this host sends: `postrouting`, match the destination port.
+    Outbound,
+    /// Packets arriving from the peer: `input`, match the source port.
+    Inbound,
+}
+
+impl Direction {
+    const fn chain(self) -> &'static str {
+        match self {
+            Self::Outbound => OUTPUT_CHAIN,
+            Self::Inbound => INPUT_CHAIN,
+        }
+    }
+
+    const fn port_field(self) -> &'static str {
+        match self {
+            Self::Outbound => "dport",
+            Self::Inbound => "sport",
+        }
+    }
+}
+
+/// One steering rule: match the transport's ports on `direction`'s side, hand the packet to `queue`,
+/// and let it through untouched when nobody is listening. One line, no trailing newline — the caller
+/// joins.
 ///
 /// The `meta mark` clause comes first, matching upstream's clause order
 /// (`nft add rule inet ztest post meta mark and 0x40000000 == 0 tcp dport …`), and it is what keeps
 /// the engine's own injected packets out of the queue. See the module docs.
-fn rule(queue: u16, transport: &str, ports: &str) -> String {
+///
+/// The clause is needed on the inbound rule too, and for a less obvious reason: `nfqws` marks the
+/// packets it *sends*, and the RST an idle watchdog fires at our own client is exactly such a packet.
+/// It is locally generated, so it leaves through `postrouting` and never reaches `input` — but the
+/// clause costs nothing and a rule whose safety does not depend on that reasoning is worth more than
+/// the four words it saves.
+fn rule(queue: u16, direction: Direction, transport: &str, ports: &str) -> String {
+    let field = direction.port_field();
     format!(
-        "add rule inet {TABLE} {OUTPUT_CHAIN} meta mark and {DESYNC_MARK:#010X} == 0 {transport} dport {{ {ports} }} queue num {queue} bypass comment \"{COMMENT}\""
+        "add rule inet {TABLE} {} meta mark and {DESYNC_MARK:#010X} == 0 {transport} {field} {{ {ports} }} queue num {queue} bypass comment \"{COMMENT}\"",
+        direction.chain()
     )
 }
 
@@ -379,6 +476,15 @@ mod tests {
         WindowSpec {
             tcp: ports(tcp),
             udp: ports(udp),
+            inbound: false,
+        }
+    }
+
+    /// The same window with the strategy asking for inbound packets.
+    fn two_way(tcp: &[&str], udp: &[&str]) -> WindowSpec {
+        WindowSpec {
+            inbound: true,
+            ..window(tcp, udp)
         }
     }
 
@@ -530,9 +636,11 @@ mod tests {
     }
 
     #[test]
-    fn the_rule_steers_outbound_traffic_only() {
-        // zapret's own Linux default is outbound-only; `WindowSpec` has no direction field, so an
-        // inbound window is unrepresentable rather than unimplemented.
+    fn an_outbound_only_strategy_never_hooks_input() {
+        // zapret's own Linux default is outbound-only, and it stays the default here: a strategy
+        // that never writes `--in-range` gets exactly the batch it got before the direction became
+        // representable. The flag is what adds the second chain, so this test is the guard against
+        // every strategy paying for one strategy's feature.
         //
         // Necessary, and **not sufficient** for the claim this test's name makes: the hook is what
         // keeps *arriving* packets out, and it says nothing about which of the packets this host
@@ -542,6 +650,72 @@ mod tests {
         assert!(batch.contains("hook postrouting"), "{batch}");
         assert!(!batch.contains("hook prerouting"), "{batch}");
         assert!(!batch.contains("hook input"), "{batch}");
+        assert!(!batch.contains("sport"), "{batch}");
+        assert_eq!(batch.matches("add chain").count(), 1, "{batch}");
+    }
+
+    #[test]
+    fn an_inbound_window_hooks_input_and_matches_the_source_port() {
+        // The whole point of the flag: the peer's port is the *source* port of an arriving packet,
+        // so a `dport` match in the `input` chain would steer nothing. Asserted as a shape rather
+        // than as a substring, because getting this wrong produces a batch nft accepts and an
+        // engine that never sees an inbound byte.
+        let batch = ruleset(200, &two_way(&["443"], &["443"])).expect("a window");
+        assert_eq!(
+            batch,
+            "add table inet nekotui-zapret\n\
+             add chain inet nekotui-zapret output { type filter hook postrouting priority 99; }\n\
+             add rule inet nekotui-zapret output meta mark and 0x40000000 == 0 tcp dport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n\
+             add rule inet nekotui-zapret output meta mark and 0x40000000 == 0 udp dport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n\
+             add chain inet nekotui-zapret input { type filter hook input priority -150; }\n\
+             add rule inet nekotui-zapret input meta mark and 0x40000000 == 0 tcp sport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n\
+             add rule inet nekotui-zapret input meta mark and 0x40000000 == 0 udp sport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n"
+        );
+    }
+
+    #[test]
+    fn both_directions_feed_one_queue() {
+        // One engine binds one queue. Two rules feeding two queues would need two `nfqws`
+        // processes, and the second one would desynchronise packets the first had already handled.
+        let batch = ruleset(200, &two_way(&["443"], &[])).expect("a window");
+        let queues: Vec<&str> = batch
+            .lines()
+            .filter(|line| line.starts_with("add rule"))
+            .collect();
+        assert_eq!(queues.len(), 2);
+        for rule in queues {
+            assert!(rule.contains("queue num 200 bypass"), "{rule}");
+        }
+    }
+
+    #[test]
+    fn the_inbound_chain_runs_before_the_filter_hook() {
+        // Upstream's `input_hook` is −150, i.e. before the default `filter` priority. A firewall
+        // that drops the packet at priority 0 would otherwise hide it from the queue, and the one
+        // strategy that needs inbound packets is precisely the one whose inbound packets a DPI has
+        // already made unhelpful — the watchdog has to see the silence, not the drop.
+        let batch = ruleset(200, &two_way(&["443"], &[])).expect("a window");
+        let chain = batch
+            .lines()
+            .find(|line| line.contains("hook input"))
+            .expect("an input chain");
+        assert!(chain.contains("priority -150"), "{chain}");
+        assert!(!chain.contains("priority 99"), "{chain}");
+    }
+
+    #[test]
+    fn the_inbound_rule_bypasses_the_queue_too() {
+        // The bypass argument is the same in both directions and is the reason a restart is not an
+        // outage: without it, every packet arriving while the engine is down is dropped.
+        let batch = ruleset(200, &two_way(&["443"], &["50000-50100"])).expect("a window");
+        let inbound: Vec<&str> = batch
+            .lines()
+            .filter(|line| line.starts_with("add rule") && line.contains(" input "))
+            .collect();
+        assert_eq!(inbound.len(), 2, "{batch}");
+        for rule in inbound {
+            assert!(rule.contains(" queue num 200 bypass "), "{rule}");
+        }
     }
 
     /// The window every strategy in the pinned Flowseal corpus carries, transcribed from

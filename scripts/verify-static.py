@@ -373,14 +373,28 @@ def _pack_matches_allowlist() -> bool:
     # spec saying another. The second is the new one: the display name is exactly what the slug's
     # source token and the curated upstream name spell, so a rename that edited the spec but forgot
     # the record, or invented a source the slug does not begin with, fails here.
+    #
+    # **Repointed by iteration 69** (`zapret-strategy-audit-2026-11-11` §4.5): a curated entry may
+    # carry an explicit `display`, because seventeen flowseal strategies exist once per engine and two
+    # rows of one name made `nekotui zapret test "<name>"` answer `names 2 strategies` — the ambiguity
+    # that produced the "9/9 and it does not work" impression, since the 9/9 belonged to the *other*
+    # engine's row. The override renames the source token inside the brackets (`[flowseal·z2]`) and
+    # nothing else, which is asserted rather than trusted: the display must still begin with the
+    # curated upstream name and a space and `[`.
     upstream = {entry["slug"]: entry["name"] for entry in curated.get("strategy", [])}
+    displays = {entry["slug"]: entry.get("display") for entry in curated.get("strategy", [])}
     for record in rest:
         if record.get("t") != "strategy":
             continue
         spec = record.get("spec", {})
         if record.get("name") != spec.get("name"):
             return False
-        if spec.get("name") != f'{upstream.get(record["slug"], "")} [{record["slug"].split("-")[0]}]':
+        name = upstream.get(record["slug"], "")
+        override = displays.get(record["slug"])
+        if override is not None and not override.startswith(f"{name} ["):
+            return False
+        expected = override or f'{name} [{record["slug"].split("-")[0]}]'
+        if spec.get("name") != expected:
             return False
     return True
 
@@ -3077,15 +3091,15 @@ def check_layer_invariants() -> None:
         "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
-    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 21 by iteration 63,
-    #    which added `runtime_layer_auto` (`ADR-0166`); the assertion's meaning is unchanged — the
-    #    number the store migrates to must be the number this file pins, so a migration that is
+    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 22 by iteration 69,
+    #    which added `zapret_strategies.test_reason` (`0022`); the assertion's meaning is unchanged —
+    #    the number the store migrates to must be the number this file pins, so a migration that is
     #    written and never wired into `CURRENT_SCHEMA_VERSION` fails here.
     migrations = sources["crates/neko-store/src/migrations.rs"]
     require(
-        "layer: CURRENT_SCHEMA_VERSION is 21 (§6.1, ADR-0166)",
-        "CURRENT_SCHEMA_VERSION: i64 = 21;" in migrations,
-        "the schema version is not 21",
+        "layer: CURRENT_SCHEMA_VERSION is 22 (§6.1, ADR-0166)",
+        "CURRENT_SCHEMA_VERSION: i64 = 22;" in migrations,
+        "the schema version is not 22",
     )
 
     # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.

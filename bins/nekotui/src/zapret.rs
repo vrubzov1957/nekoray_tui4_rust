@@ -103,6 +103,15 @@ pub(crate) enum ZapretAction {
         /// `--assets fixtures/zapret/assets`.
         #[arg(long = "assets", value_name = "DIR")]
         assets: Vec<PathBuf>,
+        /// Import a strategy `packaging/zapret-pack/known-bad.toml` lists as measured-bad, instead of
+        /// skipping it.
+        ///
+        /// Off by default, for the same reason the list exists: twenty-six rows of the shipped
+        /// catalog were measured `unusable` or `harmful`, and a user reading them has no way to tell
+        /// them from the ones nobody has tested yet. The flag is the re-check path — the filter must
+        /// not become a dump from which nothing can be recovered.
+        #[arg(long)]
+        include_skipped: bool,
     },
     /// List the zapret catalog: every group and its strategies.
     List,
@@ -196,6 +205,13 @@ pub(crate) enum ZapretPackAction {
         /// Report what the pack holds without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Install a strategy `packaging/zapret-pack/known-bad.toml` lists as measured-bad, instead
+        /// of skipping it.
+        ///
+        /// Off by default. The list is a seeding filter, not a corpus edit, so it has to be
+        /// reversible without editing a committed file — that is what this flag is for.
+        #[arg(long)]
+        include_skipped: bool,
     },
 }
 
@@ -250,6 +266,7 @@ pub(crate) async fn run(
             supplier,
             supplier_prefix,
             assets,
+            include_skipped,
         } => {
             import(
                 paths,
@@ -262,6 +279,7 @@ pub(crate) async fn run(
                     supplier,
                     supplier_prefix,
                     assets,
+                    include_skipped,
                 },
             )
             .await
@@ -281,7 +299,11 @@ pub(crate) async fn run(
 /// Install a pack, or report what one holds without writing.
 async fn pack(paths: &AppPaths, base_port: u16, action: ZapretPackAction) -> Result<()> {
     match action {
-        ZapretPackAction::Install { file, dry_run } => {
+        ZapretPackAction::Install {
+            file,
+            dry_run,
+            include_skipped,
+        } => {
             let bytes = match &file {
                 Some(file) => std::fs::read(file)
                     .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", file.display()))?,
@@ -302,13 +324,14 @@ async fn pack(paths: &AppPaths, base_port: u16, action: ZapretPackAction) -> Res
             }
             let service = read_only(paths, base_port)?;
             let report = service
-                .pack_install(&bytes)
+                .pack_install_filtered(&bytes, include_skipped)
                 .await
                 .map_err(anyhow::Error::msg)?;
             println!("{}", report.summary());
             if report.group_created {
                 println!("group {:?} was created", report.group_name);
             }
+            print_skips(&report.skipped);
             Ok(())
         }
     }
@@ -1066,6 +1089,8 @@ struct ImportOptions {
     supplier: Option<String>,
     supplier_prefix: Vec<String>,
     assets: Vec<PathBuf>,
+    /// Install a strategy `known-bad.toml` lists instead of skipping it.
+    include_skipped: bool,
 }
 
 /// Refuse a supplier rule where there is only one strategy for it to select between.
@@ -1116,6 +1141,7 @@ async fn import(
         supplier,
         supplier_prefix,
         assets,
+        include_skipped,
     } = options;
     // No owner lock and no runtime, on purpose. Importing writes the database and the asset catalog
     // and never touches the engine, so it needs neither the lock — which exists to serialise *engine*
@@ -1162,6 +1188,7 @@ async fn import(
             extra_asset_dirs: assets,
             source: supplier,
             source_prefixes: parse_supplier_prefixes(&supplier_prefix)?,
+            include_skipped,
         };
         let batch = service
             .import_directory(&path, &defaults)
@@ -1186,6 +1213,14 @@ async fn import(
     request.upstream_tag = tag;
     request.source = supplier;
     request.extra_asset_dirs = assets;
+    // The same filter the batch applies, applied to one file. Without this, a strategy the project
+    // measured as harmful would be uninstallable by pointing at its directory and installable by
+    // pointing at the file inside it — the filter would depend on how it was invoked.
+    if let Some(skip) = neko_control::SeedFilter::embedded(include_skipped).check_request(&request)
+    {
+        print_skips(std::slice::from_ref(&skip));
+        return Ok(());
+    }
     let outcome = service
         .import(&request)
         .await
@@ -1271,6 +1306,36 @@ fn print_batch(batch: &neko_control::ZapretBatchOutcome) {
             "  failed  {:<34} {}",
             truncate(&failure.file, 34),
             failure.reason
+        );
+    }
+    print_skips(&batch.skipped);
+}
+
+/// Print the strategies a seed left out, with the measurement that says why.
+///
+/// A skip is not a failure and does not change the exit code: the filter did its job. It is printed
+/// because a catalog that is quietly smaller than the corpus is exactly the state this project keeps
+/// being surprised by, and the reason is what turns "missing" into "measured".
+fn print_skips(skipped: &[neko_control::ZapretSkip]) {
+    if skipped.is_empty() {
+        return;
+    }
+    println!(
+        "  {} strateg{} not installed — `known-bad.toml` records a measurement:",
+        skipped.len(),
+        if skipped.len() == 1 { "y" } else { "ies" }
+    );
+    for skip in skipped {
+        println!(
+            "  skipped {:<34} {:<20} {}",
+            truncate(&skip.name, 34),
+            skip.verdict.as_str(),
+            skip.reason
+        );
+        println!(
+            "          {:<34} {} · re-check with --include-skipped",
+            truncate(&skip.source_file, 34),
+            skip.evidence
         );
     }
 }
@@ -1455,6 +1520,15 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
             "test     {outcome} — the strategy could not be put in the path, so nothing was \
              measured; it will fail the same way until the strategy or this machine changes"
         );
+        // The engine's own words, on their own line. They are the whole content of this verdict —
+        // `could not mod tls` names a strategy that is incompatible with this build, while `could not
+        // read bin/tls_clienthello_1.bin` names a defect in how the bundle was packed, and the remedy
+        // differs — so a reader must be able to tell the two apart. The same text is now stored in
+        // `zapret_strategies.test_reason`, which is what keeps it readable after the daemon's log has
+        // rotated past it.
+        if let Some(reason) = &report.reason {
+            println!("why      {reason}");
+        }
     } else if report.outcome == neko_domain::TestOutcome::Harmful {
         // The two halves of the claim, printed as the two measurements they are: what the strategy
         // did, and what the same endpoints did with nothing in the path. A reader who is going to
@@ -1486,6 +1560,40 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
     );
     for probe in &report.probes {
         print_probe_line(probe);
+    }
+    // The second pass, when one was run — and it is run only on a full house, so its presence here
+    // already says the h1 pass answered everything.
+    //
+    // Printed as one summary line plus the endpoints that did **not** answer, rather than as nine
+    // more lines: the pass exists to catch a strategy that works for the probe and not for the
+    // browser, and the whole finding is the endpoints it lost. A reader who sees `h2 9/9` learns that
+    // the strategy is good under both versions; a reader who sees `h2 8/9` and one named endpoint
+    // learns exactly what the browser will break on. The `x/y` above stays the h1 number on purpose —
+    // see `ZapretTestReport::http2`.
+    if !report.http2.is_empty() {
+        let answered = report
+            .http2
+            .iter()
+            .filter(|probe| probe.outcome == neko_runtime::zapret::tester::ProbeOutcome::Answered)
+            .count();
+        if answered == report.http2.len() {
+            println!(
+                "h2       {answered}/{} — the same endpoints answered over HTTP/2",
+                report.http2.len()
+            );
+        } else {
+            println!(
+                "h2       {answered}/{} endpoints answered over HTTP/2 — the count above is the h1 \
+                 one, and a browser speaks h2 to these hosts, so this is the number that describes \
+                 what a user gets",
+                report.http2.len()
+            );
+            for probe in report.http2.iter().filter(|probe| {
+                probe.outcome != neko_runtime::zapret::tester::ProbeOutcome::Answered
+            }) {
+                print_probe_line(probe);
+            }
+        }
     }
     // The reference, when one was measured — which is exactly when the strategy's own probes answered
     // nothing. Printed after the strategy's lines and under a header that says what it is, because a

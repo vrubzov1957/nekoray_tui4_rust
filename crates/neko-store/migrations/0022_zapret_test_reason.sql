@@ -1,0 +1,47 @@
+-- Why a strategy's last test reached the verdict it did, when the verdict is not a number
+-- (`zapret-strategy-audit-2026-11-11` §4.4 item 1, iteration 69).
+--
+-- # What was wrong
+--
+-- A strategy that cannot be put in the path — `could not mod tls`, `could not read
+-- bin/tls_clienthello_1.bin`, a bundle that will not compile — is recorded as `unusable`, and a
+-- strategy that answers nothing while the control endpoints answer on the host's own path is recorded
+-- as `harmful`. Both are verdicts with a **reason**, and that reason lived only in a `tracing::warn!`
+-- and in the text of one CLI invocation. The daemon's log rotates at 10 MB, so a run from the day
+-- before yesterday is already outside `nekotuid.log.4`; the row that remains says one word.
+--
+-- The measured consequence (§4.3): a re-run that reached the **same** verdict looked identical to the
+-- previous run — `degree()` returns `0/0` for both verdicts by design (`ADR-0092`), so the row had
+-- neither a number nor a badge, and the only way to tell a fresh verdict from a stale one was its
+-- timestamp. That is what the user reported as "the results did not update".
+--
+-- # What this column is
+--
+-- The **text** of the reason, verbatim from whatever refused, stored beside the verdict it explains.
+-- It is deliberately not a code, not an enum and not a foreign key to a table of causes: the values
+-- come from the engine and from the packer, and a schema that classified them would be a second
+-- vocabulary to keep in step with theirs. It is diagnostic text, which is why it is `TEXT` with a
+-- default and why nothing parses it.
+--
+-- # What this column is not
+--
+-- It is **not** shown in the TUI. The row stays one word for `unusable`/`harmful` — the display
+-- decision `ADR-0092` made is untouched — and this column exists so the reason survives in the
+-- database and can be read with `sqlite3`. A future surface that wants to show it has it; nothing
+-- today is obliged to.
+--
+-- # Empty means "the last test had no reason"
+--
+-- The write path always writes this column, with `''` when the run produced no reason. That is what
+-- makes a stale reason impossible: a strategy that was `unusable` yesterday and answers nine of nine
+-- today must not still carry yesterday's refusal text beside today's green row. `''` rather than
+-- `NULL` so that a reader never has to distinguish "no reason recorded" from "recorded as none" —
+-- there is only one of those states and it is the empty string.
+--
+-- # Additive
+--
+-- One `ALTER TABLE ... ADD COLUMN` with a `NOT NULL DEFAULT`, so no table is rebuilt, no row changes
+-- shape, and a database that predates the column reads every row as "no reason" — which is the
+-- correct answer for a database whose tests ran before the reason was recorded. The same contract
+-- `0006`/`0007`, `0011`, `0013` and `0019` were written under.
+ALTER TABLE zapret_strategies ADD COLUMN test_reason TEXT NOT NULL DEFAULT '';

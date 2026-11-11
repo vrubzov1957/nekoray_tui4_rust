@@ -257,6 +257,7 @@ mod tests {
             window: WindowSpec {
                 tcp: vec![port("443")],
                 udp: Vec::new(),
+                inbound: false,
             },
             profiles: vec![ZapretProfile {
                 name: "p1-tcp-443".into(),

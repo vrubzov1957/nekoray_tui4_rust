@@ -2151,9 +2151,8 @@ mod tests {
         assert_eq!(skipped_text(&[]), "none");
     }
 
-    /// §16.2 `restore_never_calls_ensure_primary`: the guarantee is structural, and this is the
-    /// in-crate half of it — the file must not name the function at all. `verify-static.py` asserts
-    /// the same property across the source, this one keeps the failure local to the crate.
+    /// `ADR-0086`: the same display name exists once per engine, so a restored exit has to say which
+    /// one or `enable_at` resolves it ambiguously and skips it.
     #[test]
     fn a_restored_exit_is_named_with_its_engine() {
         // `ADR-0086`: the same display name exists once per engine, and `enable_at` resolves by
@@ -2175,6 +2174,15 @@ mod tests {
         );
     }
 
+    /// §16.2 `restore_never_calls_ensure_primary`: the guarantee is structural, and this is the
+    /// in-crate half of it — the file must not name the function at all. `verify-static.py` asserts
+    /// the same property across the source, this one keeps the failure local to the crate.
+    ///
+    /// **This function spent its whole life without a `#[test]`**, so it was compiled as dead code
+    /// and never ran (the `dead_code` warning was the only symptom). It is registered here rather
+    /// than deleted: the invariant it guards is real, the check passes, and a gate that never fires
+    /// is indistinguishable from a gate that always passes.
+    #[test]
     fn restore_never_calls_ensure_primary() {
         // Only the production half of the file: this test's own literals are part of the source, and
         // a needle that matched them would be checking itself.

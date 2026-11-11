@@ -15,9 +15,37 @@ pack_id = "2026.10.6"
 # | Band | `sort_order` | Filled by |
 # |---|---|---|
 # | `flowseal-z1` | 0–999 | the `.bat` corpus, converted by `nekotui zapret import` |
-# | `flowseal-z2` | 1000–1999 | **this pack** — the Flowseal ports on `nfqws2` |
-# | `curated-z2` | 2000–2999 | hand-picked non-Flowseal `nfqws2` presets — **empty, see below** |
-# | user/imported | 3000+ | `Manual`, `Imported`, `BatConvert` |
+# | `flowseal-z2` | 1000–1199 | **this pack** — the Flowseal ports on `nfqws2` |
+# | `bobr-z2` | 1200–1299 | `curated-bobr.toml` — `general ALT13 mod+TIMER [bobr]` |
+# | (appended) | 1300–2999 | `import-suppliers` — the other suppliers' z1, at `MAX(sort_order)+10` |
+# | `curated-z2` | 3000–3999 | hand-picked non-Flowseal `nfqws2` presets — **empty, see below** |
+# | `zapretgui-z2` | 4000–4099 | `curated-zapretgui-z2.toml` |
+# | user/imported | 4100+ | `Manual`, `Imported`, `BatConvert` |
+#
+# The bands are **reservations**, and the append rule does not respect a reservation — it takes
+# `MAX(sort_order) + 10` and nothing else. So the numbers a fresh seed actually produces are the
+# reservations shifted by what is already there, and the measured seed (2026-11-11, 186 rows) is worth
+# writing down beside the intent: `flowseal-z1` 0–200, `flowseal-z2` 1010–1190, `bobr-z2` 1200, the
+# appended corpus **1210–2640**, `zapretgui-z2` 4000/4010. The append starts at 1210 rather than 1300
+# because `bobr` is installed immediately before it and occupies one slot, not the ten its band
+# reserves; if that pack ever grew to ten entries the appended range would begin at 1300 as drawn.
+#
+# # Why the bands are allocated once, and why they are this shape
+#
+# `sort_order` is a single integer per row and every writer of it shares one number line, so two packs
+# that claim the same range do not "sort roughly": they interleave. That is what used to happen here —
+# this pack's `curated-z2` and the ZapretGUI pack were **both** 2000–2999, and both are installed into
+# the same database by the same pipeline. Worse, `zapret_insert` gives an imported row
+# `MAX(sort_order) + 10` inside the group (`neko-store/src/actor.rs`), so the 149 supplier rows land in
+# whatever range is free *at the moment they are imported*, which is why the bands now follow the order
+# the seed commands run in: `import` → `pack-install` → `pack-install-bobr` → `import-suppliers` →
+# `pack-install-zapretgui`. A pack installed after the supplier corpus would take numbers the corpus
+# already occupies.
+#
+# The one residual is stated rather than hidden: the append rule makes the *imported* range
+# order-dependent, so a hand-run `import-suppliers` on an empty database numbers its rows from 0 and a
+# later `pack-install` then writes 1000+ on top of them. The recipes always run the pipeline in the
+# order above; a `--sort-base` on `zapret import` is the fix if that stops being true.
 #
 # The `curated-z2` band has no entries and that is a measurement rather than an omission. Every
 # preset outside the Flowseal lineage in every corpus the vendoring collection holds fails a gate:
@@ -26,6 +54,29 @@ pack_id = "2026.10.6"
 # family, deferred by §3.2/§22.10). Of the 21 ZapretGUI presets that survive G2–G4, **all 21 are
 # `general*`** — the Flowseal lineage this pack already carries. `packaging/zapret-pack/README.md`
 # records the counts.
+#
+# # Why some entries carry `display`, and the others do not
+#
+# Seventeen of the names below exist **twice** in the catalog, once per engine: `general ALT11` is a
+# `nfqws1` `.bat` profile *and* an `nfqws2` preset. Two rows of one name is correct by design —
+# `zapret_insert` scopes the name to `(group, name, engine_family)` (`ADR-0086`) — but a bare name
+# then cannot address one of them, and `nekotui zapret test "general ALT11 [flowseal]"` answers
+# `names 2 strategies`. Worse, a `9/9` read off one row was taken for the other, which is the shape of
+# the "9/9 but it does not work" report: `general ALT11` is reachable on `nfqws1` and **harmful** on
+# `nfqws2` (`known-bad.toml`).
+#
+# So the `nfqws2` side of each of those seventeen declares a `display` that says which one it is, and
+# the engine goes **inside** the provenance bracket — `general ALT11 [flowseal·z2]` — rather than into
+# a second bracket after it. One bracketed token, the same shape `ADR-0085` established, and the engine
+# reads as part of «where this came from» instead of as a version marker. The suffix is **data, not a
+# rule**, and that is deliberate: a rule would have to suffix every `nfqws2` row, including the two that
+# have no `nfqws1` twin (`general ALT2 + syndata`, `general FAKE TLS AUTO v2`) and including
+# `general ALT13 mod+TIMER [bobr]`, whose name was asked for by hand.
+#
+# `display` never feeds the slug. The slug is the reconciliation key (`ADR-0081`), so a cosmetic
+# rename that moved it would orphan the row a previous install wrote and write a second one beside it.
+# The builder refuses a pack whose display names are not unique, because a display name is what a user
+# types.
 #
 # # Why `source = "flowseal"` and not the repository name
 #
@@ -38,8 +89,8 @@ pack_id = "2026.10.6"
 
 [bands]
 "flowseal-z1" = [0, 999]
-"flowseal-z2" = [1000, 1999]
-"curated-z2" = [2000, 2999]
+"flowseal-z2" = [1000, 1199]
+"curated-z2" = [3000, 3999]
 
 [source]
 # The pinned revision the presets, blobs and lists were copied from
@@ -57,6 +108,7 @@ name = "general ALT"
 slug = "flowseal-z2-general-alt"
 sort = 1010
 label = "flowseal"
+display = "general ALT [flowseal·z2]"
 
 
 [[strategy]]
@@ -67,6 +119,7 @@ name = "general ALT10"
 slug = "flowseal-z2-general-alt10"
 sort = 1020
 label = "flowseal"
+display = "general ALT10 [flowseal·z2]"
 
 
 [[strategy]]
@@ -77,6 +130,7 @@ name = "general ALT11"
 slug = "flowseal-z2-general-alt11"
 sort = 1030
 label = "flowseal"
+display = "general ALT11 [flowseal·z2]"
 
 
 [[strategy]]
@@ -87,6 +141,7 @@ name = "general ALT2"
 slug = "flowseal-z2-general-alt2"
 sort = 1040
 label = "flowseal"
+display = "general ALT2 [flowseal·z2]"
 
 
 [[strategy]]
@@ -107,6 +162,7 @@ name = "general ALT3"
 slug = "flowseal-z2-general-alt3"
 sort = 1060
 label = "flowseal"
+display = "general ALT3 [flowseal·z2]"
 
 
 [[strategy]]
@@ -117,6 +173,7 @@ name = "general ALT4"
 slug = "flowseal-z2-general-alt4"
 sort = 1070
 label = "flowseal"
+display = "general ALT4 [flowseal·z2]"
 
 
 [[strategy]]
@@ -127,6 +184,7 @@ name = "general ALT5"
 slug = "flowseal-z2-general-alt5"
 sort = 1080
 label = "flowseal"
+display = "general ALT5 [flowseal·z2]"
 
 
 [[strategy]]
@@ -137,6 +195,7 @@ name = "general ALT6"
 slug = "flowseal-z2-general-alt6"
 sort = 1090
 label = "flowseal"
+display = "general ALT6 [flowseal·z2]"
 
 
 [[strategy]]
@@ -147,6 +206,7 @@ name = "general ALT7"
 slug = "flowseal-z2-general-alt7"
 sort = 1100
 label = "flowseal"
+display = "general ALT7 [flowseal·z2]"
 
 
 [[strategy]]
@@ -157,6 +217,7 @@ name = "general ALT8"
 slug = "flowseal-z2-general-alt8"
 sort = 1110
 label = "flowseal"
+display = "general ALT8 [flowseal·z2]"
 
 
 [[strategy]]
@@ -167,6 +228,7 @@ name = "general FAKE TLS AUTO"
 slug = "flowseal-z2-general-fake-tls-auto"
 sort = 1120
 label = "flowseal"
+display = "general FAKE TLS AUTO [flowseal·z2]"
 
 
 [[strategy]]
@@ -177,6 +239,7 @@ name = "general FAKE TLS AUTO ALT"
 slug = "flowseal-z2-general-fake-tls-auto-alt"
 sort = 1130
 label = "flowseal"
+display = "general FAKE TLS AUTO ALT [flowseal·z2]"
 
 
 [[strategy]]
@@ -187,6 +250,7 @@ name = "general FAKE TLS AUTO ALT2"
 slug = "flowseal-z2-general-fake-tls-auto-alt2"
 sort = 1140
 label = "flowseal"
+display = "general FAKE TLS AUTO ALT2 [flowseal·z2]"
 
 
 [[strategy]]
@@ -197,6 +261,7 @@ name = "general FAKE TLS AUTO ALT3"
 slug = "flowseal-z2-general-fake-tls-auto-alt3"
 sort = 1150
 label = "flowseal"
+display = "general FAKE TLS AUTO ALT3 [flowseal·z2]"
 
 
 [[strategy]]
@@ -217,6 +282,7 @@ name = "general SIMPLE FAKE"
 slug = "flowseal-z2-general-simple-fake"
 sort = 1170
 label = "flowseal"
+display = "general SIMPLE FAKE [flowseal·z2]"
 
 
 [[strategy]]
@@ -227,6 +293,7 @@ name = "general SIMPLE FAKE ALT"
 slug = "flowseal-z2-general-simple-fake-alt"
 sort = 1180
 label = "flowseal"
+display = "general SIMPLE FAKE ALT [flowseal·z2]"
 
 
 [[strategy]]
@@ -237,3 +304,4 @@ name = "general SIMPLE FAKE ALT2"
 slug = "flowseal-z2-general-simple-fake-alt2"
 sort = 1190
 label = "flowseal"
+display = "general SIMPLE FAKE ALT2 [flowseal·z2]"

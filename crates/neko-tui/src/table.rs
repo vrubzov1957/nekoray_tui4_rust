@@ -295,21 +295,38 @@ fn zapret_test_display(strategy: &neko_domain::ZapretStrategySummary) -> (String
     // the grey ones. So `≤2` is grey (it does not work), a full house is green (it works), and
     // everything between is blue (it works partially — try it). The thresholds are on the observed
     // counts rather than a hard-coded 9, because the target set can grow and the rule is about the
-    // proportion, not about the number nine.
-    let style = Style::default().fg(zapret_degree_color(degree.answered, degree.total));
+    // proportion, not about the number nine. `partial_groups` is the third input: a `9/9` whose
+    // second measurement lost a group keeps the number and loses the green, which is the row saying
+    // "the probe got nine, the browser will not" — see `zapret_degree_color`.
+    let style = Style::default().fg(zapret_degree_color(degree));
     (label, style)
 }
 
-/// The colour of a strategy's `x/y` cell, from the numbers alone.
+/// The colour of a strategy's `x/y` cell, from the measurement behind it.
 ///
 /// `≤2` answered is grey, a full house is green, and everything between is blue. The `total` guard
 /// keeps a degenerate one- or two-endpoint set from painting everything green: a set that small has
 /// no "partial" band to distinguish, so it follows the same rule as any other — only a full house is
 /// green.
-fn zapret_degree_color(answered: u32, total: u32) -> Color {
-    if answered <= 2 {
+///
+/// **Green reads `partial_groups` as well as the counts**, and that is the one place the tester's
+/// second measurement reaches the colour. A strategy whose h1 pass answered every endpoint and whose
+/// h2 pass lost one is `9/9` by the number and *not* whole by the measurement: the group it lost is in
+/// `partial_groups`, so the badge beside the number already spells it lower-case — and a green cell
+/// next to a lower-case letter would be the row arguing with itself. The number stays the h1 number on
+/// purpose (it must be comparable with every previous run and with the database); the letter and the
+/// colour are what say the extra measurement disagreed.
+///
+/// The rule only ever **demotes**. A group cannot be moved *into* `clear_groups` by the second pass,
+/// because a strategy that missed an endpoint over h1 was never asked over h2 at all, so this can take
+/// a row from green to blue and never from blue to green — which is why the scheme is still the
+/// three-band gradient the user asked for and not a fourth colour.
+fn zapret_degree_color(degree: &neko_domain::ZapretTestDegree) -> Color {
+    let whole =
+        degree.answered >= degree.total && degree.total > 2 && degree.partial_groups.is_empty();
+    if degree.answered <= 2 {
         theme::MUTED
-    } else if answered >= total && total > 2 {
+    } else if whole {
         theme::GREEN
     } else {
         theme::BLUE
@@ -799,6 +816,20 @@ mod zapret_table_tests {
         }
     }
 
+    /// A degree with no group lists, for the tests that are about the numbers alone.
+    ///
+    /// The colour takes the whole degree rather than two counts because its third input —
+    /// `partial_groups` — is the one the tester's second pass writes, and a caller that passed the
+    /// counts alone would be silently dropping it.
+    fn numbers(answered: u32, total: u32) -> ZapretTestDegree {
+        ZapretTestDegree {
+            answered,
+            total,
+            clear_groups: Vec::new(),
+            partial_groups: Vec::new(),
+        }
+    }
+
     /// The engine badge tells a `1` strategy from a `2` one in the same cell as the name.
     #[test]
     fn the_name_cell_carries_the_engine_badge() {
@@ -931,15 +962,78 @@ mod zapret_table_tests {
     /// green/red made `8/9` and `0/9` look the same, which hides the strategy most worth trying.
     #[test]
     fn the_colour_is_a_gradient_over_the_numbers() {
-        assert_eq!(zapret_degree_color(0, 9), theme::MUTED);
-        assert_eq!(zapret_degree_color(1, 9), theme::MUTED);
-        assert_eq!(zapret_degree_color(2, 9), theme::MUTED);
-        assert_eq!(zapret_degree_color(3, 9), theme::BLUE);
-        assert_eq!(zapret_degree_color(8, 9), theme::BLUE);
-        assert_eq!(zapret_degree_color(9, 9), theme::GREEN);
+        assert_eq!(zapret_degree_color(&numbers(0, 9)), theme::MUTED);
+        assert_eq!(zapret_degree_color(&numbers(1, 9)), theme::MUTED);
+        assert_eq!(zapret_degree_color(&numbers(2, 9)), theme::MUTED);
+        assert_eq!(zapret_degree_color(&numbers(3, 9)), theme::BLUE);
+        assert_eq!(zapret_degree_color(&numbers(8, 9)), theme::BLUE);
+        assert_eq!(zapret_degree_color(&numbers(9, 9)), theme::GREEN);
         // A degenerate set has no partial band, so only a full house is green and the floor is grey.
-        assert_eq!(zapret_degree_color(1, 1), theme::MUTED);
-        assert_eq!(zapret_degree_color(2, 2), theme::MUTED);
+        assert_eq!(zapret_degree_color(&numbers(1, 1)), theme::MUTED);
+        assert_eq!(zapret_degree_color(&numbers(2, 2)), theme::MUTED);
+    }
+
+    /// The extra measurement reaches the row in exactly two places, and they must agree: the letter
+    /// goes lower-case and the cell leaves green.
+    ///
+    /// This is the user's own report reproduced as a test — "9/9, but it does not work". A strategy
+    /// that answered every endpoint over HTTP/1.1 and lost one over HTTP/2 is `9/9` by the number,
+    /// and the number is deliberately kept (it is the one every previous run and every database row
+    /// carries). What must not be kept is the *green*: green means "this works", and a group the
+    /// second pass lost is a group the browser breaks in. So `9/9` with `YouTube` demoted reads
+    /// `9/9 D+G+C+y` in blue — one cell, one claim, no contradiction.
+    #[test]
+    fn a_group_the_second_pass_lost_takes_the_cell_out_of_green() {
+        let mut degree = numbers(9, 9);
+        degree.clear_groups = vec![
+            "Discord".to_owned(),
+            "Google".to_owned(),
+            "Cloudflare".to_owned(),
+        ];
+        assert_eq!(zapret_degree_color(&degree), theme::GREEN);
+
+        // The demotion the runtime lands when the h2 pass disagrees: the group moves out of
+        // `clear_groups` and into `partial_groups`, and the counts do not move at all.
+        degree.partial_groups.push("YouTube".to_owned());
+        assert_eq!(
+            zapret_degree_color(&degree),
+            theme::BLUE,
+            "a 9/9 whose second measurement disagreed is not green"
+        );
+
+        let (label, style) = zapret_test_display(&strategy(
+            Some(TestOutcome::Reachable),
+            Some(degree.clone()),
+        ));
+        assert_eq!(
+            label, "9/9 D+G+C+y",
+            "the number survives; the letter drops"
+        );
+        assert_eq!(
+            style.fg,
+            Some(theme::BLUE),
+            "the cell and the letter must tell the same story"
+        );
+    }
+
+    /// A demoted group can never *promote* a row: the second pass only ever takes a group away.
+    ///
+    /// The runtime only asks for the h2 pass after a full house over h1, so a strategy that missed an
+    /// endpoint was never asked over h2 — its `http2` list is empty and `partial_groups` is what the h1
+    /// counts made it. Pinned here because a colour rule that read `partial_groups` as "measured
+    /// something" instead of "lost something" would paint every partially-working row the same as a
+    /// demoted full house, which is the confusion the gradient exists to prevent.
+    #[test]
+    fn a_partial_row_is_blue_with_or_without_a_second_pass() {
+        let mut degree = numbers(8, 9);
+        degree.partial_groups = vec!["YouTube".to_owned()];
+        assert_eq!(zapret_degree_color(&degree), theme::BLUE);
+        degree.partial_groups.clear();
+        assert_eq!(
+            zapret_degree_color(&degree),
+            theme::BLUE,
+            "8/9 is blue either way — the second pass is not what makes it blue"
+        );
     }
 
     /// A `≤2` result is grey in the cell, not red: two endpoints answering is the "does not work"

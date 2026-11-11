@@ -21,6 +21,7 @@
 pub mod assets;
 pub mod batconv;
 pub mod codec;
+pub mod known_bad;
 pub mod pack;
 pub mod z2preset;
 

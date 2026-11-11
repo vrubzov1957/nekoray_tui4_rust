@@ -132,6 +132,14 @@ pub fn referenced_assets(spec: &ZapretStrategySpec) -> Vec<&AssetRef> {
                 all.push(asset);
             }
         }
+        // A strategy-owned Lua module is an asset like any other: the compiler emits
+        // `--lua-init=@/zapret/<file>` and the engine opens it from the working directory this module
+        // populates. Omitting it here would produce an argv naming a file that is never written — and
+        // `nfqws2` treats a module it cannot load as "no such function", so the engine would start
+        // and desynchronise nothing.
+        for module in &program.lua {
+            all.push(&module.asset);
+        }
         for profile in &program.profiles {
             collect_filter_assets(&profile.filter, &mut all);
         }
@@ -525,6 +533,7 @@ mod tests {
         spec.engine = neko_domain::EngineFamily::Nfqws2;
         spec.hostlists.push(top.clone());
         spec.nfqws2 = Some(Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: vec![
                 Nfqws2Blob {

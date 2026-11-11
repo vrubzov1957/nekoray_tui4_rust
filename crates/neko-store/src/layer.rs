@@ -386,15 +386,26 @@ mod tests {
             CURRENT_SCHEMA_VERSION
         );
         // Rewind to the schema just before `0020`. `migrate` applies every step **above** the
-        // recorded version, so a rewind has to drop and unrecord everything later as well — which is
-        // why the allow-list below names 21's table too. A new migration extends both lists; that
-        // upkeep is the price of the "nothing else moved" half of the property, and it is worth
-        // paying because it is the only check that would catch a step that quietly rebuilt a table.
-        conn.execute_batch("DROP TABLE runtime_layer; DROP TABLE runtime_layer_auto;")
-            .expect("drop the tables the later steps create");
+        // recorded version, so a rewind has to undo and unrecord everything later as well — which is
+        // why the allow-list below names 21's table too, and why 22's column is dropped here. A new
+        // migration extends this rewind; that upkeep is the price of the "nothing else moved" half of
+        // the property, and it is worth paying because it is the only check that would catch a step
+        // that quietly rebuilt a table.
+        //
+        // `0022` is the first step to change an **existing** table (one `ADD COLUMN`), so the rewind
+        // is the first to need `DROP COLUMN`. SQLite's `ADD COLUMN` rewrites the stored `CREATE TABLE`
+        // text, and its `DROP COLUMN` edits that text back out, so the snapshot below is again the
+        // pre-`0022` statement — which is what makes the equality check meaningful rather than
+        // vacuous for this table.
+        conn.execute_batch(
+            "DROP TABLE runtime_layer; DROP TABLE runtime_layer_auto;\
+             ALTER TABLE zapret_strategies DROP COLUMN test_reason;",
+        )
+        .expect("drop the tables and the column the later steps create");
         conn.execute("DELETE FROM schema_migrations WHERE version>=20", [])
             .expect("unrecord 20 and later");
         let before = schema_snapshot(&conn);
+        let columns_before = changed_columns(&conn);
         assert!(!before.contains_key("runtime_layer"));
         assert!(!before.contains_key("runtime_layer_auto"));
 
@@ -405,22 +416,13 @@ mod tests {
             after.contains_key("runtime_layer"),
             "0020 must create the table"
         );
-        for (name, sql) in &before {
-            assert_eq!(
-                after.get(name),
-                Some(sql),
-                "0020 changed the existing object `{name}`"
-            );
-        }
-        // Nothing was removed either.
-        for name in after.keys() {
-            assert!(
-                before.contains_key(name)
-                    || name == "runtime_layer"
-                    || name == "runtime_layer_auto",
-                "0020 or a later step added an unexpected object `{name}`"
-            );
-        }
+        assert_nothing_moved(
+            &conn,
+            &before,
+            &columns_before,
+            "0020",
+            &["runtime_layer", "runtime_layer_auto"],
+        );
     }
 
     /// Iteration 63: the step that creates `runtime_layer_auto` must not change a single existing
@@ -429,12 +431,19 @@ mod tests {
     #[test]
     fn migration_21_is_additive() {
         let conn = conn();
-        // Rewind to the schema just before `0021`.
-        conn.execute_batch("DROP TABLE runtime_layer_auto;")
-            .expect("drop the new table");
-        conn.execute("DELETE FROM schema_migrations WHERE version=21", [])
-            .expect("unrecord 21");
+        // Rewind to the schema just before `0021`: drop the table 21 creates, and undo 22's column
+        // (and its recorded version), because `migrate` re-applies every step above the recorded
+        // version — a rewind that left the column would fail 22 on a duplicate column instead of
+        // testing 21.
+        conn.execute_batch(
+            "DROP TABLE runtime_layer_auto;\
+             ALTER TABLE zapret_strategies DROP COLUMN test_reason;",
+        )
+        .expect("drop the new table and the later column");
+        conn.execute("DELETE FROM schema_migrations WHERE version>=21", [])
+            .expect("unrecord 21 and later");
         let before = schema_snapshot(&conn);
+        let columns_before = changed_columns(&conn);
         assert!(!before.contains_key("runtime_layer_auto"));
 
         migrate(&conn).expect("apply 0021");
@@ -444,17 +453,91 @@ mod tests {
             after.contains_key("runtime_layer_auto"),
             "0021 must create the table"
         );
-        for (name, sql) in &before {
+        assert_nothing_moved(
+            &conn,
+            &before,
+            &columns_before,
+            "0021",
+            &["runtime_layer_auto"],
+        );
+    }
+
+    /// The objects a **later** step changes on purpose.
+    ///
+    /// `migration_20_is_additive` and `migration_21_is_additive` assert that the step they are named
+    /// for leaves every existing object byte-identical. `0022` is the first step that changes an
+    /// existing table deliberately — one `ADD COLUMN` on `zapret_strategies` — and `ALTER TABLE`
+    /// rewrites the stored `CREATE TABLE` text, so byte equality cannot hold for that table any more.
+    ///
+    /// Naming the exception is better than weakening the check for everything: the table is still
+    /// asserted to have **lost nothing**, which is the property the handbook's rebuild warning is
+    /// about (a rebuild that omits a column drops it silently), and every other object is still
+    /// compared byte for byte. `upgrading_a_v21_database_reads_every_verdict_as_having_no_reason` owns
+    /// `0022`'s own half of the property.
+    const CHANGED_BY_A_LATER_STEP: &[&str] = &["zapret_strategies"];
+
+    /// Every column of `table`, in declaration order.
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare");
+        let mut rows = stmt.query([]).expect("query");
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().expect("row") {
+            out.push(row.get::<_, String>(1).expect("column name"));
+        }
+        out
+    }
+
+    /// The columns of every table a later step alters on purpose, captured **before** the step runs.
+    ///
+    /// Before, because that is the only moment they exist: after `migrate` the table has the extra
+    /// column and there is nothing left to compare against.
+    fn changed_columns(conn: &Connection) -> HashMap<String, Vec<String>> {
+        CHANGED_BY_A_LATER_STEP
+            .iter()
+            .map(|name| ((*name).to_owned(), columns(conn, name)))
+            .collect()
+    }
+
+    /// Assert that a step added `added` and changed nothing else.
+    ///
+    /// The shared half of the two additivity tests: byte-equality for every object the step did not
+    /// create, a **column superset** for the tables a later step alters on purpose, and no unexpected
+    /// object at all. Factored out because the two tests differ only in which step they run and which
+    /// objects that step is allowed to add — a second copy of the comparison would be a second answer
+    /// to "what does additive mean".
+    fn assert_nothing_moved(
+        conn: &Connection,
+        before: &HashMap<String, String>,
+        columns_before: &HashMap<String, Vec<String>>,
+        step: &str,
+        added: &[&str],
+    ) {
+        let after = schema_snapshot(conn);
+        for (name, sql) in before {
+            if CHANGED_BY_A_LATER_STEP.contains(&name.as_str()) {
+                let then = columns_before
+                    .get(name)
+                    .unwrap_or_else(|| panic!("`{name}` was not captured before {step}"));
+                let now = columns(conn, name);
+                assert!(
+                    then.iter().all(|column| now.contains(column)),
+                    "{step} or a later step dropped a column of `{name}`: {then:?} -> {now:?}"
+                );
+                continue;
+            }
             assert_eq!(
                 after.get(name),
                 Some(sql),
-                "0021 changed the existing object `{name}`"
+                "{step} changed the existing object `{name}`"
             );
         }
+        // Nothing was removed either, and nothing unexpected appeared.
         for name in after.keys() {
             assert!(
-                before.contains_key(name) || name == "runtime_layer_auto",
-                "0021 added an unexpected object `{name}`"
+                before.contains_key(name) || added.contains(&name.as_str()),
+                "{step} added an unexpected object `{name}`"
             );
         }
     }

@@ -56,12 +56,12 @@ pub mod warp;
 pub mod zapret;
 
 pub use zapret::{
-    EMBEDDED_PACK, ZapretArmOutcome, ZapretBatchFailure, ZapretBatchOutcome, ZapretCaptureReport,
-    ZapretCatalog, ZapretEnableOutcome, ZapretEnablePlacement, ZapretExit, ZapretExitConfig,
-    ZapretExitExport, ZapretExitRow, ZapretExitStatus, ZapretExitTarget, ZapretGroup,
-    ZapretImportDefaults, ZapretImportOutcome, ZapretImportRequest, ZapretPackInstallReport,
-    ZapretPackPreview, ZapretService, container_router_guidance, container_tier_hint,
-    exit_slot_port, exit_target,
+    EMBEDDED_PACK, SeedFilter, ZapretArmOutcome, ZapretBatchFailure, ZapretBatchOutcome,
+    ZapretCaptureReport, ZapretCatalog, ZapretEnableOutcome, ZapretEnablePlacement, ZapretExit,
+    ZapretExitConfig, ZapretExitExport, ZapretExitRow, ZapretExitStatus, ZapretExitTarget,
+    ZapretGroup, ZapretImportDefaults, ZapretImportOutcome, ZapretImportRequest,
+    ZapretPackInstallReport, ZapretPackPreview, ZapretService, ZapretSkip,
+    container_router_guidance, container_tier_hint, exit_slot_port, exit_target,
 };
 
 // A strategy's engine is half of its identity (`ADR-0086`), and it is reachable from here because a

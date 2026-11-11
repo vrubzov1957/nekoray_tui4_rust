@@ -108,6 +108,8 @@ pub struct ZapretPackInstallReport {
     /// How many distinct assets the pack carried. Not a count of writes: content addressing makes a
     /// re-materialise a no-op, and reporting it as a write would be a claim about the disk.
     pub assets: usize,
+    /// Strategies the seeding filter declined to install, with the measurement that says why.
+    pub skipped: Vec<ZapretSkip>,
 }
 
 /// What a pack holds, for `nekotui zapret pack install --dry-run`.
@@ -314,6 +316,12 @@ pub struct ZapretImportDefaults {
     /// The prefix is matched against the file name, not the path, so the rule survives the corpus
     /// being walked from a different directory.
     pub source_prefixes: Vec<(String, String)>,
+    /// Install a strategy the project has measured as bad, instead of skipping it.
+    ///
+    /// Off by default, and it belongs to the *defaults* rather than to a parameter because it is
+    /// exactly that: what a batch does with every file it reads. `true` is the re-check path — the
+    /// filter must never become a dump from which nothing can be recovered.
+    pub include_skipped: bool,
 }
 
 impl ZapretImportDefaults {
@@ -337,6 +345,160 @@ pub struct ZapretBatchFailure {
     pub reason: String,
 }
 
+/// One strategy a seed **left out on purpose**, because the project has already measured it.
+///
+/// Deliberately a different type from [`ZapretBatchFailure`], and a different bucket in the report:
+/// a failure is a file that should have installed and did not, and it is the caller's problem. A skip
+/// is the filter doing its job, and a command that exits non-zero over one would teach a user to
+/// ignore the exit code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretSkip {
+    /// The file the strategy would have come from, or the pack slug for a packed one.
+    pub source_file: String,
+    /// The name it would have carried — the name a user would have looked for, so a report can say
+    /// what is missing in the vocabulary of the list rather than of the corpus.
+    pub name: String,
+    pub engine: EngineFamily,
+    /// The verdict the file records — one value more than [`TestOutcome`] has.
+    ///
+    /// Carried rather than flattened into the outcome, because `broken-by-conversion` says the
+    /// strategy is sound and *we* broke it. Printing `unusable` over that would be the same mistake
+    /// this whole filter exists to stop: a row that reads as a measurement of the strategy when the
+    /// measurement is of our own importer.
+    pub verdict: neko_import::zapret::known_bad::Verdict,
+    /// The project's own words, quoted from `known-bad.toml`.
+    ///
+    /// Quoted rather than rephrased: this is the same string a `test_reason` column would carry, and
+    /// two phrasings of one measurement is two truths waiting to disagree.
+    pub reason: String,
+    /// When and how it was measured, so a reader can tell "bad" from "we did not know how to test it
+    /// yet" — which is the question this whole file exists to keep answerable.
+    pub evidence: String,
+}
+
+/// The seeding filter: what the project has measured and will not install.
+///
+/// # Why a filter rather than a corpus edit
+///
+/// The vendored corpora stay complete and `curated*.toml` keeps every entry. A row is simply not
+/// written, so the measurement that produced a verdict can be superseded by a better one without
+/// anyone re-deriving what the corpus should contain — and `--include-skipped` (or deleting the entry
+/// from `packaging/zapret-pack/known-bad.toml`) puts the row back.
+///
+/// # Why it lives here and not in the pack builder
+///
+/// A pack must be built from the full allowlist: if the filter ran at build time, "skip when seeding"
+/// would silently become "skip in the artifact", and the artifact would stop being a faithful
+/// conversion of the pinned corpus. Both seeding paths — the `.bat` importer and the pack installer —
+/// are in this module, which is why one instance serves both.
+///
+/// # What it does not decide
+///
+/// It does not touch a row that is already installed. A strategy that becomes known-bad after it was
+/// seeded is left alone on a re-install (the pack reports it `superseded`, never deleted), because
+/// deleting a row a user may have pointed an exit at is a bigger act than declining to add one.
+#[derive(Debug, Clone)]
+pub struct SeedFilter {
+    known: neko_import::zapret::known_bad::KnownBad,
+    include_skipped: bool,
+}
+
+impl SeedFilter {
+    /// The committed list, plus the one flag that overrides it.
+    #[must_use]
+    pub fn embedded(include_skipped: bool) -> Self {
+        Self {
+            known: neko_import::zapret::known_bad::KnownBad::embedded(),
+            include_skipped,
+        }
+    }
+
+    /// `true` when nothing can be skipped, so a caller may say so instead of reporting an empty list.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.include_skipped || self.known.is_empty()
+    }
+
+    /// The decision for one strategy, given the corpus's own coordinates for it.
+    fn check(
+        &self,
+        source: &str,
+        engine: EngineFamily,
+        upstream: &str,
+        source_file: String,
+        name: String,
+    ) -> Option<ZapretSkip> {
+        if self.include_skipped {
+            return None;
+        }
+        let entry = self.known.find(source, engine, upstream)?;
+        Some(ZapretSkip {
+            source_file,
+            name,
+            engine,
+            verdict: entry.verdict,
+            reason: entry.reason.clone(),
+            evidence: entry.evidence.clone(),
+        })
+    }
+
+    /// The decision for one `.bat`/`.txt` corpus file, before it is converted.
+    ///
+    /// `None` for anything that is not a corpus profile: a `zapret://` link is a strategy the *user*
+    /// supplied, and the file is written in the vocabulary of the vendored corpus. Filtering by a name
+    /// that a link happens to share would be answering a question nobody asked.
+    ///
+    /// The name is `request.name` when the caller renamed the strategy, and the corpus's spelling
+    /// otherwise — no exception is needed for the override, because a strategy is addressed by the
+    /// name it will be stored under and this is that name.
+    #[must_use]
+    pub fn check_request(&self, request: &ZapretImportRequest) -> Option<ZapretSkip> {
+        if self.include_skipped {
+            return None;
+        }
+        let engine = match detect_source(&request.text, request.path.as_deref())? {
+            ZapretSource::Bat | ZapretSource::Profile => EngineFamily::Nfqws1,
+            ZapretSource::Uri => return None,
+        };
+        let supplier = request.supplier();
+        let upstream = request
+            .name
+            .clone()
+            .unwrap_or_else(|| batconv::upstream_name(&request.text, &request.source_file));
+        let name = batconv::display_name_for(&request.text, &request.source_file, &supplier);
+        self.check(
+            &supplier,
+            engine,
+            &upstream,
+            request.source_file.clone(),
+            name,
+        )
+    }
+
+    /// The decision for one strategy a pack ships.
+    ///
+    /// A pack built by this workspace always carries [`PackOrigin`], so the only way to reach the
+    /// `None` arm is a pack produced by an older build — which `zapret-pack-check` makes impossible
+    /// inside the repository.
+    #[must_use]
+    pub fn check_pack_strategy(
+        &self,
+        strategy: &neko_import::zapret::pack::PackStrategy,
+    ) -> Option<ZapretSkip> {
+        if self.include_skipped {
+            return None;
+        }
+        let origin = strategy.origin.as_ref()?;
+        self.check(
+            &origin.source,
+            strategy.spec.engine,
+            &origin.upstream,
+            strategy.slug.clone(),
+            strategy.name.clone(),
+        )
+    }
+}
+
 /// What a directory import produced.
 #[derive(Debug, Clone)]
 pub struct ZapretBatchOutcome {
@@ -350,13 +512,21 @@ pub struct ZapretBatchOutcome {
     /// 22 scripts of varying vintage, and a user importing the folder wants the ones that work plus a
     /// list of the ones that do not, rather than nothing at all.
     pub failed: Vec<ZapretBatchFailure>,
+    /// Files the seeding filter declined to install, with the measurement that says why.
+    ///
+    /// Its own bucket rather than a `failed` entry, because the two answer different questions: a
+    /// failure is a file that should have installed, a skip is a strategy that should not have.
+    pub skipped: Vec<ZapretSkip>,
 }
 
 impl ZapretBatchOutcome {
-    /// How many files were read, successfully or not.
+    /// How many files were read, in any of the three ways a file can end.
+    ///
+    /// Skips count: a corpus of 149 files that installs 143 and skips 6 was read completely, and a
+    /// total that left them out would make the report look like six files had gone missing.
     #[must_use]
     pub fn total(&self) -> usize {
-        self.imported.len() + self.failed.len()
+        self.imported.len() + self.failed.len() + self.skipped.len()
     }
 
     /// How many strategies were added to the catalog by this batch.
@@ -431,9 +601,11 @@ impl ZapretCatalog {
     /// ambiguous exactly as much as one group holding it twice.
     ///
     /// The engine is part of the key (ADR-0086): `general ALT11 [flowseal]` on `nfqws1` beside the
-    /// same name on `nfqws2` is the design, not a defect — the badge in the list tells them apart,
-    /// and `resolve` tells them apart with the engine prefix. Only two rows of **one** engine
-    /// sharing a name are unselectable and worth reporting here.
+    /// same name on `nfqws2` is the design, not a defect, and since the pack gives its side of each
+    /// such pair a name that says which engine it runs on (`general ALT11 [flowseal·z2]`) the two are
+    /// distinguishable by name as well — see [`Self::ambiguous_names`], which is the predicate that
+    /// holds the catalog to it. Only two rows of **one** engine sharing a name are unselectable and
+    /// worth reporting here.
     ///
     /// A catalog written before importing became idempotent can hold such a pair, and this is how
     /// that is reported rather than repaired — deleting a row the user may have chosen would be a
@@ -453,6 +625,35 @@ impl ZapretCatalog {
             }
         }
         duplicated
+    }
+
+    /// Names held by more than one row **whatever engine it runs on**.
+    ///
+    /// [`Self::duplicated_names`] asks a question about the store: two rows of one name on one engine
+    /// are unselectable. This asks the question about the *user*: `nekotui zapret test "<name>"`
+    /// resolves a name across the whole catalog, so a name held on two engines is refused with
+    /// `names 2 strategies` — and that refusal is correct, because the two rows are different
+    /// programs and one of them may be harmful (`general ALT11 [flowseal]`: reachable on `nfqws1`,
+    /// harmful on `nfqws2`).
+    ///
+    /// Empty is the invariant a seeded catalog is expected to satisfy, and the way it is satisfied is
+    /// the `display` field in `curated.toml`: the `nfqws2` side of each doubled name says so in its
+    /// own name (`general ALT11 [flowseal·z2]`). The predicate lives here so that the property is
+    /// **checkable** rather than merely intended — a TOML edit is a claim, this is the test of it.
+    #[must_use]
+    pub fn ambiguous_names(&self) -> Vec<&str> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut ambiguous: Vec<&str> = Vec::new();
+        for strategy in self.strategies() {
+            if seen.contains(&strategy.name.as_str()) {
+                if !ambiguous.contains(&strategy.name.as_str()) {
+                    ambiguous.push(&strategy.name);
+                }
+            } else {
+                seen.push(&strategy.name);
+            }
+        }
+        ambiguous
     }
 }
 
@@ -952,6 +1153,29 @@ impl ZapretService {
     ///   violates V1–V6.
     /// * Whatever the store reports for the group lookup, creation or write.
     pub async fn pack_install(&self, bytes: &[u8]) -> Result<ZapretPackInstallReport, PublicError> {
+        self.pack_install_filtered(bytes, false).await
+    }
+
+    /// [`Self::pack_install`], with the seeding filter's one override.
+    ///
+    /// `include_skipped` installs a strategy `known-bad.toml` lists anyway, which is the re-check
+    /// path: the filter is a decision about what to *offer*, and it has to be reversible without
+    /// editing a committed file.
+    ///
+    /// A skipped strategy is not passed to the store at all, so on an upgrade an already-installed
+    /// row for it is reported `superseded` by the pack's own reconciliation — visible and reversible,
+    /// rather than deleted. The pack's assets are still materialised: they are content-addressed and
+    /// shared between strategies, so writing the bytes of one strategy that will not be installed
+    /// costs a hash comparison and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::pack_install`].
+    pub async fn pack_install_filtered(
+        &self,
+        bytes: &[u8],
+        include_skipped: bool,
+    ) -> Result<ZapretPackInstallReport, PublicError> {
         let pack = neko_import::zapret::pack::Pack::decode(bytes)?;
         let build_compat = neko_runtime::zapret::lua_index::LuaIndex::embedded().compat_ver();
         if pack.header.lua.compat != build_compat {
@@ -980,14 +1204,22 @@ impl ZapretService {
             }
             assets_written += 1;
         }
-        let rows: Vec<neko_store::ZapretPackRow> = pack
-            .strategies
-            .iter()
-            .map(|strategy| neko_store::ZapretPackRow {
-                spec: strategy.spec.clone(),
-                sort_order: strategy.sort,
-            })
-            .collect();
+        let (rows, skipped) = {
+            let filter = SeedFilter::embedded(include_skipped);
+            let mut skipped = Vec::new();
+            let mut rows = Vec::with_capacity(pack.strategies.len());
+            for strategy in &pack.strategies {
+                if let Some(skip) = filter.check_pack_strategy(strategy) {
+                    skipped.push(skip);
+                    continue;
+                }
+                rows.push(neko_store::ZapretPackRow {
+                    spec: strategy.spec.clone(),
+                    sort_order: strategy.sort,
+                });
+            }
+            (rows, skipped)
+        };
         let outcome = self
             .db
             .zapret_pack_install(group_id, pack.header.id.clone(), rows)
@@ -1002,6 +1234,7 @@ impl ZapretService {
             unchanged: outcome.unchanged,
             superseded: outcome.superseded,
             assets: assets_written,
+            skipped,
         })
     }
 
@@ -1041,8 +1274,10 @@ impl ZapretService {
             .clone()
             .unwrap_or_else(|| DEFAULT_GROUP.to_owned());
         let (group_id, group_created) = self.ensure_group(&group_name).await?;
+        let filter = SeedFilter::embedded(defaults.include_skipped);
         let mut imported = Vec::new();
         let mut failed = Vec::new();
+        let mut skipped = Vec::new();
         for path in files {
             let file = path.file_name().map_or_else(
                 || path.display().to_string(),
@@ -1066,6 +1301,13 @@ impl ZapretService {
                 .clone_from(&defaults.extra_asset_dirs);
             let source_file = request.source_file.clone();
             request.source = defaults.supplier_for(&source_file);
+            // Before the conversion, not after the write: a skip must cost nothing, and the filter
+            // needs only what the request already carries (the text for the upstream name, the path
+            // for the file kind, the supplier for the bracket).
+            if let Some(skip) = filter.check_request(&request) {
+                skipped.push(skip);
+                continue;
+            }
             match self.import(&request).await {
                 Ok(outcome) => imported.push(outcome),
                 Err(error) => failed.push(ZapretBatchFailure {
@@ -1080,6 +1322,7 @@ impl ZapretService {
             group_created,
             imported,
             failed,
+            skipped,
         })
     }
 
@@ -1739,9 +1982,22 @@ impl ZapretService {
             // at all — with the refused row still reading `unknown`, which is the one thing a reader
             // cannot distinguish from "nobody has tried this yet".
             Err(error) if is_strategy_fault(error.code) => {
-                let report = self.tester.unusable_report(strategy.id);
+                // The refusal's own words go **onto the observation**, not only into the log line
+                // below. This is the one place they exist: the error is about to be swallowed so the
+                // sweep can walk past this row, and the daemon's log rotates at 10 MB, so a reason
+                // kept only there is gone by the time anyone asks why the row says one word
+                // (`zapret-strategy-audit-2026-11-11` §4.3). The store keeps it in `test_reason`;
+                // the TUI still shows the verdict alone (ADR-0092).
+                let report = self
+                    .tester
+                    .unusable_report(strategy.id, error.message.clone());
                 self.db
-                    .zapret_record_test(strategy.id, report.outcome, report.degree())
+                    .zapret_record_test(
+                        strategy.id,
+                        report.outcome,
+                        report.degree(),
+                        report.reason.clone(),
+                    )
                     .await?;
                 tracing::warn!(
                     strategy = %strategy.name,
@@ -1825,8 +2081,17 @@ impl ZapretService {
     ) -> Result<ZapretTestReport, PublicError> {
         let report = self.tester.test(strategy.id, route, cancellation).await;
         if !report.from_cache && report.outcome != TestOutcome::Unknown {
+            // `report.reason` rather than `None`: the tester is the one place that knows why a run
+            // reached a verdict without numbers, and the store clears the column when it is `None`.
+            // Passing `None` here unconditionally would keep a stale `could not mod tls` beside a row
+            // that has since started working — the exact confusion the column exists to remove.
             self.db
-                .zapret_record_test(strategy.id, report.outcome, report.degree())
+                .zapret_record_test(
+                    strategy.id,
+                    report.outcome,
+                    report.degree(),
+                    report.reason.clone(),
+                )
                 .await?;
         }
         Ok(report)
@@ -3439,6 +3704,7 @@ mod tests {
         fn spec(engine: neko_domain::EngineFamily) -> neko_domain::ZapretStrategySpec {
             let program =
                 (engine == neko_domain::EngineFamily::Nfqws2).then(|| neko_domain::Nfqws2Program {
+                    lua: Vec::new(),
                     globals: Vec::new(),
                     blobs: Vec::new(),
                     profiles: Vec::new(),
@@ -4300,6 +4566,7 @@ mod tests {
                 outcome("general-alt2", true),
             ],
             failed: Vec::new(),
+            skipped: Vec::new(),
         };
         assert_eq!(batch.total(), 3);
         assert_eq!(batch.added(), 1);

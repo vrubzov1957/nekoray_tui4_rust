@@ -573,6 +573,29 @@ pub const BOLVAN_SOURCE: &str = "bolvan";
 /// Never: an empty upstream name degrades to `"strategy"`, the same floor [`slug`] has.
 #[must_use]
 pub fn display_name_for(src: &str, source_file: &str, source: &str) -> String {
+    format!("{} [{source}]", upstream_name(src, source_file))
+}
+
+/// The **upstream** name alone: the part [`display_name_for`] puts before the bracket.
+///
+/// Extracted because a second reader needs it. The seeding filter
+/// (`neko_import::zapret::known_bad`) is keyed by `(source, engine, upstream name)` — the file is
+/// written in the corpus's vocabulary, not in the display name's, because a display name carries the
+/// source it was imported from and would have to be rewritten if that source changed.
+///
+/// A caller that stripped the bracket off `display_name_for` would be re-deriving a fact this
+/// function already knows, and the two would drift the first time the bracket changed shape — which
+/// it just did, once, for the seventeen names that exist on two engines.
+///
+/// Normalisation is the one [`display_name_for`] documents: the `.bat` extension goes, upstream's
+/// grouping parentheses (`general (ALT11)`) go because the z2 twin of this strategy reads
+/// `general ALT11`, and whitespace collapses. Case is upstream's own — it is what the user recognises.
+///
+/// # Errors
+///
+/// Never: an empty upstream name degrades to `"strategy"`, the same floor [`slug`] has.
+#[must_use]
+pub fn upstream_name(src: &str, source_file: &str) -> String {
     let raw = upstream_file_name(src, source_file);
     // Case-insensitive `.bat` strip. The ends-with check also proves the tail is ASCII, so the
     // byte slice below lands on a char boundary.
@@ -581,7 +604,7 @@ pub fn display_name_for(src: &str, source_file: &str, source: &str) -> String {
     } else {
         raw
     };
-    let mut out = String::with_capacity(stem.len() + 16);
+    let mut out = String::with_capacity(stem.len());
     let mut pending_space = false;
     for character in stem.chars() {
         if character.is_whitespace() || character == '(' || character == ')' {
@@ -597,10 +620,6 @@ pub fn display_name_for(src: &str, source_file: &str, source: &str) -> String {
     if out.is_empty() {
         out.push_str("strategy");
     }
-    out.push(' ');
-    out.push('[');
-    out.push_str(source);
-    out.push(']');
     out
 }
 

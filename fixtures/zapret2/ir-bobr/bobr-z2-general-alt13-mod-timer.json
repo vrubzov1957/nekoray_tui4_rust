@@ -1,0 +1,341 @@
+{
+  "id": "eb6f04fa-fbae-8392-8040-b830f0c613fe",
+  "name": "general ALT13 mod+TIMER [bobr]",
+  "description": "general ALT13 mod+TIMER (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca), converted from the zapret2 preset \"general ALT13 mod+TIMER\"",
+  "window": {
+    "tcp": [
+      "443"
+    ],
+    "udp": [
+      "443"
+    ],
+    "inbound": true
+  },
+  "hostlists": [
+    {
+      "sha256": "4bdbb90546f7bd56baedcddfc1dab25bed9c73893e8eddb62c272a21c3e98eed",
+      "name": "list-google.txt",
+      "size": 345
+    },
+    {
+      "sha256": "3e6bfce8e68832a24b80619d8635097b6f1afd981c1a242e505365d0b6e792c9",
+      "name": "list-general.txt",
+      "size": 859
+    }
+  ],
+  "provenance": {
+    "kind": "pack",
+    "pack_id": "2026.11.1-bobr",
+    "slug": "bobr-z2-general-alt13-mod-timer",
+    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca",
+    "license": "MIT",
+    "superseded": false
+  },
+  "engine": "nfqws2",
+  "nfqws2": {
+    "globals": [
+      {
+        "key": "ctrack_disable",
+        "value": "0"
+      },
+      {
+        "key": "ipcache_lifetime",
+        "value": "8400"
+      },
+      {
+        "key": "ipcache_hostname",
+        "value": "1"
+      }
+    ],
+    "blobs": [
+      {
+        "name": "tls_google",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
+            "name": "tls_clienthello_www_google_com.bin",
+            "size": 681
+          }
+        }
+      },
+      {
+        "name": "tls_sochi",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "ad552922acfe029521da884ea29f4bb28bb6bdcee9b1a70b46adbfd266c11d4d",
+            "name": "tls_clienthello_sochi_park.bin",
+            "size": 244
+          }
+        }
+      },
+      {
+        "name": "stun2",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "b7c2497496039c541f7337ac8536813f0a1cf52363ab2faa5213b7816d458813",
+            "name": "stun2.bin",
+            "size": 120
+          }
+        }
+      },
+      {
+        "name": "quic_google",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
+            "name": "quic_initial_www_google_com.bin",
+            "size": 1200
+          }
+        }
+      }
+    ],
+    "lua": [
+      {
+        "name": "stallaware",
+        "asset": {
+          "sha256": "f360caa3d564ab48e35b0a1cdad53e09488a02a7fd4329e988d6b3aea30321f1",
+          "name": "stallaware.lua",
+          "size": 10647
+        },
+        "functions": [
+          "stall_arm",
+          "stall_fire",
+          "stall_progress"
+        ]
+      }
+    ],
+    "profiles": [
+      {
+        "name": "p1",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "4bdbb90546f7bd56baedcddfc1dab25bed9c73893e8eddb62c272a21c3e98eed",
+              "name": "list-google.txt",
+              "size": 345
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "tls_client_hello"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "stall_arm",
+              "args": [
+                {
+                  "key": "after_ms",
+                  "value": "3000"
+                },
+                {
+                  "key": "goal",
+                  "value": "65536"
+                }
+              ]
+            }
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-1000"
+                },
+                {
+                  "key": "tcp_ts_up"
+                }
+              ]
+            }
+          },
+          {
+            "step": "in_range",
+            "range": "a"
+          },
+          {
+            "step": "out_range",
+            "range": "x"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "all"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "stall_progress"
+            }
+          },
+          {
+            "step": "in_range",
+            "range": "x"
+          },
+          {
+            "step": "out_range",
+            "range": "a"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "known"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "stall_progress"
+            }
+          }
+        ]
+      },
+      {
+        "name": "p2",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "3e6bfce8e68832a24b80619d8635097b6f1afd981c1a242e505365d0b6e792c9",
+              "name": "list-general.txt",
+              "size": 859
+            }
+          ],
+          "hostlist_exclude": [
+            {
+              "sha256": "6e753dca5b6d166d3456aa30e04c1b44852630f1a033e3561cc42fd69a48d254",
+              "name": "list-exclude.txt",
+              "size": 300
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "tls_client_hello",
+              "http_req"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "fake",
+              "args": [
+                {
+                  "key": "blob",
+                  "value": "tls_sochi"
+                },
+                {
+                  "key": "repeats",
+                  "value": "5"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-1000"
+                },
+                {
+                  "key": "tcp_ts_up"
+                }
+              ]
+            }
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "mail.ru"
+                },
+                {
+                  "key": "altorder",
+                  "value": "1"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-1000"
+                },
+                {
+                  "key": "tcp_ts_up"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "p3",
+        "filter": {
+          "proto": "udp",
+          "ports": [
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "3e6bfce8e68832a24b80619d8635097b6f1afd981c1a242e505365d0b6e792c9",
+              "name": "list-general.txt",
+              "size": 859
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "payload",
+            "types": [
+              "quic_initial"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "fake",
+              "args": [
+                {
+                  "key": "blob",
+                  "value": "quic_google"
+                },
+                {
+                  "key": "repeats",
+                  "value": "11"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ir_schema_version": 1
+}

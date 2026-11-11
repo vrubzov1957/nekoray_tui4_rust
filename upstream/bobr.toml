@@ -1,0 +1,40 @@
+# Source manifest for the one strategy the vendored corpus adds on top of the Flowseal lineage:
+# `general ALT13 mod+TIMER [bobr]`.
+#
+# # Why this file exists at all
+#
+# The other two pack manifests pin a *repository* and a revision, because their bytes are copied from
+# a tree someone else published. This strategy has no such tree: it is the measured `general ALT13`
+# preset plus an idle watchdog written for this project's lab
+# (`zapret-yt-lab-202611/lab/mvp/stallaware.lua`), and the two halves have different origins that this
+# header states separately rather than blending into one claim.
+#
+# # The preset half
+#
+# The body is Flowseal's `general ALT13` as the vendored `zapret2-youtube-discord` revision carries it
+# (`upstream/zapret2-youtube-discord.toml`, `7d5aec1`), plus the three changes the measurement needed:
+# the stall instances, the `--in-range`/`--payload` pair that makes them run in both directions, and
+# the two `--wf-*-out` window flags the container needs to render a rule from (G4). The licence is
+# therefore that lineage's MIT text, pinned by digest exactly as the Flowseal pack pins it — a pack
+# that claims MIT has to be able to show the MIT text it is claiming, and a silent edit of that text
+# is a change of what we ship (§10.6).
+#
+# # The module half
+#
+# `stallaware.lua` is authored in this repository's lab, under this repository's licence (`LICENSE`,
+# GPL-3.0-or-later). It is carried as a **pack asset**, not as a pinned engine module: the pinned Lua
+# index is a closed set of six files under `/opt/zapret2/lua`, and this is a seventh that belongs to
+# one strategy. `curated-bobr.toml` names the file; the pack records its digest like any other asset.
+#
+# # Why `revision` is a content digest and not a commit
+#
+# There is no commit that contains this preset — it is assembled here, from a pinned revision plus a
+# local module. A branch name would be a lie and a commit would not exist. `local-<sha256>` names the
+# exact bytes the pack was built from, which is what a reproducible artifact needs (`handbook §22.7`),
+# and it changes whenever the preset changes.
+version = "2.11 / bobr-1"
+repository = "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git"
+revision = "local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca"
+license = "MIT"
+license_file = "LICENSES/flowseal-zapret-discord-youtube.txt"
+license_sha256 = "fe3983a1e91206ad1a530bcfae01fad207020cb61882edd62c1e3cb5f8d5d430"

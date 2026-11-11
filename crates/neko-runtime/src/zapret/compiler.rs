@@ -3216,6 +3216,7 @@ mod tests {
         spec.window = DomainWindow {
             tcp: ports(&["443", "8443"]),
             udp: ports(&["443"]),
+            inbound: false,
         };
 
         let winws = argv_of(&spec, CompileTarget::WinwsArgv);
@@ -3249,6 +3250,7 @@ mod tests {
         spec.window = DomainWindow {
             tcp: ports(&["443", "8443"]),
             udp: ports(&["443", "53"]),
+            inbound: false,
         };
 
         let winws = argv_of(&spec, CompileTarget::WinwsArgv);

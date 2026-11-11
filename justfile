@@ -263,11 +263,17 @@ zapret-ctr-build:
 #
 # **The sequence is the catalog's order.** `zapret_insert` orders an imported row by `MAX(sort_order)+10`
 # and pack entries carry their curated values (ADR-0090). The requested order — Flowseal z1, Flowseal
-# z2, another supplier z1, another supplier z2 — is exactly `import` -> `pack-install` ->
-# `import-suppliers` -> `pack-install-zapretgui`.
+# z2, bobr, another supplier z1, another supplier z2 — is exactly `import` -> `pack-install` ->
+# `pack-install-bobr` -> `import-suppliers` -> `pack-install-zapretgui`.
+#
+# The bobr step sits *before* the suppliers' corpus and not after, because its band is 1200–1299 and an
+# imported row takes `MAX+10`: installed last it would land on top of the 149 appended rows, and the
+# catalog would read in an order nobody chose. Its pack is a file beside the binary, not an
+# `include_bytes!` constant, so it is installed with `--file` like the ZapretGUI one.
 zapret-ctr-import home="package":
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-bobr
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import-suppliers
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
 
@@ -291,6 +297,20 @@ zapretgui-z2-pack-build:
 # Install ZapretGUI's accepted z2 profiles and nothing else.
 zapretgui-z2-pack-install home="package":
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
+
+# Build the `bobr` pack: one strategy, `general ALT13 mod+TIMER [bobr]`.
+#
+# Its manifest (`upstream/bobr.toml`) pins two origins — the Flowseal `general ALT13` body and the
+# `stallaware.lua` watchdog authored in this repository — so it is a pack of its own rather than an
+# entry in `curated.toml`, whose header names one repository. The golden IR lands in
+# `fixtures/zapret2/ir-bobr/` and is what `zapret-pack-check` diffs.
+bobr-pack-build:
+    cargo run -p xtask --locked -- zapret-pack --curated packaging/zapret-pack/curated-bobr.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/bobr.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-bobr --out packaging/zapret-pack/bobr-v1.jsonl.deflate
+
+# Install the bobr strategy and nothing else. Needs the pack built (`just bobr-pack-build`), because
+# this one is not embedded in the binary.
+bobr-pack-install home="package":
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-bobr
 
 # Install the vendored **Flowseal zapret2 pack** into a home, and nothing else.
 #
@@ -317,6 +337,7 @@ zapret-ctr-pack-install home="package":
 zapret-ctr-import-app:
     NEKOTUI_CTR_HOME=package {{ctr}} import
     NEKOTUI_CTR_HOME=package {{ctr}} pack-install
+    NEKOTUI_CTR_HOME=package {{ctr}} pack-install-bobr
     NEKOTUI_CTR_HOME=package {{ctr}} import-suppliers
     NEKOTUI_CTR_HOME=package {{ctr}} pack-install-zapretgui
 
@@ -373,6 +394,7 @@ zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
     {{ctr}} build
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-bobr
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import-suppliers
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
     {{ctr}} status

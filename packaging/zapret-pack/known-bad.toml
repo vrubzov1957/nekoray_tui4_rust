@@ -1,0 +1,103 @@
+# Стратегии с известными проблемами — пропуск при сидинге.
+#
+# СТАТУС: **предложение, ещё не читается ни одним кодом.** Этот файл ничего не меняет; он описывает
+# формат и содержит записи, у которых есть замер. Подключение — `docs/working/zapret-strategy-audit-2026-11-11.md` §5.
+#
+# # Что здесь есть и чего нет
+#
+# Запись попадает сюда только с **доказательством**: вердикт, причина от движка и дата замера.
+# Запись без доказательства — это мнение, а мнение не должно управлять сидингом.
+#
+# Поэтому в файле семь записей, а не двадцать шесть. В БД сейчас 20 `unusable` и 6 `harmful`
+# (полный прогон 2026-11-10 18:54–19:33). Из них перемерено 2026-11-11 семь — они ниже. Остальные
+# девятнадцать — кандидаты, а не улики; они перечислены комментарием в конце и в `[[skip]]` не
+# попадут, пока их не перемерят.
+#
+# # Что значит «не удалять из вендор-части»
+#
+# Корпус (`fixtures/zapret/corpus/…`, `fixtures/zapret2/presets/…`) и `curated*.toml` этот файл не
+# трогает. Пропуск происходит на записи в `zapret_strategies`: строка не создаётся, файл остаётся,
+# и `import --include-skipped` может её вернуть. Файл — это фильтр сидинга, а не решение о корпусе.
+#
+# # Почему ключ — тройка, а не слаг
+#
+# `slug` меняется, когда меняется поставщик или имя (ADR-0081), а имя внутри вендор-корпуса — нет.
+# Плюс одно и то же имя живёт дважды, по строке на движок (`general ALT11 [flowseal]` есть и в
+# nfqws1, и в nfqws2), поэтому `engine` обязателен.
+
+# `unusable`      — движок отказался, стратегия не может быть запущена на этой машине
+# `harmful`       — 0 ответов И оба контроля ответили на своём пути: ломает всё
+# `broken-by-conversion` — стратегия исправна, её сломали мы (импортёр/упаковка). ВРЕМЕННЫЙ вердикт:
+#                   при починке импортёра такая запись должна падать на проверке, а не тихо жить.
+
+[[skip]]
+source = "flowseal"
+engine = "z1"
+name = "general FAKE TLS AUTO"
+verdict = "unusable"
+reason = "the exit started and stopped: the engine refused this strategy (could not mod tls)"
+evidence = "re-measured 2026-11-11 13:57 MSK, nekotui zapret test --refresh"
+
+[[skip]]
+source = "zapretgui"
+engine = "z1"
+name = "YTDisBystro_31_1"
+verdict = "unusable"
+reason = "the exit started and stopped: the engine refused this strategy (could not mod tls)"
+evidence = "re-measured 2026-11-11 13:54 MSK"
+
+[[skip]]
+source = "zapretgui"
+engine = "z1"
+name = "general FAKE TLS AUTO 1.9.9a game filter"
+verdict = "unusable"
+reason = "the exit started and stopped: the engine refused this strategy (could not mod tls)"
+evidence = "re-measured 2026-11-11 13:57 MSK"
+
+[[skip]]
+source = "bolvan"
+engine = "z1"
+name = "original_bolvan_v2_badsum"
+verdict = "unusable"
+reason = "the exit started and stopped: the engine refused this strategy (could not mod tls)"
+evidence = "re-measured 2026-11-11 13:57 MSK; ADR-0096 A/B/C isolates `fake-tls-mod` on a 4-byte literal"
+
+[[skip]]
+source = "bolvan"
+engine = "z1"
+name = "original_bolvan_v2_badsum_3"
+verdict = "unusable"
+reason = "the exit started and stopped: the engine refused this strategy (could not mod tls)"
+evidence = "re-measured 2026-11-11 13:54 MSK; ADR-0096"
+
+# Не `unusable` по существу: движок отказался не из-за параметров, а потому что blob не доехал до
+# каталога выхода. Это наш дефект материализации, и запись обязана исчезнуть, когда он будет починен.
+[[skip]]
+source = "zapretgui"
+engine = "z1"
+name = "bystro292_1"
+verdict = "broken-by-conversion"
+reason = "the exit started and stopped: the engine refused this strategy (could not read bin/tls_clienthello_1.bin)"
+evidence = "re-measured 2026-11-11 13:57 MSK; the asset exists in the pack, so this is materialisation, not a missing blob"
+
+[[skip]]
+source = "flowseal"
+engine = "z2"
+name = "general ALT11"
+verdict = "harmful"
+reason = "0/9 answered through the strategy, both controls answered on the host path (433/455 ms)"
+evidence = "re-measured 2026-11-11 13:54 MSK, 9 probes at 5003 ms each"
+
+# ---------------------------------------------------------------------------------------------
+# Кандидаты без замера — НЕ включать, пока не перемерены поштучно.
+#
+# nfqws1 unusable (14): YTDisBystro_31_2, _31_3, _31_4, _31_5, _34_2, _34_3, _34_4,
+#   _34_Amazon2, _34_Amazon3, bystro292_2, original_bolvan_v2_badsum_1, _2, _badsum_lite,
+#   _badsum_test
+# nfqws2 harmful (5): general ALT8, general FAKE TLS AUTO ALT, general FAKE TLS AUTO ALT3,
+#   general FAKE TLS AUTO v2, general SIMPLE FAKE ALT
+#
+# Почему не включены: у них тот же вердикт и та же семья, что у перемеренных, но «та же семья» —
+# это вывод, а не замер. Один из двадцати `unusable` уже оказался другого класса
+# (`broken-by-conversion`), поэтому переносить вердикт по аналогии нельзя.
+# ---------------------------------------------------------------------------------------------

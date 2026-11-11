@@ -442,6 +442,37 @@ impl ProbeRoute {
     }
 }
 
+/// Which HTTP version a probe asks the server to speak.
+///
+/// A **second pass over the same endpoints**, not a second kind of target: the run measures everything
+/// over HTTP/1.1, and — only when that came back a full house — asks the same nine questions again
+/// over HTTP/2. The reason is measured rather than supposed: `general ALT4 [flowseal]` reads `9/9` over
+/// HTTP/1.1 and `8/9` over HTTP/2, failing exactly `redirector.googlevideo.com` (`000` after 3.00 s,
+/// against `404` in 0.16 s over h1), while `ALT13` and `ALT9` are `9/9` on both. A browser speaks h2 to
+/// those hosts, so a `9/9` that only holds over h1 is a strategy that works for the probe and not for
+/// the user — the same shape of blindness as reading a score off the wrong engine.
+///
+/// It is an enum rather than a `bool` because the parameter is the *question* ("which version did you
+/// ask for"), and `true` at a call site says nothing about what it is true of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Negotiation {
+    /// HTTP/1.1 — the pass every strategy gets, and the one the `n/9` number counts.
+    Http1,
+    /// HTTP/2 — the extra pass, run only when h1 answered every endpoint.
+    Http2,
+}
+
+impl Negotiation {
+    /// Stable spelling, for a report line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http1 => "h1",
+            Self::Http2 => "h2",
+        }
+    }
+}
+
 /// Performs one probe. See the module documentation for why this is a seam.
 #[allow(async_fn_in_trait)]
 pub trait ZapretProbe: Send + Sync {
@@ -451,12 +482,17 @@ pub trait ZapretProbe: Send + Sync {
     /// The route is a parameter rather than a property of the implementation because it is a
     /// property of the *run*: one probe measures a container exit and a host engine, and which of
     /// the two is in play is a decision the caller makes per test. See [`ProbeRoute`].
+    ///
+    /// The negotiation is a parameter for the same reason and is **required**: an implementation that
+    /// silently ignored it would make the h2 pass a copy of the h1 pass, and a filter that silently
+    /// does nothing is worse than no filter.
     async fn probe(
         &self,
         route: ProbeRoute,
         url: &str,
         range_bytes: u32,
         timeout: Duration,
+        negotiation: Negotiation,
     ) -> ProbeResponse;
 }
 
@@ -547,6 +583,18 @@ pub struct ZapretTestReport {
     pub route: Option<ProbeRoute>,
     /// Per-endpoint detail, in `config.targets` order. Empty when `from_cache` is set.
     pub probes: Vec<TargetProbe>,
+    /// The **second pass**: the same endpoints, asked again over HTTP/2.
+    ///
+    /// Empty means "not measured", and that is the normal case rather than a gap: the pass runs only
+    /// when the h1 pass answered every endpoint, so a strategy that answered eight of nine has an
+    /// empty list and no verdict is implied by it. See [`Negotiation`] for the measurement behind the
+    /// whole idea.
+    ///
+    /// A separate list rather than a marker on [`Self::probes`], because the two answer different
+    /// questions and the *number a user reads* must stay the h1 one: `9/9` beside a lower-case letter
+    /// is the whole point — the count is comparable with every previous run and with the database,
+    /// and the letter is what says the extra measurement disagreed.
+    pub http2: Vec<TargetProbe>,
     /// The **reference**: the control endpoints probed on the machine's own route, with no strategy
     /// in the path.
     ///
@@ -562,6 +610,20 @@ pub struct ZapretTestReport {
     /// **not** part of `probes`: those are the strategy's measurement, these are the machine's, and a
     /// report that mixed them would make `answered()` count an endpoint twice.
     pub baseline: Vec<TargetProbe>,
+    /// Why this verdict, when the verdict is not a number.
+    ///
+    /// Only [`TestOutcome::Unusable`] sets it today: a strategy that cannot be compiled, whose bundle
+    /// cannot be written, or that names an asset this build did not materialise is refused by the
+    /// engine in words, and those words are the whole content of the observation. The three numeric
+    /// verdicts leave it `None` — their explanation *is* their number.
+    ///
+    /// It rides on the report because the alternative is losing it. The refusal arrives as a
+    /// `PublicError`, and the caller that must swallow it (a sweep walks past a strategy it cannot
+    /// run — ADR-0094) is the same caller that records the observation; a reason left behind on the
+    /// error object would be written to a log that rotates at 10 MB, and the row would keep one word
+    /// with nothing behind it. The store's `test_reason` column is where it lands, and the TUI
+    /// deliberately does not show it (`ADR-0092`'s one-word row is unchanged).
+    pub reason: Option<String>,
 }
 
 impl ZapretTestReport {
@@ -664,12 +726,29 @@ impl ZapretTestReport {
                 .iter()
                 .filter(|probe| probe.target.group == group)
                 .count();
+            // The second pass, for this group. `total` is zero when it did not run, which is the
+            // "not measured" state and must not be read as a disagreement.
+            let second: Vec<&TargetProbe> = self
+                .http2
+                .iter()
+                .filter(|probe| probe.target.group == group)
+                .collect();
+            let second_answered = second
+                .iter()
+                .filter(|probe| probe.outcome == ProbeOutcome::Answered)
+                .count();
+            let second_agrees = second.is_empty() || second_answered == second.len();
             match (answered, total) {
                 // A group with no probe at all cannot happen — `groups` was built from the probes —
                 // so the arm is unreachable rather than defensive, and classifying it as neither
                 // clear nor partial is the only reading that invents nothing.
                 (0, _) => {}
-                (answered, total) if answered == total => clear_groups.push(group.to_owned()),
+                // Clear means "answered in full **and** the extra measurement did not disagree".
+                // A group that answered every endpoint over h1 and lost one over h2 is not clear:
+                // the browser speaks h2, so that is the group the user's video breaks in.
+                (answered, total) if answered == total && second_agrees => {
+                    clear_groups.push(group.to_owned());
+                }
                 _ => partial_groups.push(group.to_owned()),
             }
         }
@@ -868,10 +947,16 @@ impl<P: ZapretProbe> ZapretTester<P> {
             // No probe ran, so there is no path to name. `from_cache` already says why.
             route: None,
             probes: Vec::new(),
+            // No second pass either, for the same reason as `probes`.
+            http2: Vec::new(),
             // And no reference was measured: a cached answer is not a run, and `harmful` is never
             // reachable from this constructor because a cached outcome was decided by a run that had
             // its own baseline.
             baseline: Vec::new(),
+            // A cached answer carries no reason: the reason belongs to the run that produced the
+            // verdict, it was recorded with that run, and the row still holds it. Inventing one here
+            // would be a second answer to "why" that no observation backs.
+            reason: None,
         }
     }
 
@@ -882,8 +967,14 @@ impl<P: ZapretProbe> ZapretTester<P> {
     /// from, while this one must be — the refusal is a fresh conclusion about the strategy, and a row
     /// left reading `unknown` is exactly what a user could not tell apart from "never tried"
     /// (ADR-0094).
+    ///
+    /// `reason` is the refusal's own words — `could not mod tls`, `could not read
+    /// bin/tls_clienthello_1.bin`, a bundle that would not compile. It is carried on the report rather
+    /// than left in the caller's `PublicError` because the caller is about to *swallow* that error
+    /// (a sweep must walk past a strategy it cannot run), and a reason that is not on the observation
+    /// is a reason nobody can record. See [`Self::reason`] for where it ends up.
     #[must_use]
-    pub fn unusable_report(&self, id: ZapretStrategyId) -> ZapretTestReport {
+    pub fn unusable_report(&self, id: ZapretStrategyId, reason: String) -> ZapretTestReport {
         ZapretTestReport {
             strategy_id: id,
             outcome: TestOutcome::Unusable,
@@ -891,8 +982,10 @@ impl<P: ZapretProbe> ZapretTester<P> {
             // Nothing was started, so there is no path and no probe.
             route: None,
             probes: Vec::new(),
+            http2: Vec::new(),
             // Nothing was started, so there is nothing to compare against either.
             baseline: Vec::new(),
+            reason: Some(reason),
         }
     }
 
@@ -924,7 +1017,9 @@ impl<P: ZapretProbe> ZapretTester<P> {
         if !self.settle(cancellation).await {
             return cancelled(id);
         }
-        let probes = self.probe_all(route, cancellation).await;
+        let probes = self
+            .probe_all(route, Negotiation::Http1, cancellation)
+            .await;
         // A run cancelled part-way reports no verdict. The probes already in flight are allowed to
         // finish rather than being dropped mid-request: dropping them would leave their connections
         // half-closed, and one budget is the whole cost of waiting.
@@ -933,6 +1028,29 @@ impl<P: ZapretProbe> ZapretTester<P> {
         }
         let baseline = self.probe_baseline(route, &probes, cancellation).await;
         let outcome = overall_outcome(&probes, &baseline);
+        // The second pass, and the three conditions that keep it cheap and attributable.
+        //
+        // **Only on a full house.** A strategy that answered eight of nine has a lower-case letter
+        // already; asking nine more questions of it would double the cost of the 125 rows in a
+        // sweep that are broken, to learn nothing the h1 count did not already say.
+        //
+        // **Only over h1's own route, moments later.** That is what makes a failure attributable: the
+        // same host answered over h1 in this run, so an h2 failure is about the version and not about
+        // the endpoint having gone away. A fresh session is what the client already gives — see
+        // `HttpsProbe::client_for`.
+        //
+        // **Never on the host route.** `ProbeRoute::Host` means no strategy is in the path, so the
+        // second pass would be measuring the machine twice; the h1 pass already answered, and a
+        // disagreement there would be a fact about the network, not about a strategy.
+        let http2 = if outcome == TestOutcome::Reachable
+            && route != ProbeRoute::Host
+            && !cancellation.is_cancelled()
+        {
+            self.probe_all(route, Negotiation::Http2, cancellation)
+                .await
+        } else {
+            Vec::new()
+        };
         self.cache.insert(
             id,
             Observation {
@@ -946,7 +1064,12 @@ impl<P: ZapretProbe> ZapretTester<P> {
             from_cache: false,
             route: Some(route),
             probes,
+            http2,
             baseline,
+            // A run that measured something explains itself with its numbers. `unusable` is the one
+            // verdict a run cannot reach — it is decided before any probe is issued — so this
+            // constructor never has a reason to carry.
+            reason: None,
         }
     }
 
@@ -998,7 +1121,7 @@ impl<P: ZapretProbe> ZapretTester<P> {
         let mut baseline = Vec::with_capacity(controls.len());
         for target in controls {
             if let Some(line) = self
-                .probe_once(target, ProbeRoute::Host, cancellation)
+                .probe_once(target, ProbeRoute::Host, Negotiation::Http1, cancellation)
                 .await
             {
                 baseline.push(line);
@@ -1032,11 +1155,12 @@ impl<P: ZapretProbe> ZapretTester<P> {
     async fn probe_all(
         &self,
         route: ProbeRoute,
+        negotiation: Negotiation,
         cancellation: &CancellationToken,
     ) -> Vec<TargetProbe> {
         let attempts = self.config.attempts_per_target.max(1);
         let mut settled = self
-            .probe_wave(&self.config.targets, route, cancellation)
+            .probe_wave(&self.config.targets, route, negotiation, cancellation)
             .await;
 
         for attempt in 2..=attempts {
@@ -1048,7 +1172,10 @@ impl<P: ZapretProbe> ZapretTester<P> {
             if pending.is_empty() {
                 break;
             }
-            for line in self.probe_wave(&pending, route, cancellation).await {
+            for line in self
+                .probe_wave(&pending, route, negotiation, cancellation)
+                .await
+            {
                 // Replaced in place so the report keeps target order, and the attempt count is the
                 // one that produced this line. A cancelled retry contributes no line at all, so the
                 // previous attempt's verdict stands rather than being overwritten by nothing.
@@ -1075,6 +1202,7 @@ impl<P: ZapretProbe> ZapretTester<P> {
         &self,
         targets: &[TestTarget],
         route: ProbeRoute,
+        negotiation: Negotiation,
         cancellation: &CancellationToken,
     ) -> Vec<TargetProbe> {
         use futures_util::StreamExt;
@@ -1085,7 +1213,10 @@ impl<P: ZapretProbe> ZapretTester<P> {
         let parallel = self.config.max_parallel.max(1);
         let mut stream = futures_util::stream::iter(targets.iter().copied().map(|target| {
             let cancellation = cancellation;
-            async move { self.probe_once(target, route, cancellation).await }
+            async move {
+                self.probe_once(target, route, negotiation, cancellation)
+                    .await
+            }
         }))
         .buffered(parallel);
         let mut lines = Vec::with_capacity(targets.len());
@@ -1108,6 +1239,7 @@ impl<P: ZapretProbe> ZapretTester<P> {
         &self,
         target: TestTarget,
         route: ProbeRoute,
+        negotiation: Negotiation,
         cancellation: &CancellationToken,
     ) -> Option<TargetProbe> {
         if cancellation.is_cancelled() {
@@ -1120,6 +1252,7 @@ impl<P: ZapretProbe> ZapretTester<P> {
                 target.url,
                 self.config.range_bytes,
                 self.config.timeout,
+                negotiation,
             )
             .await;
         Some(into_target_probe(target, &response, 1))
@@ -1148,7 +1281,12 @@ fn cancelled(id: ZapretStrategyId) -> ZapretTestReport {
         // verdict at all, so naming the route would attach a path to an answer that does not exist.
         route: None,
         probes: Vec::new(),
+        http2: Vec::new(),
         baseline: Vec::new(),
+        // A cancelled run reached no verdict, so it has nothing to explain — and the caller must not
+        // write this report back over a row anyway (`from_cache` is false only because a run did
+        // start; `outcome` is `Unknown`, which the recording path skips).
+        reason: None,
     }
 }
 
@@ -1204,12 +1342,18 @@ fn jitter_delay(jitter: Duration) -> Duration {
 /// reason `ADR-0050` swapped the backend is that the client decides the answer on the desynced path.
 /// `reqwest` is configured with `native-tls` (`Cargo.toml`), so the stack is the platform's — the
 /// same family `curl` uses on each platform.
+///
+/// The version field names **both** passes rather than only h1. The line is the report's answer to
+/// "what produced these numbers", and a run whose second pass asked over HTTP/2 produced two of them;
+/// leaving it at `HTTP/1.1` would describe the h1 pass and quietly omit the measurement that can
+/// demote a full house. It stays a single line because it is a description of the client, not a
+/// summary of the run — the `h2` line above is where the second pass reports itself.
 const PLATFORM_TLS_DESCRIPTION: &str = if cfg!(target_os = "macos") {
-    "platform TLS client (SecureTransport), HTTP/1.1"
+    "platform TLS client (SecureTransport), HTTP/1.1 + HTTP/2"
 } else if cfg!(target_os = "windows") {
-    "platform TLS client (SChannel), HTTP/1.1"
+    "platform TLS client (SChannel), HTTP/1.1 + HTTP/2"
 } else {
-    "platform TLS client (OpenSSL), HTTP/1.1"
+    "platform TLS client (OpenSSL), HTTP/1.1 + HTTP/2"
 };
 
 /// The HTTPS probe a real run uses.
@@ -1218,6 +1362,11 @@ pub struct HttpsProbe {
     /// The client for [`ProbeRoute::Host`], built once: that route is the default and nothing about
     /// it can vary between runs.
     host: reqwest::Client,
+    /// The same, for the HTTP/2 pass. A second client rather than a per-request option, because the
+    /// protocol is a property of the TLS session: `reqwest` decides it when the client is built
+    /// (`http2_prior_knowledge` offers only `h2` in ALPN), so "ask again over h2" is necessarily
+    /// "build another client".
+    host_http2: reqwest::Client,
 }
 
 impl HttpsProbe {
@@ -1247,7 +1396,8 @@ impl HttpsProbe {
     /// which is a defect in the build rather than anything about the network.
     pub fn new() -> Result<Self, PublicError> {
         Ok(Self {
-            host: build_client(None)?,
+            host: build_client(None, Negotiation::Http1)?,
+            host_http2: build_client(None, Negotiation::Http2)?,
         })
     }
 
@@ -1266,10 +1416,15 @@ impl HttpsProbe {
     ///
     /// [`neko_domain::ErrorCode::Internal`] when the client cannot be built, which is a defect in
     /// the build or in the route string rather than a fact about the network.
-    fn client_for(&self, route: ProbeRoute) -> Result<reqwest::Client, PublicError> {
-        match route.proxy_url() {
-            None => Ok(self.host.clone()),
-            Some(proxy) => build_client(Some(proxy)),
+    fn client_for(
+        &self,
+        route: ProbeRoute,
+        negotiation: Negotiation,
+    ) -> Result<reqwest::Client, PublicError> {
+        match (route.proxy_url(), negotiation) {
+            (None, Negotiation::Http1) => Ok(self.host.clone()),
+            (None, Negotiation::Http2) => Ok(self.host_http2.clone()),
+            (Some(proxy), negotiation) => build_client(Some(proxy), negotiation),
         }
     }
 }
@@ -1300,10 +1455,20 @@ impl HttpsProbe {
 ///
 /// There is deliberately **no `connect_timeout`**; see [`PROBE_TIMEOUT`] for the measurement that
 /// decided it.
-fn build_client(proxy: Option<String>) -> Result<reqwest::Client, PublicError> {
+fn build_client(
+    proxy: Option<String>,
+    negotiation: Negotiation,
+) -> Result<reqwest::Client, PublicError> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
+    // The second pass offers **only** `h2` in ALPN. That is the measurement: a server or a middlebox
+    // that will not speak h2 fails the handshake, and the failure is the signal. Asking politely
+    // (h2 preferred, h1 accepted) would fall back to h1 and the pass would agree with the first one
+    // by construction — a check that cannot fail.
+    if negotiation == Negotiation::Http2 {
+        builder = builder.http2_prior_knowledge();
+    }
     if let Some(proxy) = proxy {
         let configured = reqwest::Proxy::all(&proxy).map_err(|error| {
             PublicError::new(
@@ -1330,9 +1495,10 @@ impl ZapretProbe for HttpsProbe {
         url: &str,
         range_bytes: u32,
         timeout: Duration,
+        negotiation: Negotiation,
     ) -> ProbeResponse {
         let started = Instant::now();
-        let client = match self.client_for(route) {
+        let client = match self.client_for(route, negotiation) {
             Ok(client) => client,
             // `Other`, never `Cut`: a client that cannot be built says nothing about the path, and
             // reporting it as the DPI signature would blame a strategy for a configuration defect.
@@ -1518,18 +1684,48 @@ mod tests {
     /// A probe that answers from a script, so no test needs a network.
     struct ScriptedProbe {
         responses: Mutex<Vec<ProbeResponse>>,
+        /// Answers for the **second pass** only, when a test scripts them.
+        ///
+        /// `None` means "the same script", which is what every test that is not about the second pass
+        /// wants: a run whose script runs dry reports a generic failure, and a full house over h1 is
+        /// what earns the second pass, so an unscripted h2 pass would fail every endpoint and make
+        /// the *exhausted-script* path the thing under test.
+        second_pass: Option<Mutex<Vec<ProbeResponse>>>,
         calls: Mutex<Vec<String>>,
         /// The route each call was made through, so a test can assert the tester *forwards* the
         /// route rather than only accepting it.
         routes: Mutex<Vec<ProbeRoute>>,
+        /// The version each call asked for, so a test can assert the second pass happened — and, in
+        /// the tests that pin *when* it does not, that it did not.
+        negotiations: Mutex<Vec<Negotiation>>,
     }
 
     impl ScriptedProbe {
         fn new(responses: Vec<ProbeResponse>) -> Self {
             Self {
                 responses: Mutex::new(responses),
+                second_pass: None,
                 calls: Mutex::new(Vec::new()),
                 routes: Mutex::new(Vec::new()),
+                negotiations: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Script the second pass separately from the first.
+        ///
+        /// Without this a test could only observe that a second pass *ran*; with it, a test can make
+        /// the two passes disagree about one endpoint, which is the observation the whole feature
+        /// exists to turn into a lower-case letter.
+        fn with_second_pass(mut self, responses: Vec<ProbeResponse>) -> Self {
+            self.second_pass = Some(Mutex::new(responses));
+            self
+        }
+
+        /// The queue a call of this negotiation draws from.
+        fn queue(&self, negotiation: Negotiation) -> &Mutex<Vec<ProbeResponse>> {
+            match (&self.second_pass, negotiation) {
+                (Some(second), Negotiation::Http2) => second,
+                _ => &self.responses,
             }
         }
 
@@ -1555,6 +1751,13 @@ mod tests {
                 .map(|routes| routes.clone())
                 .unwrap_or_default()
         }
+
+        fn negotiations(&self) -> Vec<Negotiation> {
+            self.negotiations
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default()
+        }
     }
 
     // `probe` awaits nothing, which is true and not a bug: the trait declares `async fn` and an impl
@@ -1568,6 +1771,7 @@ mod tests {
             url: &str,
             _range_bytes: u32,
             _timeout: Duration,
+            negotiation: Negotiation,
         ) -> ProbeResponse {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push(url.to_owned());
@@ -1575,7 +1779,10 @@ mod tests {
             if let Ok(mut routes) = self.routes.lock() {
                 routes.push(route);
             }
-            self.responses
+            if let Ok(mut seen) = self.negotiations.lock() {
+                seen.push(negotiation);
+            }
+            self.queue(negotiation)
                 .lock()
                 .ok()
                 .and_then(|mut queued| queued.pop())
@@ -1613,6 +1820,7 @@ mod tests {
             _url: &str,
             _range_bytes: u32,
             _timeout: Duration,
+            _negotiation: Negotiation,
         ) -> ProbeResponse {
             use std::sync::atomic::Ordering;
 
@@ -1656,6 +1864,7 @@ mod tests {
             _url: &str,
             _range_bytes: u32,
             _timeout: Duration,
+            _negotiation: Negotiation,
         ) -> ProbeResponse {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             if call <= self.failures {
@@ -1701,6 +1910,7 @@ mod tests {
             url: &str,
             _range_bytes: u32,
             _timeout: Duration,
+            _negotiation: Negotiation,
         ) -> ProbeResponse {
             if let Ok(mut routes) = self.routes.lock() {
                 routes.push(route);
@@ -2280,9 +2490,15 @@ mod tests {
     /// and must not swallow it: a verdict is a verdict about a path, and a caller that could not
     /// name the path could not tell a measurement from the direct-path number the container
     /// placement used to produce under every strategy's name.
+    ///
+    /// "Every probe" now includes the **second pass**, which is the point: an h2 measurement taken
+    /// through a different path than the h1 one would be a comparison of two routes, not of two
+    /// protocol versions. The script holds four answers so both passes answer — a full house over
+    /// h1 is what *earns* the second pass, so a two-answer script would have measured the
+    /// exhausted-script path instead of the one under test.
     #[tokio::test]
     async fn the_route_reaches_every_probe_and_comes_back_on_the_report() {
-        let probe = ScriptedProbe::new(vec![answered(), answered()]);
+        let probe = ScriptedProbe::new(vec![answered(), answered(), answered(), answered()]);
         let mut tester = ZapretTester::new(probe, config(2));
         let route = ProbeRoute::socks(2081);
 
@@ -2290,8 +2506,186 @@ mod tests {
             .test(ZapretStrategyId::new(), route, &CancellationToken::new())
             .await;
         assert_eq!(report.route, Some(route));
-        // `max_parallel: 1`, so both probes are issued and both carry the route.
-        assert_eq!(tester.probe.routes(), vec![route, route]);
+        // `max_parallel: 1`, so both probes of each pass are issued and both carry the route.
+        assert_eq!(tester.probe.routes(), vec![route, route, route, route]);
+        assert_eq!(
+            report.http2.len(),
+            2,
+            "the second pass probed the same two endpoints"
+        );
+    }
+
+    /// The second pass is a **measurement**, and this is the shape it takes on the report: the h1
+    /// count is untouched and the disagreement lands in the group lists.
+    ///
+    /// The count staying at `2/2` is the deliberate half. Every other number in the product — the
+    /// store's `test_answered`/`test_total`, the row, the sweep's ranking — is the h1 number, so a
+    /// strategy whose h2 pass lost an endpoint must still be comparable with its previous run and with
+    /// every other strategy. What changes is the *letter*: `Discord` answered in full over h1 and lost
+    /// one endpoint over h2, and a browser speaks h2 to `discord.com`, so calling that group clear
+    /// would be the same blindness as reading the score off the wrong engine. It moves from
+    /// `clear_groups` to `partial_groups` — the same bucket a half-answered group lands in, because
+    /// to a user the two are the same observation: the video breaks somewhere in this service.
+    #[tokio::test]
+    async fn a_group_the_second_pass_loses_is_demoted_from_clear_to_partial() {
+        let cut =
+            || ProbeResponse::failed(ProbeFailureKind::Cut, "h2 reset", Duration::from_millis(9));
+        let probe = ScriptedProbe::new(vec![answered(), answered()])
+            .with_second_pass(vec![answered(), cut()]);
+        let mut tester = ZapretTester::new(probe, config(2));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::socks(2081),
+                &CancellationToken::new(),
+            )
+            .await;
+
+        // The verdict and the number are h1's, and only h1's.
+        assert_eq!(report.outcome, TestOutcome::Reachable);
+        assert_eq!(report.answered(), 2);
+        assert_eq!(report.http2.len(), 2, "the second pass ran over both");
+
+        let degree = report.degree();
+        assert_eq!(
+            degree.ratio(),
+            "2/2",
+            "the number a user reads is the h1 one"
+        );
+        assert!(
+            degree.clear_groups.is_empty(),
+            "a group that lost an endpoint over h2 is not clear: {:?}",
+            degree.clear_groups
+        );
+        assert_eq!(degree.partial_groups, vec!["Discord".to_owned()]);
+    }
+
+    /// The other half of the rule, and the one that keeps the colour honest: h2 **only demotes**.
+    ///
+    /// A second pass that agrees changes nothing — the group stays clear and the letter stays
+    /// upper-case. This is asserted rather than assumed because the cheap way to implement the
+    /// feature is "a second pass ran, so say something", and that would paint every full house in the
+    /// sweep differently from the one before it, which is noise dressed as information.
+    #[tokio::test]
+    async fn a_second_pass_that_agrees_leaves_the_group_clear() {
+        let probe = ScriptedProbe::new(vec![answered(), answered()])
+            .with_second_pass(vec![answered(), answered()]);
+        let mut tester = ZapretTester::new(probe, config(2));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::socks(2081),
+                &CancellationToken::new(),
+            )
+            .await;
+
+        let degree = report.degree();
+        assert_eq!(degree.ratio(), "2/2");
+        assert_eq!(degree.clear_groups, vec!["Discord".to_owned()]);
+        // Compared against an empty vector rather than asserted empty, so a failure prints what the
+        // list actually held — which is the whole question here.
+        assert_eq!(degree.partial_groups, Vec::<String>::new());
+    }
+
+    /// The second pass is bought with a full house over h1, and this pins the purchase.
+    ///
+    /// A strategy that answered eight of nine already carries a lower-case letter, so asking it nine
+    /// more questions costs a whole extra budget per endpoint across the ~125 broken rows of a sweep
+    /// to learn nothing the h1 count did not already say. The condition is asserted at the *probe*, not
+    /// only at the report, because an empty `http2` list on a report whose second pass quietly ran and
+    /// failed would read identically — and would be a lie about how much network the run used.
+    #[tokio::test]
+    async fn the_second_pass_is_not_bought_without_a_full_house() {
+        let cut = ProbeResponse::failed(ProbeFailureKind::Cut, "reset", Duration::from_millis(4));
+        let probe = ScriptedProbe::new(vec![answered(), cut]);
+        let mut tester = ZapretTester::new(probe, config(2));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::socks(2081),
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(report.outcome, TestOutcome::Unreachable);
+        assert_eq!(report.http2, Vec::new(), "no endpoint was asked again");
+        assert_eq!(
+            tester.probe.negotiations(),
+            vec![Negotiation::Http1, Negotiation::Http1],
+            "no endpoint was asked a second time"
+        );
+    }
+
+    /// And it is never bought on the host's own route.
+    ///
+    /// `ProbeRoute::Host` means no strategy is in the path, so a second pass there would be measuring
+    /// the machine twice: a disagreement would be a fact about the network on that afternoon, and
+    /// attaching it to a strategy's badge would be attributing the network's behaviour to the engine
+    /// under test. The h1 pass already answered; that is the whole measurement.
+    #[tokio::test]
+    async fn the_second_pass_is_never_bought_on_the_host_route() {
+        let probe = ScriptedProbe::new(vec![answered(), answered()])
+            .with_second_pass(vec![answered(), answered()]);
+        let mut tester = ZapretTester::new(probe, config(2));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(report.outcome, TestOutcome::Reachable);
+        assert_eq!(
+            report.http2,
+            Vec::new(),
+            "the host route is measured once: no strategy is in the path to ask twice"
+        );
+        assert_eq!(
+            tester.probe.negotiations(),
+            vec![Negotiation::Http1, Negotiation::Http1]
+        );
+    }
+
+    /// A refusal carries the engine's own words on the **observation**, not only in the caller's
+    /// error.
+    ///
+    /// The error is about to be swallowed: a sweep must walk past a strategy it cannot run
+    /// (ADR-0094), so the only object that survives that decision is the report. A reason left on the
+    /// `PublicError` is a reason written to a log that rotates at 10 MB, and the row keeps one word
+    /// with nothing behind it — which is the defect `test_reason` was added to close.
+    ///
+    /// The other constructors are asserted to carry **no** reason, and that half matters as much: a
+    /// numeric verdict explains itself with its numbers, and a reason invented for it would be a
+    /// second answer to "why" that no observation backs.
+    #[test]
+    fn an_unusable_report_carries_the_engines_own_words_and_a_numeric_one_carries_none() {
+        let tester = ZapretTester::new(ScriptedProbe::new(Vec::new()), config(1));
+        let id = ZapretStrategyId::new();
+
+        let report = tester.unusable_report(id, "could not mod tls".to_owned());
+        assert_eq!(report.outcome, TestOutcome::Unusable);
+        assert_eq!(report.reason.as_deref(), Some("could not mod tls"));
+        assert!(
+            report.probes.is_empty() && report.http2.is_empty() && report.baseline.is_empty(),
+            "nothing ran, so there is nothing to measure or compare"
+        );
+        assert!(
+            report.degree().is_empty(),
+            "an empty degree is what makes the store drop the numbers and the TUI show the verdict"
+        );
+
+        assert!(
+            tester
+                .cached_report(id, TestOutcome::Reachable)
+                .reason
+                .is_none(),
+            "a cached answer carries the reason of the run that produced it, which the row still holds"
+        );
     }
 
     /// A report that issued no probe names no route: there is no path to describe, and naming one
@@ -2462,7 +2856,11 @@ mod tests {
                     detail: None,
                 })
                 .collect(),
+            // No second pass: these reports are built on the host route, which is exactly the one
+            // `test()` refuses to re-measure — see the three conditions there.
+            http2: Vec::new(),
             baseline: Vec::new(),
+            reason: None,
         };
 
         // Nothing probed: a cached report, whose emptiness is what tells the caller not to persist.
@@ -2623,7 +3021,9 @@ mod tests {
                 from_cache: false,
                 route: Some(ProbeRoute::Host),
                 probes,
+                http2: Vec::new(),
                 baseline,
+                reason: None,
             }
         };
         // The reference the controls stand for, when it answered.

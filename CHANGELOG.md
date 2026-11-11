@@ -1,5 +1,108 @@
 # Changelog
 
+## Unreleased — iteration 69
+
+### A capture window has a direction, so a strategy's inbound half can run
+
+- **`general ALT13 mod+TIMER [bobr]` could not be imported, and would have been harmful if it could.**
+  Its idle watchdog arms a timer on the outgoing ClientHello and cancels it on inbound bytes; the
+  capture rule steered outbound only, so the timer was never cancelled and every healthy connection
+  would have been reset three seconds in. `WindowSpec` gained `inbound`, and `capture::ruleset`
+  renders a second chain (`input`, hook priority −150 — upstream's `input_hook`) matching `sport`,
+  feeding the same queue (`ADR-0185`).
+- **The pack builder's direction gate no longer refuses what the IR can now express.** G3 refused any
+  `--in-range` other than the literal `x`, with the reason "asks for a direction the IR cannot
+  express" — true when it was written. It now refuses only `--wf-*-in`, which declares an inbound
+  *port set* the single-window IR cannot carry.
+- The flag is `false` in the serialised IR of every outbound-only strategy, so all 21 golden IR files
+  are byte-identical to `HEAD`.
+
+### A strategy-owned Lua module is IR data, not a seventh pinned module
+
+- **The pinned Lua is a closed set of six files under `/opt/zapret2/lua`**, and `stallaware.lua`
+  belongs to one strategy and lives where its assets are materialised. `Nfqws2Program::lua` carries
+  it (`Nfqws2LuaModule { name, asset, functions }`), the compiler emits
+  `--lua-init=@/zapret/<file>` after `lib`/`antidpi` and before `auto`/`obfs`, and a new rule **V9**
+  refuses a malformed module (`ADR-0186`).
+- **The exported names are read out of the bytes** (`lua_functions`), so there is no second list to go
+  stale: G2 accepts a `--lua-desync` name the module defines, and a `local function` is not an export.
+  A module that redefines a pinned global is refused at compile time — the pinned file loads first and
+  would win, so the strategy would run the engine's version and its own file would be dead weight.
+
+### The vendored corpus gains `general ALT13 mod+TIMER [bobr]`, and the seeding bands stop overlapping
+
+- **`just bobr-pack-build`** builds a pack of one (8 assets, 11 591 bytes deflated) from the measured
+  profile plus the lab's watchdog; `just bobr-pack-install` installs it. A pack of its own because its
+  provenance is two origins — the Flowseal `general ALT13` body and a module authored here — and a
+  pack header carries one (`upstream/bobr.toml` says both).
+- **`curated-z2` and `zapretgui-z2` were both `2000–2999`**, and both packs are installed into the
+  same database, so the 149 appended supplier rows landed in a range a later pack wrote into. Every
+  band is now disjoint and follows the order the seed commands run in: z1 0–999, Flowseal z2
+  1000–1199, bobr 1200–1299, appended suppliers 1300–2999, `curated-z2` 3000–3999, ZapretGUI z2
+  4000–4099. The pipeline gained the `pack-install-bobr` step in all three recipes that compose it.
+- **`packaging/zapret-pack/known-bad.toml` now has a reader** (`neko_import::zapret::known_bad`): a
+  triple key `(source, engine, upstream name)`, three verdicts — `unusable`, `harmful`,
+  `broken-by-conversion` — and a refusal for an unknown engine, an unknown verdict or the same
+  strategy listed twice.
+
+### A strategy measured bad is filtered at seeding, and the skip is reported
+
+- **`SeedFilter` is one predicate with two callers**, `import_directory` and `pack_install`, so the
+  pack path cannot install the row the importer would skip. Measured through the real CLI on a
+  throwaway home: **149 total, 144 imported, 5 skipped** for the supplier corpus, **18 added,
+  1 skipped** (`general ALT11 [flowseal·z2]`, `harmful`) for the pack.
+- **A skip is never silent.** `ZapretSkip { source_file, name, engine, verdict, reason, evidence }`
+  rides on both reports and counts toward the total; the CLI prints the verdict, the reason and the
+  evidence, and names `--include-skipped` as the override. The corpus keeps every file it had — the
+  filter is a seeding default, not an edit (`ADR-0188`).
+- **`broken-by-conversion` is its own verdict.** `bystro292_1 [zapretgui]` fails on a blob that never
+  materialised, which is a defect to fix rather than a strategy to write off; flattening it into
+  `unusable` is what made the audit's class B invisible.
+
+### A name held on two engines carries its engine in the name
+
+- **Seventeen Flowseal names exist once per engine**, and `nekotui zapret test "general ALT11
+  [flowseal]"` answered `names 2 strategies` — so the `9/9` a user read belonged to the *other*
+  engine's row. A curated entry may now carry an explicit `display`, and the second row uses it:
+  `general ALT11 [flowseal·z2]`, engine inside the bracket where "where this came from" already lives
+  (`ADR-0189`).
+- **The slug never moves.** `display` overrides the name only; the pack identity `pack install`
+  reconciles against is unchanged, and the pack builder refuses two entries with one display name.
+- **A fresh seed holds every name once**: 186 rows (165 `nfqws1` + 21 `nfqws2`), `ambiguous_names()`
+  empty, 16 `·z2` rows, and `general ALT11 [flowseal]` resolves to exactly one strategy.
+
+### A full house is measured twice, and only the letter changes
+
+- **`general ALT4 [flowseal]` reads `9/9` over HTTP/1.1 and `8/9` over HTTP/2** (measured in the lab;
+  the endpoint it loses is the video CDN, and a real `yt_dlp` download cannot resolve the video through
+  it). The tester asked one question, so the row was green and the browser was broken.
+- **One extra pass, gated three ways**: only after a full house over h1, only over h1's own route, and
+  never on `ProbeRoute::Host`. Cost is ~0.8 s on a working strategy and **zero on the ~125 broken
+  rows** of a sweep (`ADR-0187`).
+- **The demotion lands in `partial_groups`**, which already renders lower-case: the row becomes
+  `9/9 D+G+C+y` in **blue** instead of `9/9 D+Y+G+C` in green. `zapret_degree_color` gained one
+  condition — green requires `partial_groups.is_empty()` — and it can only ever demote. The `n/9`
+  number, the database columns and the grey/blue/green bands are unchanged.
+- The CLI prints the second pass as one `h2` line plus the endpoints it lost.
+
+### A verdict with no numbers keeps its reason in the row
+
+- **`unusable`/`harmful` were one word with nothing behind them**, so a re-run that reached the same
+  verdict looked identical to the previous one and the reason lived only in a log that rotates at
+  10 MB. The report carries `reason`, the store keeps it in `zapret_strategies.test_reason`
+  (`migration 0022`, schema 22), and the CLI prints it under a `why` line (`ADR-0190`).
+- **The column is written on every observation, `''` included**, so a strategy that was `unusable`
+  yesterday cannot keep its refusal text beside today's green row.
+- **The TUI does not show it.** `ADR-0092`'s one-word row is untouched; the column is for `sqlite3`
+  and for whatever surface wants it later.
+
+### A test that had never run
+
+- `restore_never_calls_ensure_primary` in `neko-control/src/layer.rs` had no `#[test]`, and its
+  doc comment had drifted onto the test below it, so §16.2's in-crate half had never executed. It is
+  registered and green, and the `dead_code` warning it produced is gone. Pre-existing at `HEAD`
+  (`37de296`), not a regression of this iteration.
+
 ## Unreleased — iteration 68
 
 ### The exit starts on the carrier that forwards, so the desync reaches the wire again

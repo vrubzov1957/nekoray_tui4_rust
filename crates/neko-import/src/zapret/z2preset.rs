@@ -133,6 +133,22 @@ pub struct PresetSource {
     pub upstream_ref: String,
     /// The licence of the upstream the preset came from.
     pub license: String,
+    /// A display name the curator chose, instead of the one [`Self::display_name`] derives.
+    ///
+    /// Exists for one reason: seventeen upstream names are **shipped twice**, once per engine
+    /// (`general ALT11` runs on `nfqws1` and on `nfqws2`), and a bare name cannot address one of them
+    /// — `nekotui zapret test "general ALT11 [flowseal]"` refuses with `names 2 strategies`. Two rows
+    /// of one name is correct by design (`ADR-0086` scopes the name to `(group, name, engine)`); what
+    /// was missing is a way to *say* which one is meant.
+    ///
+    /// The suffix therefore belongs to the **data**, not to a rule: it is set per curated entry, and
+    /// only where a twin exists. A rule would have to suffix every `nfqws2` row and would rename the
+    /// one strategy whose name was asked for by hand (`general ALT13 mod+TIMER [bobr]`, which has no
+    /// `nfqws1` twin).
+    ///
+    /// Deliberately **not** part of [`Self::slug`]: the slug is the pack's reconciliation key
+    /// (`ADR-0081`), so a cosmetic rename must not orphan a row that a previous install wrote.
+    pub display_override: Option<String>,
 }
 
 impl PresetSource {
@@ -161,8 +177,15 @@ impl PresetSource {
     ///
     /// The source stays, because it answers the one question a name cannot answer by itself — «who
     /// wrote this» — and two lineages ship strategies that differ only by source.
+    ///
+    /// A curator may override the whole string (`display_override`), and the reason is the one case
+    /// the rule cannot serve: a name that exists twice, once per engine. The override is applied here
+    /// and nowhere else, so `slug()` — the reconciliation key — never sees it.
     #[must_use]
     pub fn display_name(&self) -> String {
+        if let Some(name) = &self.display_override {
+            return name.clone();
+        }
         format!("{} [{}]", self.upstream_name, slugify(&self.source))
     }
 
@@ -493,6 +516,28 @@ pub fn parse(
     provenance: StrategyProvenance,
     assets: &mut dyn AssetResolver,
 ) -> Result<ParsedPreset, PresetError> {
+    parse_with_lua(text, file, source, provenance, assets, None)
+}
+
+/// [`parse`], with a **strategy-owned Lua module** attached to the program.
+///
+/// A preset whose `--lua-desync` names a function the pinned Lua does not define cannot be expressed
+/// without this: the compiler resolves every name against the pinned index and refuses an unknown one
+/// with `ZapretLuaUnknownFunction`, which is the right answer for a typo and the wrong one for a
+/// module the strategy ships. The module arrives here already resolved (name, bytes, exported
+/// functions) because the pack builder is what read the file and knows what it defines.
+///
+/// # Errors
+///
+/// As [`parse`].
+pub fn parse_with_lua(
+    text: &str,
+    file: &str,
+    source: &PresetSource,
+    provenance: StrategyProvenance,
+    assets: &mut dyn AssetResolver,
+    lua: Option<neko_domain::Nfqws2LuaModule>,
+) -> Result<ParsedPreset, PresetError> {
     // The scan first: it validates the shape, so the loop below can assume well-formed lines.
     let requirements = scan(text, file)?;
 
@@ -694,6 +739,12 @@ pub fn parse(
         }
     }
 
+    // The direction half of the window, derived from the same scan the gates read: a `--in-range`
+    // that is not the literal `x` is the author asking for inbound packets, and nfqws only sees the
+    // packets the capture rule hands it. Deriving it here rather than in the compiler keeps one
+    // writer of the fact — the parser is the only code that reads the flag.
+    window.inbound = !requirements.directed_in_range.is_empty();
+
     let mut spec = ZapretStrategySpec {
         id: ZapretStrategyId::new(),
         name: source.display_name(),
@@ -709,6 +760,7 @@ pub fn parse(
         engine_compat: Vec::new(),
         engine: neko_domain::EngineFamily::Nfqws2,
         nfqws2: Some(Nfqws2Program {
+            lua: lua.into_iter().collect(),
             globals,
             blobs,
             profiles,
@@ -990,6 +1042,7 @@ mod tests {
             upstream_name: name.to_owned(),
             upstream_ref: "https://example.invalid/corpus@7d5aec1".to_owned(),
             license: "MIT".to_owned(),
+            display_override: None,
         }
     }
 
@@ -1352,6 +1405,31 @@ mod tests {
             .expect_err("an unknown flag is not ignorable");
         assert_eq!(error.line, 2);
         assert!(error.to_string().contains("--skip"));
+    }
+
+    /// A curator's display name replaces the derived one — and leaves the slug alone.
+    ///
+    /// The two halves are one decision. `display_name` is what a user types to address a strategy, so
+    /// it has to be able to say "the `nfqws2` one" when the same upstream name ships twice. `slug` is
+    /// the pack's reconciliation key (`ADR-0081`), so if the override moved it, giving a strategy a
+    /// prettier name would orphan the row the previous install wrote and write a second one beside it.
+    #[test]
+    fn a_display_override_replaces_the_name_but_never_the_slug() {
+        let mut overridden = source("general ALT11");
+        assert_eq!(overridden.display_name(), "general ALT11 [flowseal]");
+        let before = overridden.slug();
+
+        overridden.display_override = Some("general ALT11 [flowseal\u{b7}z2]".to_owned());
+        assert_eq!(
+            overridden.display_name(),
+            "general ALT11 [flowseal\u{b7}z2]"
+        );
+        assert_eq!(
+            overridden.slug(),
+            before,
+            "the slug is the reconciliation key and must not follow a cosmetic rename"
+        );
+        assert_eq!(before, "flowseal-z2-general-alt11");
     }
 
     /// H11 — the slug is an identifier and the name is not.

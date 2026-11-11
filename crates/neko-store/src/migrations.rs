@@ -25,10 +25,11 @@ const MIGRATION_18: &str = include_str!("../migrations/0018_warp_group_label_bac
 const MIGRATION_19: &str = include_str!("../migrations/0019_chain_measured.sql");
 const MIGRATION_20: &str = include_str!("../migrations/0020_runtime_layer.sql");
 const MIGRATION_21: &str = include_str!("../migrations/0021_runtime_layer_auto.sql");
+const MIGRATION_22: &str = include_str!("../migrations/0022_zapret_test_reason.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 21;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 22;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -436,6 +437,21 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_21)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(21, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 22 {
+        // `0022` — the reason a non-numeric verdict was reached (iteration 69). One additive column
+        // with a `NOT NULL DEFAULT ''`, the same shape `0006`/`0007`, `0011`, `0013` and `0019` used:
+        // nothing is rebuilt, and a database that predates it reads every row as "no reason
+        // recorded", which is true of a test that ran before the reason was kept. The display is
+        // untouched — `unusable`/`harmful` still read as one word in the row (`ADR-0092`); the column
+        // exists so the reason survives the log's rotation and can be read with `sqlite3`.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_22)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(22, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -1540,13 +1556,20 @@ mod tests {
         ));
         let fresh = Connection::open(&fresh_path).expect("open a fresh database");
         migrate(&fresh).expect("build the current schema from empty");
+        // Every column the pre-migration table had must still be there, in the same place, with the
+        // same declaration and default — that is the "a rebuild must not drop a column" property this
+        // test exists for. It is compared as a **prefix** rather than as the whole shape because a
+        // later additive step legitimately appends: `0022` adds `test_reason`, and `ALTER TABLE …
+        // ADD COLUMN` always appends. Comparing the whole shape would make every future additive
+        // column a failure of a test about `0014`'s rebuild, which is the wrong signal.
+        let after = table_shape(&conn, "zapret_strategies");
         assert_eq!(
             before,
-            table_shape(&conn, "zapret_strategies"),
+            after[..before.len()],
             "a rebuild that widens a CHECK must not change the table's shape"
         );
         assert_eq!(
-            table_shape(&conn, "zapret_strategies"),
+            after,
             table_shape(&fresh, "zapret_strategies"),
             "an upgraded strategies table must be indistinguishable from a freshly created one"
         );
@@ -2033,6 +2056,126 @@ mod tests {
         assert!(
             column_exists(&fresh, "servers", "measured_via_chain").expect("read the table shape")
         );
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Build a database that is exactly at schema version 21 — the shape that predates
+    /// `zapret_strategies.test_reason` — so the v21 -> v22 step is exercised against a catalog that
+    /// already holds a tested row.
+    fn open_v21(path: &Path) -> Connection {
+        let conn = open_v18(path);
+        for (version, sql) in [(19, MIGRATION_19), (20, MIGRATION_20), (21, MIGRATION_21)] {
+            conn.execute_batch(sql)
+                .unwrap_or_else(|error| panic!("migration {version}: {error}"));
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) \
+             VALUES(19, ?1), (20, ?1), (21, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied versions 19-21");
+        conn
+    }
+
+    /// `0022` adds one additive column, and every row a database that predates it holds reads "no
+    /// reason recorded".
+    ///
+    /// The claim is the column's whole justification (`zapret-strategy-audit-2026-11-11` §4.3): a
+    /// verdict with no numbers — `unusable`, `harmful` — used to carry its explanation only in a
+    /// `tracing::warn!` and in the text of one CLI invocation, so a row was one word with nothing
+    /// behind it and a re-run that reached the same verdict looked identical to the previous one. The
+    /// default is the answer for a database whose tests ran before the reason was kept, and there is
+    /// no backfill: nobody can reconstruct a reason that was never stored.
+    ///
+    /// The fixture holds a **tested** row with a verdict that has no numbers, because that is the row
+    /// the column is for — a `test_outcome='unusable'` with `test_answered=0`, `test_total=0`. If the
+    /// step had rebuilt the table instead of altering it, this is the row that would show the loss.
+    #[test]
+    fn upgrading_a_v21_database_reads_every_verdict_as_having_no_reason() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v21-test-reason-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v21(&path);
+        let group = seed_v3_catalog(&conn);
+        let now = now_ms();
+        let strategy = uuid::Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO zapret_strategies(id,group_id,name,tier,sort_order,search_key,\
+             ir_schema_version,ir_json,provenance_json,created_at,updated_at,test_outcome,\
+             last_test_at,test_answered,test_total) \
+             VALUES(?1,?2,'general ALT11','raw_required',10,'general alt11',1,'{}','{}',?3,?3,\
+             'unusable',?3,0,0)",
+            params![strategy, group.to_string(), now],
+        )
+        .expect("seed a tested strategy");
+        assert!(
+            !column_exists(&conn, "zapret_strategies", "test_reason")
+                .expect("read the table shape"),
+            "the fixture must predate the column, or the test proves nothing"
+        );
+        let before = count(&conn, "SELECT COUNT(1) FROM zapret_strategies");
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert!(
+            column_exists(&conn, "zapret_strategies", "test_reason").expect("read the table shape"),
+            "0022 must add the column"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM zapret_strategies WHERE test_reason <> ''"
+            ),
+            0,
+            "a database that predates the column has no reason to show for any verdict"
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM zapret_strategies"),
+            before,
+            "the migration is additive: no row is rebuilt, moved or dropped"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                &format!(
+                    "SELECT COUNT(1) FROM zapret_strategies WHERE id='{strategy}' \
+                     AND test_outcome='unusable' AND last_test_at={now}"
+                )
+            ),
+            1,
+            "the tested row kept its verdict and its timestamp, not just its place in the table"
+        );
+        // The column is writable, which is the other half of an additive step: a migration that added
+        // a read-only projection would pass every assertion above and still be useless.
+        conn.execute(
+            "UPDATE zapret_strategies SET test_reason=?1 WHERE id=?2",
+            params!["could not mod tls", strategy],
+        )
+        .expect("the column takes a write");
+        let stored: String = conn
+            .query_row(
+                "SELECT test_reason FROM zapret_strategies WHERE id=?1",
+                [strategy],
+                |row| row.get(0),
+            )
+            .expect("read the reason back");
+        assert_eq!(stored, "could not mod tls");
+
+        // Idempotent, and the schema builds from empty — the two properties `verify-static.py`'s
+        // fresh-database replay relies on.
+        migrate(&conn).expect("a second migrate is idempotent");
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v22-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert!(column_exists(&fresh, "zapret_strategies", "test_reason").expect("read the shape"));
 
         drop(fresh);
         drop(conn);

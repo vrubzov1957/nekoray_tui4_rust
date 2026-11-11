@@ -11,6 +11,7 @@
 //! ```text
 //! --lua-init=@/opt/zapret2/lua/zapret-lib.lua      # always, first
 //! --lua-init=@/opt/zapret2/lua/zapret-antidpi.lua  # always
+//! [--lua-init=@/zapret/<module>.lua]               # a strategy-owned module, in IR order
 //! [--lua-init=@/opt/zapret2/lua/zapret-auto.lua]   # only if a used function lives there
 //! [--lua-init=@/opt/zapret2/lua/zapret-obfs.lua]   # same
 //! <globals>                                        # in IR order
@@ -34,7 +35,7 @@ use super::lua_index::{LuaIndex, LuaModule};
 use neko_domain::{
     ErrorCode, Nfqws2BlobSource, Nfqws2Call, Nfqws2GlobalKey, Nfqws2Step, ZapretStrategySpec,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
 /// Compile `spec`'s `nfqws2` program into its argv, recording refusals in `report`.
@@ -68,6 +69,32 @@ pub(super) fn compile(
     // Which modules the program actually uses, and the names it gets wrong.
     let mut used: BTreeSet<LuaModule> = BTreeSet::new();
     let mut unknown: Vec<String> = Vec::new();
+    // The strategy's own modules, by the function each one defines. Built once so that the lookup
+    // below is "pinned Lua, else this strategy's Lua, else a refusal" rather than a search per call.
+    let mut custom: BTreeMap<&str, &str> = BTreeMap::new();
+    for module in &program.lua {
+        for function in &module.functions {
+            // A name the pinned Lua already defines is refused rather than resolved: two definitions
+            // of one global mean the engine's load order decides which one runs, and neither this
+            // compiler nor the user can see which that is. The pinned module is loaded first, so the
+            // strategy's copy would silently lose — a strategy that compiles and does something other
+            // than what it says.
+            if let Some(pinned) = index.lookup(function) {
+                report.fatal(IncompatibleField {
+                    profile: spec.name.clone(),
+                    op: function.clone(),
+                    reason: format!(
+                        "the strategy's module {:?} defines `{function}`, which the pinned Lua \
+                         already defines in {}; the pinned module loads first and would win",
+                        module.name,
+                        pinned.file()
+                    ),
+                });
+                continue;
+            }
+            custom.insert(function.as_str(), module.name.as_str());
+        }
+    }
     for profile in &program.profiles {
         let at = ProfileAt::new(&spec.name, 0, &profile.name);
         for step in &profile.steps {
@@ -87,6 +114,8 @@ pub(super) fn compile(
                 Some(module) => {
                     used.insert(module);
                 }
+                // A function of the strategy's own module is a resolution, not an unknown name.
+                None if custom.contains_key(call.func.as_str()) => {}
                 None => unknown.push(call.func.clone()),
             }
         }
@@ -116,6 +145,20 @@ pub(super) fn compile(
         push(
             &mut argv,
             format!("--lua-init=@{}", module.container_path()),
+        );
+    }
+    // The strategy's own modules, in IR order and **all of them**, not only the used ones: they are
+    // one or two files the strategy already carries, and a module the program lists but no step calls
+    // is a strategy author's declaration rather than an error. Filtering by use would make the argv
+    // depend on the call graph, which is a second way to decide what is loaded.
+    for module in &program.lua {
+        push(
+            &mut argv,
+            format!(
+                "--lua-init=@{}/{}",
+                super::exit::ENGINE_CWD,
+                module.file_name()
+            ),
         );
     }
     for module in [LuaModule::Auto, LuaModule::Obfs] {
@@ -374,8 +417,8 @@ mod tests {
     use crate::zapret::compiler::compile as compile_spec;
     use crate::zapret::lua_index::LuaIndex;
     use neko_domain::{
-        EngineFamily, FilterSet, Nfqws2Arg, Nfqws2Global, Nfqws2Profile, Nfqws2Program, PortSpec,
-        Proto, ZapretStrategyId, ZapretStrategySpec,
+        AssetRef, EngineFamily, FilterSet, Nfqws2Arg, Nfqws2Global, Nfqws2LuaModule, Nfqws2Profile,
+        Nfqws2Program, Nfqws2Step, PortSpec, Proto, ZapretStrategyId, ZapretStrategySpec,
     };
 
     fn port(value: &str) -> PortSpec {
@@ -437,6 +480,7 @@ mod tests {
     #[test]
     fn the_token_order_is_the_contract() {
         let program = Nfqws2Program {
+            lua: Vec::new(),
             globals: vec![Nfqws2Global {
                 key: Nfqws2GlobalKey::CtrackDisable,
                 value: "1".to_owned(),
@@ -498,6 +542,7 @@ mod tests {
     #[test]
     fn a_used_auto_function_pulls_in_its_module_after_antidpi() {
         let program = Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: Vec::new(),
             profiles: vec![Nfqws2Profile {
@@ -523,8 +568,89 @@ mod tests {
     }
 
     #[test]
+    fn a_strategy_owned_lua_module_is_loaded_by_its_own_path() {
+        // A module the strategy ships is **data**, not a seventh pinned module: the pinned set is a
+        // closed `Copy` enum of files under `/opt/zapret2/lua`, and this one belongs to one strategy
+        // and lives in the engine's working directory, where its assets are materialised.
+        //
+        // The position is asserted, not just the presence. The pinned modules load first (they define
+        // the API the strategy's file calls), the strategy's own files come next, and `auto`/`obfs`
+        // follow — a module loaded after a caller that uses it is a Lua error at activation, not at
+        // build time, which is the class of failure this whole iteration exists to stop shipping.
+        let program = Nfqws2Program {
+            lua: vec![Nfqws2LuaModule {
+                name: "stallaware".to_owned(),
+                asset: AssetRef {
+                    sha256: [0u8; 32],
+                    name: "stallaware.lua".to_owned(),
+                    size: 1,
+                },
+                functions: vec!["stall_arm".to_owned()],
+            }],
+            globals: Vec::new(),
+            blobs: Vec::new(),
+            profiles: vec![Nfqws2Profile {
+                name: "p1".to_owned(),
+                filter: filter(Proto::Tcp, &["443"]),
+                steps: vec![Nfqws2Step::Desync {
+                    call: call("stall_arm", &[]),
+                }],
+            }],
+        };
+        assert_eq!(
+            render(&z2_spec("bobr", program), LuaIndex::embedded()),
+            vec![
+                "--lua-init=@/opt/zapret2/lua/zapret-lib.lua",
+                "--lua-init=@/opt/zapret2/lua/zapret-antidpi.lua",
+                "--lua-init=@/zapret/stallaware.lua",
+                "--name=p1",
+                "--filter-tcp=443",
+                "--lua-desync=stall_arm",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_strategy_module_may_not_shadow_a_pinned_function() {
+        // The pinned module is loaded first and defines the global, so a strategy that redefines
+        // `fake` would silently run the engine's version and its own file would be dead weight — the
+        // author's `--lua-desync=fake` would work, and not in the way the author wrote it. Refusing at
+        // compile time is the only place the mistake is still visible.
+        let program = Nfqws2Program {
+            lua: vec![Nfqws2LuaModule {
+                name: "shadow".to_owned(),
+                asset: AssetRef {
+                    sha256: [0u8; 32],
+                    name: "shadow.lua".to_owned(),
+                    size: 1,
+                },
+                functions: vec!["fake".to_owned()],
+            }],
+            globals: Vec::new(),
+            blobs: Vec::new(),
+            profiles: vec![Nfqws2Profile {
+                name: "p1".to_owned(),
+                filter: filter(Proto::Tcp, &["443"]),
+                steps: vec![Nfqws2Step::Desync {
+                    call: call("fake", &[]),
+                }],
+            }],
+        };
+        let error = crate::zapret::compile(
+            &z2_spec("shadow", program),
+            crate::zapret::CompileTarget::Nfqws2Argv,
+        )
+        .expect_err("a shadowing module is refused");
+        assert!(
+            error.to_string().contains("would win") || format!("{error:?}").contains("would win"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn a_blob_is_references_by_the_name_the_engine_opens() {
         let program = Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: vec![neko_domain::Nfqws2Blob {
                 name: "fake_tls".to_owned(),
@@ -551,6 +677,7 @@ mod tests {
     #[test]
     fn an_unknown_function_is_its_own_error_code() {
         let program = Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: Vec::new(),
             profiles: vec![Nfqws2Profile {
@@ -571,6 +698,7 @@ mod tests {
     #[test]
     fn a_debug_module_function_is_refused() {
         let program = Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: Vec::new(),
             profiles: vec![Nfqws2Profile {
@@ -667,6 +795,7 @@ mod tests {
     #[test]
     fn the_label_is_the_only_token_that_is_rewritten() {
         let program = Nfqws2Program {
+            lua: Vec::new(),
             globals: Vec::new(),
             blobs: Vec::new(),
             profiles: vec![Nfqws2Profile {
