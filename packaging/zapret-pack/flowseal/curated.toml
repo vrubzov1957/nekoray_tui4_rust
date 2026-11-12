@@ -1,0 +1,313 @@
+pack_id = "2026.11.5"
+
+# The allowlist of the **Flowseal** zapret2 pack: the Flowseal `general*` strategies ported to
+# `nfqws2`. Our repository is the source of truth for these ports.
+#
+# # Where the bytes come from
+#
+# The z1 originals are vendored in `fixtures/zapret/bat/` from
+# `https://github.com/Flowseal/zapret-discord-youtube` at tag `1.10.3` (MIT, see `LICENSES/`); the
+# ports in `fixtures/zapret2/presets/flowseal/` are maintained here. `[source]` below names the
+# Flowseal repository for reference only: nothing in the build fetches from it, and a pack install
+# never replaces a row from the network. The revision is a local marker, not a commit, because the
+# ported text is ours.
+#
+# # What is here
+#
+# Twenty-three strategies, one per Flowseal z1 file. All 22 `general*` files have a port now: `general ALT9` is
+# included: the ZapretGUI-era 1.9.4/1.9.5 pair was one lineage split by a version suffix, and the
+# split is gone. `general ALT12` and `general ALT13` were missing from the old zapret2 corpus and are
+# ported here from the z1 `.bat` files. Their `%GameFilterTCP%`/`%GameFilterUDP%` profiles are not
+# ported: the game-filter variable expands past the 10 000-port capture cap, which G4 refuses.
+#
+# # The corrections
+#
+# Six presets are not a literal translation, and each says so at its entry. All six correct a defect
+# the pinned engine turns into a `harmful` verdict, all six were measured through a container exit,
+# and `scripts/zapret-z2-port-lint.py` P5/P6 refuses a preset with either shape:
+#
+# | Preset | Ours | Why |
+# |---|---|---|
+# | `general ALT11`, `general FAKE TLS AUTO ALT3` | `multisplit` without fooling | `multisplit` sends the real payload; `tcp_ts` rewrites its timestamp and the flow stalls |
+# | `general FAKE TLS AUTO v2` | `multidisorder` without fooling | a forged ACK on a real segment is answered with a reset |
+# | `general ALT8`, `general FAKE TLS AUTO ALT`, `general SIMPLE FAKE ALT` | `tcp_seq=1000` | a two-byte shift parks the fake inside the stream |
+#
+# `docs/zapret-z1-to-z2-adaptation.md` states the contract, `ADR-0199` the decision, and
+# `docs/iteration_reports/nekotui-rs-iteration-70-report.md` §20 the before/after measurements.
+#
+# # The bands
+#
+# | Band | `sort_order` | Filled by |
+# |---|---|---|
+# | `flowseal-z1` | 0–999 | `fixtures/zapret/bat`, converted by `nekotui zapret import` |
+# | `flowseal-z2` | 1000–1199 | **this pack** |
+# | `bobr-z2` | 1200–1299 | `packaging/zapret-pack/bobr/curated.toml` |
+# | community z1 | 1300+ | `fixtures/zapret/profile/<supplier>`, appended by `import-suppliers` |
+#
+# `sort_order` is shared by the whole strategy list, and an imported row takes
+# `MAX(sort_order) + 10`, so the pipeline order is `import` -> `pack-install` ->
+# `pack-install-bobr` -> `import-suppliers`.
+#
+# # Why some entries carry `display`
+#
+# Most names exist twice, once per engine. A `display` of `general ALT11 [flowseal·z2]` keeps the
+# `nfqws1` row addressable by the bare name and puts the engine inside the provenance bracket. The
+# suffix is data, not a rule: `general ALT2 + syndata` and `general FAKE TLS AUTO v2` have no z1 twin
+# and no suffix.
+
+[bands]
+"flowseal-z1" = [0, 999]
+"flowseal-z2" = [1000, 1199]
+"bobr-z2" = [1200, 1299]
+
+[source]
+# Reference only. The ported text is maintained in this repository; nothing is fetched or replaced
+# from this URL. The z1 bytes it points at are vendored under `fixtures/zapret/bat/`.
+repo = "https://github.com/Flowseal/zapret-discord-youtube"
+commit = "local-flowseal-z2-1.10.3"
+license = "MIT"
+
+
+[[strategy]]
+# `general-alt.bat`, vendored verbatim in `fixtures/zapret/bat/`.
+source = "flowseal"
+engine = "z2"
+name = "general ALT"
+slug = "flowseal-z2-general-alt"
+sort = 1000
+label = "flowseal"
+display = "general ALT [flowseal·z2]"
+
+[[strategy]]
+# `general-alt2.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT2"
+slug = "flowseal-z2-general-alt2"
+sort = 1005
+label = "flowseal"
+display = "general ALT2 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt2.bat` plus the syndata variant; no z1 twin of this name.
+source = "flowseal"
+engine = "z2"
+name = "general ALT2 + syndata"
+slug = "flowseal-z2-general-alt2-syndata"
+sort = 1010
+label = "flowseal"
+
+[[strategy]]
+# `general-alt3.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT3"
+slug = "flowseal-z2-general-alt3"
+sort = 1015
+label = "flowseal"
+display = "general ALT3 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt4.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT4"
+slug = "flowseal-z2-general-alt4"
+sort = 1020
+label = "flowseal"
+display = "general ALT4 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt5.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT5"
+slug = "flowseal-z2-general-alt5"
+sort = 1025
+label = "flowseal"
+display = "general ALT5 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt6.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT6"
+slug = "flowseal-z2-general-alt6"
+sort = 1030
+label = "flowseal"
+display = "general ALT6 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt7.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT7"
+slug = "flowseal-z2-general-alt7"
+sort = 1035
+label = "flowseal"
+display = "general ALT7 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt8.bat`, **corrected** (`ADR-0199`): `tcp_seq=2` -> `tcp_seq=1000` on the seven `fake`
+# steps. A two-byte shift parks the fake inside the stream, so the receiver keeps the fake's bytes and
+# the real ClientHello is lost. Measured: `harmful 0/9` before, `google 200` after.
+source = "flowseal"
+engine = "z2"
+name = "general ALT8"
+slug = "flowseal-z2-general-alt8"
+sort = 1040
+label = "flowseal"
+display = "general ALT8 [flowseal·z2]"
+
+[[strategy]]
+# Port of `general-alt9.bat`. The 1.9.4/1.9.5 duplicate pair is collapsed into this one entry; the
+# profile that only targeted the old upstream repository is dropped. Measured `reachable 9/9`.
+source = "flowseal"
+engine = "z2"
+name = "general ALT9"
+slug = "flowseal-z2-general-alt9"
+sort = 1045
+label = "flowseal"
+display = "general ALT9 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt10.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general ALT10"
+slug = "flowseal-z2-general-alt10"
+sort = 1050
+label = "flowseal"
+display = "general ALT10 [flowseal·z2]"
+
+[[strategy]]
+# `general-alt11.bat`, **corrected** (`ADR-0199`): the six `multisplit` steps lost
+# `repeats=8:tcp_ts=-600000`. `multisplit` sends the real payload, and the fooling set reaches it
+# because the step passes no explicit options (`lua/zapret-lib.lua:1233`), so the ClientHello went out
+# eight times with a rewritten timestamp. Measured: `harmful 0/9` before, `google 200` after.
+source = "flowseal"
+engine = "z2"
+name = "general ALT11"
+slug = "flowseal-z2-general-alt11"
+sort = 1055
+label = "flowseal"
+display = "general ALT11 [flowseal·z2]"
+
+[[strategy]]
+# Port of `general-alt12.bat`; the game-filter profiles are omitted (G4 capture-window cap).
+source = "flowseal"
+engine = "z2"
+name = "general ALT12"
+slug = "flowseal-z2-general-alt12"
+sort = 1060
+label = "flowseal"
+display = "general ALT12 [flowseal·z2]"
+
+[[strategy]]
+# Port of `general-alt13.bat`; the game-filter profiles are omitted (G4 capture-window cap).
+# `bobr/general ALT13 mod+TIMER` is this body plus the Lua watchdog, and is a separate pack.
+source = "flowseal"
+engine = "z2"
+name = "general ALT13"
+slug = "flowseal-z2-general-alt13"
+sort = 1065
+label = "flowseal"
+display = "general ALT13 [flowseal·z2]"
+
+
+[[strategy]]
+# Port of `general-exp.bat`; the game-filter profiles are omitted (G4 capture-window cap).
+source = "flowseal"
+engine = "z2"
+name = "general EXP"
+slug = "flowseal-z2-general-exp"
+sort = 1070
+label = "flowseal"
+display = "general EXP [flowseal·z2]"
+
+[[strategy]]
+# `general-fake-tls-auto.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO"
+slug = "flowseal-z2-general-fake-tls-auto"
+sort = 1075
+label = "flowseal"
+display = "general FAKE TLS AUTO [flowseal·z2]"
+
+[[strategy]]
+# `general-fake-tls-auto-alt.bat`, **corrected** (`ADR-0199`): `tcp_seq=2` -> `tcp_seq=1000` on the
+# twelve `fake`/`fakedsplit` steps, for the same reason as `general ALT8`. Measured: `harmful 0/9`
+# before, `google 200` after.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO ALT"
+slug = "flowseal-z2-general-fake-tls-auto-alt"
+sort = 1080
+label = "flowseal"
+display = "general FAKE TLS AUTO ALT [flowseal·z2]"
+
+[[strategy]]
+# `general-fake-tls-auto-alt2.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO ALT2"
+slug = "flowseal-z2-general-fake-tls-auto-alt2"
+sort = 1085
+label = "flowseal"
+display = "general FAKE TLS AUTO ALT2 [flowseal·z2]"
+
+[[strategy]]
+# `general-fake-tls-auto-alt3.bat`, **corrected** (`ADR-0199`): the six `multisplit` steps lost
+# `repeats=8:tcp_ts=-600000`, the same real-data fooling as `general ALT11`. Measured: `harmful 0/9`
+# before, `google 200` after.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO ALT3"
+slug = "flowseal-z2-general-fake-tls-auto-alt3"
+sort = 1090
+label = "flowseal"
+display = "general FAKE TLS AUTO ALT3 [flowseal·z2]"
+
+[[strategy]]
+# `general-fake-tls-auto.bat` v2, **corrected twice**: `tcp_ack` on the twelve `fake` steps now
+# carries `tcp_ts_up` (`ADR-0194`), and the six `multidisorder` steps lost
+# `tcp_ack=-66000:tcp_ts_up:repeats=11` entirely (`ADR-0199`) -- `multidisorder` sends the real
+# payload, and a forged ACK on a real segment is answered with a reset. `harmful 0/9` -> `google 200`.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO v2"
+slug = "flowseal-z2-general-fake-tls-auto-v2"
+sort = 1095
+label = "flowseal"
+
+[[strategy]]
+# `general-simple-fake.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general SIMPLE FAKE"
+slug = "flowseal-z2-general-simple-fake"
+sort = 1100
+label = "flowseal"
+display = "general SIMPLE FAKE [flowseal·z2]"
+
+[[strategy]]
+# `general-simple-fake-alt.bat`, **corrected** (`ADR-0199`): `tcp_seq=2` -> `tcp_seq=1000` on the
+# six `fake` steps, for the same reason as `general ALT8`. Measured: `harmful 0/9` before, `google 200` after.
+source = "flowseal"
+engine = "z2"
+name = "general SIMPLE FAKE ALT"
+slug = "flowseal-z2-general-simple-fake-alt"
+sort = 1105
+label = "flowseal"
+display = "general SIMPLE FAKE ALT [flowseal·z2]"
+
+[[strategy]]
+# `general-simple-fake-alt2.bat`, vendored verbatim.
+source = "flowseal"
+engine = "z2"
+name = "general SIMPLE FAKE ALT2"
+slug = "flowseal-z2-general-simple-fake-alt2"
+sort = 1110
+label = "flowseal"
+display = "general SIMPLE FAKE ALT2 [flowseal·z2]"

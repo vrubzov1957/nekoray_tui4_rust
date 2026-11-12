@@ -5273,7 +5273,7 @@ mod tests {
             provenance: StrategyProvenance::Pack {
                 pack_id: "2026.10.6".into(),
                 slug: "flowseal-z2-general-alt11".into(),
-                source: "zapret2-youtube-discord@7d5aec1".into(),
+                source: "flowseal-z2@local".into(),
                 license: "MIT".into(),
                 superseded: false,
             },

@@ -1,0 +1,48 @@
+pack_id = "2026.11.2-bobr"
+
+# The allowlist of the bobr pack: one strategy, `general ALT13 mod+TIMER [bobr]`.
+#
+# # Why a pack of one
+#
+# The Flowseal pack (`packaging/zapret-pack/flowseal/`) is the Flowseal `general*` lineage on
+# `nfqws2`. This strategy is that lineage *plus* a Lua module authored in this repository, so its
+# manifest (`upstream/bobr.toml`) records two origins and its licence is pinned separately. A pack is
+# the unit that carries one provenance, so it gets its own directory and artifact.
+#
+# # The band
+#
+# | Band | `sort_order` | Filled by |
+# |---|---|---|
+# | `flowseal-z1` | 0–999 | `fixtures/zapret/bat`, converted by `import` |
+# | `flowseal-z2` | 1000–1199 | `packaging/zapret-pack/flowseal/` |
+# | **`bobr-z2`** | **1200–1299** | **this pack** |
+# | community z1 | 1300+ | `fixtures/zapret/profile/<supplier>`, appended by `import-suppliers` |
+#
+# The pipeline is `import` -> `pack-install` -> `pack-install-bobr` -> `import-suppliers`.
+#
+# # The Lua module
+#
+# `lua` names the asset file the strategy ships. Its stem is the module's name and its exported
+# functions are read out of the bytes by the pack builder, so there is no second list of names to go
+# stale; G2 accepts a `--lua-desync` name that this module defines, and the compiler emits
+# `--lua-init=@/zapret/stallaware.lua` for it.
+
+[bands]
+"bobr-z2" = [1200, 1299]
+
+[source]
+# Reference only. The body is a port of Flowseal's `general ALT13` maintained in this repository;
+# the Lua half is ours. Nothing is fetched or replaced from this URL.
+repo = "https://github.com/Flowseal/zapret-discord-youtube"
+commit = "local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca"
+license = "MIT"
+
+
+[[strategy]]
+source = "bobr"
+engine = "z2"
+name = "general ALT13 mod+TIMER"
+slug = "bobr-z2-general-alt13-mod-timer"
+sort = 1200
+label = "bobr"
+lua = "stallaware.lua"

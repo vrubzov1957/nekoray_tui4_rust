@@ -1,7 +1,7 @@
 {
   "id": "4529a2f4-818b-815e-8110-ff3d9a334ebf",
   "name": "general SIMPLE FAKE ALT [flowseal·z2]",
-  "description": "general SIMPLE FAKE ALT (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5), converted from the zapret2 preset \"general SIMPLE FAKE ALT\"",
+  "description": "general SIMPLE FAKE ALT (https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3), converted from the zapret2 preset \"general SIMPLE FAKE ALT\"",
   "window": {
     "tcp": [
       "80",
@@ -87,9 +87,9 @@
   ],
   "provenance": {
     "kind": "pack",
-    "pack_id": "2026.11.3",
+    "pack_id": "2026.11.5",
     "slug": "flowseal-z2-general-simple-fake-alt",
-    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5",
+    "source": "https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3",
     "license": "MIT",
     "superseded": false
   },

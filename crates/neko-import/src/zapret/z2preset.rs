@@ -10,9 +10,9 @@
 //! --blob=tls_google:@bin/tls_…google.bin  # a named blob -> content-addressed asset
 //! --wf-tcp-out=80,443                     # the ONE capture window
 //! --wf-raw-part=@windivert.filter/…       # dropped (no IR field)
-//! --name=git.zapret.moe                   # a profile begins
+//! --name=profile-a                        # a profile begins
 //! --filter-tcp=443
-//! --hostlist=lists/git-zapret-moe.txt
+//! --hostlist=lists/list-test.txt
 //! --out-range=-d8
 //! --lua-desync=hostfakesplit:host=ozon.ru:tcp_ts=-1000:tcp_md5:repeats=4
 //! --new                                   # …and the next one
@@ -340,7 +340,7 @@ pub fn scan(text: &str, file: &str) -> Result<PresetRequirements, PresetError> {
         // The two corpora this parser reads differ here, and the measured difference is why the rule
         // is «`--new` separates» rather than «`--name` begins»: ZapretGUI's presets name every profile
         // (often in Cyrillic, `--name=Исключения домены (RU сайты)`), while
-        // `zapret2-youtube-discord`'s — the corpus the pack is vendored from — name **none** of them
+        // our Flowseal z2 corpus's — the presets the pack is built from — name **none** of them
         // and rely on `--new` alone. Requiring a name would reject all 19 allowlisted strategies over
         // a field the engine does not need; the IR does need one, so [`parse`] synthesises a
         // positional name where the source has none. See `docs/working/…26-working.md` §1.6.
@@ -1024,7 +1024,7 @@ mod tests {
 --blob=fake_default_udp:0x00000000000000000000000000000000\n\
 --name=first\n\
 --filter-tcp=443\n\
---hostlist=lists/git-zapret-moe.txt\n\
+--hostlist=lists/list-test.txt\n\
 --out-range=-d8\n\
 --lua-desync=hostfakesplit:host=ozon.ru:tcp_ts=-1000:tcp_md5:repeats=4\n\
 --new\n\
@@ -1056,7 +1056,7 @@ mod tests {
             .insert("quic_initial_www_google_com.bin", b"quic".to_vec())
             .expect("insert");
         assets
-            .insert("git-zapret-moe.txt", b"git.zapret.moe\n".to_vec())
+            .insert("list-test.txt", b"example.com\n".to_vec())
             .expect("insert");
         assets
             .insert("discord.txt", b"discord.com\n".to_vec())
@@ -1086,7 +1086,7 @@ mod tests {
         assert_eq!(first.filter.ports.len(), 1);
         assert_eq!(first.filter.ports[0].as_str(), "443");
         assert_eq!(first.filter.hostlist.len(), 1);
-        assert_eq!(first.filter.hostlist[0].name, "git-zapret-moe.txt");
+        assert_eq!(first.filter.hostlist[0].name, "list-test.txt");
         assert_eq!(
             first.steps,
             vec![
@@ -1477,10 +1477,10 @@ mod tests {
         let text = concat!(
             "--name=p\n",
             "--filter-tcp=443\n",
-            "--hostlist=lists/git-zapret-moe.txt\n",
+            "--hostlist=lists/list-test.txt\n",
             "--hostlist=lists/discord.txt\n",
             "--ipset=lists/discord.txt\n",
-            "--ipset=lists/git-zapret-moe.txt\n",
+            "--ipset=lists/list-test.txt\n",
             "--lua-desync=send:repeats=2\n",
         );
         let source = source("repeated");
@@ -1498,7 +1498,7 @@ mod tests {
             "both --hostlist lines must survive"
         );
         assert_eq!(filter.ipset.len(), 2, "both --ipset lines must survive");
-        assert_eq!(filter.hostlist[0].name, "git-zapret-moe.txt");
+        assert_eq!(filter.hostlist[0].name, "list-test.txt");
         assert_eq!(filter.hostlist[1].name, "discord.txt");
     }
 
@@ -1521,10 +1521,10 @@ mod tests {
             .insert("discord.txt", b"discord.com\n".to_vec())
             .expect("insert");
         let error = parse(GOLDEN, "golden.txt", &source, provenance, &mut assets)
-            .expect_err("git-zapret-moe.txt is not in this resolver");
+            .expect_err("list-test.txt is not in this resolver");
         assert_eq!(error.line, 14, "the line that referenced it");
         assert!(
-            error.message.contains("git-zapret-moe.txt"),
+            error.message.contains("list-test.txt"),
             "the message names the file: {}",
             error.message
         );

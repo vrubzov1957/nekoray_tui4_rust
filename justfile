@@ -68,13 +68,13 @@ zapret-lua-index-check:
 zapret-vendor-copy source:
     python3 scripts/zapret-vendor-copy.py --source {{source}}
 
-# Build the vendored strategy pack, `packaging/zapret-pack/pack-v1.jsonl.deflate`, from the pinned
+# Build the vendored strategy pack, `packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate`, from the pinned
 # preset corpus.
 #
 # **This is a maintainer task and CI must not run it.** The inputs are committed test data under
 # `fixtures/zapret2/` — the same status `fixtures/zapret/bat` has for the z1 importer — so the build
 # downloads nothing, and the two arguments exist for the one case that *does* read a checkout: a
-# maintainer re-vendoring from a fresh `zapret2-youtube-discord` clone passes that clone's
+# maintainer re-vendoring from a fresh Flowseal z1 checkout passes that checkout's
 # `presets/` and its `bin/`+`lists/` and nothing else changes.
 #
 # The defaults are the fixtures rather than empty because a recipe that silently builds from
@@ -108,6 +108,7 @@ zapret-pack-build presets="fixtures/zapret2/presets" assets="fixtures/zapret2/as
 # `zapret-pack-build` is the one it cannot.
 zapret-pack-check:
     cargo run -p xtask --locked -- zapret-pack-check
+    cargo run -p xtask --locked -- zapret-pack-check --curated packaging/zapret-pack/bobr/curated.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/bobr.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-bobr --out packaging/zapret-pack/bobr/bobr-v1.jsonl.deflate
 
 # The WARP engine, `usque`, from its pinned release and verified twice: the archive digest and the
 # extracted member's own.
@@ -145,7 +146,7 @@ upstreams: sing-box xray usque
 # and a published loopback port):
 #
 #   ecosystem (here)      doctor · build · status                the image
-#   catalog (here)        import · pack-install · import-suppliers · pack-install-zapretgui
+#   catalog (here)        import · pack-install · pack-install-bobr · import-suppliers
 #   the product           nekotui zapret exit up|down|status      which strategy, which port
 #   the container         packaging/zapret-ctr/entrypoint.sh      the rule, the resolver, nfqws
 #
@@ -257,46 +258,33 @@ zapret-ctr-build:
 # A real Flowseal checkout can be passed instead: `sh scripts/zapret-ctr.sh import <dir>`. Needs no
 # engine, no image and no carrier — importing writes a database and a catalog, never an engine.
 #
-# **Both engines, three suppliers' worth of order.** The z1 `.bat` corpus, Flowseal's z2 pack, the
-# other suppliers' z1 corpus and ZapretGUI's z2 pack have separate sources of truth, so they are four
-# script commands, but a user asking for "the strategies" means all of them.
+# **Both engines.** The z1 `.bat` corpus, the Flowseal z2 pack and the salvaged community z1 profiles
+# have separate sources of truth, so they are three script commands, but a user asking for "the
+# strategies" means all of them.
 #
 # **The sequence is the catalog's order.** `zapret_insert` orders an imported row by `MAX(sort_order)+10`
-# and pack entries carry their curated values (ADR-0090). The requested order — Flowseal z1, Flowseal
-# z2, bobr, another supplier z1, another supplier z2 — is exactly `import` -> `pack-install` ->
-# `pack-install-bobr` -> `import-suppliers` -> `pack-install-zapretgui`.
+# and pack entries carry their curated values (ADR-0090). The order — Flowseal z1, Flowseal z2, bobr,
+# community z1 — is exactly `import` -> `pack-install` -> `pack-install-bobr` -> `import-suppliers`.
 #
 # The bobr step sits *before* the suppliers' corpus and not after, because its band is 1200–1299 and an
-# imported row takes `MAX+10`: installed last it would land on top of the 149 appended rows, and the
-# catalog would read in an order nobody chose. Its pack is a file beside the binary, not an
-# `include_bytes!` constant, so it is installed with `--file` like the ZapretGUI one.
+# imported row takes `MAX+10`: installed last it would land on top of the appended community rows, and
+# the catalog would read in an order nobody chose. Its pack is a file beside the binary, not an
+# `include_bytes!` constant, so it is installed with `--file`.
 zapret-ctr-import home="package":
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-bobr
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import-suppliers
-    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
 
 # Convert the **other suppliers'** z1 corpus into a home, and nothing else.
 #
-# The third step of `zapret-ctr-import`, on its own: it imports the complete raw `winws1` corpus
-# (`fixtures/zapret/corpus/winws1/`, 149 profiles) in **one batch**, with `--supplier-prefix` giving
-# the nine `original_bolvan*` files their own supplier. Given an explicit directory instead, it falls
-# back to importing that directory under its own name. Separate because it has to run *after*
-# `pack-install` for the catalog's order to be Flowseal-first (ADR-0090). Needs no engine and no
-# image — importing writes a database and a catalog and never starts a runtime.
+# The third step of `zapret-ctr-import`, on its own: it imports every directory under
+# `fixtures/zapret/profile/` (the salvaged community z1 profiles, one directory per supplier) in one
+# batch. Separate because it has to run *after* `pack-install` for the catalog's order to be
+# Flowseal-first (ADR-0090). Needs no engine and no image — importing writes a database and a catalog
+# and never starts a runtime.
 zapret-ctr-import-suppliers home="package":
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import-suppliers
-
-# Build the separate ZapretGUI z2 pack: the two installer profiles that pass G2/G4 and add coverage.
-# Its source is pinned by the installer archive digest in `upstream/zapretgui-z2.toml`, not by the
-# Flowseal source manifest used by the embedded pack.
-zapretgui-z2-pack-build:
-    cargo run -p xtask --locked -- zapret-pack --curated packaging/zapret-pack/curated-zapretgui-z2.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/zapretgui-z2.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-zapretgui --out packaging/zapret-pack/zapretgui-z2-v1.jsonl.deflate
-
-# Install ZapretGUI's accepted z2 profiles and nothing else.
-zapretgui-z2-pack-install home="package":
-    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
 
 # Build the `bobr` pack: one strategy, `general ALT13 mod+TIMER [bobr]`.
 #
@@ -305,7 +293,7 @@ zapretgui-z2-pack-install home="package":
 # entry in `curated.toml`, whose header names one repository. The golden IR lands in
 # `fixtures/zapret2/ir-bobr/` and is what `zapret-pack-check` diffs.
 bobr-pack-build:
-    cargo run -p xtask --locked -- zapret-pack --curated packaging/zapret-pack/curated-bobr.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/bobr.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-bobr --out packaging/zapret-pack/bobr-v1.jsonl.deflate
+    cargo run -p xtask --locked -- zapret-pack --curated packaging/zapret-pack/bobr/curated.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/bobr.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-bobr --out packaging/zapret-pack/bobr/bobr-v1.jsonl.deflate
 
 # Install the bobr strategy and nothing else. Needs the pack built (`just bobr-pack-build`), because
 # this one is not embedded in the binary.
@@ -339,7 +327,6 @@ zapret-ctr-import-app:
     NEKOTUI_CTR_HOME=package {{ctr}} pack-install
     NEKOTUI_CTR_HOME=package {{ctr}} pack-install-bobr
     NEKOTUI_CTR_HOME=package {{ctr}} import-suppliers
-    NEKOTUI_CTR_HOME=package {{ctr}} pack-install-zapretgui
 
 # The three preparation recipes. They are **not** aliases and must not be merged:
 #
@@ -359,11 +346,10 @@ zapret-ctr-import-app:
 # followed by `just run-package` is the packaged flow, and `just zapret-ctr-setup dev` followed by
 # `just dev` is the development one.
 #
-# Only the **catalog** steps have a home — `import` (Flowseal z1), `pack-install` (Flowseal z2 and
-# the curated band), `import-suppliers` (the other suppliers' z1) and `pack-install-zapretgui`
-# (ZapretGUI z2). The carrier check, the build and the status report are about the ecosystem, and a
-# docker image is global to the daemon — so they run in the script's own default home and are not
-# repeated per home.
+# Only the **catalog** steps have a home — `import` (Flowseal z1), `pack-install` (Flowseal z2),
+# `pack-install-bobr` and `import-suppliers` (the salvaged community z1). The carrier check, the build
+# and the status report are about the ecosystem, and a docker image is global to the daemon — so they
+# run in the script's own default home and are not repeated per home.
 #
 # The `build` step builds the **exit image**, not the application. A machine that already has the
 # image (and a `dist/` binary) does not need it: `zapret-ctr-import-app` runs the four catalog steps
@@ -396,7 +382,6 @@ zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-bobr
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import-suppliers
-    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
     {{ctr}} status
 
 # Prepare the **DNS resolver's** ecosystem: the AdGuard Home image the resolver runs in, fetched by

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Copy the ZapretGUI installer's asset corpus into the repository.
+"""Copy the installer's asset and Lua corpus into the repository.
 
 The vendoring rule this script exists to enforce, stated once:
 
     An input that exists in a **public git repository** is copied by a script and pinned by a
     **commit**. An input that exists **only inside the distribution archive** is copied into the
-    repository and pinned by the **archive digest** — recorded in `upstream/zapretgui.toml`.
+    repository and pinned by the **archive digest**.
 
-Everything this script touches is in the second category, so every copy is recorded afterwards in
-that manifest. See `fixtures/zapret/README.md` ("Which inputs a script may fetch") for the rule and
-`scripts/zapret-vendor-candidates.py` for the gate funnel that decides which *presets* are worth
-having; this script is deliberately about the *files a preset names*, not about whether the preset
-is any good.
+Everything this script touches is in the second category. Iteration 72 removed the two preset corpora
+from its scope: the Flowseal strategies are vendored as `.bat` files from Flowseal's repository, and
+the salvaged community profiles are kept by hand under `fixtures/zapret/profile/`. This script now
+copies only the files a preset *names* — payload blobs, lists and Lua modules — not preset text.
 
 # What it never does
 
@@ -40,7 +39,6 @@ REPO = Path(__file__).resolve().parent.parent
 Z1_ASSETS = REPO / "fixtures" / "zapret" / "assets"
 Z2_ASSETS = REPO / "fixtures" / "zapret2" / "assets"
 Z2_LUA = REPO / "fixtures" / "zapret2" / "lua"
-CORPUS = REPO / "fixtures" / "zapret" / "corpus"
 
 # `.py` is a generator (`gen_chrome_ch.py`), not a payload; `.exe`/`.dll`/`.sys` are Windows
 # binaries our Linux exit cannot use.
@@ -124,10 +122,9 @@ def main() -> int:
     copier.copy_dir(source / "lists" / "base", [Z1_ASSETS, Z2_ASSETS / "lists"], "lists")
     # 3. Lua modules, vendored whole: they are what a future G2 extension would need.
     copier.copy_dir(source / "lua", [Z2_LUA], "lua")
-    # 4. The preset corpus, as **source**. Nothing imports these wholesale — the gate funnel
-    #    (`zapret-vendor-candidates.py`) is what decides which of them are worth having.
-    copier.copy_dir(source / "presets" / "winws1_builtin", [CORPUS / "winws1"], "winws1")
-    copier.copy_dir(source / "presets" / "winws2_builtin", [CORPUS / "winws2"], "winws2")
+    # 4. Preset text is deliberately **not** copied. The Flowseal `.bat` corpus is vendored from
+    #    Flowseal's public repository, and the salvaged community profiles are a hand-picked set;
+    #    neither is an installer payload.
 
     total = sum(size for _, size in copier.copied)
     print(f"copied    {len(copier.copied)} files ({total:,} bytes)")

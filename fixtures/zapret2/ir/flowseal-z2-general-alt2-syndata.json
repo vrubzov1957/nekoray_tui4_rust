@@ -1,7 +1,7 @@
 {
   "id": "383b15a2-de29-8b17-ae6e-302c483e4f19",
   "name": "general ALT2 + syndata [flowseal]",
-  "description": "general ALT2 + syndata (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5), converted from the zapret2 preset \"general ALT2 + syndata\"",
+  "description": "general ALT2 + syndata (https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3), converted from the zapret2 preset \"general ALT2 + syndata\"",
   "window": {
     "tcp": [
       "80",
@@ -92,9 +92,9 @@
   ],
   "provenance": {
     "kind": "pack",
-    "pack_id": "2026.11.3",
+    "pack_id": "2026.11.5",
     "slug": "flowseal-z2-general-alt2-syndata",
-    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5",
+    "source": "https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3",
     "license": "MIT",
     "superseded": false
   },

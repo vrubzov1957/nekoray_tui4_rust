@@ -308,7 +308,7 @@ def check_no_placeholders_or_shell() -> None:
 
 # ── The strategy pack's derived artifacts ──────────────────────────────────────────────────────
 #
-# Everything below reads the *committed* artifacts (`packaging/zapret-pack/curated.toml`,
+# Everything below reads the *committed* artifacts (`packaging/zapret-pack/flowseal/curated.toml`,
 # `pack-v1.jsonl.deflate`, `fixtures/zapret2/ir/*.json`) and holds them against each other. It is not
 # a substitute for `cargo run -p xtask -- zapret-pack-check`, which rebuilds them from the fixture
 # corpus through the real gates and compares the bytes; it is the part that needs no toolchain, so a
@@ -316,7 +316,7 @@ def check_no_placeholders_or_shell() -> None:
 # compiled.
 
 def _curated_toml() -> dict:
-    return tomllib.loads(read("packaging/zapret-pack/curated.toml"))
+    return tomllib.loads(read("packaging/zapret-pack/flowseal/curated.toml"))
 
 
 def _license_digest_matches(manifest: str, license_file: str) -> bool:
@@ -339,7 +339,7 @@ def _pack_matches_allowlist() -> bool:
     import zlib
 
     curated = _curated_toml()
-    raw = (ROOT / "packaging/zapret-pack/pack-v1.jsonl.deflate").read_bytes()
+    raw = (ROOT / "packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate").read_bytes()
     try:
         text = zlib.decompressobj(-15).decompress(raw).decode("utf-8")
     except (zlib.error, UnicodeDecodeError):
@@ -1728,18 +1728,18 @@ def check_dns_subsystem() -> None:
             # artifact, the other is the statement CI can run that the artifact matches its inputs.
             and "zapret-pack-build" in read("justfile")
             and "zapret-pack-check" in read("justfile")
-            and (ROOT / "packaging/zapret-pack/curated.toml").exists()
-            and (ROOT / "packaging/zapret-pack/pack-v1.jsonl.deflate").exists(),
+            and (ROOT / "packaging/zapret-pack/flowseal/curated.toml").exists()
+            and (ROOT / "packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate").exists(),
         ),
         (
             "the pack's source is pinned and the licence text it claims is the one committed",
             # §10.6 requires the builder to refuse when the pinned upstream has no licence file. This
             # upstream has none, so the refusal is enforced against our own copy: the manifest names
             # the file and its digest, and the digest is recomputed here rather than trusted.
-            (ROOT / "upstream/zapret2-youtube-discord.toml").exists()
+            (ROOT / "upstream/flowseal-z2.toml").exists()
             and (ROOT / "LICENSES/flowseal-zapret-discord-youtube.txt").exists()
             and _license_digest_matches(
-                "upstream/zapret2-youtube-discord.toml",
+                "upstream/flowseal-z2.toml",
                 "LICENSES/flowseal-zapret-discord-youtube.txt",
             ),
         ),
@@ -1756,11 +1756,11 @@ def check_dns_subsystem() -> None:
             # The pack's `[source]` is the provenance every packed strategy carries, so it has to name
             # the repository and the revision the fixtures were copied from — and the ADR that chose
             # that source rather than ZapretGUI has to be there for the reader who asks why.
-            read("packaging/zapret-pack/curated.toml").count("[[strategy]]") >= 18
-            and "7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5"
-            in read("packaging/zapret-pack/curated.toml")
-            and "7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5"
-            in read("upstream/zapret2-youtube-discord.toml")
+            read("packaging/zapret-pack/flowseal/curated.toml").count("[[strategy]]") >= 18
+            and "local-flowseal-z2-1.10.3"
+            in read("packaging/zapret-pack/flowseal/curated.toml")
+            and "local-flowseal-z2-1.10.3"
+            in read("upstream/flowseal-z2.toml")
             and (ROOT / "fixtures/zapret2/README.md").exists()
             and (ROOT / "packaging/zapret-pack/README.md").exists(),
         ),

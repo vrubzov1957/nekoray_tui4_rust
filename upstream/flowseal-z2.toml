@@ -1,0 +1,33 @@
+version = "local / flowseal-1.10.3"
+repository = "https://github.com/Flowseal/zapret-discord-youtube"
+revision = "local-flowseal-z2-1.10.3"
+license = "MIT"
+license_file = "LICENSES/flowseal-zapret-discord-youtube.txt"
+license_sha256 = "fe3983a1e91206ad1a530bcfae01fad207020cb61882edd62c1e3cb5f8d5d430"
+
+# The strategy corpus the Flowseal `zapret-pack` is built from.
+#
+# # A reference pin, not a fetch
+#
+# `fixtures/zapret2/presets/flowseal/` is **our** port of Flowseal's zapret1 `general*` strategies to
+# `nfqws2`; it is maintained in this repository and nothing here downloads, refreshes or replaces it
+# from the network. `repository` and `revision` are a reference so a reader can find the z1 originals:
+# the z1 bytes are vendored under `fixtures/zapret/bat/` from the same project at tag `1.10.3`
+# (`upstream/zapret.toml` pins the engine, `fixtures/zapret/README.md` the corpus digests).
+#
+# The `revision` is deliberately a local marker rather than a commit: there is no upstream commit that
+# contains this text, because `general ALT9`, `general ALT12` and `general ALT13` are adapted here and
+# six presets carry measured corrections (`ADR-0199`). A commit hash would claim a provenance the
+# bytes do not have.
+#
+# # The licence
+#
+# The Flowseal lineage is MIT (`(c) 2016-2026 bol-van`, `(c) 2024-2026 Flowseal`). The notice this
+# product ships is committed at `license_file` and pinned by digest; `xtask zapret-pack` refuses to
+# build when the file is missing or hashes differently. Nothing in the build fetches the upstream
+# notice.
+#
+# # What is not pinned here
+#
+# The engine, its Lua and the Lua ABI are `upstream/zapret2.toml`; the asset bytes are
+# `fixtures/zapret2/assets/`; the curated allowlist is `packaging/zapret-pack/flowseal/curated.toml`.

@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — iteration 72
+
+### The Flowseal pack is ours, and the vendor tree is split by role
+
+- **The untrusted zapret.moe host is gone from the product inputs.** `upstream/flowseal-z2.toml`
+  replaces the three installer/port manifests and names Flowseal's official repository **for
+  reference only** (`revision = "local-flowseal-z2-1.10.3"`, because the ported text is ours);
+  nothing fetches or self-replaces from it. The pack sources, `THIRD_PARTY_NOTICES`, the test
+  fixtures and the asset list that carried the host name were rewritten with it.
+- **`ALT9`, `ALT12` and `ALT13` are in the Flowseal zapret2 set.** `ALT9` is one entry (the
+  1.9.4/1.9.5 pair was one lineage); `ALT12`/`ALT13`/`EXP` are ports of the z1 `.bat` files, without their
+  `%GameFilterTCP%`/`%GameFilterUDP%` profiles (past the G4 capture-window cap). Pack `2026.11.4`:
+  **23 strategies, 67 assets, 127 885 bytes**; lint **24 of 24**.
+- **ZapretGUI's corpus is quarantined, not shipped.** The 149-file z1 installer tree and the
+  107-file z2 tree moved to `tmp/iteration-72-quarantine/`. Four profiles were kept because their
+  recipe is absent from Flowseal and they measured 9/9 (`FLARE1`, `YTDisBystro_31_1`,
+  `datanoackpadencapmidsldwssize`) or cover Discord voice (`discord_voice_dtls`). The
+  `original_bolvan*` files are ZapretGUI-authored despite the name and went with the rest.
+- **The tree is split by role.** `packaging/zapret-pack/flowseal/` and `…/bobr/` each hold one
+  `curated.toml` and one artifact; `fixtures/zapret/bat/` is the Flowseal z1 input,
+  `fixtures/zapret2/presets/` the z2 inputs, `fixtures/zapret/profile/<supplier>/` the salvaged
+  profiles. The ZapretGUI z2 pack, its recipes, its script command and its IR directory are gone;
+  the pipeline is `import` → `pack-install` → `pack-install-bobr` → `import-suppliers`.
+- **Deduplication is measured, not asserted.** `scripts/zapret-z1-dedup.py` ranks every non-Flowseal
+  z1 row against Flowseal on the catalog IR: 0 exact copies, 0 at token Jaccard ≥ 0.80, but every
+  ZapretGUI row shares its mechanism (`ops` = 1.000). The `_allsites` twins are 0.984–0.985 tokens
+  apart, which is the artificial inflation the purge removes.
+
 ## Unreleased — iteration 71
 
 ### `shift+o` points the system proxy at the cursor's AUX channel

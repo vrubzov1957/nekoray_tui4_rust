@@ -1,7 +1,7 @@
 {
   "id": "eb6f04fa-fbae-8392-8040-b830f0c613fe",
   "name": "general ALT13 mod+TIMER [bobr]",
-  "description": "general ALT13 mod+TIMER (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca), converted from the zapret2 preset \"general ALT13 mod+TIMER\"",
+  "description": "general ALT13 mod+TIMER (https://github.com/Flowseal/zapret-discord-youtube@local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca), converted from the zapret2 preset \"general ALT13 mod+TIMER\"",
   "window": {
     "tcp": [
       "443"
@@ -25,9 +25,9 @@
   ],
   "provenance": {
     "kind": "pack",
-    "pack_id": "2026.11.1-bobr",
+    "pack_id": "2026.11.2-bobr",
     "slug": "bobr-z2-general-alt13-mod-timer",
-    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca",
+    "source": "https://github.com/Flowseal/zapret-discord-youtube@local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca",
     "license": "MIT",
     "superseded": false
   },

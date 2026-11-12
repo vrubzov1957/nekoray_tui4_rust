@@ -72,7 +72,7 @@ enum Command {
         #[arg(long)]
         compat_only: bool,
     },
-    /// Build `packaging/zapret-pack/pack-v1.jsonl.deflate`, the vendored strategy pack.
+    /// Build `packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate`, the vendored strategy pack.
     ///
     /// The counterpart of `zapret-lua-index` for the other half of the z2 pipeline: that command
     /// pins the *functions* a preset may call, this one turns the presets themselves into the artifact
@@ -303,7 +303,7 @@ async fn main() -> Result<()> {
                 zapret2_fakes: args.zapret2_fakes,
                 source_manifest: args
                     .source
-                    .unwrap_or_else(|| PathBuf::from("upstream/zapret2-youtube-discord.toml")),
+                    .unwrap_or_else(|| PathBuf::from("upstream/flowseal-z2.toml")),
                 lua_index: args
                     .lua_index
                     .unwrap_or_else(|| PathBuf::from(zapret_pack::LUA_INDEX_PATH)),
@@ -330,7 +330,7 @@ async fn main() -> Result<()> {
                 zapret2_fakes: args.zapret2_fakes,
                 source_manifest: args
                     .source
-                    .unwrap_or_else(|| PathBuf::from("upstream/zapret2-youtube-discord.toml")),
+                    .unwrap_or_else(|| PathBuf::from("upstream/flowseal-z2.toml")),
                 lua_index: args
                     .lua_index
                     .unwrap_or_else(|| PathBuf::from(zapret_pack::LUA_INDEX_PATH)),

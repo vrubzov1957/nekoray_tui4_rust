@@ -733,7 +733,7 @@ mod tests {
             ("discord.media (voice RTC)", "discord-media-voice-rtc"),
             ("rutor.info (.is)", "rutor-info-is"),
             ("Twitter/X", "twitter-x"),
-            ("git.zapret.moe", "git-zapret-moe"),
+            ("profile-a", "profile-a"),
             ("Roblox TCP", "roblox-tcp"),
         ] {
             assert_eq!(canonical_label(name), expected, "from {name:?}");

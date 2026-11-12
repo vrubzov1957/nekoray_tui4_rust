@@ -1,7 +1,7 @@
 {
   "id": "82cc197e-5dc7-80df-afdb-825257228278",
   "name": "general ALT8 [flowseal·z2]",
-  "description": "general ALT8 (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5), converted from the zapret2 preset \"general ALT8\"",
+  "description": "general ALT8 (https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3), converted from the zapret2 preset \"general ALT8\"",
   "window": {
     "tcp": [
       "80",
@@ -87,9 +87,9 @@
   ],
   "provenance": {
     "kind": "pack",
-    "pack_id": "2026.11.3",
+    "pack_id": "2026.11.5",
     "slug": "flowseal-z2-general-alt8",
-    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5",
+    "source": "https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3",
     "license": "MIT",
     "superseded": false
   },

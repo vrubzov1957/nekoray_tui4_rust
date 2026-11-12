@@ -131,7 +131,7 @@ pub struct ZapretPackPreview {
 
 /// The vendored strategy pack, embedded in this binary (handbook §20.2, §20.3; ADR-0081).
 ///
-/// `xtask zapret-pack` builds `packaging/zapret-pack/pack-v1.jsonl.deflate` from the pinned corpus
+/// `xtask zapret-pack` builds `packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate` from the pinned corpus
 /// and commits it; this is that file, so a user gets the strategies offline from the release they
 /// already downloaded. It is **not** in the archive as a separate file (§20.2) — embedding it is what
 /// makes `nekotui zapret pack install` work with no argument and no network.
@@ -139,7 +139,7 @@ pub struct ZapretPackPreview {
 /// The path is relative to this source file: `crates/neko-control/src/zapret.rs` → repo root is three
 /// levels up. A build whose pack is missing fails here rather than at install time.
 pub const EMBEDDED_PACK: &[u8] =
-    include_bytes!("../../../packaging/zapret-pack/pack-v1.jsonl.deflate");
+    include_bytes!("../../../packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate");
 
 impl ZapretPackPreview {
     /// Decode `bytes` far enough to describe the pack. Writes nothing.

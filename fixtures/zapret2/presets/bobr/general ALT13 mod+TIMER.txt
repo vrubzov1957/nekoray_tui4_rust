@@ -25,7 +25,7 @@
 #      four pinned modules and wrong for this one; the product carries it as data instead
 #      (`Nfqws2Program::lua`), materialises it beside the blobs and emits
 #      `--lua-init=@/zapret/stallaware.lua` itself. The line is kept here so the preset says what it
-#      needs, and `packaging/zapret-pack/curated-bobr.toml` is where the file is named.
+#      needs, and `packaging/zapret-pack/bobr/curated.toml` is where the file is named.
 #   2. `stall_arm:after_ms=3000:goal=65536` — the first instance of p1: one timer per connection,
 #      armed on the outgoing ClientHello.
 #   3. `stall_progress` — **both directions**, in the same profile. Inbound payload bytes count

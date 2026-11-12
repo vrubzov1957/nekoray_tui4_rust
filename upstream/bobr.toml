@@ -11,8 +11,8 @@
 #
 # # The preset half
 #
-# The body is Flowseal's `general ALT13` as the vendored `zapret2-youtube-discord` revision carries it
-# (`upstream/zapret2-youtube-discord.toml`, `7d5aec1`), plus the three changes the measurement needed:
+# The body is our Flowseal `general ALT13` port (`fixtures/zapret2/presets/bobr/`, curated by
+# `packaging/zapret-pack/bobr/curated.toml`), plus the three changes the measurement needed:
 # the stall instances, the `--in-range`/`--payload` pair that makes them run in both directions, and
 # the two `--wf-*-out` window flags the container needs to render a rule from (G4). The licence is
 # therefore that lineage's MIT text, pinned by digest exactly as the Flowseal pack pins it — a pack
@@ -33,7 +33,7 @@
 # exact bytes the pack was built from, which is what a reproducible artifact needs (`handbook §22.7`),
 # and it changes whenever the preset changes.
 version = "2.11 / bobr-1"
-repository = "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git"
+repository = "https://github.com/Flowseal/zapret-discord-youtube"
 revision = "local-c9be589ea128d54d06f2913819c21764bb65399891d776bea365c5af49b7adca"
 license = "MIT"
 license_file = "LICENSES/flowseal-zapret-discord-youtube.txt"

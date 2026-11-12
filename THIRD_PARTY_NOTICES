@@ -110,22 +110,19 @@ test data; they are not part of any release bundle. `fixtures/zapret/README.md` 
 and the refresh procedure.
 
 zapret2 strategy corpus (test data only, and **embedded in the binary**)
-Upstream: https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord
-Pinned revision: 7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5
+Reference: https://github.com/Flowseal/zapret-discord-youtube (tag 1.10.3)
+Maintained in this repository: the nfqws2 ports in `fixtures/zapret2/presets/flowseal/`
 License: MIT (see LICENSES/flowseal-zapret-discord-youtube.txt)
-These `presets/*.txt` files, payload blobs and list files are committed under `fixtures/zapret2/`
-as golden test data, and the 19 curated strategies are **converted into
-`packaging/zapret-pack/pack-v1.jsonl.deflate`, which is embedded in the product**. So this corpus
-differs from every other third-party input above: its bytes ship inside the release.
+The strategy text is **ours**: these `presets/*.txt` files are the nfqws2 ports maintained in this
+repository, adapted from Flowseal's zapret1 strategies at tag 1.10.3 (see
+`fixtures/zapret/bat/`). The payload blobs and list files they reference are committed under
+`fixtures/zapret2/` as golden test data. The 22 curated strategies are **converted into
+`packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate`, which is embedded in the product**. So this
+corpus differs from every other third-party input above: its bytes ship inside the release.
 
-The upstream repository ships **no** licence file — measured, and `grep -ri 'лиценз\|MIT'` over its
-`*.md`, `*.bat`, `*.txt` and `*.lua` returns nothing. The MIT notice this product ships is therefore
-taken from the vendoring collection's `00-licenses/` policy for this source and is committed as
-`LICENSES/flowseal-zapret-discord-youtube.txt`; `upstream/zapret2-youtube-discord.toml` pins that file
-by SHA-256 and `xtask zapret-pack` refuses to build when the two disagree. Handbook §10.6 requires the
-builder to refuse an unlicensed source, and that refusal is enforced against our own copy instead — a
-recorded deviation, in `docs/adr/ADR-0081-a-vendored-strategy-is-named-source-engine-upstream-name.md`
-and in the pack's own `source.license` field, rather than papered over.
+The Flowseal lineage is MIT. `LICENSES/flowseal-zapret-discord-youtube.txt` is the notice this
+product ships; `upstream/flowseal-z2.toml` pins it by SHA-256 and `xtask zapret-pack` refuses to
+build when the two disagree.
 
 `fixtures/zapret2/README.md` records the per-file digests, the source pivot and its cost, and the
 refresh procedure. `packaging/zapret-pack/README.md` records the pack's format and why its asset table

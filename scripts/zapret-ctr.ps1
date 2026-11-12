@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import,
-    pack-install, import-suppliers, pack-install-zapretgui, dns-setup, status.
+    pack-install, pack-install-bobr, import-suppliers, dns-setup, status.
 
 .DESCRIPTION
     The Windows half of `scripts/zapret-ctr.sh`, and it exists because the container runtime is not the
@@ -11,10 +11,10 @@
     the platform's own terms rather than pretending one script can drive both.
 
     The commands are the POSIX script's, one for one: carrier, doctor, repair, build, import,
-    pack-install, import-suppliers, pack-install-zapretgui, dns-setup, status, shell, nekotui (and
-    help). The six that touch a **home** are `import`, `pack-install`, `import-suppliers`,
-    `pack-install-zapretgui`, `dns-setup` and `nekotui`: the four catalog commands write the same
-    home's rows (Flowseal z1 → Flowseal z2 → other suppliers' z1 → ZapretGUI z2, ADR-0090),
+    pack-install, pack-install-bobr, import-suppliers, dns-setup, status, shell, nekotui (and
+    help). The six that touch a **home** are `import`, `pack-install`, `pack-install-bobr`,
+    `import-suppliers`, `dns-setup` and `nekotui`: the four catalog commands write the same
+    home's rows (Flowseal z1 → Flowseal z2 → bobr → community z1, ADR-0090),
     `dns-setup` writes the resolver's seed config, and `nekotui` runs the product in it. All six read
     `NEKOTUI_CTR_HOME` exactly as the POSIX script does — `package`, `dev`, `ctr` or a directory —
     because a home named in one script and spelled in the other is how a catalog ends up where
@@ -44,8 +44,8 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: carrier, doctor, repair, build, import, pack-install, import-suppliers,
-    pack-install-zapretgui, dns-setup, status, shell, nekotui, help. Defaults to `doctor`. `carrier`
+    One of: carrier, doctor, repair, build, import, pack-install, pack-install-bobr,
+    import-suppliers, dns-setup, status, shell, nekotui, help. Defaults to `doctor`. `carrier`
     starts the native WSL2 `dockerd` the zapret commands then talk to.
 
 .EXAMPLE
@@ -1367,70 +1367,36 @@ function Invoke-PackInstall {
     Invoke-Product -Arguments @('zapret', 'pack', 'install')
 }
 
-# Convert the **other suppliers'** z1 corpus into the home `NEKOTUI_CTR_HOME` names — the same
-# `cmd_import_suppliers` the POSIX script runs, and the third step of the catalog pipeline.
+# Convert the salvaged community z1 profiles into the home `NEKOTUI_CTR_HOME` names — the same
+# `cmd_import_suppliers` the POSIX script runs, and the third catalog step.
 #
 # It must run *after* `pack-install`, not before: `zapret_insert` orders rows by
-# `MAX(sort_order)+10`, so the sequence of calls is the catalog's order, and the requested order is
-# Flowseal z1 -> Flowseal z2 -> other suppliers' z1 -> ZapretGUI z2 (ADR-0090). Folding this into
-# `import` would put another supplier ahead of Flowseal's z2.
+# `MAX(sort_order)+10`, so the sequence of calls is the catalog's order, and the order is
+# Flowseal z1 -> Flowseal z2 -> bobr -> community z1 (ADR-0090).
 #
-# The default source is the complete raw `fixtures/zapret/corpus/winws1/` (149 profiles), imported in
-# one batch with `original_bolvan*` labelled `bolvan` and the rest `zapretgui`. An explicit directory
-# keeps the one-directory-per-supplier contract. A rejected source file is reported, not fatal: the
-# batch exit is non-zero when any file failed, and the other files still belong in the catalog.
+# Every directory under `fixtures/zapret/profile/` is one supplier; the directory name is passed with
+# `--supplier` instead of being inferred from a file name. The old flat installer corpus was removed in
+# iteration 72. A rejected source file is reported, not fatal: the batch exit is non-zero when any file
+# failed, and the other files still belong in the catalog.
 function Invoke-ImportSuppliers {
     $sourceRoot = if ($Rest.Count -gt 0) { $Rest[0] } else { 'fixtures/zapret/profile' }
     $tag = if ($env:NEKOTUI_CTR_PROFILE_TAG) { $env:NEKOTUI_CTR_PROFILE_TAG } else { '21.1.1.7' }
     Write-Home
     Say "database $(Get-ProductPath db)"
     Say "catalog  $(Get-ProductPath zapret-catalog)"
-    if ($sourceRoot -eq 'fixtures/zapret/profile' -and (Test-Path 'fixtures/zapret/corpus/winws1' -PathType Container)) {
+    foreach ($dir in @(Get-ChildItem -Path $sourceRoot -Directory -ErrorAction SilentlyContinue)) {
         Say ''
-        Say "the complete ZapretGUI z1 corpus (149 nfqws profiles, tag $tag)"
+        Say "the $($dir.Name) corpus (nfqws profiles, tag $tag)"
         Invoke-Product -Arguments @(
-            'zapret', 'import', 'fixtures/zapret/corpus/winws1',
+            'zapret', 'import', $dir.FullName,
             '--assets', 'fixtures/zapret/assets',
             '--tag', $tag,
-            '--supplier', 'zapretgui',
-            '--supplier-prefix', 'original_bolvan=bolvan'
+            '--supplier', $dir.Name
         )
-        if ($LASTEXITCODE -ne 0) { Say 'some corpus files were rejected (see the reasons above)' }
-    } else {
-        foreach ($dir in @(Get-ChildItem -Path $sourceRoot -Directory -ErrorAction SilentlyContinue)) {
-            Say ''
-            Say "the $($dir.Name) corpus (nfqws profiles, tag $tag)"
-            Invoke-Product -Arguments @(
-                'zapret', 'import', $dir.FullName,
-                '--assets', 'fixtures/zapret/assets',
-                '--tag', $tag,
-                '--supplier', $dir.Name
-            )
-            if ($LASTEXITCODE -ne 0) { Say "rejected supplier directory $($dir.FullName)" }
-        }
+        if ($LASTEXITCODE -ne 0) { Say "rejected supplier directory $($dir.FullName)" }
     }
     Say ''
     Invoke-Product -Arguments @('zapret', 'list')
-}
-
-# Install ZapretGUI's accepted z2 pack — the last catalog step, after its z1 corpus.
-#
-# This is a separate pack because its source is the installer archive pinned by
-# `upstream/zapretgui-z2.toml`, not the Flowseal git source in the embedded pack. The file is built by
-# `just zapretgui-z2-pack-build`; the path is overridable for a staged release.
-function Invoke-PackInstallZapretgui {
-    $pack = if ($env:NEKOTUI_ZAPRETGUI_Z2_PACK) {
-        $env:NEKOTUI_ZAPRETGUI_Z2_PACK
-    } else {
-        'packaging/zapret-pack/zapretgui-z2-v1.jsonl.deflate'
-    }
-    if (-not (Test-Path $pack -PathType Leaf)) {
-        Die "ZapretGUI z2 pack is missing: $pack (run 'just zapretgui-z2-pack-build')"
-    }
-    Write-Home
-    Say "database $(Get-ProductPath db)"
-    Say ''
-    Invoke-Product -Arguments @('zapret', 'pack', 'install', '--file', $pack)
 }
 
 # A shell inside a running exit, for debugging. Not part of the normal flow: the exit has no agent and
@@ -1585,10 +1551,9 @@ switch ($Command.ToLowerInvariant()) {
     # The z2 half of the catalog: the vendored pack the binary carries, composed by the recipes with
     # `import` so that a prepared home holds both engines' strategies rather than only the z1 corpus.
     'pack-install' { Invoke-PackInstall; $exit = $LASTEXITCODE }
-    # The other suppliers' z1 corpus, then the separate ZapretGUI z2 pack. Both run *after* the two
+    # The salvaged community z1 profiles. Runs *after* the two
     # Flowseal layers because the order of these calls is the catalog's order (ADR-0090).
     'import-suppliers' { Invoke-ImportSuppliers; $exit = $LASTEXITCODE }
-    'pack-install-zapretgui' { Invoke-PackInstallZapretgui; $exit = $LASTEXITCODE }
     # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
     # other half of `just net-ctr-setup`. `$LASTEXITCODE` rather than a return value because the
     # function lets the product's output through, exactly as `import` and `nekotui` do.
@@ -1600,6 +1565,6 @@ switch ($Command.ToLowerInvariant()) {
     { $_ -in @('export', 'up', 'down') } {
         Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, pack-install, import-suppliers, pack-install-zapretgui, dns-setup, status, shell, nekotui)" }
+    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, pack-install, import-suppliers, pack-install-bobr, dns-setup, status, shell, nekotui)" }
 }
 exit $exit

@@ -12,7 +12,7 @@ license_sha256 = "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b8806
 # Unlike every other manifest in this directory, this one is **not fetched, not built, and not
 # checked by anything**. Nothing in the workspace reads it. It exists so that a reader who finds
 # `docs/reference/tachyon/` can see where the text came from, which revision, and under what licence —
-# the same question `upstream/zapret2-youtube-discord.toml` answers for the strategy corpus.
+# the same question `upstream/flowseal-z2.toml` answers for the strategy corpus.
 #
 # Tachyon is a different project: an OpenWrt ucode daemon with a LuCI frontend. We share neither code
 # nor design with it. What we do share is the problem — DPI evasion via `nfqws`/`nfqws2` — and its

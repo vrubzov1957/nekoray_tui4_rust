@@ -547,19 +547,11 @@ fn tokenize_profile(src: &str, options: &ConvertOptions<'_>) -> Result<Vec<Token
 /// (it has a column — ADR-0085 decision 1).
 pub const FLOWSEAL_SOURCE: &str = "flowseal";
 
-/// The supplier for the `winws1` profile-format presets vendored from `ZapretGUI`'s distribution.
+/// The supplier for the `winws1` profile-format presets salvaged from `ZapretGUI`'s distribution.
 ///
-/// `ZapretGUI` **republishes** as well as writes, so this is not the supplier of every file in
-/// `fixtures/zapret/profile/` — see [`BOLVAN_SOURCE`].
+/// Iteration 72 kept four of these and quarantined the rest; the `original_bolvan*` files are gone
+/// because they were ZapretGUI-authored despite the name, not bol-van's own presets.
 pub const ZAPRETGUI_SOURCE: &str = "zapretgui";
-
-/// The supplier for the presets `ZapretGUI` ships under its `original_bolvan_*` names.
-///
-/// Those names state their own authorship ("original bol-van v2"), and the recipes match bol-van's
-/// own published examples, so `ZapretGUI` is the *distributor* here rather than the author — which
-/// is exactly the distinction ADR-0081 draws when it puts the author in the name and the
-/// distribution in the provenance.
-pub const BOLVAN_SOURCE: &str = "bolvan";
 
 /// The display name of a converted strategy: `<upstream name> [<source>]`, e.g.
 /// `general ALT11 [flowseal]`.
@@ -2592,9 +2584,8 @@ fn slug(source_file: &str) -> String {
 mod tests {
     use super::*;
     use crate::zapret::test_support::{
-        all_bat_fixtures, all_corpus_profiles, all_profile_fixtures, convert_corpus_profile,
-        convert_fixture, convert_profile_fixture, fixture_assets, golden_assets, profile_supplier,
-        upstream_name,
+        all_bat_fixtures, all_profile_fixtures, convert_fixture, convert_profile_fixture,
+        fixture_assets, golden_assets, profile_supplier, upstream_name,
     };
 
     #[test]
@@ -2669,14 +2660,10 @@ mod tests {
             !fixtures.is_empty(),
             "the profile corpus is committed, so this cannot pass vacuously"
         );
-        // Both suppliers must be represented, or the corpus could quietly shrink to one of them and
-        // the `[supplier]` bracket would look correct while proving nothing about the second.
-        for supplier in ["bolvan", "zapretgui"] {
-            assert!(
-                fixtures.iter().any(|name| name.starts_with(supplier)),
-                "no preset is published under {supplier}; corpus: {fixtures:?}"
-            );
-        }
+        assert!(
+            fixtures.iter().any(|name| name.starts_with("zapretgui/")),
+            "no preset is published under zapretgui; corpus: {fixtures:?}"
+        );
         for name in &fixtures {
             let converted = convert_profile_fixture(name)
                 .unwrap_or_else(|error| panic!("{name} should convert: {error}"));
@@ -2698,12 +2685,12 @@ mod tests {
     }
 
     #[test]
-    fn the_badsum_test_profile_carries_the_duplicate_layer() {
-        // `--dup=2 --dup-cutoff=n3` beside a `multisplit`, which is the combination that makes this
-        // preset worth vendoring: it is the recorded tunnel-safe recipe plus a duplicate layer that
+    fn the_salvaged_youtube_profile_carries_the_duplicate_layer() {
+        // `--dup=2 --dup-cutoff=n3` beside a `syndata`/`multisplit`, which is the combination that
+        // makes this preset worth keeping: the recorded RTMPS recipe plus a duplicate layer that
         // copies a *real* packet rather than fabricating one.
         let converted =
-            convert_profile_fixture("bolvan/original_bolvan_v2_badsum_test.txt").expect("converts");
+            convert_profile_fixture("zapretgui/YTDisBystro_31_1.txt").expect("converts");
         let dup = converted
             .spec
             .profiles
@@ -2835,29 +2822,29 @@ mod tests {
         assert!(single.spec.profiles[0].filter.hostlist_domains.is_empty());
     }
 
-    /// The property the install pipeline depends on: every file the pipeline walks converts.
+    /// The property the install pipeline depends on: every salvaged profile converts.
     ///
     /// `import-suppliers` installs what converts and reports the rest, so a file that stops
-    /// converting is a strategy that quietly disappears from a user's catalog. Fourteen files were
-    /// rejected when this rule was written and each had a reason the engine does not share; this test
-    /// is what keeps the number at zero without anyone reading the log.
+    /// converting is a strategy that quietly disappears from a user's catalog. Iteration 72 reduced
+    /// this corpus to the four profiles that are genuinely not Flowseal duplicates; a fifth arrives
+    /// only with a measurement and a reason.
     #[test]
-    fn the_whole_installer_corpus_converts() {
-        let names = all_corpus_profiles();
+    fn the_salvaged_community_corpus_converts() {
+        let names = all_profile_fixtures();
         assert_eq!(
             names.len(),
-            149,
-            "the vendored winws1 corpus changed size; update this and the report"
+            4,
+            "the salvaged profile corpus changed size; update this and the report"
         );
         let mut failures: Vec<String> = Vec::new();
         for name in &names {
-            if let Err(error) = convert_corpus_profile(name) {
+            if let Err(error) = convert_profile_fixture(name) {
                 failures.push(format!("{name}: {error}"));
             }
         }
         assert!(
             failures.is_empty(),
-            "{} of {} corpus files did not convert:\n{}",
+            "{} of {} profiles did not convert:\n{}",
             failures.len(),
             names.len(),
             failures.join("\n")
@@ -3074,24 +3061,6 @@ mod tests {
             "{:?}",
             converted.warnings
         );
-    }
-
-    #[test]
-    fn the_shipped_bystro_preset_carries_the_placeholder() {
-        // The unit test above proves the rule; this proves the corpus actually contains the value
-        // it exists for. `bystro292_1` and `_2` are the only two files in the pinned corpus with a
-        // placeholder, and they are imported, so a re-pin that drops the line should be noticed.
-        for name in ["bystro292_1.txt", "bystro292_2.txt"] {
-            let converted = convert_corpus_profile(name).expect("converts");
-            assert!(
-                converted
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.code == ConvertWarningCode::PlaceholderValue),
-                "{name} no longer reports a placeholder: {:?}",
-                converted.warnings
-            );
-        }
     }
 
     #[test]

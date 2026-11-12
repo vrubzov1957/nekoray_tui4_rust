@@ -35,7 +35,8 @@ fn fixtures() -> PathBuf {
 /// file on disk is exactly what a user passes with `--file`, so this is the artifact under test rather
 /// than a copy of it.
 fn pack_file() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/zapret-pack/pack-v1.jsonl.deflate")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate")
 }
 
 /// A private application root, so the test writes to a temporary directory and never to the
@@ -284,7 +285,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
 
     // What the pack says it is, before anything is written.
     let preview = ZapretPackPreview::decode(&bytes).expect("decode the pack");
-    assert_eq!(preview.pack_id, "2026.11.3");
+    assert_eq!(preview.pack_id, "2026.11.5");
     assert_eq!(preview.format, 1);
     // The Lua compatibility level is the one thing that makes a pack installable at all: a pack built
     // for another Lua names functions this image does not have.
@@ -292,7 +293,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         preview.lua_compat,
         neko_runtime::zapret::lua_index::LuaIndex::embedded().compat_ver()
     );
-    assert_eq!(preview.strategies, 19, "the MVP allowlist");
+    assert_eq!(preview.strategies, 23, "the Flowseal allowlist");
 
     // `true`: this test is about idempotency and about not touching the imported rows, so it
     // installs the whole allowlist. What the filter leaves out is its own test.
@@ -300,27 +301,27 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         .pack_install_filtered(&bytes, true)
         .await
         .expect("install the pack");
-    assert_eq!(first.pack_id, "2026.11.3");
+    assert_eq!(first.pack_id, "2026.11.5");
     assert_eq!(first.group_name, "zapret");
     assert!(
         !first.group_created,
         "the corpus import created the group, and the pack joins it rather than making a second one"
     );
-    assert_eq!(first.added, 19, "every allowlisted strategy is new");
+    assert_eq!(first.added, 23, "every allowlisted strategy is new");
     assert_eq!(first.replaced, 0);
     assert_eq!(first.unchanged, 0);
     assert_eq!(first.superseded, 0);
     assert_eq!(
-        first.assets, 59,
+        first.assets, 67,
         "one line per distinct digest in the corpus"
     );
     assert!(
-        first.summary().contains("добавлено 19"),
+        first.summary().contains("добавлено 23"),
         "the CLI's sentence is the report: {}",
         first.summary()
     );
 
-    // H9 — the second install of the same pack changes nothing. `added == 19` here would mean the
+    // H9 — the second install of the same pack changes nothing. `added == 23` here would mean the
     // catalog doubled, which is exactly what resolving a strategy by name cannot survive.
     let second = service
         .pack_install_filtered(&bytes, true)
@@ -328,7 +329,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         .expect("a second install is harmless");
     assert_eq!(second.added, 0);
     assert_eq!(second.replaced, 0);
-    assert_eq!(second.unchanged, 19, "the rows already match their IR");
+    assert_eq!(second.unchanged, 23, "the rows already match their IR");
     assert_eq!(second.superseded, 0);
     assert_eq!(second.group_id, first.group_id);
 
@@ -336,7 +337,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
     // question, and what tells a z1 strategy from a z2 one is its engine, not its group.
     let catalog = service.catalog().await.expect("read the catalog");
     assert_eq!(catalog.groups.len(), 1, "still one group, not two");
-    assert_eq!(catalog.strategy_count(), 22 + 19);
+    assert_eq!(catalog.strategy_count(), 22 + 23);
     assert!(
         catalog.duplicated_names().is_empty(),
         "no name is held twice: {:?}",
@@ -497,100 +498,53 @@ async fn a_group_of_another_kind_is_refused() {
     );
 }
 
-/// A corpus that holds two authors in one directory imports in **one** batch, each file labelled
-/// with its own supplier.
-///
-/// This is the rule that replaced one `import` process per file. The installer's `winws1_builtin`
-/// tree is flat and 149 files wide, and nine of its files are `ZapretGUI`'s republication of
-/// bol-van's presets — so a batch that could name only one supplier would either mislabel them or
-/// force the caller back to 149 spawns, which is what made the install read as a hang. The test also
-/// pins the corpus-wide conversion count, because this is the command a user's catalog is built by.
-#[tokio::test]
-async fn a_corpus_of_two_authors_imports_in_one_batch() {
-    let temp = TempRoot::new("mixed-suppliers");
-    let mut service = temp.service();
-    let defaults = ZapretImportDefaults {
-        group: None,
-        upstream_tag: Some("21.1.1.7".to_owned()),
-        extra_asset_dirs: vec![fixtures().join("assets")],
-        source: Some("zapretgui".to_owned()),
-        source_prefixes: vec![("original_bolvan".to_owned(), "bolvan".to_owned())],
-        include_skipped: true,
-    };
-
-    let batch = service
-        .import_directory(&fixtures().join("corpus").join("winws1"), &defaults)
-        .await
-        .expect("import the complete z1 corpus in one batch");
-
-    assert_eq!(batch.total(), 149, "the corpus is 149 files");
-    assert!(
-        batch.failed.is_empty(),
-        "every corpus file must convert; failures: {:?}",
-        batch.failed
-    );
-    for imported in &batch.imported {
-        let expected = if imported.source_file.starts_with("original_bolvan") {
-            "bolvan"
-        } else {
-            "zapretgui"
-        };
-        assert!(
-            imported.name.ends_with(&format!("[{expected}]")),
-            "{} imported as {:?}, expected the {expected} supplier",
-            imported.source_file,
-            imported.name
-        );
-    }
-}
-
-/// The second z1 input format imports through the same path as the first, for two suppliers at once.
+/// The second z1 input format imports through the same path as the first.
 ///
 /// `fixtures/zapret/profile/<supplier>/` holds `nfqws` profiles rather than `.bat` scripts. This is
 /// the test that proves the profile front end is wired into the *product* and not merely into the
 /// converter: detection, the supplier bracket, the provenance variant and the asset staging all have
-/// to line up before these rows exist. It also proves the two suppliers coexist in one catalog —
-/// the bracket is not decoration, it is what tells a bol-van preset from a `ZapretGUI` one.
+/// to line up before these rows exist. Iteration 72 reduced this corpus to the four salvaged
+/// ZapretGUI profiles; the bolvan directory is gone because those files were not bol-van's.
 #[tokio::test]
 async fn the_profile_corpus_imports_as_its_own_format() {
     let temp = TempRoot::new("profiles");
     let mut service = temp.service();
 
-    let mut imported_all = Vec::new();
-    for supplier in ["bolvan", "zapretgui"] {
-        let defaults = ZapretImportDefaults {
-            group: None,
-            // The installer's version, not a git tag: an extracted tree has no commit to pin.
-            upstream_tag: Some("21.1.1.7".to_owned()),
-            extra_asset_dirs: vec![fixtures().join("assets")],
-            // Told, not inferred: the directory states the supplier, and the caller passes it on.
-            source: Some(supplier.to_owned()),
-            source_prefixes: Vec::new(),
-            include_skipped: true,
-        };
-        let batch = service
-            .import_directory(&fixtures().join("profile").join(supplier), &defaults)
-            .await
-            .unwrap_or_else(|error| panic!("import the {supplier} corpus: {error}"));
+    let supplier = "zapretgui";
+    let defaults = ZapretImportDefaults {
+        group: None,
+        // The installer's version, not a git tag: an extracted tree has no commit to pin.
+        upstream_tag: Some("21.1.1.7".to_owned()),
+        extra_asset_dirs: vec![fixtures().join("assets")],
+        // Told, not inferred: the directory states the supplier, and the caller passes it on.
+        source: Some(supplier.to_owned()),
+        source_prefixes: Vec::new(),
+        include_skipped: true,
+    };
+    let batch = service
+        .import_directory(&fixtures().join("profile").join(supplier), &defaults)
+        .await
+        .unwrap_or_else(|error| panic!("import the {supplier} corpus: {error}"));
 
-        assert_eq!(batch.total(), 1, "{supplier} publishes one preset");
+    assert_eq!(
+        batch.total(),
+        4,
+        "{supplier} publishes four salvaged presets"
+    );
+    assert!(
+        batch.failed.is_empty(),
+        "{supplier}: every preset must convert; failures: {:?}",
+        batch.failed
+    );
+    // ADR-0086: the supplier the caller named is what the display name is bracketed with.
+    for imported in &batch.imported {
         assert!(
-            batch.failed.is_empty(),
-            "{supplier}: every preset must convert; failures: {:?}",
-            batch.failed
+            imported.name.ends_with(&format!("[{supplier}]")),
+            "{:?} should carry its supplier",
+            imported.name
         );
-        // ADR-0086: the supplier the caller named is what the display name is bracketed with.
-        for imported in &batch.imported {
-            assert!(
-                imported.name.ends_with(&format!("[{supplier}]")),
-                "{:?} should carry its supplier",
-                imported.name
-            );
-        }
-        imported_all.extend(batch.imported);
     }
-
-    assert_eq!(imported_all.len(), 2, "two presets across two suppliers");
+    let imported_all = batch.imported;
 
     // The provenance records *which format* the row came from, so a catalog dump cannot claim a
     // profile was a Windows batch script.
@@ -624,11 +578,10 @@ async fn the_profile_corpus_imports_as_its_own_format() {
 /// (ADR-0191…0193), failed this test for being right. A test that pins a data file's contents makes
 /// the file unfixable; the wiring is what has to stay true.
 ///
-/// The wiring is three statements: every `.bat` in the corpus is read, nothing is reported as a
-/// *failure* (a skip is a decision, not an error), and the rows the list names are absent from the
-/// catalog while every other row is present. Today the list is empty, so the count assertions say
-/// "149 of 149 install" — which is the regression test for the three compiler fixes, and the reason
-/// the file can be empty at all.
+/// The wiring is three statements: every profile in the salvaged corpus is read, nothing is reported
+/// as a *failure* (a skip is a decision, not an error), and the rows the list names are absent from
+/// the catalog while every other row is present. Today the list is empty, so the count assertions
+/// say "4 of 4 install" — which is the reason the file can be empty at all.
 #[tokio::test]
 async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
     let temp = TempRoot::new("seeding-filter");
@@ -638,15 +591,15 @@ async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
         upstream_tag: Some("21.1.1.7".to_owned()),
         extra_asset_dirs: vec![fixtures().join("assets")],
         source: Some("zapretgui".to_owned()),
-        source_prefixes: vec![("original_bolvan".to_owned(), "bolvan".to_owned())],
+        source_prefixes: Vec::new(),
         // The default. This test is about what the filter does, so it must not opt out of it.
         include_skipped: false,
     };
 
     let batch = service
-        .import_directory(&fixtures().join("corpus").join("winws1"), &defaults)
+        .import_directory(&fixtures().join("profile").join("zapretgui"), &defaults)
         .await
-        .expect("import the complete z1 corpus in one batch");
+        .expect("import the salvaged z1 profiles in one batch");
 
     // What the committed list names for the z1 corpus, spelled the way the batch reports it: the
     // file stores the upstream name, a display name adds the supplier it was imported from.
@@ -659,7 +612,7 @@ async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
     expected.sort_unstable();
 
     // A skip is not a missing file: the batch reads every file it finds, and installs the rest.
-    assert_eq!(batch.total(), 149, "every file is accounted for");
+    assert_eq!(batch.total(), 4, "every file is accounted for");
     assert!(
         batch.failed.is_empty(),
         "a skip is not a failure; failures: {:?}",
@@ -667,7 +620,7 @@ async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
     );
     assert_eq!(
         batch.imported.len(),
-        149 - expected.len(),
+        4 - expected.len(),
         "the batch installed every file the list does not name"
     );
 
@@ -691,7 +644,7 @@ async fn the_seeding_filter_leaves_out_the_measured_bad_strategies() {
 
     // And the rows really are absent, not merely reported as absent.
     let catalog = service.catalog().await.expect("read the catalog");
-    assert_eq!(catalog.strategy_count(), 149 - expected.len());
+    assert_eq!(catalog.strategy_count(), 4 - expected.len());
     for name in &skipped {
         assert!(
             !catalog.strategies().iter().any(|row| row.name == *name),
@@ -739,8 +692,8 @@ async fn the_pack_does_not_install_the_strategy_measured_harmful() {
         .expect("install the pack through the filter");
     assert_eq!(
         filtered.added,
-        19 - expected.len(),
-        "nineteen allowlisted, less whatever the list names"
+        23 - expected.len(),
+        "twenty-three allowlisted, less whatever the list names"
     );
     assert_eq!(filtered.skipped.len(), expected.len());
     for skip in &filtered.skipped {
@@ -753,7 +706,7 @@ async fn the_pack_does_not_install_the_strategy_measured_harmful() {
     }
 
     let catalog = service.catalog().await.expect("read the catalog");
-    assert_eq!(catalog.strategy_count(), 19 - expected.len());
+    assert_eq!(catalog.strategy_count(), 23 - expected.len());
     for skip in &filtered.skipped {
         assert!(
             !catalog.strategies().iter().any(|row| row.name == skip.name),
@@ -778,5 +731,5 @@ async fn the_pack_does_not_install_the_strategy_measured_harmful() {
         "the flag includes the row instead of reporting it"
     );
     let catalog = service.catalog().await.expect("read the catalog");
-    assert_eq!(catalog.strategy_count(), 19);
+    assert_eq!(catalog.strategy_count(), 23);
 }

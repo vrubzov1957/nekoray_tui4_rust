@@ -104,7 +104,7 @@ pub trait LuaIndex {
 /// Where a source's presets come from, and what the pack says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackSource {
-    /// `"https://git.zapret.moe/zapretdiscordyoutube/zapretgui.git"`, or the Flowseal repository.
+    /// `"https://github.com/Flowseal/zapret-discord-youtube"`, the reference the Flowseal pack names.
     pub repo: String,
     /// The pinned revision the presets were read from.
     pub commit: String,

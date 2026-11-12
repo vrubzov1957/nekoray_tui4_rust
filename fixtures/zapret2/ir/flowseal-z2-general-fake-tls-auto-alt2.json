@@ -1,7 +1,7 @@
 {
   "id": "16222e96-63dd-822e-b9c0-3409f29e0552",
   "name": "general FAKE TLS AUTO ALT2 [flowseal·z2]",
-  "description": "general FAKE TLS AUTO ALT2 (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5), converted from the zapret2 preset \"general FAKE TLS AUTO ALT2\"",
+  "description": "general FAKE TLS AUTO ALT2 (https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3), converted from the zapret2 preset \"general FAKE TLS AUTO ALT2\"",
   "window": {
     "tcp": [
       "80",
@@ -87,9 +87,9 @@
   ],
   "provenance": {
     "kind": "pack",
-    "pack_id": "2026.11.3",
+    "pack_id": "2026.11.5",
     "slug": "flowseal-z2-general-fake-tls-auto-alt2",
-    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5",
+    "source": "https://github.com/Flowseal/zapret-discord-youtube@local-flowseal-z2-1.10.3",
     "license": "MIT",
     "superseded": false
   },

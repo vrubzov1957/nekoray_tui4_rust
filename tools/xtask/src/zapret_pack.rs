@@ -4,7 +4,7 @@
 //!
 //! `neko-import` owns the pack **format** and the eight gates; this module owns the *inputs* — where
 //! the preset text and the asset bytes come from on this machine — and the two artifacts the
-//! handbook asks for: a reproducible `packaging/zapret-pack/pack-v1.jsonl.deflate`, and a check that
+//! handbook asks for: a reproducible `packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate`, and a check that
 //! rebuilding it changes nothing.
 //!
 //! The split is deliberate. A gate is a rule that must hold every time, so it lives in a library with
@@ -15,7 +15,7 @@
 //!
 //! | Input | Flag | Default | What it is |
 //! |---|---|---|---|
-//! | curated allowlist | — | `packaging/zapret-pack/curated.toml` | the data a curator edits |
+//! | curated allowlist | — | `packaging/zapret-pack/flowseal/curated.toml` | the data a curator edits |
 //! | presets | `--presets-dir` | `fixtures/zapret2/presets` | `<dir>/<source>/<name>.txt` |
 //! | assets | `--assets-dir` | `fixtures/zapret2/assets` | `<dir>/bin/` and `<dir>/lists/` |
 //!
@@ -48,10 +48,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Default location of the curated allowlist.
-pub(crate) const CURATED_PATH: &str = "packaging/zapret-pack/curated.toml";
+pub(crate) const CURATED_PATH: &str = "packaging/zapret-pack/flowseal/curated.toml";
 
 /// Default location of the built pack. The binary embeds this exact file (`neko_control::zapret`).
-pub(crate) const PACK_PATH: &str = "packaging/zapret-pack/pack-v1.jsonl.deflate";
+pub(crate) const PACK_PATH: &str = "packaging/zapret-pack/flowseal/pack-v1.jsonl.deflate";
 
 /// Default preset corpus, `fixtures/zapret2/presets/<source>/<name>.txt`.
 pub(crate) const PRESETS_DIR: &str = "fixtures/zapret2/presets";
@@ -110,7 +110,7 @@ impl Default for PackOptions {
             presets_dir: PathBuf::from(PRESETS_DIR),
             assets_dir: PathBuf::from(ASSETS_DIR),
             zapret2_fakes: None,
-            source_manifest: PathBuf::from("upstream/zapret2-youtube-discord.toml"),
+            source_manifest: PathBuf::from("upstream/flowseal-z2.toml"),
             lua_index: PathBuf::from(LUA_INDEX_PATH),
             zapret2_manifest: PathBuf::from(ZAPRET2_MANIFEST),
             ir_dir: PathBuf::from(IR_DIR),
@@ -123,7 +123,7 @@ impl Default for PackOptions {
 /// # Errors
 ///
 /// Any I/O failure, a `curated.toml` that cannot parse or does not build, a licence whose digest
-/// disagrees with `upstream/zapret2-youtube-discord.toml`, and every gate the pack builder refuses
+/// disagrees with `upstream/flowseal-z2.toml`, and every gate the pack builder refuses
 /// (G1–G5, G7, G8). G6 exclusions are **not** errors and are returned in [`PackBuild::exclusions`].
 pub(crate) fn build(options: &PackOptions) -> Result<PackBuild> {
     // The licence check comes first and is deliberately fatal: the pack records `source.license` as a
@@ -561,7 +561,7 @@ impl neko_import::zapret::assets::AssetResolver for SourceAssets {
 /// Confirm that the licence text the pack asserts exists and is the one the pin names.
 ///
 /// §10.6 makes the pack builder refuse when the source has no licence file. This upstream has none —
-/// see `upstream/zapret2-youtube-discord.toml` for the measurement — so the refusal is enforced
+/// see `upstream/flowseal-z2.toml` for the measurement — so the refusal is enforced
 /// against the committed copy: a pack that claims MIT must be able to show the MIT text it is
 /// claiming, and a silent edit of that text is a change of what we ship.
 fn verify_license(source_manifest: &Path) -> Result<()> {
