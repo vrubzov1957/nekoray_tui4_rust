@@ -329,6 +329,26 @@ pub struct TunAuxAction {
     pub server_id: ServerId,
 }
 
+/// The route that points the machine's **system proxy** at the server's AUX channel rather than at
+/// the Primary (`ADR-0200`, the `shift+o` gesture).
+///
+/// A separate route from `/v1/system-proxy` for the reason [`TUN_AUX_PATH`] is separate from
+/// `/v1/runtime/tun`: `o` is a statement about the machine ("the OS proxy on or off") and carries no
+/// subject, while `shift+o` is a statement about a **row**, and a route without a body would have to
+/// guess which one. The old route keeps its meaning and its clients (`R-09`).
+pub const SYSTEM_PROXY_AUX_PATH: &str = "/v1/runtime/system-proxy/aux";
+
+/// The payload for [`SYSTEM_PROXY_AUX_PATH`]: the server whose AUX channel the OS proxy should dial.
+///
+/// A `ServerId` and not a port, for the same reason [`TunAuxAction`] carries one: the AUX slot's port
+/// is the coordinator's, and a client that named one would be describing state it does not own. The
+/// service resolves it from the applied snapshot, which is what makes "this server has no AUX
+/// channel" a service refusal rather than a client guess.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemProxyAuxAction {
+    pub server_id: ServerId,
+}
+
 /// The snapshot layer's routes (snapshot handbook §10.1), named once for the same reason the others
 /// are.
 ///

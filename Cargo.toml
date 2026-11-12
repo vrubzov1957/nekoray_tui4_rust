@@ -22,7 +22,7 @@ default-members = ["bins/nekotui", "bins/nekotuid", "bins/nekotui-helper"]
 # `version.workspace = true`, and the binaries embed this value through
 # `env!("CARGO_PKG_VERSION")`. While the iteration convention is in force the
 # number is `0.1.<iteration>` — iteration 70 ships as 0.1.70.
-version = "0.1.70"
+version = "0.1.71"
 edition = "2024"
 rust-version = "1.99.0"
 license = "MIT"

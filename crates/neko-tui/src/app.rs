@@ -905,6 +905,7 @@ fn is_backend_action(action: Action) -> bool {
             | Action::GlobalDedupe
             | Action::DropUnavailable
             | Action::SystemProxy
+            | Action::SystemProxyAux
             | Action::Tun
             | Action::TunAux
             | Action::Zapret
@@ -2169,7 +2170,7 @@ fn describe_dns_line(dns: &neko_domain::DnsSnapshot) -> String {
 /// connection" is a fact about a bound listener, not about an intent. A server whose enable is still
 /// in flight has no port yet, and the honest answer for it is the same one a server with no channel
 /// gets — try again once the channel is up.
-fn tun_aux_port(state: &UiState, server_id: ServerId) -> Option<u16> {
+fn aux_channel_port(state: &UiState, server_id: ServerId) -> Option<u16> {
     state
         .runtime
         .applied
@@ -2207,7 +2208,7 @@ fn tun_aux_subject_lines(name: &str, group: &str, address: &str, port: Option<u1
 }
 
 /// The same three lines for a row of the catalogue, or the id when the session has never resolved it.
-fn tun_aux_subject(state: &UiState, server_id: ServerId) -> String {
+fn aux_channel_subject(state: &UiState, server_id: ServerId) -> String {
     let Some(summary) = state
         .catalog
         .summaries
@@ -2252,9 +2253,48 @@ fn tun_aux_confirm_modal(state: &UiState, server_id: ServerId, port: u16) -> Mod
              Every packet this machine sends will leave through this AUX channel instead of the \
              Primary's. The connection keeps its own SOCKS listener, so a client can keep using \
              `127.0.0.1:{port}` — `m` shows which channel carries the TUN.",
-            tun_aux_subject(state, server_id),
+            aux_channel_subject(state, server_id),
         ),
         hint: " Enter installs TUN on this channel · Esc cancels ".to_owned(),
+    }
+}
+
+/// The prompt that asks before the machine's proxy is pointed at a channel (`ADR-0200`).
+///
+/// A confirmation for the same reason `shift+t`'s is: the OS proxy is what every application on the
+/// machine dials, and the key was pressed on a row — so the row, its port and the consequence are
+/// named before anything moves. The shape is the TUN modal's: verdict in the border title, prose in
+/// the body, keys on a pinned footer line.
+fn system_proxy_aux_confirm_modal(state: &UiState, server_id: ServerId, port: u16) -> ModalState {
+    ModalState::SystemProxyAuxConfirm {
+        server_id,
+        title: " AUX system proxy: Confirmation ".to_owned(),
+        body: format!(
+            "Attempting system proxy for server\n\n{}  channel  socks5 127.0.0.1:{port}\n\n\
+             Every application that reads the OS proxy will dial this AUX channel instead of the \
+             Primary's. A client already pointed at `127.0.0.1:{port}` keeps working unchanged — \
+             `m` shows which channel serves the system proxy.",
+            aux_channel_subject(state, server_id),
+        ),
+        hint: " Enter points the system proxy at this channel · Esc cancels ".to_owned(),
+    }
+}
+
+/// The refusal for a row with no AUX channel, in the same words the TUN refusal uses, because it is
+/// the same fact: the fix is `+` or `shift+<n>`, and then the key again.
+fn system_proxy_aux_needs_aux_modal(state: &UiState, server_id: ServerId) -> ModalState {
+    ModalState::SystemProxyAuxNeedsAux {
+        title: " AUX system proxy: Not applicable ".to_owned(),
+        body: format!(
+            "Attempting system proxy for server\n\n{}\n\
+             This server has no AUX channel, so there is nothing to point the system proxy at.\n\n\
+             Connect it on an AUX channel first:\n\n  \
+             +          the next free slot\n  \
+             shift+<n>  the n-th slot\n\n\
+             Then press `shift+o` again.",
+            aux_channel_subject(state, server_id),
+        ),
+        hint: " Esc closes this message ".to_owned(),
     }
 }
 
@@ -2270,7 +2310,7 @@ fn tun_aux_needs_aux_modal(state: &UiState, server_id: ServerId) -> ModalState {
              +          the next free slot\n  \
              shift+<n>  the n-th slot\n\n\
              Then press `shift+t` again.",
-            tun_aux_subject(state, server_id),
+            aux_channel_subject(state, server_id),
         ),
         hint: " Esc closes this message ".to_owned(),
     }
@@ -3306,6 +3346,41 @@ fn perform_action(
                 "system proxy restored".into()
             });
         }
+        // `shift+o` — the machine-wide dial, pointed at a row (`ADR-0200`). Mirrors `shift+t`
+        // exactly: the same subject resolution, the same two answers, the same "already on means
+        // off" rule, and a confirmation before a system-wide setting moves.
+        Action::SystemProxyAux => {
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            // A zapret strategy is not a server and owns no AUX channel, so the cursor names
+            // nothing this gesture can act on. Said as a notice rather than as the TUN's modal: the
+            // TUN modal exists because the *combination* is a loop, while here there is simply no
+            // row to point at.
+            if state.zapret_view {
+                state.set_notice(
+                    "a zapret strategy is not a channel · put the cursor on a server".to_owned(),
+                );
+                return Ok(());
+            }
+            let Some(server_id) = state.cursor_id else {
+                state.set_notice("no server under the cursor".to_owned());
+                return Ok(());
+            };
+            // Both keys turn a running proxy off: there is nothing to say about *where* to point a
+            // proxy that is already pointed, and moving a live machine-wide dial must not happen
+            // silently on a second press.
+            if state.status.system_proxy.status == SystemProxyStatus::Enabled {
+                state.status.system_proxy = rt.block_on(client.set_system_proxy(false))?;
+                state.set_flash("system proxy restored".into());
+                return Ok(());
+            }
+            let Some(port) = aux_channel_port(state, server_id) else {
+                state.modal = Some(system_proxy_aux_needs_aux_modal(state, server_id));
+                return Ok(());
+            };
+            state.modal = Some(system_proxy_aux_confirm_modal(state, server_id, port));
+        }
         Action::Tun => {
             if refuse_while_switching(state, pending) {
                 return Ok(());
@@ -3342,7 +3417,7 @@ fn perform_action(
                 request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
                 return Ok(());
             }
-            let Some(port) = tun_aux_port(state, server_id) else {
+            let Some(port) = aux_channel_port(state, server_id) else {
                 state.modal = Some(tun_aux_needs_aux_modal(state, server_id));
                 return Ok(());
             };
@@ -5106,10 +5181,29 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
+        ModalState::SystemProxyAuxConfirm { server_id, .. } => {
+            if submit {
+                // One synchronous call: the service resolves the channel, refuses a row without one,
+                // applies the OS setting, journals it and announces the change. It is the same call
+                // the remote arm makes, so the TUI cannot disagree with the daemon about it.
+                state.status.system_proxy = rt.block_on(client.set_system_proxy_aux(*server_id))?;
+                state.set_flash(
+                    if state.status.system_proxy.status == SystemProxyStatus::Enabled {
+                        "system proxy enabled on the AUX channel".into()
+                    } else {
+                        "system proxy restored".into()
+                    },
+                );
+                return Ok(true);
+            }
+            state.modal = Some(modal);
+        }
         // The two refusals have nothing to confirm, so `Enter` dismisses them exactly as Esc does —
         // the same rule `ZapretAuxOnly` follows. Leaving them on `Esc` alone would trap the user in
         // the one interaction where the obvious key does nothing.
-        ModalState::TunAuxNeedsAux { .. } | ModalState::TunAuxZapret { .. }
+        ModalState::SystemProxyAuxNeedsAux { .. }
+        | ModalState::TunAuxNeedsAux { .. }
+        | ModalState::TunAuxZapret { .. }
             if submit || key.code == KeyCode::Enter =>
         {
             return Ok(true);
@@ -6757,7 +6851,8 @@ mod zapret_view_refusal_tests {
 #[cfg(test)]
 mod tun_aux_prompt_tests {
     use super::{
-        short_server_name, tun_aux_confirm_modal, tun_aux_subject_lines, tun_aux_zapret_modal,
+        short_server_name, system_proxy_aux_confirm_modal, system_proxy_aux_needs_aux_modal,
+        tun_aux_confirm_modal, tun_aux_subject_lines, tun_aux_zapret_modal,
     };
     use crate::state::{ModalState, test_state};
 
@@ -6865,6 +6960,59 @@ mod tun_aux_prompt_tests {
         };
         assert!(body.contains("cannot exit through"), "{body}");
         assert!(body.contains("SOCKS"), "{body}");
+    }
+
+    /// `shift+o`'s confirmation names the channel it is about and keeps the keys in the footer
+    /// (`ADR-0200`). The plane is named in the title and the prose: a modal that said "TUN" while the
+    /// OS proxy moved would be worse than no modal, and the keys being the last sentence of the body
+    /// is the shape the family spent a revision fixing.
+    #[test]
+    fn the_system_proxy_confirmation_names_the_channel_and_the_keys() {
+        let state = test_state();
+        let Some(ModalState::SystemProxyAuxConfirm {
+            title, body, hint, ..
+        }) = Some(system_proxy_aux_confirm_modal(
+            &state,
+            neko_domain::ServerId::new(),
+            2081,
+        ))
+        else {
+            panic!("the confirmation is its own variant");
+        };
+        assert_eq!(title, " AUX system proxy: Confirmation ");
+        assert!(
+            body.contains("Attempting system proxy for server"),
+            "{body}"
+        );
+        assert!(body.contains("socks5 127.0.0.1:2081"), "{body}");
+        assert!(
+            !body.contains("Enter") && !body.contains("Esc"),
+            "the keys belong to the footer, not to the prose: {body}"
+        );
+        assert!(hint.contains("Enter points the system proxy"), "{hint}");
+        assert!(hint.contains("Esc cancels"), "{hint}");
+    }
+
+    /// The no-channel refusal is `Esc`-only and names both keys that create a channel: the answer is
+    /// two keystrokes away, and a refusal that did not say so would be a dead end.
+    #[test]
+    fn the_system_proxy_refusal_names_the_keys_that_fix_it() {
+        let state = test_state();
+        let Some(ModalState::SystemProxyAuxNeedsAux { title, body, hint }) = Some(
+            system_proxy_aux_needs_aux_modal(&state, neko_domain::ServerId::new()),
+        ) else {
+            panic!("the no-channel refusal is its own variant");
+        };
+        assert_eq!(title, " AUX system proxy: Not applicable ");
+        assert!(body.contains("no AUX channel"), "{body}");
+        assert!(body.contains("shift+<n>"), "{body}");
+        assert!(body.ends_with("Then press `shift+o` again."), "{body}");
+        assert!(!body.contains("Esc"), "the key is in the footer: {body}");
+        assert!(hint.contains("Esc"), "{hint}");
+        assert!(
+            !hint.contains("Enter"),
+            "there is nothing to confirm: {hint}"
+        );
     }
 }
 

@@ -2391,6 +2391,66 @@ impl AppService {
         Ok(true)
     }
 
+    /// Point the machine's system proxy at `server_id`'s **AUX channel** (`ADR-0200`, `shift+o`).
+    ///
+    /// The gesture is the mirror of `shift+t`: `o` is about the machine and dials the Primary, while
+    /// this one names a row and dials that row's AUX listener. In the state where the proxy is
+    /// already up both keys mean the same thing — turn it off — because there is nothing to say about
+    /// *where* to point a proxy that is already pointed, and a second keystroke must not be a way to
+    /// move a live system-wide dial without saying so.
+    ///
+    /// The port is resolved here, from the applied snapshot, and never by the caller: the AUX slot's
+    /// port belongs to the coordinator, so the refusal below is the same sentence for a local and a
+    /// remote caller (`CD-19`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when the server holds no AUX channel, [`ErrorCode::RuntimeConflict`]
+    /// when the channel is applied but not observed ready, and whatever the platform backend or the
+    /// journal reports.
+    pub async fn set_system_proxy_aux(
+        &self,
+        server_id: ServerId,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        self.ensure_runtime_free()?;
+        // The disable half touches no plan — it is an OS write, not a runtime move — so it returns
+        // before the gate, exactly as `set_system_proxy(false)` does.
+        if self.system_proxy_status().await.status == SystemProxyStatus::Enabled {
+            return self.disable_system_proxy_owned().await;
+        }
+        let _move = self.inner.move_gate.lock().await;
+        let runtime = self.inner.runtime.snapshot();
+        let Some(channel) = runtime
+            .applied
+            .connections
+            .iter()
+            .find(|conn| !conn.primary && conn.server_id == server_id)
+        else {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "this server has no AUX channel, so there is nothing to point the system proxy at",
+            )
+            .detail(
+                "connect it on an AUX channel first — `+` for the next free slot, or `shift+<n>` for \
+                 a named one — and press `shift+o` again",
+            ));
+        };
+        if !runtime_slot_is_ready(&runtime, RuntimeSlot::Aux) {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "the AUX channel is not observed ready",
+            ));
+        }
+        let host = if channel.socks_addr.ip().is_unspecified() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            channel.socks_addr.ip()
+        };
+        let endpoint = SocketAddr::new(host, channel.socks_addr.port());
+        self.enable_system_proxy_on_endpoint(&runtime, endpoint)
+            .await
+    }
+
     pub async fn set_system_proxy(
         &self,
         enabled: bool,
@@ -2451,7 +2511,6 @@ impl AppService {
         &self,
         runtime: &RuntimeSnapshot,
     ) -> Result<SystemProxySnapshot, PublicError> {
-        let backend = NativeSystemProxy;
         let primary = runtime
             .applied
             .connections
@@ -2474,8 +2533,28 @@ impl AppService {
         } else {
             primary.socks_addr.ip()
         };
+        let endpoint = SocketAddr::new(host, primary.socks_addr.port());
+        self.enable_system_proxy_on_endpoint(runtime, endpoint)
+            .await
+    }
+
+    /// Point the machine's proxy at one **endpoint** the snapshot already holds (`ADR-0200`).
+    ///
+    /// This is the whole of the enable path after the caller has decided *which* channel the OS proxy
+    /// should dial: it records the OS state it is about to overwrite, applies, journals and announces.
+    /// The Primary and the AUX gesture differ in the endpoint they resolve and in nothing else, so
+    /// there is one implementation — a second copy would be a second place to forget the journal, and
+    /// a proxy a user cannot get rid of is the failure this journal exists to prevent.
+    async fn enable_system_proxy_on_endpoint(
+        &self,
+        runtime: &RuntimeSnapshot,
+        endpoint: SocketAddr,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        let backend = NativeSystemProxy;
+        let host = endpoint.ip();
+        let port = endpoint.port();
         let before = backend.snapshot()?;
-        let applied = match backend.apply_socks(host, primary.socks_addr.port()) {
+        let applied = match backend.apply_socks(host, port) {
             Ok(applied) => applied,
             Err(error) => {
                 return Err(proxy_enable_error(error, backend.restore(&before)));
@@ -2516,7 +2595,7 @@ impl AppService {
         }
         let snapshot = SystemProxySnapshot {
             status: SystemProxyStatus::Enabled,
-            endpoint: Some(SocketAddr::new(host, primary.socks_addr.port())),
+            endpoint: Some(endpoint),
             message: None,
         };
         self.inner

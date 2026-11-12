@@ -6,11 +6,12 @@ use crate::{
         GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
         LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction, PreviewImport,
         ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules,
-        ServerAction, SetGroup, StartTest, SystemProxyAction, TUN_AUX_PATH, TestModeWire,
-        TestScopeWire, TunAuxAction, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH,
-        ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH,
-        ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH,
-        ZapretEnable, ZapretExitDown, ZapretExitLan, ZapretTestRequest,
+        SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest, SystemProxyAction,
+        SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire, TunAuxAction, UpdateGroup,
+        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
+        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
+        ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -136,6 +137,7 @@ impl ApiServer {
             .route(LAN_SET_PATH, post(set_lan))
             .route("/v1/runtime/tun", post(toggle_tun))
             .route(TUN_AUX_PATH, post(toggle_tun_aux))
+            .route(SYSTEM_PROXY_AUX_PATH, post(set_system_proxy_aux))
             .route("/v1/runtime/stop", post(stop_runtime))
             .route(CHAIN_PATH, post(set_chain))
             .route(DISCONNECT_PATH, post(disconnect_primary))
@@ -541,6 +543,20 @@ async fn toggle_tun_aux(
     Json(v): Json<TunAuxAction>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.toggle_tun_aux(v.server_id).await?))
+}
+
+/// `POST /v1/runtime/system-proxy/aux` — point the OS proxy at one server's AUX channel
+/// (`ADR-0200`).
+///
+/// The handler adds nothing: whether the row has an AUX channel, whether the proxy is already up (in
+/// which case either key takes it down) and whether the channel is observed ready are all service
+/// answers, because a remote client and the TUI have to get the same refusals in the same words
+/// (`CD-19` puts the invariants in the daemon).
+async fn set_system_proxy_aux(
+    State(s): State<ApiState>,
+    Json(v): Json<SystemProxyAuxAction>,
+) -> Result<Json<neko_domain::SystemProxySnapshot>, ApiErr> {
+    Ok(Json(s.app.set_system_proxy_aux(v.server_id).await?))
 }
 
 /// Turn chain intent on or off (handbook §4.2, `CD-01`, `CD-16`).

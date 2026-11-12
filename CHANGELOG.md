@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased — iteration 71
+
+### `shift+o` points the system proxy at the cursor's AUX channel
+
+- The system proxy was only ever able to dial the **Primary**: `o` promoted the remembered selection
+  when the runtime was AUX-only and then pointed the OS setting at the Primary's `socks_addr`. It now
+  has the same per-row gesture the TUN got in `ADR-0169`: **`shift+o`** points the machine's proxy at
+  the SOCKS listener of the server under the cursor's **AUX channel**. `o` keeps its meaning.
+- Same rules as `shift+t`, deliberately: an already-on proxy is turned **off** by either key
+  whichever endpoint it had (moving a live machine-wide dial must not be a silent second press); a row
+  with no AUX channel gets a modal that names `+` and `shift+<n>`; and a confirmation names the row,
+  the channel and the port before anything moves. `Enter` applies, `Esc` cancels.
+- The enable half is **one** implementation now (`enable_system_proxy_on_endpoint`): the Primary path
+  and the AUX path differ only in how they resolve the endpoint, so the OS snapshot, the journal, the
+  rollback and the `SystemProxyChanged` event cannot drift apart between them.
+- Wire: `POST /v1/runtime/system-proxy/aux` + `SystemProxyAuxAction { server_id }` (`ADR-0170`). The
+  port is resolved by the service from the applied snapshot and never sent by a client, so an AUX
+  channel that is not observed ready is refused before the OS is touched. The old route is untouched
+  (`R-09`).
+- The key survives a Russian layout (`Щ` → `O` in `normalize_russian_layout`), and the TUI binds it in
+  the runtime context beside `o`.
+
 ## Unreleased — iteration 70
 
 ### A TLS mod follows the blobs it modifies, so eleven strategies start

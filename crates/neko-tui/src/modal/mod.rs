@@ -106,7 +106,9 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         // the default height would draw three quarters of an empty box around them.
         ModalState::TunAuxConfirm { .. }
         | ModalState::TunAuxNeedsAux { .. }
-        | ModalState::TunAuxZapret { .. } => (74, 50),
+        | ModalState::TunAuxZapret { .. }
+        | ModalState::SystemProxyAuxConfirm { .. }
+        | ModalState::SystemProxyAuxNeedsAux { .. } => (74, 50),
         // The Share modal is the tallest: its Ready screen carries the address, the URI, a 19-row code
         // and an eighteen-line hint, and `HB` §9.5 fixes 96 % of the terminal as the height it may use.
         // The default `(74, 72)` would cut the code off at 30 rows, which is the size the handbook
@@ -614,7 +616,9 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         }
         ModalState::TunAuxConfirm { title, body, hint, .. }
         | ModalState::TunAuxNeedsAux { title, body, hint, .. }
-        | ModalState::TunAuxZapret { title, body, hint, .. } => {
+        | ModalState::TunAuxZapret { title, body, hint, .. }
+        | ModalState::SystemProxyAuxConfirm { title, body, hint, .. }
+        | ModalState::SystemProxyAuxNeedsAux { title, body, hint, .. } => {
             // One arm for the three, because they are one **shape** — and the shape is the one every
             // other modal in this file has: the verdict is the **border title** (`AUX TUN:
             // Confirmation`, like `Restore the snapshot?` and `Active connections / live flows`), the

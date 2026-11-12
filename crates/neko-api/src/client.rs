@@ -3,8 +3,9 @@ use crate::wire::{
     DISCONNECT_PATH, DeleteGroup, GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH,
     LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction,
     PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
-    ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TUN_AUX_PATH, TestModeWire,
-    TestScopeWire, TunAuxAction, UpdateGroup, UpdateServerText,
+    ReplaceRules, SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest, SystemProxyAction,
+    SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire, TunAuxAction, UpdateGroup,
+    UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -791,6 +792,28 @@ impl Client {
                     Method::POST,
                     TUN_AUX_PATH,
                     Some(value(&TunAuxAction { server_id })?),
+                )
+                .await
+            }
+        }
+    }
+    /// Point the machine's system proxy at `server_id`'s **AUX channel** (`ADR-0170`).
+    ///
+    /// The two arms take the same argument because the decision is the service's: whether the row has
+    /// an AUX channel, whether the proxy is already up (in which case either gesture turns it off),
+    /// and whether the channel is observed ready are all answered by the same `AppService` the remote
+    /// arm reaches over HTTP.
+    pub async fn set_system_proxy_aux(
+        &self,
+        server_id: ServerId,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.set_system_proxy_aux(server_id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    SYSTEM_PROXY_AUX_PATH,
+                    Some(value(&SystemProxyAuxAction { server_id })?),
                 )
                 .await
             }
@@ -1650,6 +1673,24 @@ mod tests {
     /// arm works and whose `Remote` arm was forgotten compiles and turns a feature silently
     /// embedded-only. The subject is a `ServerId` here and a `ServerAction`-shaped body on the wire,
     /// so both halves are asserted: the call and the payload.
+    /// The `shift+o` half of the same guard: the gesture has a subject, so the payload must carry it.
+    #[test]
+    fn client_parity_system_proxy_aux() {
+        let source = include_str!("client.rs");
+        assert!(
+            source.contains("Self::Embedded(a) => a.set_system_proxy_aux(server_id).await"),
+            "the embedded arm is missing"
+        );
+        assert!(
+            source.contains("SYSTEM_PROXY_AUX_PATH"),
+            "the remote arm is missing"
+        );
+        assert!(
+            source.contains("&SystemProxyAuxAction { server_id }"),
+            "the remote arm must send the server it acts on"
+        );
+    }
+
     #[test]
     fn client_parity_tun_aux() {
         let source = include_str!("client.rs");

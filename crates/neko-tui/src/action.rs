@@ -55,6 +55,14 @@ pub enum Action {
     /// where "does this server have an AUX channel" is answered — the TUI cannot know, because the
     /// port is the coordinator's.
     TunAux,
+    /// Point the machine's **system proxy** at the server under the cursor's AUX channel instead of
+    /// at the Primary (`ADR-0200`, `shift+o`).
+    ///
+    /// The twin of [`Action::TunAux`] and separate from [`Action::SystemProxy`] for the same reason:
+    /// `o` is a statement about the machine and needs no row, this one is a statement about a row and
+    /// has no meaning without one. The reducer resolves the row to a `ServerId` and asks the service,
+    /// which is where "does this server have an AUX channel" is answered.
+    SystemProxyAux,
     /// Tear down every plane at once — Primary, the AUX set, TUN and the zapret raw tier.
     ///
     /// This is the action plain `Enter` used to perform *as a side effect* in one case (a sole
@@ -384,6 +392,17 @@ pub const BINDINGS: &[Binding] = &[
         true
     ),
     bind!("t", "TUN", Action::Tun, HotkeyContext::Runtime, true),
+    // `shift+o` — the system proxy's version of `shift+t` (`ADR-0200`). Both keys are about the
+    // machine-wide dial, and both turn it **off** when it is already on; the uppercase form is what
+    // says "on the row under the cursor" instead of "on the Primary". The Russian layout's `Щ`
+    // reaches it through `normalize_russian_layout`, exactly as `Е` reaches `shift+t`.
+    bind!(
+        "shift+o",
+        "system proxy on AUX",
+        Action::SystemProxyAux,
+        HotkeyContext::Runtime,
+        true
+    ),
     // `shift+t` — the same plane, a different **exit** (`ADR-0169`). `t` is about the plane ("TUN on
     // or off") and `shift+t` is about a row ("this server's AUX channel carries the TUN"), which is
     // why the second one asks first and the first one does not. The uppercase form is the shape

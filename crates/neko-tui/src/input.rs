@@ -124,6 +124,11 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // they name a row. The Russian layout's `Е` is the same physical key and reaches this arm
         // through `normalize_russian_layout`.
         KeyCode::Char('T') => Some(Action::TunAux),
+        // `shift+o` points the system proxy at the cursor's AUX channel (`ADR-0200`), the same shape
+        // as `shift+t`: plain `o` is the machine-wide dial on the Primary, the uppercase form names a
+        // row. The Russian layout's `Щ` is the same physical key and reaches this arm through
+        // `normalize_russian_layout`.
+        KeyCode::Char('O') => Some(Action::SystemProxyAux),
         KeyCode::Char('z') => Some(Action::Zapret),
         // Uppercase `H` (`shift+h`), deliberately distinct from the `z` above: the resolver and the
         // raw tier are two subsystems the header shows at once, so one key cannot mean both. It
@@ -530,6 +535,23 @@ mod tests {
         // argument `tun_is_t_in_the_warp_group_too` makes for the lowercase form.
         let russian = KeyEvent::new(KeyCode::Char('Е'), KeyModifiers::NONE);
         assert_eq!(map_key(russian, false), Some(Action::TunAux));
+    }
+
+    /// `shift+o` is the AUX system-proxy gesture and must not collide with `o` (`ADR-0200`).
+    ///
+    /// Checked as a pair for the reason `shift_t_is_the_aux_tun_and_t_stays_the_plane` is: the
+    /// failure that matters is not a missing key — any assertion catches that — but a new key that
+    /// took `o`'s meaning, which would leave the Primary dial unreachable while the footer still
+    /// advertised it.
+    #[test]
+    fn shift_o_is_the_aux_proxy_and_o_stays_the_primary() {
+        let lower = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(map_key(lower, false), Some(Action::SystemProxy));
+        let upper = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(upper, false), Some(Action::SystemProxyAux));
+        // The Russian layout's `Щ` is the same physical key as `shift+o`.
+        let russian = KeyEvent::new(KeyCode::Char('Щ'), KeyModifiers::NONE);
+        assert_eq!(map_key(russian, false), Some(Action::SystemProxyAux));
     }
 
     #[test]

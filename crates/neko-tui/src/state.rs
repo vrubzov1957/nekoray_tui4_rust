@@ -739,6 +739,28 @@ pub enum ModalState {
         body: String,
         hint: String,
     },
+    /// `shift+o` — point the machine's system proxy at the **row under the cursor's** AUX channel
+    /// (`ADR-0200`).
+    ///
+    /// Two variants in the same shape as `TunAuxConfirm`/`TunAuxNeedsAux`: the confirmation is the
+    /// only one with anything for `Enter` to do, and the refusal is `Esc`-only. Kept separate from
+    /// the TUN pair because the plane being moved is the sentence the user has to be able to read at
+    /// a glance — a modal that says "TUN" while the OS proxy changes would be worse than none.
+    SystemProxyAuxConfirm {
+        /// The server whose AUX channel the OS proxy will dial. Carried rather than re-derived at
+        /// confirm time: the cursor may have moved, and `Enter` must act on the row the modal named.
+        server_id: ServerId,
+        title: String,
+        body: String,
+        hint: String,
+    },
+    /// The row has no AUX channel, so there is nothing to point the OS proxy at. `Esc` only, and the
+    /// body names `+` and `shift+<n>`: a refusal that does not say how to fix it is a dead end.
+    SystemProxyAuxNeedsAux {
+        title: String,
+        body: String,
+        hint: String,
+    },
     /// The row is a zapret strategy, and a TUN on the raw tier is the one placement this product
     /// cannot serve (`ADR-0169`): the exit's egress is a container whose own traffic goes through the
     /// TUN, so pointing the TUN at the exit closes a loop instead of opening a path.
