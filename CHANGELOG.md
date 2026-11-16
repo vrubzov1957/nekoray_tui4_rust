@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — iteration 73
+
+### The TUI can attach to a daemon that outlived the OS temp sweep
+
+- **A daemon that ran for days could become unreachable, and the TUI died with `read daemon
+  token`.** The discovery record and the API token lived in the runtime directory, which is
+  OS-managed temporary state — on macOS `$TMPDIR/NekoTUI-<uid>`. The record is rewritten at every
+  daemon start, the token is written once and only read, so an age-based sweep could take the
+  credential and leave the record of the process that had minted it. The next `nekotui` read the
+  live record, found no token, and aborted — even though the daemon was running and owned the
+  runtime. Both files now live in the application **data** directory on every platform, beside
+  `config-v1.json` (`ADR-0202`); nothing in `runtime_dir` is a credential any more.
+- **An upgrade does not lock out the daemon it upgrades.** The client reads the current location
+  first and the pre-`ADR-0202` runtime location second, pairing each record with the token from its
+  own directory; the first daemon started after the move adopts the old token instead of minting a
+  new one, then removes the old copy and the stale record. A daemon started by the previous build is
+  therefore still reachable, and no client sees a rotation.
+- **A missing credential is now a state, not an I/O error.** A record whose process is gone is "no
+  daemon", so `--auto` still embeds. A record whose process is **live** while its token is missing
+  or empty is reported as such — the address, the pid, the file, and how to restart the daemon so it
+  mints a new token — and never starts a second runtime owner.
+- **Both control files are installed atomically and over an existing file.** A token write goes
+  through a temporary file, so a client never reads a half-written value, and a restart on Windows
+  can replace the `daemon.json` a killed daemon left, which `fs::rename` refuses to do there.
+- No format change; `nekotui paths` reports `daemon-file` and `token-file`; the diagnostic summary
+  counts the record from either location.
+
 ## Unreleased — iteration 72
 
 ### The Flowseal pack is ours, and the vendor tree is split by role

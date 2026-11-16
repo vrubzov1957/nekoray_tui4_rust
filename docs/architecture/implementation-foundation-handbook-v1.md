@@ -522,7 +522,10 @@ Exact startup order:
 2. resolve platform paths;
 3. initialize file logging and panic hook;
 4. load new versioned config; recover/quarantine malformed config;
-5. read daemon discovery file (`daemon.json`) + token file if present;
+5. read the daemon's discovery record (`daemon.json`) and the token beside it, both from the **data**
+   directory (the pre-`ADR-0202` runtime location is read as a fallback, paired with its own token); a
+   record whose process is gone is "no daemon"; one whose process is live but whose token is missing
+   or empty is an actionable error naming the pid, the file and the restart (§13.1);
 6. probe `/v1/info` with 750 ms timeout;
 7. if healthy and API major compatible: create remote `neko_api::Client`; **do not open DB and do not acquire runtime owner lock**;
 8. if daemon absent: create embedded backend:
@@ -818,6 +821,14 @@ New filenames are versioned:
 - API token: `daemon.token`;
 - runtime owner: `runtime-owner.json`;
 - logs: `logs/nekotui.log` / `logs/nekotuid.log`.
+
+The daemon's **control files** — discovery `daemon.json` and token `daemon.token` — live in the
+**data** directory on every platform, not in the runtime directory (`ADR-0202`). The runtime directory
+is derived state that the OS may empty (on macOS it is the swept `$TMPDIR` tree), while the token is
+a credential minted once and the record names a live process; a daemon that outlived a sweep used to
+leave a record without the token that authenticated it. A build from before `ADR-0202` is still
+reachable: the runtime location is read as a fallback, paired with its own token, and removed once a
+new daemon has advertised itself.
 
 Old Go files are read-only migration sources and remain untouched except optional user-approved archival copy.
 
@@ -1918,7 +1929,9 @@ Default daemon address: `127.0.0.1:47310`.
 Bearer token:
 
 - generated once with 256 bits CSPRNG;
-- stored in `daemon.token` owner-only / current-user ACL;
+- stored in `daemon.token`, owner-only / current-user ACL, in the **data** directory beside
+  `daemon.json` and never in the runtime/temp tree (`ADR-0202`); an empty file is replaced on the
+  next daemon start, a missing one is never silently rewritten while a daemon is running;
 - Authorization header `Bearer <token>`;
 - never query parameter;
 - rotate command can rewrite token and force clients to reconnect.

@@ -134,12 +134,47 @@ impl AppPaths {
     pub fn db_file(&self) -> PathBuf {
         self.data_dir.join("catalog-v1.sqlite3")
     }
+    /// The daemon's discovery record: the address, the pid and the instance to authenticate against.
+    ///
+    /// In [`Self::data_dir`], together with [`Self::token_file`], and **not** in
+    /// [`Self::runtime_dir`] where it lived until iteration 73 (`ADR-0202`). The record is per-process
+    /// state, which is what `runtime_dir` is for, but it has to survive while the process it names is
+    /// alive, and `runtime_dir` on macOS is the OS-managed `$TMPDIR` tree, which is swept by age.
+    /// A daemon that outlived the sweep therefore lost the record — or, worse, lost only the token
+    /// beside it — while still owning the runtime, and the next TUI could neither find it nor
+    /// authenticate to it. Keeping the pair together in a directory nothing sweeps removes that whole
+    /// class of disagreement; a record left behind by a killed daemon is already handled by the
+    /// process-identity check every reader applies.
     #[must_use]
     pub fn daemon_file(&self) -> PathBuf {
-        self.runtime_dir.join("daemon.json")
+        self.data_dir.join("daemon.json")
     }
+    /// The bearer token every client of the daemon API presents.
+    ///
+    /// `0600`, in [`Self::data_dir`], for the reason [`Self::daemon_file`] gives, and because the
+    /// token is not derived state: it is generated once and then only read, so unlike a rendered
+    /// engine config it cannot be rebuilt by the next start without invalidating every client.
     #[must_use]
     pub fn token_file(&self) -> PathBuf {
+        self.data_dir.join("daemon.token")
+    }
+    /// Where [`Self::daemon_file`] lived before iteration 73: `<runtime_dir>/daemon.json`.
+    ///
+    /// Read-only compatibility. A daemon started by a build from before the move still advertises
+    /// itself here, and this path is the only way a client can reach it; the daemon removes the
+    /// record on its own graceful shutdown, so the file disappears by itself once such a process is
+    /// restarted. Nothing writes it.
+    #[must_use]
+    pub fn legacy_daemon_file(&self) -> PathBuf {
+        self.runtime_dir.join("daemon.json")
+    }
+    /// Where [`Self::token_file`] lived before iteration 73.
+    ///
+    /// Read once, by the daemon: the first start after the move adopts the token found here instead
+    /// of minting a new one, so clients that paired with the previous daemon are not locked out by an
+    /// upgrade. The file is then removed, because a credential must have one location.
+    #[must_use]
+    pub fn legacy_token_file(&self) -> PathBuf {
         self.runtime_dir.join("daemon.token")
     }
     #[must_use]
@@ -489,6 +524,25 @@ mod tests {
         let root = absolute_without_io(PathBuf::from("relative-nekotui-home")).unwrap();
         assert!(root.is_absolute());
         assert!(AppPaths::under(root).runtime_dir.is_absolute());
+    }
+
+    #[test]
+    fn the_daemon_control_files_are_persistent_and_not_in_the_swept_runtime_dir() {
+        let paths = AppPaths::under(PathBuf::from("/tmp/nekotui"));
+        assert_eq!(paths.daemon_file(), paths.data_dir.join("daemon.json"));
+        assert_eq!(paths.token_file(), paths.data_dir.join("daemon.token"));
+        // The whole point of `ADR-0202`: neither file is under the directory the OS may empty.
+        assert!(!paths.daemon_file().starts_with(&paths.runtime_dir));
+        assert!(!paths.token_file().starts_with(&paths.runtime_dir));
+        // The pre-iteration-73 spellings stay available, read-only, for a daemon still running on them.
+        assert_eq!(
+            paths.legacy_daemon_file(),
+            paths.runtime_dir.join("daemon.json")
+        );
+        assert_eq!(
+            paths.legacy_token_file(),
+            paths.runtime_dir.join("daemon.token")
+        );
     }
 
     #[test]

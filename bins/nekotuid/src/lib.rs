@@ -203,6 +203,11 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
         .context("bind daemon API")?;
     let actual = listener.local_addr()?;
     write_discovery(&paths, instance, actual)?;
+    // The record the previous build wrote is now a second, older truth about where this API is. It
+    // cannot name a live process: this one holds the owner lock, and a daemon takes that lock before
+    // it advertises itself. Removing it means the client's compatibility read (`nekotui`'s discovery
+    // lookup) cannot prefer a stale record over the one just written (`ADR-0202`).
+    let _ = std::fs::remove_file(paths.legacy_daemon_file());
     tracing::info!(addr = %actual, "daemon listening");
     if announce == Announce::Stdout {
         println!("nekotuid listening on http://{actual}");
@@ -253,24 +258,92 @@ async fn shutdown_signal() {
     }
 }
 
+/// The token every client must present, creating one only when this installation has no usable one.
+///
+/// Four states, each a separate decision:
+///
+/// * **A non-empty file** is used as it is. A token is generated once and then only read, so a
+///   restart must not rotate it — every client of the running daemon reads this exact value.
+/// * **An empty (or blank) file** is replaced. That is a torn write or a person's edit, and an empty
+///   bearer token authenticates nobody: there is no client to keep working, and refusing to start
+///   would leave an installation that cannot be repaired from inside the product.
+/// * **No file, but one in the pre-iteration-73 location** is adopted and the old copy removed
+///   (`ADR-0202`). This is the upgrade path: a TUI built before the move pairs with the same daemon,
+///   and the first daemon started by this build keeps the value the previous one used, so an upgrade
+///   does not lock anybody out.
+/// * **Anything else** mints 256 bits from the CSPRNG.
+///
+/// The write goes through a temporary file in the same directory. The token is read by other
+/// processes, and a reader that saw a half-written file would present a prefix and be refused.
 fn load_or_create_token(paths: &AppPaths) -> Result<String> {
-    let path = paths.token_file();
-    if path.exists() {
-        return Ok(std::fs::read_to_string(path)?.trim().to_string());
+    if let Some(token) = read_token(&paths.token_file())? {
+        return Ok(token);
+    }
+    let legacy = paths.legacy_token_file();
+    if let Some(token) = read_token(&legacy)? {
+        write_token(&paths.token_file(), &token)?;
+        // A credential has one home; a leftover copy is a second place to look and a second place to
+        // leak from. Best-effort, because the value is already stored safely: a failed tidy-up is not
+        // a reason to refuse a start.
+        let _ = std::fs::remove_file(&legacy);
+        tracing::info!(
+            from = %legacy.display(),
+            "adopted the daemon token from the pre-migration location"
+        );
+        return Ok(token);
     }
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut f = std::fs::OpenOptions::new()
-        .create_new(true)
+    write_token(&paths.token_file(), &token)?;
+    Ok(token)
+}
+
+/// The token in `path`, or `None` when there is no usable one.
+///
+/// A missing file and an empty or whitespace-only file are the same answer, because they are the same
+/// fact for authentication: there is nothing a client could present. The caller decides what that
+/// means — "mint one" for the daemon, "this daemon cannot be authenticated" for a client. Any other
+/// I/O error is returned, because "the question could not be answered" is not "there is no token".
+fn read_token(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => Ok(Some(text.trim().to_owned())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Write `token` into `path`, owner-only, through a temporary file in the same directory.
+fn write_token(path: &Path, token: &str) -> Result<()> {
+    let temporary = path.with_extension("token.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
         .write(true)
-        .open(path)?;
+        .open(&temporary)
+        .with_context(|| format!("create {}", temporary.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    f.write_all(token.as_bytes())?;
-    f.sync_all()?;
-    Ok(token)
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    install_file(&temporary, path)
+}
+
+/// Move a fully written `temporary` file onto `path`.
+///
+/// `fs::rename` replaces an existing file on Unix and refuses to on Windows, where the file that
+/// exists is exactly the kind this code writes over: a stale `daemon.json` from a daemon that was
+/// killed, or the empty `daemon.token` a torn write left. There is one daemon per installation
+/// (`OwnerLock`), so clearing the destination first has no competing writer.
+fn install_file(temporary: &Path, path: &Path) -> Result<()> {
+    if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
+    }
+    std::fs::rename(temporary, path).with_context(|| format!("install {}", path.display()))?;
+    Ok(())
 }
 
 fn write_discovery(paths: &AppPaths, instance_id: InstanceId, addr: SocketAddr) -> Result<()> {
@@ -286,8 +359,7 @@ fn write_discovery(paths: &AppPaths, instance_id: InstanceId, addr: SocketAddr) 
     let path = paths.daemon_file();
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&d)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    install_file(&tmp, &path)
 }
 
 fn install_root() -> PathBuf {
@@ -295,4 +367,108 @@ fn install_root() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_paths(label: &str) -> (AppPaths, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("nekotuid-token-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+            log_dir: root.join("logs"),
+        };
+        paths.ensure().expect("create the application directories");
+        (paths, root)
+    }
+
+    /// A first start has nothing to adopt and nothing to keep, so it mints 256 bits.
+    #[test]
+    fn a_first_start_mints_a_token_where_every_client_looks_for_it() {
+        let (paths, root) = scratch_paths("mint");
+        let token = load_or_create_token(&paths).expect("mint a token");
+        assert_eq!(token.len(), 64, "32 bytes, hex: {token}");
+        assert_eq!(
+            std::fs::read_to_string(paths.token_file()).expect("read"),
+            token
+        );
+        assert!(!paths.legacy_token_file().exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.token_file())
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "the bearer token must not be group/world readable"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A restart must not rotate the credential out from under the clients of the same installation.
+    #[test]
+    fn a_restart_keeps_the_token_it_found() {
+        let (paths, root) = scratch_paths("stable");
+        let first = load_or_create_token(&paths).expect("mint");
+        let second = load_or_create_token(&paths).expect("read");
+        assert_eq!(first, second);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The upgrade path (`ADR-0202`): the value the previous daemon used is adopted, not replaced.
+    #[test]
+    fn an_upgrade_adopts_the_token_from_the_pre_migration_location() {
+        let (paths, root) = scratch_paths("adopt");
+        let previous = "ab".repeat(32);
+        std::fs::write(paths.legacy_token_file(), &previous).expect("write the legacy token");
+        let adopted = load_or_create_token(&paths).expect("adopt");
+        assert_eq!(adopted, previous);
+        assert_eq!(
+            std::fs::read_to_string(paths.token_file()).expect("read the adopted copy"),
+            previous
+        );
+        assert!(
+            !paths.legacy_token_file().exists(),
+            "a credential has one location"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An empty file authenticates nobody, so nothing is preserved by refusing to start over it.
+    #[test]
+    fn an_empty_token_file_is_replaced_rather_than_served() {
+        let (paths, root) = scratch_paths("empty");
+        std::fs::write(paths.token_file(), b"  \n").expect("write a blank token");
+        let token = load_or_create_token(&paths).expect("mint over the blank file");
+        assert_eq!(token.len(), 64, "32 bytes, hex: {token}");
+        assert_eq!(
+            std::fs::read_to_string(paths.token_file()).expect("read"),
+            token
+        );
+        assert!(!paths.token_file().with_extension("token.tmp").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A discovery record left by a killed daemon is the file that exists on the next start — on
+    /// every platform, including the one where `rename` refuses to replace it.
+    #[test]
+    fn a_stale_discovery_record_is_replaced() {
+        let (paths, root) = scratch_paths("discovery");
+        std::fs::write(paths.daemon_file(), b"{\"schema\":1}").expect("leave a stale record");
+        let addr: SocketAddr = "127.0.0.1:47310".parse().expect("addr");
+        write_discovery(&paths, InstanceId::new(), addr).expect("write over it");
+        let text = std::fs::read_to_string(paths.daemon_file()).expect("read");
+        assert!(text.contains("47310"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

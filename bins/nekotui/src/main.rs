@@ -436,16 +436,42 @@ async fn embedded(
 }
 
 async fn try_remote(paths: &AppPaths) -> Result<Option<RemoteClient>> {
-    let record = match read_daemon(paths) {
-        Ok(value) => value,
-        Err(_) => return Ok(None),
+    let Some(discovery) = discovery(paths) else {
+        return Ok(None);
     };
+    let record = &discovery.record;
     if record.schema != 1 || record.api_major != 1 {
         return Err(anyhow::anyhow!("daemon API is incompatible"));
     }
-    let token = std::fs::read_to_string(paths.token_file()).context("read daemon token")?;
-    let remote = RemoteClient::new(format!("http://{}", record.addr), token.trim().to_owned())
-        .map_err(anyhow::Error::msg)?;
+    // A record whose token is gone names a daemon that is either dead — a killed process left its
+    // record behind — or alive and unreachable, and the two are different answers. A dead one is no
+    // daemon at all; a live one has to be reported, because falling back to an embedded runtime
+    // would ask the owner lock for a runtime this process does not own and produce an error about
+    // the lock instead of about the credential (`ADR-0202`).
+    let token = match std::fs::read_to_string(&discovery.token_file) {
+        Ok(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read daemon token {}", discovery.token_file.display()));
+        }
+    };
+    let Some(token) = token else {
+        if !daemon_is_live(record)? {
+            return Ok(None);
+        }
+        return Err(anyhow::anyhow!(
+            "the daemon at {} (pid {}) is running but its API token {} is missing or empty; \
+             restart the daemon (`nekotuid service stop` then `nekotuid service start`, or stop the \
+             process and relaunch) so it mints a new token, then launch nekotui again",
+            record.addr,
+            record.pid,
+            discovery.token_file.display()
+        ));
+    };
+    let remote =
+        RemoteClient::new(format!("http://{}", record.addr), token).map_err(anyhow::Error::msg)?;
     match tokio::time::timeout(
         Duration::from_millis(750),
         Client::Remote(remote.clone()).info(),
@@ -454,10 +480,7 @@ async fn try_remote(paths: &AppPaths) -> Result<Option<RemoteClient>> {
     {
         Ok(Ok(info)) if info.api_major == 1 => Ok(Some(remote)),
         _ => {
-            let live = ProcessIdentity::inspect(record.pid)
-                .map_err(anyhow::Error::msg)?
-                .is_some_and(|process| process.start_id == record.process_start_id);
-            if live {
+            if daemon_is_live(record)? {
                 Err(anyhow::anyhow!(
                     "daemon discovery exists and owner process is live but API probe failed; refusing a second runtime owner"
                 ))
@@ -474,9 +497,44 @@ async fn require_remote(paths: &AppPaths) -> Result<RemoteClient> {
         .ok_or_else(|| anyhow::anyhow!("compatible nekotuid daemon is not running"))
 }
 
-fn read_daemon(paths: &AppPaths) -> Result<DaemonRecord> {
-    let bytes = std::fs::read(paths.daemon_file())?;
-    Ok(serde_json::from_slice(&bytes)?)
+/// A discovery record and the token file that belongs to it.
+///
+/// The two travel together because one daemon wrote both. The record at the current location pairs
+/// with the current token, and a record at the pre-iteration-73 location can only be authenticated
+/// with the token from that location: it was written by a daemon started by an older build, still
+/// holding the runtime, and that process never saw the token of the newer installation. Reading the
+/// newest token with the oldest record would pair a value with a process that does not accept it
+/// (`ADR-0202`).
+struct Discovery {
+    record: DaemonRecord,
+    token_file: PathBuf,
+}
+
+/// The first readable discovery record, current location first, and the token path that goes with it.
+///
+/// An unreadable or malformed record is skipped rather than reported: it is a file that was being
+/// replaced, or one written by a killed process, and the previous location may still hold a live
+/// daemon's own record.
+fn discovery(paths: &AppPaths) -> Option<Discovery> {
+    [
+        (paths.daemon_file(), paths.token_file()),
+        (paths.legacy_daemon_file(), paths.legacy_token_file()),
+    ]
+    .into_iter()
+    .find_map(|(record_path, token_file)| {
+        let bytes = std::fs::read(&record_path).ok()?;
+        let record = serde_json::from_slice(&bytes).ok()?;
+        Some(Discovery { record, token_file })
+    })
+}
+
+/// Whether the process a record names is still the process that wrote it.
+///
+/// A pid alone is not an identity — the OS recycles them — so the recorded start id has to match.
+fn daemon_is_live(record: &DaemonRecord) -> Result<bool> {
+    Ok(ProcessIdentity::inspect(record.pid)
+        .map_err(anyhow::Error::msg)?
+        .is_some_and(|process| process.start_id == record.process_start_id))
 }
 
 fn install_root() -> PathBuf {
@@ -542,7 +600,7 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
         current,
         plan,
         paths.owner_file().exists(),
-        paths.daemon_file().exists(),
+        discovery(paths).is_some(),
         sing.as_ref().map_or_else(
             |e| format!("ERROR {}", e.message),
             |s| format!("OK {}", s.version)
@@ -555,7 +613,7 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
             &path,
             format!(
                 "NekoTUI diagnostic summary\nversion={}\nplatform={}\ngroups={}\nowner_lock={}\ndaemon={}\n",
-                env!("CARGO_PKG_VERSION"), std::env::consts::OS, groups.len(), paths.owner_file().exists(), paths.daemon_file().exists()
+                env!("CARGO_PKG_VERSION"), std::env::consts::OS, groups.len(), paths.owner_file().exists(), discovery(paths).is_some()
             ),
         )
         .with_context(|| format!("write {}", path.display()))?;
@@ -583,6 +641,8 @@ fn paths_report(paths: &AppPaths) {
         ("logs", paths.log_dir.clone()),
         ("config-file", paths.config_file()),
         ("db", paths.db_file()),
+        ("daemon-file", paths.daemon_file()),
+        ("token-file", paths.token_file()),
         ("zapret-catalog", paths.zapret_catalog_dir()),
         ("zapret-ctr", paths.zapret_ctr_dir()),
     ] {
@@ -710,4 +770,124 @@ fn migrate(_paths: &AppPaths, from: &Path, dry_run: bool) -> Result<()> {
         "dry_run={dry_run}. Automatic legacy Go schema conversion remains blocked until released schema fixtures/provenance are supplied; source was not modified."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_paths(label: &str) -> (AppPaths, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("nekotui-discovery-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+            log_dir: root.join("logs"),
+        };
+        paths.ensure().expect("create the application directories");
+        (paths, root)
+    }
+
+    fn record_json(pid: u32, start_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "instance_id": "01a1d3d2-113f-727e-8417-f59348629148",
+            "addr": "127.0.0.1:47310",
+            "api_major": 1,
+            "pid": pid,
+            "process_start_id": start_id,
+        }))
+        .expect("serialize a discovery record")
+    }
+
+    /// The record and the token it pairs with are read from one location or the other, never mixed:
+    /// a token from one daemon cannot authenticate another (`ADR-0202`).
+    #[test]
+    fn the_record_and_token_of_the_current_location_win() {
+        let (paths, root) = scratch_paths("prefer-current");
+        std::fs::write(paths.daemon_file(), record_json(11, "a"))
+            .expect("write the current record");
+        std::fs::write(paths.legacy_daemon_file(), record_json(22, "b"))
+            .expect("write the legacy record");
+        let found = discovery(&paths).expect("a record");
+        assert_eq!(found.record.pid, 11);
+        assert_eq!(found.token_file, paths.token_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A daemon started by the previous build advertises itself in `runtime_dir` and has to keep
+    /// working across the upgrade, with the token it has actually read.
+    #[test]
+    fn a_daemon_started_before_the_move_is_found_where_it_advertised_itself() {
+        let (paths, root) = scratch_paths("legacy-only");
+        std::fs::write(paths.legacy_daemon_file(), record_json(33, "c"))
+            .expect("write the legacy record");
+        let found = discovery(&paths).expect("a record");
+        assert_eq!(found.record.pid, 33);
+        assert_eq!(found.token_file, paths.legacy_token_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record that cannot be parsed is a file being replaced or one a killed daemon left; it must
+    /// not hide a live daemon that still advertises itself at the previous location.
+    #[test]
+    fn a_malformed_current_record_falls_through_to_the_previous_location() {
+        let (paths, root) = scratch_paths("malformed");
+        std::fs::write(paths.daemon_file(), b"{ not json").expect("write a broken record");
+        std::fs::write(paths.legacy_daemon_file(), record_json(44, "d"))
+            .expect("write the legacy record");
+        let found = discovery(&paths).expect("a record");
+        assert_eq!(found.record.pid, 44);
+        assert_eq!(found.token_file, paths.legacy_token_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The incident `ADR-0202` fixes, reproduced as a state: a live process owns the runtime, and the
+    /// credential that would let this client in is gone. The answer must name the daemon and the
+    /// file, and must not fall through to an embedded runtime beside a live owner.
+    #[tokio::test]
+    async fn a_live_daemon_without_a_token_is_reported_rather_than_second_guessed() {
+        let (paths, root) = scratch_paths("live-missing-token");
+        let identity = ProcessIdentity::current().expect("this process has an identity");
+        std::fs::write(
+            paths.daemon_file(),
+            record_json(identity.pid, &identity.start_id),
+        )
+        .expect("write the record of a live process");
+        let error = try_remote(&paths)
+            .await
+            .expect_err("a live daemon nobody can authenticate is not 'no daemon'");
+        let text = error.to_string();
+        assert!(text.contains("is running but its API token"), "{text}");
+        assert!(
+            text.contains(&paths.token_file().display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("restart the daemon"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same state with a dead process is not a daemon at all: the record is stale, and `--auto`
+    /// has to be free to start the embedded runtime.
+    #[tokio::test]
+    async fn a_record_left_by_a_process_that_is_gone_is_no_daemon() {
+        let (paths, root) = scratch_paths("dead-process");
+        let identity = ProcessIdentity::current().expect("this process has an identity");
+        // The pid exists, but the start id does not: the OS recycles pids, and identity is the pair.
+        std::fs::write(
+            paths.daemon_file(),
+            record_json(identity.pid, "Thu Jan  1 00:00:00 1970"),
+        )
+        .expect("write a record that is not this process");
+        assert!(
+            try_remote(&paths)
+                .await
+                .expect("a stale record is answered, not raised")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
