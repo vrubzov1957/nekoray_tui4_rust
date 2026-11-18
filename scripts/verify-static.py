@@ -2567,7 +2567,9 @@ def check_dns_subsystem() -> None:
             in read("docs/adr/ADR-0112-a-warp-profile-publishes-an-ordinary-node-and-the-group-is-that-node-s-group.md")
             and "Wgx(WgWarpSpec)," in read("crates/neko-domain/src/server.rs")
             and "Mu(MasqueWarpSpec)," in read("crates/neko-domain/src/server.rs")
-            and "the_two_transports_are_two_protocol_labels" in read("crates/neko-domain/src/server.rs")
+            # Repointed by `ADR-0203` (iteration 74): the two transports became **three badges**
+            # (`WGx`, `Mx`, `Mu`) without becoming three engines; the test name says so.
+            and "the_three_warp_badges_are_three_protocol_labels" in read("crates/neko-domain/src/server.rs")
             and "the_node_round_trips_through_its_wire_form" in read("crates/neko-domain/src/server.rs")
             # The machinery the pivot was built from is gone, not hidden.
             and "WarpRowRequest" not in read("crates/neko-store/src/warp.rs")
@@ -2596,8 +2598,9 @@ def check_dns_subsystem() -> None:
             and '"server":v.sidecar.host' not in read("crates/neko-runtime/src/singbox/compiler.rs")
             and "fn secrets_from_spec" in read("crates/neko-control/src/warp.rs")
             and "neko_runtime::synthetic_socks_spec(&stored.spec, port)" in read("crates/neko-control/src/app.rs")
-            # A `WGx`/`Mu` node has no share-link form, so `y`/`Y` copy nothing.
-            and "ServerSpec::Wgx(_) | ServerSpec::Mu(_) => None,"
+            # A `WGx`/`Mx`/`Mu` node has no share-link form, so `y`/`Y` copy nothing. Repointed by
+            # `ADR-0203`: `Mx` joined the arm when MASQUE moved to Xray.
+            and "ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => None,"
             in read("crates/neko-import/src/export.rs"),
         ),
         (
@@ -3091,15 +3094,15 @@ def check_layer_invariants() -> None:
         "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
-    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 22 by iteration 69,
-    #    which added `zapret_strategies.test_reason` (`0022`); the assertion's meaning is unchanged —
-    #    the number the store migrates to must be the number this file pins, so a migration that is
-    #    written and never wired into `CURRENT_SCHEMA_VERSION` fails here.
+    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 23 by iteration 74,
+    #    which widened the retired `warp_profiles` CHECK (`0023`, `ADR-0203`); the assertion's meaning
+    #    is unchanged — the number the store migrates to must be the number this file pins, so a
+    #    migration that is written and never wired into `CURRENT_SCHEMA_VERSION` fails here.
     migrations = sources["crates/neko-store/src/migrations.rs"]
     require(
-        "layer: CURRENT_SCHEMA_VERSION is 22 (§6.1, ADR-0166)",
-        "CURRENT_SCHEMA_VERSION: i64 = 22;" in migrations,
-        "the schema version is not 22",
+        "layer: CURRENT_SCHEMA_VERSION is 23 (§6.1, ADR-0166)",
+        "CURRENT_SCHEMA_VERSION: i64 = 23;" in migrations,
+        "the schema version is not 23",
     )
 
     # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.
@@ -3726,6 +3729,89 @@ def check_carrier_invariants() -> None:
     )
 
 
+def check_packaged_defaults() -> None:
+    """The first-run seed is shipped, parseable, and required by every installer (`ADR-0203`).
+
+    The seeded name is a property of the build, so a typo would only surface as a fresh installation
+    quietly presenting Cloudflare's name on a line where it does not pass. The checks are structural
+    because the Rust test in `neko-platform` already proves the same file parses through the code that
+    seeds it; this one is the gate for a tree where `cargo test` was not run.
+    """
+    path = ROOT / "packaging" / "defaults" / "nekotui-defaults.toml"
+    if not path.exists():
+        fail("packaged defaults: file exists", str(path.relative_to(ROOT)))
+        return
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except Exception as exc:  # pragma: no cover - diagnostic script
+        fail("packaged defaults: parses", f"{path.relative_to(ROOT)}: {exc}")
+        return
+
+    masque = data.get("warp", {}).get("masque", {})
+    sni = str(masque.get("sni", "")).strip()
+    labels = sni.split(".")
+    valid = (
+        bool(sni)
+        and len(sni) <= 253
+        and all(
+            label
+            and len(label) <= 63
+            and not label.startswith("-")
+            and not label.endswith("-")
+            and re.fullmatch(r"[A-Za-z0-9-]+", label)
+            for label in labels
+        )
+        and len(labels[-1]) >= 2
+    )
+    require("packaged defaults: the seeded SNI is a DNS name", valid, f"sni={sni!r}")
+    require(
+        "packaged defaults: yandex.ru is the seeded name",
+        sni == "yandex.ru",
+        f"sni={sni!r}",
+    )
+    candidates = masque.get("candidates") or []
+    require(
+        "packaged defaults: candidates are names, not blanks",
+        isinstance(candidates, list)
+        and all(isinstance(value, str) and value.strip() for value in candidates),
+        repr(candidates),
+    )
+
+    xtask = read("tools/xtask/src/main.rs")
+    require(
+        "packaged defaults: the packager stages the file beside the binaries",
+        "packaging/defaults/nekotui-defaults.toml" in xtask
+        and 'root.join("nekotui-defaults.toml")' in xtask,
+        "tools/xtask/src/main.rs does not copy packaging/defaults/nekotui-defaults.toml",
+    )
+    require(
+        "packaged defaults: install.sh requires it in the archive",
+        "nekotui-defaults.toml" in read("scripts/install.sh"),
+        "scripts/install.sh does not check the bundle for nekotui-defaults.toml",
+    )
+    require(
+        "packaged defaults: install.ps1 requires it in the archive",
+        "nekotui-defaults.toml" in read("scripts/install.ps1"),
+        "scripts/install.ps1 does not check the bundle for nekotui-defaults.toml",
+    )
+    dev = read("scripts/run-dev.sh")
+    require(
+        "packaged defaults: a dev run points at the repository copy",
+        dev.count("NEKOTUI_DEFAULTS_FILE") >= 2,
+        "scripts/run-dev.sh does not export NEKOTUI_DEFAULTS_FILE for both launch paths",
+    )
+    config = read("crates/neko-platform/src/config.rs")
+    require(
+        "packaged defaults: seeding is one-shot and guarded by its marker",
+        "FirstRunDefaults::discover()" in config
+        and "with_packaged_defaults" in config
+        and "applied_defaults_format" in config
+        and "backup_and_persist_seed" in config,
+        "crates/neko-platform/src/config.rs does not apply the packaged seed once",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -3743,6 +3829,7 @@ def main() -> int:
     check_rust_delimiters()
     check_sqlite_100k()
     check_archive_hygiene()
+    check_packaged_defaults()
     summary = f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed"
     if WARNINGS:
         summary += f", {len(WARNINGS)} warned"

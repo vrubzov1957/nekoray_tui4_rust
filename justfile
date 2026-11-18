@@ -113,6 +113,10 @@ zapret-pack-check:
 # The WARP engine, `usque`, from its pinned release and verified twice: the archive digest and the
 # extracted member's own.
 #
+# **Deprecated (`ADR-0203`, iteration 74).** MASQUE runs on the Xray sidecar that already ships in
+# `bin/xray`; this recipe and the `bin/usque` copies in the packaging scripts exist for one release as
+# the `warp_masque_engine = "usque"` rollback. The removal checklist is in `upstream/usque.toml`.
+#
 # It is the one engine that is meant to end up **inside** the release bundle, because WARP is the
 # emergency channel and the moment it is needed is the moment nothing can be downloaded (ADR-0078).
 # It goes to the host tier's tools root — `target/nekotui-tools`, beside `xray` — because it is a host

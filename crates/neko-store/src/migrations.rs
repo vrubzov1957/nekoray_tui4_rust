@@ -26,10 +26,11 @@ const MIGRATION_19: &str = include_str!("../migrations/0019_chain_measured.sql")
 const MIGRATION_20: &str = include_str!("../migrations/0020_runtime_layer.sql");
 const MIGRATION_21: &str = include_str!("../migrations/0021_runtime_layer_auto.sql");
 const MIGRATION_22: &str = include_str!("../migrations/0022_zapret_test_reason.sql");
+const MIGRATION_23: &str = include_str!("../migrations/0023_warp_masque_on_xray.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 22;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 23;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -456,8 +457,47 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 23 {
+        // `0023` — `masque + xray` becomes a legal `warp_profiles` row (`ADR-0203`, iteration 74).
+        // This is the **second** step that rewrites an existing table on purpose: SQLite cannot
+        // alter a CHECK, so the table is rebuilt with the condition widened to
+        // `engine IN ('xray', 'usque')`. The copy names every column `0015`/`0016` created, and the
+        // four indexes are recreated with their original names, so no row, column or index is lost;
+        // `migration_23_rebuilds_the_profile_catalogue` and the additivity tests own those halves.
+        //
+        // The table is **not always there**. `ADR-0117` retires the catalogue after the one-shot
+        // fold, and an installation whose runtime has already folded and dropped it reaches this
+        // version with nothing to widen — the ordinary state of every machine that has started a
+        // build since the fold landed. Running the rebuild unconditionally failed exactly there with
+        // `no such table: warp_profiles`, which surfaced as the generic "SQLite operation failed" on
+        // launch. The guard is the difference between "the table exists and needs a new CHECK" and
+        // "the table is gone and its absence is the finished state": the version is recorded either
+        // way, and nothing is recreated.
+        let tx = conn.unchecked_transaction()?;
+        if table_exists(&tx, "warp_profiles")? {
+            tx.execute_batch(MIGRATION_23)?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(23, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
+}
+
+/// Whether a table with this name exists in the database.
+///
+/// `sqlite_master` rather than a probe `SELECT`: a missing table is a legitimate answer for a step
+/// whose subject was deliberately dropped (`0023` after the `ADR-0117` fold), and a probe would
+/// report it as an error the caller has to tell apart from a real one.
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
 }
 
 /// Whether `table` has a column named `column`.
@@ -2180,6 +2220,141 @@ mod tests {
         drop(fresh);
         drop(conn);
         let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0023` rebuilds the retired profile catalogue, and the rebuild keeps every row, column and
+    /// index while widening exactly one CHECK (`ADR-0203`).
+    ///
+    /// The fixture is a v21 database, so the table it rebuilds is the one `0015` and `0016` wrote —
+    /// including `server_id`/`sidecar_slot`, the two columns a careless rebuild is most likely to
+    /// forget. The step's whole point is that the condition now accepts `masque + xray`; the other
+    /// half is that it keeps accepting everything it accepted before, so `masque + usque` and
+    /// `wireguard + xray` are asserted too.
+    #[test]
+    fn migration_23_rebuilds_the_profile_catalogue_and_widens_the_engine_set() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v23-warp-profiles-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v21(&path);
+        // A row in each shape the old condition allowed, one of them with the `0016` columns set, so
+        // the copy has something to lose.
+        conn.execute_batch(
+            "INSERT INTO warp_profiles(id,name,source,transport,engine,endpoint,decoy,\
+             created_at_ms,updated_at,server_id,sidecar_slot) \
+             VALUES('legacy-usque','legacy','generated','masque','usque','162.159.198.2:443',\
+             NULL,1000,1000,'server-legacy',3);\
+             INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
+             VALUES('legacy-wg','plain','generated','wireguard','xray',1001,1001);",
+        )
+        .expect("seed the pre-0023 catalogue");
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM warp_profiles"),
+            2,
+            "the rebuild must copy every row"
+        );
+        let (engine, server, slot): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT engine, server_id, sidecar_slot FROM warp_profiles WHERE id='legacy-usque'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the legacy row survives the rebuild with 0016's columns");
+        assert_eq!(engine, "usque");
+        assert_eq!(server.as_deref(), Some("server-legacy"));
+        assert_eq!(slot, Some(3));
+
+        // The new pair is legal, and the old pairs are still legal.
+        conn.execute(
+            "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
+             VALUES('new-xray','new','generated','masque','xray',1002,1002)",
+            [],
+        )
+        .expect("0023 must accept masque + xray");
+        conn.execute(
+            "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
+             VALUES('new-usque','new','generated','masque','usque',1003,1003)",
+            [],
+        )
+        .expect("0023 must keep accepting masque + usque for the transitional flag");
+        assert!(
+            conn.execute(
+                "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
+                 VALUES('bad','bad','generated','wireguard','usque',1004,1004)",
+                [],
+            )
+            .is_err(),
+            "the transport still decides the engine: wireguard + usque must stay refused"
+        );
+
+        for index in [
+            "idx_warp_profiles_active",
+            "idx_warp_profiles_created",
+            "idx_warp_profiles_server",
+            "idx_warp_profiles_slot",
+        ] {
+            assert_eq!(
+                count(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='{index}'"
+                    )
+                ),
+                1,
+                "the rebuild must recreate `{index}`"
+            );
+        }
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0023` is a **no-op** on the state every machine that has started a build since the `ADR-0117`
+    /// fold is in: schema 22, and `warp_profiles` already dropped after the one-shot fold.
+    ///
+    /// This is the regression that made the packaged 0.1.74 build refuse to start with the generic
+    /// "SQLite operation failed" (`no such table: warp_profiles` inside `0023`). The version must
+    /// still be recorded, or the next start would retry the same step forever, and the table must
+    /// **not** come back: the retired catalogue is not resurrected by a migration.
+    #[test]
+    fn migration_23_is_a_no_op_when_the_catalogue_was_already_folded_away() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v23-folded-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v21(&path);
+        // 0022 is additive; applying it by hand reaches the schema of a real v22 database without
+        // running the whole chain twice.
+        conn.execute_batch(MIGRATION_22)
+            .expect("apply 0022 to reach the real v22 shape");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(22, ?1)",
+            [now_ms()],
+        )
+        .expect("record version 22");
+        conn.execute("DROP TABLE warp_profiles", [])
+            .expect("simulate the fold's drop after the catalogue was read");
+
+        migrate(&conn).expect("a folded installation upgrades to 23");
+
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM schema_migrations WHERE version = 23"
+            ),
+            1,
+            "the step must be recorded even when it had nothing to rebuild"
+        );
+        assert!(
+            !table_exists(&conn, "warp_profiles").expect("sqlite_master is readable"),
+            "the retired catalogue must not be recreated"
+        );
+
+        drop(conn);
         let _ = std::fs::remove_file(path);
     }
 }

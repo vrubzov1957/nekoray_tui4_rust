@@ -794,6 +794,8 @@ mod tests {
             port,
             config,
             None,
+            crate::warp::sni::DEFAULT_MASQUE_SNI,
+            WarpEngineKind::Xray,
         )
         .expect("render")
     }
@@ -856,10 +858,11 @@ mod tests {
 
     /// A stand-in for the engine that listens, so `wait_ready` has something to find.
     ///
-    /// The port is read out of the script's **own argv**, exactly as the real engine reads `-p`, so
-    /// the fake exercises the contract the product renders rather than being handed a port by a
-    /// channel the real engine has no access to. A wrong argv therefore fails the fake the way it
-    /// would fail the real thing.
+    /// The port is read out of the **config the launch names on `-c`**, exactly as the real engine
+    /// reads it: since `ADR-0203` the MASQUE sidecar is Xray, whose argv carries no `-p`, and a fake
+    /// that demanded one would be asserting the retired `usque` contract. A wrong renderer (a config
+    /// without an inbound port, or no `-c` at all) fails the fake the way it would fail the real
+    /// thing.
     ///
     /// `exec` is load-bearing. Without it the shell is the process `RunningWarp` owns and `nc` is its
     /// child, so stopping the sidecar kills the shell and **orphans the listener** — measured on this
@@ -871,12 +874,14 @@ mod tests {
     /// death-detection test kills the process rather than waiting for it to drain.
     #[cfg(unix)]
     fn listener_script() -> &'static str {
-        "port=\"\"\n\
+        "config=\"\"\n\
          while [ $# -gt 0 ]; do\n\
-         \x20 if [ \"$1\" = \"-p\" ]; then port=\"$2\"; break; fi\n\
+         \x20 if [ \"$1\" = \"-c\" ]; then config=\"$2\"; shift; fi\n\
          \x20 shift\n\
          done\n\
-         [ -n \"$port\" ] || { echo 'no -p in argv' >&2; exit 1; }\n\
+         [ -n \"$config\" ] || { echo 'no -c in argv' >&2; exit 1; }\n\
+         port=$(sed -n 's/.*\"port\": *\\([0-9][0-9]*\\).*/\\1/p' \"$config\" | head -n 1)\n\
+         [ -n \"$port\" ] || { echo 'no inbound port in the config' >&2; exit 1; }\n\
          exec nc -l 127.0.0.1 \"$port\"\n"
     }
 
@@ -1262,10 +1267,12 @@ mod tests {
             2096,
             Path::new("/run/warp/config.json"),
             None,
+            crate::warp::sni::DEFAULT_MASQUE_SNI,
+            WarpEngineKind::Xray,
         )
         .expect("render");
         assert_eq!(masque.label, "h3");
-        assert_eq!(masque.engine, WarpEngineKind::Usque);
+        assert_eq!(masque.engine, WarpEngineKind::Xray);
 
         let wg = render_for(
             &wireguard,
@@ -1276,17 +1283,20 @@ mod tests {
             2096,
             Path::new("/run/warp/config.json"),
             None,
+            crate::warp::sni::DEFAULT_MASQUE_SNI,
+            WarpEngineKind::Xray,
         )
         .expect("render");
         assert_eq!(wg.label, "wg:162.159.195.1:2408");
         assert_eq!(wg.engine, WarpEngineKind::Xray);
-        // And the two engines really are two different argv shapes.
+        // Both transports ride the same binary since `ADR-0203`; the configs are what differ.
         assert_eq!(wg.argv[0], "run");
-        assert_eq!(masque.argv[0], "socks");
+        assert_eq!(masque.argv[0], "run");
+        assert_ne!(wg.config_json, masque.config_json);
     }
 
-    /// The dispatch refuses a pair that cannot work rather than handing a WireGuard endpoint to
-    /// `usque`: the alternative is the engine's own confused error, three layers from the reason.
+    /// The dispatch refuses a pair that cannot work rather than rendering something plausible: the
+    /// alternative is the engine's own confused error, three layers from the reason.
     #[test]
     fn an_attempt_and_a_profile_that_disagree_are_refused() {
         let secrets = WarpSecrets::Masque(account());
@@ -1299,15 +1309,16 @@ mod tests {
             2096,
             Path::new("/run/warp/config.json"),
             None,
+            crate::warp::sni::DEFAULT_MASQUE_SNI,
+            WarpEngineKind::Xray,
         )
         .expect_err("a MASQUE account has no WireGuard endpoint");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let text = format!("{} {}", error.message, error.detail.unwrap_or_default());
-        assert!(text.contains("masque"), "the transport is named: {text}");
-        assert!(text.contains("usque"), "and the engine it needs: {text}");
+        assert!(text.contains("attempt"), "the mismatch is named: {text}");
         assert!(
-            text.contains("xray"),
-            "and the one that was asked for: {text}"
+            text.contains("defect"),
+            "and it is identified as a dispatch defect: {text}"
         );
     }
 }

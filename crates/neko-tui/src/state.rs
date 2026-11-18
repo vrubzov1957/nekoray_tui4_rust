@@ -670,12 +670,20 @@ pub enum ModalState {
         /// The path the import arm reads. A path on the **service's** host: the daemon reads the file,
         /// not the client.
         path: String,
-        /// The **row the cursor is on**: 0 = source, 1 = transport, 2 = path, 3 = create.
+        /// The loopback SOCKS5 port the Cloudflare registration is sent through (`ADR-0203`), or
+        /// `None` for a direct request.
+        ///
+        /// Stored as a **port**, not a URL, because the list it is chosen from is derived from the
+        /// applied plan on every draw: a stored URL would be a second spelling of an address the
+        /// runtime already owns. A port that is no longer listening reads as `—` rather than being
+        /// passed to the registrar.
+        via: Option<u16>,
+        /// The **row the cursor is on**: 0 = source, 1 = transport, 2 = via, 3 = path, 4 = create.
         ///
         /// It used to mean "the field the keys act on" and it now means "the row the cursor is on",
         /// because those stopped being the same question: `Up`/`Down` move the cursor and
         /// `Left`/`Right` change the value **on the row it is on**, so the two are separate axes. The
-        /// last row is an *action* rather than a value, which is why it is named here and not a fourth
+        /// last row is an *action* rather than a value, which is why it is named here and not a fifth
         /// setting — a cursor list whose bottom row is what the user came to do is what makes `Enter`
         /// mean "do it" without a modifier.
         field: u8,
@@ -1485,6 +1493,54 @@ impl UiState {
             .filter(|connection| self.effective_connection(connection.server_id).is_some())
             .cloned()
             .collect()
+    }
+
+    /// Every live loopback SOCKS5 endpoint the acquire modal may route the registration through.
+    ///
+    /// **Derived on every call, never stored.** The list is the running plan, not a configuration
+    /// value: the Primary and every AUX connection come from `applied.connections` (the ports the
+    /// runtime actually bound, `D-22`), and the zapret exits come from the corroborated exit list.
+    /// A port that is not listening cannot be offered, which is the whole reason this is computed
+    /// rather than remembered.
+    ///
+    /// Non-loopback addresses are skipped: a SOCKS listener published to the LAN for a phone is not a
+    /// path from this machine's own registrar, and `reqwest` would dial a route that does not exist.
+    /// Duplicates are collapsed — the same port can be both an applied connection and an exit only if
+    /// the plan is broken, and offering it twice would make `←/→` look stuck.
+    #[must_use]
+    pub fn warp_via_ports(&self) -> Vec<u16> {
+        let mut ports = Vec::new();
+        for connection in &self.runtime.applied.connections {
+            if connection.socks_addr.ip().is_loopback() {
+                let port = connection.socks_addr.port();
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+        if let Some(status) = &self.zapret_exits {
+            for exit in status.exits.iter().filter(|exit| exit.running) {
+                let Some(port) = exit.host_port else {
+                    continue;
+                };
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+        ports
+    }
+
+    /// The via entry that is actually usable right now.
+    ///
+    /// The modal stores a port; this answers whether that port is still in the derived list. A
+    /// selection that went away reads as `None` (the default `—`) rather than being passed to the
+    /// registrar, so a create can never be sent through a listener that stopped between the draw and
+    /// the keypress.
+    #[must_use]
+    pub fn warp_via_selected(&self, via: Option<u16>) -> Option<u16> {
+        let port = via?;
+        self.warp_via_ports().contains(&port).then_some(port)
     }
 
     /// The canonical URI the Share modal shows for its current selection (`D-09`, `D-22`).
@@ -2838,6 +2894,90 @@ pub(crate) fn runtime_slot_ready(runtime: &RuntimeSnapshot, slot: RuntimeSlot) -
             .slots
             .iter()
             .any(|observed| observed.slot == slot && observed.ready)
+}
+
+#[cfg(test)]
+mod warp_via_tests {
+    use super::*;
+    use neko_control::{ZapretExitRow, ZapretExitStatus};
+
+    fn connection(addr: &str, primary: bool) -> AppliedConnection {
+        AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: addr.parse().expect("a literal address"),
+            primary,
+            share_lan: false,
+        }
+    }
+
+    fn exit(port: Option<u16>, running: bool) -> ZapretExitRow {
+        ZapretExitRow {
+            name: format!("exit-{}", port.unwrap_or(0)),
+            host_port: port,
+            strategy: Some("general".to_owned()),
+            engine: None,
+            share_lan: false,
+            running,
+            probe: false,
+            state: String::new(),
+            lan_endpoint: None,
+            lan_error: None,
+        }
+    }
+
+    /// The selector's list is the **live plan**: every loopback listener the runtime reports, the
+    /// running exits, no duplicates, and nothing that would not answer.
+    #[test]
+    fn the_selector_lists_the_live_loopback_plan_once() {
+        let mut state = test_state();
+        state.runtime.applied.connections = vec![
+            connection("127.0.0.1:2080", true),
+            connection("127.0.0.1:2085", false),
+            connection("127.0.0.1:2080", false),
+            // Published to the LAN for another device: not a path from this machine's registrar.
+            connection("0.0.0.0:2090", false),
+        ];
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("docker".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit".to_owned(),
+            image_present: true,
+            exits: vec![
+                exit(Some(2081), true),
+                exit(Some(2081), true),
+                exit(None, true),
+                exit(Some(2083), false),
+            ],
+            guidance: None,
+        });
+
+        assert_eq!(state.warp_via_ports(), vec![2080, 2085, 2081]);
+    }
+
+    /// A plan with nothing running offers only `—`, which is the direct request the modal defaults
+    /// to. Nothing is invented to fill the row.
+    #[test]
+    fn an_idle_plan_offers_no_path() {
+        let state = test_state();
+        assert!(state.warp_via_ports().is_empty());
+        assert_eq!(state.warp_via_selected(None), None);
+    }
+
+    /// The selection is a port, and a port that stopped is not a path any more: the reopened modal
+    /// reads it as `—` rather than sending the registration through a dead listener.
+    #[test]
+    fn a_selection_whose_listener_stopped_reads_as_direct() {
+        let mut state = test_state();
+        state
+            .runtime
+            .applied
+            .connections
+            .push(connection("127.0.0.1:2080", true));
+        assert_eq!(state.warp_via_selected(Some(2080)), Some(2080));
+        assert_eq!(state.warp_via_selected(Some(9999)), None);
+        state.runtime.applied.connections.clear();
+        assert_eq!(state.warp_via_selected(Some(2080)), None);
+    }
 }
 
 #[cfg(test)]

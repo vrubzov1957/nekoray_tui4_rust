@@ -587,10 +587,18 @@ impl std::fmt::Debug for WgWarpSpec {
 pub struct MasqueWarpSpec {
     /// What the node is: the Cloudflare endpoint the tunnel is built to.
     pub tunnel: Endpoint,
-    /// The MASQUE device: the ten-field `usque` account.
+    /// The MASQUE device: the ten-field account.
     pub account: MasqueAccount,
     /// The measured `finalmask` recipe; same rule as the `WireGuard` side.
     pub decoy: WarpDecoy,
+    /// The TLS server name this **node** presents, when it has one (`ADR-0203`).
+    ///
+    /// The first level of the SNI priority: a profile tuned for one country or network. Absent on
+    /// every node written before iteration 74 and on any node that leaves the choice to the
+    /// environment, the configuration or the default — and omitted from the serialized form when
+    /// absent, so an old row round-trips byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masque_sni: Option<String>,
     pub source: SourceMeta,
 }
 
@@ -600,6 +608,7 @@ impl std::fmt::Debug for MasqueWarpSpec {
             .field("tunnel", &self.tunnel)
             .field("account", &self.account)
             .field("decoy", &self.decoy)
+            .field("masque_sni", &self.masque_sni)
             .field("source", &self.source)
             .finish()
     }

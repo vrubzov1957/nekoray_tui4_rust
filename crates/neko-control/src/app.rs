@@ -46,6 +46,7 @@ use crate::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle, WarpProfileA
 #[cfg(feature = "warp")]
 use neko_domain::WarpTunnelKind;
 #[cfg(feature = "warp")]
+#[allow(deprecated)]
 use neko_runtime::warp::resolver::UsqueResolver;
 use sha2::{Digest, Sha256};
 use std::{
@@ -221,6 +222,7 @@ pub struct AppServiceConfig {
     /// the same `cfg` appears on the field they fill in — a struct whose fields depend on a feature
     /// is the cost of not shipping a resolver for a subsystem that is compiled out.
     #[cfg(feature = "warp")]
+    #[allow(deprecated)]
     pub warp_resolver: UsqueResolver,
     /// How `xray` is found — the **WireGuard** engine (`ADR-0099`).
     ///
@@ -5951,6 +5953,9 @@ impl AppService {
         let Some(secrets) = crate::warp::secrets_from_spec(spec) else {
             return Ok(None);
         };
+        // The node's own TLS name, when it has one; the actor resolves the other three levels
+        // (`ADR-0203`).
+        let profile_sni = crate::warp::sni_from_spec(spec);
         // The key is the node's id when the caller has one and the tunnel's address otherwise: both
         // are 1:1 with "which node this sidecar is for", and the actor is idempotent per key.
         let key = server_id
@@ -5962,7 +5967,7 @@ impl AppService {
         let port = self
             .inner
             .warp
-            .up_spec(&key, secrets, hop)
+            .up_spec(&key, secrets, hop, profile_sni)
             .await
             .map_err(|error| {
                 error.detail(format!(

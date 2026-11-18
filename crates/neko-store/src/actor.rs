@@ -1835,6 +1835,9 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         // than a WARP-private encoding, which is what lets a node of this kind be listed, searched,
         // exported and re-read by the generic catalogue path with no special case.
         "wgx" => Ok(ProtocolKind::Wgx),
+        "mx" => Ok(ProtocolKind::Mx),
+        // The pre-iteration-74 badge. Read only; a row that carries it is never rewritten
+        // (`ADR-0203`).
         "mu" => Ok(ProtocolKind::Mu),
         other => Err(invalid_db(format!("unknown protocol {other}"))),
     }
@@ -1871,6 +1874,7 @@ pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
         // value in this column. `protocol_from_db` is the inverse, and the pair is asserted together
         // in this module's tests so a value added to one and not the other fails a check.
         ProtocolKind::Wgx => "wgx",
+        ProtocolKind::Mx => "mx",
         ProtocolKind::Mu => "mu",
     }
 }

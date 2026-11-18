@@ -95,6 +95,15 @@ pub struct WarpLaunch {
 /// key, three layers away from the reason, so this is refused here where the reason is known. One
 /// family short is **not** a refusal — it is `-F` or `-S`, because the engine can run without a
 /// family and cannot run without a parse.
+///
+/// Deprecated (`ADR-0203`): MASQUE is rendered by [`super::xray_masque::render`], and this
+/// `usque`-only renderer survives one release for the `warp_masque_engine = "usque"` rollback. Removal
+/// is atomic with `render_config` below, [`WarpEngineKind::Usque`] and `UsqueResolver`.
+#[deprecated(
+    since = "0.1.74",
+    note = "MASQUE runs on Xray (`ADR-0203`); the usque renderer is removed next release"
+)]
+#[allow(deprecated)]
 pub fn render(
     account: &MasqueAccount,
     variant: &WarpVariant,
@@ -189,40 +198,44 @@ pub fn render(
 
 /// Render `attempt` for `secrets` — the one place that decides which renderer runs.
 ///
-/// `hop` is chain mode's (`CD-04`) and is handed to the `WireGuard` renderer only: a hop is a property
-/// of the Xray sidecar's own dial, and `Mu` cannot run through a chain at all (`CD-25`), so a hop
-/// beside a MASQUE attempt is not a case this function has to represent.
+/// `hop` is chain mode's (`CD-04`) and is handed to both tunnel renderers: since `ADR-0203` a MASQUE
+/// node is chainable exactly like a `WireGuard` one, because the Xray renderer puts the hop on the
+/// outbound's own dial through `sockopt.dialerProxy`.
+///
+/// `sni` is the TLS server name a MASQUE attempt will present (see [`super::sni`]). It is ignored by
+/// the `WireGuard` renderer, which has no TLS layer of its own.
+///
+/// `masque_engine` is the transitional choice `AppConfig::warp_masque_engine` carries: `Xray` is the
+/// product's path (`ADR-0203`), and `Usque` keeps the previous release's renderer alive for one
+/// release so a rollback is a configuration change rather than a downgrade.
 ///
 /// # Errors
 ///
 /// Whatever the chosen renderer returns, plus [`ErrorCode::InvalidArgument`] when the attempt and
-/// the secrets disagree about which engine runs them. That case is unreachable through
+/// the secrets disagree about which transport they carry. That case is unreachable through
 /// [`super::profile::attempts_for`], which produces attempts *from* the secrets; it is checked rather
-/// than asserted because the alternative is handing a WireGuard endpoint to `usque` and reading the
-/// engine's own confused error three layers down.
+/// than asserted because the alternative is handing a WireGuard endpoint to a MASQUE renderer and
+/// reading the engine's own confused error three layers down.
+#[allow(deprecated)]
 pub fn render_for(
     secrets: &WarpSecrets,
     attempt: &WarpAttempt,
     port: u16,
     config_path: &std::path::Path,
     hop: Option<&ChainHop>,
+    sni: &str,
+    masque_engine: WarpEngineKind,
 ) -> Result<WarpLaunch, PublicError> {
-    if attempt.engine() != secrets.engine() {
-        return Err(PublicError::new(
-            ErrorCode::InvalidArgument,
-            "the attempt and the profile are for different engines",
-        )
-        .detail(format!(
-            "the profile speaks {} and would run under {}, while this attempt is a {} one",
-            secrets.tunnel().as_str(),
-            secrets.engine().as_str(),
-            attempt.engine().as_str()
-        )));
-    }
     match (secrets, attempt) {
-        (WarpSecrets::Masque(account), WarpAttempt::Transport(variant)) => {
-            render(account, variant, port, config_path)
-        }
+        (WarpSecrets::Masque(account), WarpAttempt::Transport(variant)) => match masque_engine {
+            WarpEngineKind::Xray => {
+                super::xray_masque::render(account, variant, port, sni, config_path, hop)
+            }
+            // The transitional branch (`ADR-0203`): reached only when the configuration names
+            // `usque`, and removed with the variant. The `allow` above is the boundary that keeps
+            // the deprecation visible without making every dispatch call site carry it.
+            WarpEngineKind::Usque => render(account, variant, port, config_path),
+        },
         (
             WarpSecrets::WireGuard(material),
             WarpAttempt::Endpoint {
@@ -249,8 +262,9 @@ pub fn render_for(
                 launch
             })
         }
-        // Unreachable: the engine check above already proved the pair agrees. A `match` rather than
-        // `unreachable!()` because a panic in a launcher is a crash the user cannot report.
+        // A transport named by a WireGuard profile, or an endpoint named by a MASQUE one: a defect in
+        // the dispatch, not in the profile. A `match` rather than `unreachable!()` because a panic in
+        // a launcher is a crash the user cannot report.
         _ => Err(PublicError::new(
             ErrorCode::InvalidArgument,
             "the attempt does not match the profile's transport",
@@ -266,6 +280,12 @@ pub fn render_for(
 /// is alphabetical, as `serde_json` emits it — and unlike the redaction path, where key order is part
 /// of what a diagnostic is for (ADR-0078 decision 6), here nothing human reads this file. The engine
 /// does.
+/// Deprecated with [`render`] (`ADR-0203`): it serialises the ten-field `usque` config, which nothing
+/// renders by default and which is removed with the renderer.
+#[deprecated(
+    since = "0.1.74",
+    note = "MASQUE runs on Xray (`ADR-0203`); the usque config is removed next release"
+)]
 fn render_config(account: &MasqueAccount) -> Result<String, PublicError> {
     // `MasqueAccount` round-trips, which is what makes "the config is the account" a checked claim
     // rather than a naming convention: a field whose rename or type cannot survive this trip fails
@@ -342,6 +362,9 @@ pub fn write_config(path: &std::path::Path, launch: &WarpLaunch) -> Result<(), P
 
 #[cfg(test)]
 mod tests {
+    // The transitional `usque` renderer is exactly what half of these tests pin (`ADR-0203`): its
+    // argv golden must not drift while it is still reachable behind `warp_masque_engine`.
+    #![allow(deprecated)]
     use super::*;
     use crate::warp::account::{DEFAULT_ENDPOINT_H2_V4, DEFAULT_ENDPOINT_H2_V6};
     use crate::warp::secret;

@@ -25,6 +25,9 @@
 //! as gaps to close on a stand rather than papered over with a fake engine — the same treatment
 //! `chain_slice.rs` gives "enable with a Primary connected".
 
+// The fixture wires the deprecated `usque` resolver into `AppContext` for one release (`ADR-0203`).
+#![allow(deprecated)]
+
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{
     BackendMode, Endpoint, ErrorCode, GroupKind, ImportFormat, InstanceId, RuntimeCompatibility,

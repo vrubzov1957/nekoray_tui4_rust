@@ -194,7 +194,10 @@ pub enum ChainWarning {
 /// A node that cannot run through a chain, and the reason in one word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainBlock {
-    /// WARP over MASQUE (`usque`). `usque` has no upstream-proxy option (`CD-25`, `S6`).
+    /// Kept for the vocabulary of a stored message; **never produced** since `ADR-0203`.
+    ///
+    /// `Mu` was refused because `usque` had no upstream dialler (`CD-25`, `S6`). The MASQUE node now
+    /// runs through Xray's `sockopt.dialerProxy`, so the block has no state left to describe.
     Mu,
     /// The node needs the Xray backend, which the chain's sing-box hop does not carry.
     XrayRequired,
@@ -241,10 +244,6 @@ fn chain_support_for(
     backend: RequiredBackend,
     primary: Option<ProtocolKind>,
 ) -> ChainSupport {
-    // Checked first: `usque` is refused whatever its backend says, and its backend is `sing-box`.
-    if aux == ProtocolKind::Mu {
-        return ChainSupport::Unsupported(ChainBlock::Mu);
-    }
     if backend == RequiredBackend::Xray {
         return ChainSupport::Unsupported(ChainBlock::XrayRequired);
     }
@@ -256,8 +255,9 @@ fn chain_support_for(
                 ChainSupport::Warned(ChainWarning::QuicInChain)
             }
         }
-        // `Wgx` is `Supported` here. Whether it stays so depends on `S3`, which has not run; the
-        // `WgDisabled` block is the answer if it fails, and it is not produced until then.
+        // `Wgx`, `Mu` and `Mx` are `Supported` here (`ADR-0203` §5): both WARP kinds dial their
+        // own hop through Xray's `sockopt.dialerProxy`. Whether `Wgx` stays so depended on `S3`,
+        // which the `WgDisabled` block describes if it fails; that block is not produced today.
         _ => ChainSupport::Supported,
     }
 }
@@ -369,15 +369,15 @@ mod tests {
             );
         }
 
-        // Mu is refused whatever the backend says.
-        assert_eq!(
-            chain_support_for(P::Mu, sing, None),
-            ChainSupport::Unsupported(ChainBlock::Mu)
-        );
-        assert_eq!(
-            chain_support_for(P::Mu, xray, None),
-            ChainSupport::Unsupported(ChainBlock::Mu)
-        );
+        // MASQUE is chainable since ADR-0203: both the legacy `Mu` badge and `Mx` run through
+        // Xray's dialerProxy, so neither produces a block.
+        for kind in [P::Mu, P::Mx] {
+            assert_eq!(
+                chain_support_for(kind, sing, None),
+                ChainSupport::Supported,
+                "{kind}"
+            );
+        }
 
         // Any node that needs Xray is refused, whatever its protocol.
         assert_eq!(
@@ -460,6 +460,7 @@ mod tests {
             ProtocolKind::Shadowsocks,
             ProtocolKind::Socks,
             ProtocolKind::Wgx,
+            ProtocolKind::Mx,
             ProtocolKind::Mu,
         ] {
             assert!(

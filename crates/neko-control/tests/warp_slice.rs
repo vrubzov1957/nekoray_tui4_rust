@@ -24,6 +24,9 @@
 //! this file, and flipping the eight defaults back to `[]` `cfg`s it out again.
 
 #![cfg(feature = "warp")]
+// The harness still wires the deprecated `usque` resolver into `AppContext`, because the struct owns
+// the field for one release (`ADR-0203`). The tests themselves assert the Xray path.
+#![allow(deprecated)]
 
 use neko_control::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle};
 use neko_domain::{ErrorCode, GroupId, MasqueAccount};
@@ -346,11 +349,13 @@ async fn the_fold_turns_the_legacy_account_into_a_node() {
         .expect("read")
         .expect("exists");
     match &stored.spec {
-        neko_domain::ServerSpec::Mu(node) => {
+        // New rows are `Mx` (`ADR-0203`): the badge names the Xray MASQUE renderer. `Mu` stays
+        // readable for rows written before iteration 74, and the fold is what upgrades the old form.
+        neko_domain::ServerSpec::Mx(node) => {
             assert!(node.account.is_usable(), "the credentials are in the spec");
             assert_eq!(&*node.tunnel.host, "192.0.2.10");
         }
-        other => panic!("a MASQUE registration is a `Mu` node, got {other:?}"),
+        other => panic!("a MASQUE registration is an `Mx` node, got {other:?}"),
     }
     assert!(
         !root.paths.warp_account_file().exists(),
@@ -375,12 +380,13 @@ async fn a_node_whose_engine_is_missing_is_refused_by_name() {
             "node-1",
             neko_runtime::warp::WarpSecrets::Masque(fixture_account()),
             None,
+            None,
         )
         .await
-        .expect_err("no usque, no sidecar");
+        .expect_err("no xray, no sidecar");
     assert_eq!(error.code, ErrorCode::WarpEngineUnavailable);
     assert!(
-        error.message.contains("usque"),
+        error.message.contains("xray"),
         "the refusal names the engine that is missing: {}",
         error.message
     );

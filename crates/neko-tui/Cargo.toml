@@ -35,6 +35,10 @@ crossterm.workspace = true
 qrcode.workspace = true
 ratatui.workspace = true
 tokio.workspace = true
+# The termination safe point and the embedded-stop failure are events the log is the only place for:
+# there is no screen left to put them on once the loop is leaving (`ADR-0204`). The other crates this
+# one already depends on use the same subscriber, so this adds no second logging stack.
+tracing.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]

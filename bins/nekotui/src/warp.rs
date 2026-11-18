@@ -35,6 +35,7 @@ use neko_control::WarpAcquire;
 use neko_domain::WarpTunnelKind;
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
+#[allow(deprecated)]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ pub(crate) enum WarpAction {
 pub(crate) enum TransportArg {
     /// WireGuard through the bundled Xray engine, with the decoy recipe (`ADR-0101`, `ADR-0102`).
     Wireguard,
-    /// MASQUE through `usque`.
+    /// MASQUE through the Xray sidecar (`ADR-0203`).
     Masque,
 }
 
@@ -216,6 +217,7 @@ async fn run_local(
 /// Both resolvers are pointed at the installation root so the status can answer "is the engine
 /// installed" — the one question this path asks of them, and one it answers without starting
 /// anything.
+#[allow(deprecated)]
 fn local_acquire(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> Result<WarpAcquire> {
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
     Ok(WarpAcquire::new(
@@ -244,10 +246,13 @@ pub(crate) async fn doctor_line(paths: &AppPaths, cfg: &AppConfig, root: &Path) 
         return "WARP: cannot read the catalogue".to_owned();
     };
     let engines = match (status.wireguard_engine, status.masque_engine) {
-        (true, true) => "xray + usque",
-        (true, false) => "xray only",
-        (false, true) => "usque only",
-        (false, false) => "none installed",
+        (true, true) if status.masque_engine_kind == "xray" => "xray (both transports)".to_owned(),
+        (true, true) => "xray + legacy usque for MASQUE".to_owned(),
+        (true, false) => {
+            "xray, but the configured MASQUE engine is missing (usque is optional)".to_owned()
+        }
+        (false, true) => "usque only (xray is required for WireGuard)".to_owned(),
+        (false, false) => "none installed".to_owned(),
     };
     format!(
         "{} node(s) in the WARP group · engines: {engines} · `a` in the group acquires another",
@@ -318,12 +323,20 @@ fn print_status(status: &neko_control::WarpStatus, json: bool) -> Result<()> {
         }
     );
     println!(
-        "  usque:       {}",
+        "  masque:      {} ({})",
         if status.masque_engine {
             "available"
         } else {
             "not installed"
-        }
+        },
+        status.masque_engine_kind
     );
+    println!(
+        "  masque SNI:  {} (from {})",
+        status.masque_sni, status.masque_sni_source
+    );
+    if let Some(warning) = &status.masque_sni_warning {
+        println!("  warning:     {warning}");
+    }
     Ok(())
 }

@@ -15,6 +15,7 @@ use crate::{
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`.
 // Only `spawn`'s parameter and `apply`'s single `process_path` push need it; both are gated too.
 #[cfg(feature = "warp")]
+#[allow(deprecated)]
 use crate::warp::UsqueInfo;
 use neko_domain::{
     AppliedChain, AppliedConnection, AppliedRuntime, ChainRoute, ChainSnapshot, DesiredRuntime,
@@ -114,6 +115,7 @@ impl RuntimeManager {
     /// the same reason `sing_box` and `xray` are: the actor owns the *process*, not the search for
     /// the binary, and the search is the one part that must not be repeated per apply.
     #[allow(clippy::too_many_arguments)]
+    #[allow(deprecated)]
     #[must_use]
     pub fn spawn(
         paths: AppPaths,
@@ -126,7 +128,13 @@ impl RuntimeManager {
         // `cfg`-gated rather than replaced by a placeholder (`ADR-0084`): with the feature off there
         // is no engine to resolve and no `warp up` to answer, so the honest signature has one
         // parameter fewer. The three call sites in `bins/*` gate the argument the same way.
-        #[cfg(feature = "warp")] warp: Option<UsqueInfo>,
+        //
+        // Deprecated (`ADR-0203`): MASQUE runs through Xray, whose path is already in the TUN rule's
+        // process list. This slot only keeps the transitional `usque` rollback excluded from the
+        // tunnel and is removed with `UsqueResolver`.
+        #[cfg(feature = "warp")]
+        #[allow(deprecated)]
+        warp: Option<UsqueInfo>,
         zapret_engines: ZapretEngineResolver,
         // Where the raw-tier engine lives on the one platform that has a choice (D1): an embedded
         // runtime's daemon is its child, a daemon runtime's is the installed service. Ignored off
@@ -1077,6 +1085,7 @@ fn apply_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(deprecated)]
 async fn apply(
     paths: &AppPaths,
     sing: &SingBoxInfo,

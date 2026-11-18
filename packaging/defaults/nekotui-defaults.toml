@@ -1,0 +1,32 @@
+# NekoTUI first-run defaults — the settings a fresh installation starts with.
+#
+# This file is **seeded**, not read on every start. When `config-v1.json` does not exist yet,
+# `AppConfig::load_or_create` copies these values into the new file once and never consults this
+# file again. An existing configuration is never rewritten: an installation that already has a
+# `config-v1.json` keeps every value in it, even if this file changes with an upgrade.
+#
+# To change an installation that already exists, edit `warp_masque_sni` in its `config-v1.json` (and
+# restart the daemon), or set `NEKOTUI_WARP_MASQUE_SNI` for a single run.
+#
+# `format` is the schema of this file. A newer bundle writes a higher number and an older binary
+# ignores the file rather than guessing at keys it does not know.
+
+format = 1
+
+[warp.masque]
+# The MASQUE TLS server name a fresh installation presents (`ADR-0203`).
+#
+# Choose a host you trust **in the country or jurisdiction the tunnel is used from**. The TLS name is
+# not a secret and does not have to belong to Cloudflare: it is the name whose certificate the network
+# lets through while the pinned WARP key still does the authentication.
+#
+# `yandex.ru` below is **only an example for Russia**, on the line this build was measured on
+# (2026-11-18: `.ru` names pass, foreign names are cut). It is not a recommendation for other
+# countries: in a different jurisdiction use a well-known name trusted there, keep `auto` with your own
+# candidates, or delete this line to fall back to the compiled Cloudflare name
+# (`consumer-masque.cloudflareclient.com`), which is correct on ordinary networks.
+sni = "yandex.ru"
+
+# Used only when `sni = "auto"`, in the order written here. Same rule: these are examples for one
+# jurisdiction, not a global recommendation.
+candidates = ["yandex.ru"]

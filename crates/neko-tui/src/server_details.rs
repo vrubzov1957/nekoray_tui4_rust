@@ -268,12 +268,27 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 ));
             }
         }
-        ServerSpec::Mu(node) => {
-            rows.push(("Network", "MASQUE/QUIC".to_owned()));
+        ServerSpec::Mx(node) | ServerSpec::Mu(node) => {
+            rows.push(("Network", "MASQUE/HTTP2+HTTP3".to_owned()));
+            rows.push((
+                "Engine",
+                if matches!(spec, ServerSpec::Mx(_)) {
+                    "Xray (masque)"
+                } else {
+                    "legacy Mu (rendered by Xray)"
+                }
+                .to_owned(),
+            ));
             append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
             rows.push((
                 "Interface",
                 joined_interfaces(&node.account.ipv4, &node.account.ipv6),
+            ));
+            rows.push((
+                "SNI",
+                node.masque_sni
+                    .clone()
+                    .unwrap_or_else(|| "automatic (env → config → default)".to_owned()),
             ));
             append_decoy(rows, &node.decoy);
             if !node.account.endpoint_h2_v4.is_empty() {

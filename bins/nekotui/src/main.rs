@@ -11,6 +11,7 @@ use neko_platform::{
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
+#[allow(deprecated)]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
@@ -246,8 +247,38 @@ async fn main() -> Result<()> {
                     neko_platform::service::stop().map_err(anyhow::Error::msg)?;
                     neko_platform::service::set_autostart(false).map_err(anyhow::Error::msg)?;
                 }
-                let (owner, client) =
-                    embedded_after_daemon(&paths, cfg.clone(), Duration::from_secs(5)).await?;
+                // The daemon is **gone at this point**, deliberately: the single-owner rule forbids
+                // taking the lock before it releases it. That makes this the one window in which a
+                // failure has nothing to fall back to, so a failure puts the background service back
+                // rather than leaving the installation with no owner at all — the state the
+                // maintainer described as "the TUI broke the backend".
+                let (owner, client) = match embedded_after_daemon(
+                    &paths,
+                    cfg.clone(),
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(replacement) => replacement,
+                    Err(error) => {
+                        let restored =
+                            neko_platform::service::perform(neko_domain::ServiceAction::Install)
+                                .and_then(|_| neko_platform::service::start());
+                        match restored {
+                            Ok(()) => return Err(error.context(
+                                "the Temporary engine could not start; the background service was \
+                                 restored",
+                            )),
+                            Err(restore_error) => {
+                                return Err(error.context(format!(
+                                    "the Temporary engine could not start and the background \
+                                     service could not be restored either: {}",
+                                    restore_error.message
+                                )));
+                            }
+                        }
+                    }
+                };
                 backend = (Some(owner), client);
             }
             neko_tui::RunOutcome::BackendTransition {
@@ -331,6 +362,9 @@ async fn auto_backend(
     }
 }
 
+// The embedded runtime resolves the deprecated `usque` engine for the TUN process list only; MASQUE
+// runs on Xray (`ADR-0203`), and this call is removed with the resolver next release.
+#[allow(deprecated)]
 async fn embedded(
     paths: &AppPaths,
     cfg: AppConfig,

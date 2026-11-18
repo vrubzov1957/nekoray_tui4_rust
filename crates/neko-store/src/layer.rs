@@ -474,7 +474,12 @@ mod tests {
     /// about (a rebuild that omits a column drops it silently), and every other object is still
     /// compared byte for byte. `upgrading_a_v21_database_reads_every_verdict_as_having_no_reason` owns
     /// `0022`'s own half of the property.
-    const CHANGED_BY_A_LATER_STEP: &[&str] = &["zapret_strategies"];
+    ///
+    /// `0023` is the second: `SQLite` cannot alter a CHECK, so the profile catalogue is rebuilt to
+    /// widen `masque`'s engine set (`ADR-0203`). Its `CREATE TABLE` text necessarily differs from
+    /// `0015`'s; the column-superset assertion is what proves the rebuild lost nothing, and
+    /// `migrations::migration_23_rebuilds_the_profile_catalogue` owns the rows and indexes.
+    const CHANGED_BY_A_LATER_STEP: &[&str] = &["zapret_strategies", "warp_profiles"];
 
     /// Every column of `table`, in declaration order.
     fn columns(conn: &Connection, table: &str) -> Vec<String> {

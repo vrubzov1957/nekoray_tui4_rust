@@ -1,7 +1,11 @@
-//! Finding `usque` — the WARP engine binary (handbook §13.2, W-2).
+//! Finding `usque` — **deprecated** (`ADR-0203`, iteration 74).
 //!
-//! This is a deliberate mirror of [`crate::xray::XrayResolver`], and the mirror is the point: WARP is
-//! the second external process this product runs alongside its own, and a *second* way of answering
+//! MASQUE no longer runs on `usque`: the Xray sidecar renders it, and `UsqueResolver` is reached only
+//! when `AppConfig::warp_masque_engine = "usque"` asks for the transitional rollback. This module is
+//! kept for exactly one release and then deleted together with that flag, `AppConfig::usque_path`,
+//! `neko_domain::WarpEngineKind::Usque`, and the `usque` renderer in [`crate::warp::spec`]. Until
+//! then it is the deliberate mirror of [`crate::xray::XrayResolver`], and the mirror is the point: WARP
+//! is the second external process this product runs alongside its own, and a *second* way of answering
 //! "where is that binary and what version is it" is a second set of failure modes. The search order,
 //! the release-mode rule and the error wording are the same, so a reader who knows how Xray is found
 //! knows how `usque` is found, and a change to one is a change to both.
@@ -22,17 +26,37 @@
 //! state with an ordinary remedy (`nekotui warp setup` after installing, or a `usque_path` in the
 //! config), not a failure to report and never a panic. It becomes
 //! [`ErrorCode::WarpEngineUnavailable`] at the moment something tries to *use* it, which is where the
-//! user has an action to take.
+//! user has an action to take. Since `ADR-0203` nothing on the default path tries: a missing `usque`
+//! is not a WARP defect.
+//!
+//! **The whole module is deprecated.** The inner `allow` is deliberate and local: every item here is
+//! about the engine being retired, so its own internals referencing that engine is the expected state,
+//! not a finding. Callers outside the module still get the warning.
+
+#![allow(deprecated)]
 
 use neko_domain::{ErrorCode, PublicError};
 use neko_platform::AppConfig;
 use std::path::{Path, PathBuf};
 
 /// The development-only override, mirroring `NEKOTUI_XRAY` (ADR-0015 decision 7).
+///
+/// Deprecated with the engine it names (`ADR-0203`): kept one release so a rollback recipe that sets
+/// it still works, then removed with [`UsqueResolver`].
+#[deprecated(
+    since = "0.1.74",
+    note = "the WARP engine is Xray (`ADR-0203`); NEKOTUI_USQUE is removed next release"
+)]
 pub const ENV_OVERRIDE: &str = "NEKOTUI_USQUE";
 
 /// Where the engine is and what it says it is.
+///
+/// Deprecated (`ADR-0203`); removed with [`UsqueResolver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[deprecated(
+    since = "0.1.74",
+    note = "the WARP engine is Xray (`ADR-0203`); usque resolution is removed next release"
+)]
 pub struct UsqueInfo {
     pub path: PathBuf,
     /// The `v`-stripped version string, as `usque version` prints it.
@@ -40,7 +64,15 @@ pub struct UsqueInfo {
 }
 
 /// The ordered search for `usque`. Cheap to build, holds no state.
+///
+/// Deprecated (`ADR-0203`): the product's WARP engine is Xray for both transports. This resolver
+/// answers only the transitional rollback question, and `doctor` treats its absence as an optional
+/// capability rather than a missing engine. Scheduled for removal in the release after `0.1.74`.
 #[derive(Debug, Clone)]
+#[deprecated(
+    since = "0.1.74",
+    note = "the WARP engine is Xray (`ADR-0203`); usque resolution is removed next release"
+)]
 pub struct UsqueResolver {
     pub install_root: PathBuf,
     pub release_mode: bool,
@@ -55,6 +87,11 @@ impl UsqueResolver {
     /// does not exist, because a configured path that is wrong is a mistake the user wants named
     /// rather than a fallback to a different binary. [`ErrorCode::ExternalProcessFailed`] when the
     /// candidate exists but does not run, or prints nothing this function recognises as a version.
+    #[deprecated(
+        since = "0.1.74",
+        note = "the WARP engine is Xray (`ADR-0203`); usque resolution is removed next release"
+    )]
+    #[allow(deprecated)]
     pub fn resolve_optional(&self, cfg: &AppConfig) -> Result<Option<UsqueInfo>, PublicError> {
         self.resolve_with_env(cfg, std::env::var_os(ENV_OVERRIDE))
     }
@@ -66,6 +103,7 @@ impl UsqueResolver {
     /// mutating a process-global. This workspace forbids `unsafe` (so `set_var` is out), and tests
     /// that write process globals are order-dependent besides: two of them running concurrently see
     /// each other's value, and the resulting failure names neither.
+    #[allow(deprecated)]
     fn resolve_with_env(
         &self,
         cfg: &AppConfig,
@@ -113,6 +151,7 @@ impl UsqueResolver {
     ///
     /// [`ErrorCode::WarpEngineUnavailable`] when nothing was found, plus whatever
     /// [`Self::resolve_optional`] returns for a candidate that exists and misbehaves.
+    #[allow(deprecated)]
     pub fn require(&self, cfg: &AppConfig) -> Result<UsqueInfo, PublicError> {
         self.resolve_optional(cfg)?.ok_or_else(|| {
             PublicError::new(

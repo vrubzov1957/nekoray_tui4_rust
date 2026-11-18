@@ -22,6 +22,7 @@ use neko_platform::{
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
+#[allow(deprecated)]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
@@ -69,6 +70,9 @@ struct Discovery {
 ///
 /// Anything that prevents the daemon from serving: an unusable application home, a runtime this
 /// installation does not own, a missing sing-box, an address that cannot be bound.
+// The daemon resolves the deprecated `usque` engine for the TUN process list only; MASQUE runs on
+// Xray (`ADR-0203`), and this call is removed with the resolver next release.
+#[allow(deprecated)]
 pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
     if !addr.ip().is_loopback() {
         return Err(anyhow::anyhow!("daemon address must be loopback"));

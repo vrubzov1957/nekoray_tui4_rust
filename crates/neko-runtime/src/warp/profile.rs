@@ -29,10 +29,10 @@
 
 use neko_domain::WarpTunnelKind;
 use neko_domain::warp::WarpEngineKind;
-use neko_domain::{Endpoint, ErrorCode, MasqueAccount, PublicError, WgAccount};
+use neko_domain::{ChainHop, Endpoint, ErrorCode, MasqueAccount, PublicError, WgAccount};
 
 use super::decoy::WarpDecoy;
-use super::variants::{WarpVariant, variants_for};
+use super::variants::{WarpTransport, WarpVariant, variants_for};
 use super::wgconf::{
     REGISTERED_ENDPOINT_PORTS, own_endpoint_port, pool_endpoint, pool_endpoint_port,
 };
@@ -70,13 +70,17 @@ impl WarpSecrets {
     ///
     /// The mapping lives here rather than on `WarpTunnelKind` because "which program renders a
     /// transport" is this layer's fact: the domain names the transport, and the runtime is the only
-    /// thing that knows `xray` speaks WireGuard and `usque` speaks MASQUE.
+    /// thing that knows `xray` speaks both `WireGuard` and — since `ADR-0203` — MASQUE.
+    ///
+    /// `usque` is no longer the answer for MASQUE. Its renderer survives one release behind
+    /// `AppConfig::warp_masque_engine`, which is a *rendering* choice in the control layer; this
+    /// function answers which engine the product runs, and that is Xray.
     #[must_use]
     pub const fn engine(&self) -> WarpEngineKind {
-        match self.tunnel() {
-            WarpTunnelKind::WireGuard => WarpEngineKind::Xray,
-            WarpTunnelKind::Masque => WarpEngineKind::Usque,
-        }
+        // Both transports are Xray's since `ADR-0203`. Written as a constant rather than a match so
+        // the deprecation of the `Usque` variant does not force a second, empty-looking arm here;
+        // the transport distinction lives in the renderer the caller chooses, not in this answer.
+        WarpEngineKind::Xray
     }
 
     /// The transport these secrets speak.
@@ -197,11 +201,24 @@ impl WarpAttempt {
     }
 
     /// Which engine runs this attempt.
+    ///
+    /// Xray for both: a MASQUE attempt is an Xray `masque` outbound since `ADR-0203`. The usque
+    /// renderer is a transitional choice made per start, not a property of the attempt.
     #[must_use]
     pub const fn engine(&self) -> WarpEngineKind {
+        WarpEngineKind::Xray
+    }
+
+    /// The transport this attempt uses, when it is a MASQUE one.
+    ///
+    /// `None` for a `WireGuard` endpoint, which has no transport of the two HTTP versions. A caller
+    /// that has to reason about QUIC (chain mode's TCP hop) needs this and would otherwise match on
+    /// the private shape of the enum.
+    #[must_use]
+    pub const fn transport(&self) -> Option<WarpTransport> {
         match self {
-            Self::Transport(_) => WarpEngineKind::Usque,
-            Self::Endpoint { .. } => WarpEngineKind::Xray,
+            Self::Transport(variant) => Some(variant.transport),
+            Self::Endpoint { .. } => None,
         }
     }
 
@@ -214,6 +231,29 @@ impl WarpAttempt {
             Self::Endpoint { address, port } => Some(format!("{address}:{port}")),
         }
     }
+}
+
+/// Remove the QUIC attempts when a chain hop is present.
+///
+/// The hop is an ordinary SOCKS listener over TCP. A `h3` attempt rides QUIC (UDP/443) and cannot
+/// cross a TCP hop: through one it is a guaranteed timeout, not a slow path. The rule the chain
+/// already applies to "QUIC in a chain" therefore applies to a MASQUE node too, and it is expressed
+/// once here rather than as an `if` in the start loop (`ADR-0203`).
+///
+/// A table that ends up empty is returned empty; the caller's "nothing tunnelled" answer is the
+/// honest one, and inventing a variant would be the state `ADR-0083` forbids.
+#[must_use]
+pub fn without_quic_over_hop(
+    attempts: Vec<WarpAttempt>,
+    hop: Option<&ChainHop>,
+) -> Vec<WarpAttempt> {
+    if hop.is_none() {
+        return attempts;
+    }
+    attempts
+        .into_iter()
+        .filter(|attempt| attempt.transport() != Some(WarpTransport::H3))
+        .collect()
 }
 
 /// The attempts to make for a profile, in the order to make them.
@@ -540,7 +580,11 @@ mod tests {
     fn the_engine_follows_the_transport_and_not_the_other_way_round() {
         let masque = WarpSecrets::Masque(masque_account());
         assert_eq!(masque.tunnel(), WarpTunnelKind::Masque);
-        assert_eq!(masque.engine(), WarpEngineKind::Usque);
+        assert_eq!(
+            masque.engine(),
+            WarpEngineKind::Xray,
+            "a MASQUE node is an Xray outbound since ADR-0203"
+        );
 
         let wireguard = wg(vec![2408], "162.159.195.1");
         assert_eq!(wireguard.tunnel(), WarpTunnelKind::WireGuard);
@@ -578,8 +622,35 @@ mod tests {
             attempts_for(&WarpSecrets::Masque(account), None, None).expect("two transports");
         let labels: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
         assert_eq!(labels, vec!["h3", "h2"]);
-        assert!(attempts.iter().all(|a| a.engine() == WarpEngineKind::Usque));
+        assert!(
+            attempts.iter().all(|a| a.engine() == WarpEngineKind::Xray),
+            "both transports are rendered by Xray since ADR-0203"
+        );
         assert!(attempts.iter().all(|a| a.endpoint_text().is_none()));
+    }
+
+    /// Chain mode's hop is TCP, so the QUIC attempt cannot cross it. The rule is asserted here
+    /// because the start loop's failure would otherwise be a silent `h3` timeout that reads like a
+    /// dead endpoint (`ADR-0203` §5).
+    #[test]
+    fn a_hop_removes_the_quic_attempt_and_nothing_else() {
+        let hop = ChainHop {
+            port: 20_417,
+            password: neko_domain::SecretString::new("session-secret"),
+            epoch: 1,
+        };
+        let attempts = attempts_for(&WarpSecrets::Masque(masque_account()), None, None)
+            .expect("two transports");
+        let labels: Vec<String> = without_quic_over_hop(attempts.clone(), Some(&hop))
+            .iter()
+            .map(WarpAttempt::label)
+            .collect();
+        assert_eq!(labels, vec!["h2"], "QUIC cannot ride a TCP hop");
+        assert_eq!(
+            without_quic_over_hop(attempts, None).len(),
+            2,
+            "without a hop the table is untouched"
+        );
     }
 
     /// The own address is tried **once**, on the port the measurements favour, and the rest of the

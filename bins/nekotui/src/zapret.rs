@@ -45,6 +45,7 @@ use neko_platform::{AppConfig, AppPaths, OwnerLock, owner_lock::OwnerKind};
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
+#[allow(deprecated)]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
@@ -1001,6 +1002,7 @@ struct Session {
 /// Not `async` on purpose: every step is synchronous — the lock is a file, the resolvers shell out to
 /// `version`, and spawning the runtime actor hands back a handle. Awaiting anything here would be a
 /// hint that something long is happening, and nothing is.
+#[allow(deprecated)]
 fn session(
     paths: &AppPaths,
     cfg: &AppConfig,

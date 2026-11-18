@@ -66,6 +66,17 @@ export NEKOTUI_XRAY="$root/target/nekotui-tools/bin/xray"
 if [ -f "$root/target/nekotui-tools/bin/usque" ]; then
     export NEKOTUI_USQUE="$root/target/nekotui-tools/bin/usque"
 fi
+# The first-run seed (`ADR-0203`): a `NEKOTUI_HOME` without a `config-v1.json` yet is seeded from the
+# repository's packaged defaults, so `just dev` starts with the same name a package would. This is a
+# path, not a value — an existing configuration is never touched.
+export NEKOTUI_DEFAULTS_FILE="$root/packaging/defaults/nekotui-defaults.toml"
+# A dev run inherits the shell's MASQUE SNI. The persistent home is `config-v1.json`; this is the
+# per-run level (`ADR-0203`), and it is forwarded explicitly so a daemon this launcher starts sees it
+# too. A service registered with launchd/systemd does **not** inherit it — for that, set
+# `warp_masque_sni` in the configuration file.
+if [ -n "${NEKOTUI_WARP_MASQUE_SNI:-}" ]; then
+    export NEKOTUI_WARP_MASQUE_SNI
+fi
 exec "$root/target/debug/nekotuid" "$@"
 LAUNCHER
         chmod 0755 "$launcher"
@@ -84,6 +95,15 @@ export NEKOTUI_SING_BOX="$sing_box"
 export NEKOTUI_XRAY="$xray"
 if [ -f "$usque" ]; then
     export NEKOTUI_USQUE="$usque"
+fi
+# The first-run seed (`ADR-0203`), the same file the bundle stages beside its binaries. Only a
+# configuration that does not exist yet is seeded; a daemon attached to an existing home keeps it.
+export NEKOTUI_DEFAULTS_FILE="$root/packaging/defaults/nekotui-defaults.toml"
+# The per-run MASQUE SNI (`ADR-0203`). The shell's value reaches the embedded runtime and the
+# foreground daemon; a daemon later registered as a system service reads `warp_masque_sni` from
+# `config-v1.json` instead, because a service does not inherit this shell.
+if [ -n "${NEKOTUI_WARP_MASQUE_SNI:-}" ]; then
+    export NEKOTUI_WARP_MASQUE_SNI
 fi
 export NEKOTUI_DAEMON_EXE="$launcher"
 if [ "$daemon_foreground" -eq 1 ]; then

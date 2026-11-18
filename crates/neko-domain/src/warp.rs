@@ -85,21 +85,36 @@ impl WarpVerdict {
 
 /// Which program carries a node's tunnel.
 ///
-/// An engine is a **property of a node's transport**, not a global switch. Both are already shipped:
-/// `xray` speaks `WireGuard` with the release's own `finalmask` noise — the same sidecar that already
-/// carries xhttp — and `usque` speaks MASQUE. Neither is fetched at run time.
+/// An engine is a **property of a node's transport**, not a global switch. Since `ADR-0203` both
+/// transports are the `xray` sidecar: `WireGuard` is an outbound with the release's own `finalmask`
+/// noise, MASQUE is a `masqueSettings.warp` outbound. `usque` is kept for exactly one release as the
+/// rollback path behind `AppConfig::warp_masque_engine`; it is deprecated and scheduled for removal
+/// in the release after `0.1.74`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarpEngineKind {
-    /// The `xray` sidecar: `WireGuard` outbound plus `streamSettings.finalmask.udp[noise]`.
+    /// The `xray` sidecar: `WireGuard` outbound plus `streamSettings.finalmask.udp[noise]`, and the
+    /// `masque` outbound since `ADR-0203`.
     Xray,
     /// The `usque` sidecar: MASQUE over HTTP/3 or HTTP/2.
+    ///
+    /// Deprecated (`ADR-0203`): no new node is written for it and no default selects it. It survives
+    /// only so a configuration that says `warp_masque_engine = "usque"` still starts for one release.
+    /// Removal checklist: delete this variant, [`Self::requires_transport_flag`], the
+    /// `render_config`/`render` pair in `neko_runtime::warp::spec`, `UsqueResolver`, and
+    /// `AppConfig::{usque_path, warp_masque_engine}`.
+    #[deprecated(
+        since = "0.1.74",
+        note = "MASQUE runs on Xray (`ADR-0203`); `usque` is a transitional rollback and is removed \
+                in the next release"
+    )]
     Usque,
 }
 
 impl WarpEngineKind {
     /// The stable string this engine is stored, logged and rendered as.
     #[must_use]
+    #[allow(deprecated)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Xray => "xray",
@@ -112,13 +127,22 @@ impl WarpEngineKind {
     /// The list the resolver and the start loop iterate. It is a slice rather than a `match` on the
     /// enum so a variant added to the type but not to the list shows up as a compile error in the one
     /// place that pairs the two (the exhaustive `match` in [`Self::requires_transport_flag`]).
+    #[allow(deprecated)]
     pub const ALL: &'static [Self] = &[Self::Xray, Self::Usque];
 
     /// Whether this engine's launch needs a per-transport flag (`usque --http2`).
     ///
     /// The exhaustive `match` is the point: adding an engine forces a decision here rather than
     /// silently defaulting to "no flag".
+    ///
+    /// Deprecated with [`WarpEngineKind::Usque`]: the flag belongs to that renderer, and the Xray
+    /// renderer encodes the transport in the config's `alpn` instead.
     #[must_use]
+    #[deprecated(
+        since = "0.1.74",
+        note = "the `--http2` flag belongs to the deprecated usque renderer (`ADR-0203`)"
+    )]
+    #[allow(deprecated)]
     pub const fn requires_transport_flag(self) -> bool {
         match self {
             Self::Xray => false,
@@ -184,6 +208,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn the_verdict_and_engine_strings_are_the_stored_ones() {
         assert_eq!(WarpVerdict::On.as_str(), "on");
         assert_eq!(WarpVerdict::Plus.as_str(), "plus");
@@ -191,6 +216,8 @@ mod tests {
         assert_eq!(WarpVerdict::Unreachable.as_str(), "unreachable");
         assert_eq!(WarpVerdict::Error.as_str(), "error");
         assert_eq!(WarpEngineKind::Xray.as_str(), "xray");
+        // The legacy engine's spelling stays stable for one release: a stored
+        // `warp_profiles.engine = 'usque'` must keep reading as itself (`ADR-0203`).
         assert_eq!(WarpEngineKind::Usque.as_str(), "usque");
         assert_eq!(WarpEngineKind::ALL.len(), 2);
         assert!(!WarpEngineKind::Xray.requires_transport_flag());

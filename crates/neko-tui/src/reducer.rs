@@ -188,6 +188,7 @@ pub(crate) fn open_warp_add(state: &mut UiState, source: u8) {
         source,
         transport: neko_domain::WarpTunnelKind::WireGuard,
         path: String::new(),
+        via: None,
         field: 0,
         error: None,
     });

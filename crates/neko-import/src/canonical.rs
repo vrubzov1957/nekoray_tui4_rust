@@ -92,9 +92,14 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
                     .map_or_else(String::new, |key| digest(key.expose())),
             );
         }
-        ServerSpec::Mu(v) => {
+        // `Mx` and `Mu` are the same kind of node (`ADR-0203`): the badge only records which engine
+        // renders the tunnel, and the tunnel is still one device's key. The transport is part of
+        // the identity because a re-registration may hand back the other one, so it is written
+        // once, next to the key digest.
+        ServerSpec::Mx(v) | ServerSpec::Mu(v) => {
             w.field("device", &v.account.device_id);
             w.field("key_digest", &digest(v.account.private_key.expose()));
+            w.field("masque_sni", v.masque_sni.as_deref().unwrap_or_default());
         }
     }
     hex::encode(Sha256::digest(w.buf))

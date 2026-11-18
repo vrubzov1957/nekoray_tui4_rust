@@ -882,7 +882,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
         // longer carries a sidecar endpoint, so it cannot be read here. The caller bridges the node
         // first — `synthetic_socks_spec(&spec, sidecar_port)` — and compiles **that**; reaching
         // this arm unbridged is a caller bug, refused rather than silently dialled somewhere.
-        ServerSpec::Wgx(_) | ServerSpec::Mu(_) => {
+        ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
             return Err(
                 "a WARP node must be bridged to its sidecar's SOCKS listener before compilation"
                     .to_owned(),

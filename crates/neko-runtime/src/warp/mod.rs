@@ -45,9 +45,11 @@ pub mod profile_store;
 pub mod redact;
 pub mod register;
 pub mod resolver;
+pub mod sni;
 pub mod spec;
 pub mod variants;
 pub mod wgconf;
+pub mod xray_masque;
 pub mod xray_wg;
 
 pub use account::AccountStore;
@@ -58,11 +60,19 @@ pub use engine::{
 pub use probe::{parse_trace, probe};
 pub use profile::{
     MASQUE_DIAL_PORT, WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for, dial_endpoint,
+    without_quic_over_hop,
 };
 pub use profile_store::ProfileStore;
 pub use redact::redact;
 pub use register::{RegisterOptions, register, register_wg};
+// Deprecated for one release: `UsqueInfo`/`UsqueResolver` stay reachable so the rollback wiring in
+// the binaries compiles without a path change (`ADR-0203`).
+#[allow(deprecated)]
 pub use resolver::{UsqueInfo, UsqueResolver};
+pub use sni::{DEFAULT_MASQUE_SNI, SniChoice, SniInputs, SniSource};
+// The deprecated `usque` renderer stays re-exported for one release so the rollback path is reachable
+// through the same name it had (`ADR-0203`).
+#[allow(deprecated)]
 pub use spec::{WarpLaunch, render, render_for};
 pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};
 pub use wgconf::{WgImport, WgRegistration};

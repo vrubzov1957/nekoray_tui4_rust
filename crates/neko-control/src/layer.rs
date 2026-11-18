@@ -2484,6 +2484,7 @@ mod remedy_tests {
     /// from the row `T0` was given succeeds, and it succeeds on the **empty** plan, so no engine has
     /// to be installed to watch it happen.
     #[tokio::test]
+    #[allow(deprecated)]
     async fn auto_restore_re_plans_from_the_auto_snapshot() {
         use crate::app::AppServiceConfig;
         use neko_domain::{

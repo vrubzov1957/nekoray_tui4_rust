@@ -1,7 +1,16 @@
 use crate::AppPaths;
+use crate::first_run::FirstRunDefaults;
 use neko_domain::{ErrorCode, PublicError};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+use std::path::Path;
+
+/// The one place this variable's name is spelled: the MASQUE TLS server name for one run.
+///
+/// Like `NEKOTUI_BASE_PORT`, it is **not** written into the configuration — it answers "try this
+/// name now", and a support run or a CI check must not become the installation's stored policy
+/// (`ADR-0203`).
+pub const MASQUE_SNI_ENV: &str = "NEKOTUI_WARP_MASQUE_SNI";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,13 +55,70 @@ pub struct AppConfig {
     pub xray_path: Option<String>,
     /// Where the WARP engine (`usque`) is, when it is not the bundled one.
     ///
+    /// Deprecated (`ADR-0203`): MASQUE runs on the Xray sidecar and nothing resolves `usque` unless
+    /// `warp_masque_engine = "usque"` explicitly asks for the transitional renderer. Scheduled for
+    /// removal together with [`Self::warp_masque_engine`] in the release after `0.1.74`.
+    ///
     /// `serde-default`, so a configuration file written before WARP existed loads unchanged. The
     /// resolution order is this field, then `<install_root>/bin/usque[.exe]`, then — in development
     /// builds only — `NEKOTUI_USQUE`; a release build does not search `PATH`, for the same reason
     /// ADR-0015 decision 7 gives for Xray: a binary that happens to be on `PATH` is not a binary whose
     /// digest was pinned in `upstream/usque.toml`.
     #[serde(default)]
+    #[deprecated(
+        since = "0.1.74",
+        note = "MASQUE runs on Xray (`ADR-0203`); `usque` is removed in the next release"
+    )]
     pub usque_path: Option<String>,
+    /// Which engine renders a MASQUE node (`ADR-0203`).
+    ///
+    /// `None` — every file written before iteration 74 — means `xray`, the product's path. `usque`
+    /// keeps the previous release's renderer alive for one release so a rollback is a configuration
+    /// change rather than a downgrade. It is **not** what the badge says: `Mu` is a legacy label, not
+    /// "runs under usque".
+    ///
+    /// Deprecated: the field and the engine it can name are removed in the release after `0.1.74`;
+    /// see [`neko_domain::warp::WarpEngineKind::Usque`]'s removal checklist.
+    #[serde(default)]
+    #[deprecated(
+        since = "0.1.74",
+        note = "drop this setting to run MASQUE on Xray; the usque rollback is removed next release"
+    )]
+    pub warp_masque_engine: Option<neko_domain::warp::WarpEngineKind>,
+    /// The TLS server name a MASQUE node presents, when the node itself does not name one.
+    ///
+    /// One of the four levels `neko_runtime::warp::sni` documents; `auto` means "walk
+    /// [`Self::warp_masque_sni_candidates`]". Empty means "not set".
+    ///
+    /// The bundle's `nekotui-defaults.toml` seeds this **once per installation**
+    /// ([`crate::first_run::FirstRunDefaults`]): on the first start of a build that carries packaged
+    /// defaults, an unset name is filled in and the file is rewritten; a name the user already wrote
+    /// is never replaced. [`Self::applied_defaults_format`] is what makes the step one-shot, so
+    /// deleting the name later keeps it deleted. The DB is not consulted — the configuration is the
+    /// only authority (`ADR-0203`).
+    #[serde(default)]
+    pub warp_masque_sni: Option<String>,
+    /// The names an `auto` SNI walks, in the user's order.
+    ///
+    /// Deliberately empty by default: the passing names are a property of the network, and shipping
+    /// a list of them would be shipping one country's policy to every installation.
+    #[serde(default)]
+    pub warp_masque_sni_candidates: Vec<String>,
+    /// The `format` of `nekotui-defaults.toml` already merged into this file.
+    ///
+    /// The marker exists so the seed happens **once per installation**, not "whenever the field
+    /// happens to be empty": a user who deletes `warp_masque_sni` after the upgrade must keep it
+    /// deleted, and a later package must not quietly put it back. `None` is the only state in which
+    /// an existing file is modified at all.
+    ///
+    /// Additive and ignorable: a binary from before iteration 74 does not know the key, keeps every
+    /// field it does know, and still loads the file, so a rollback is not blocked by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_defaults_format: Option<u32>,
+    /// `NEKOTUI_WARP_MASQUE_SNI` for this run, kept apart from the stored value so the resolver can
+    /// report *which* level won. Never serialized: a launcher variable is not a configuration change.
+    #[serde(skip)]
+    pub warp_masque_sni_env: Option<String>,
     pub linux_tun_auto_redirect: bool,
     pub subscription_http_warning: bool,
     /// Whether a start brings the previous runtime back, and how much of it (iteration 63).
@@ -82,6 +148,7 @@ pub struct AppConfig {
     pub restore_note: Option<String>,
 }
 impl Default for AppConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             schema_version: 1,
@@ -93,6 +160,11 @@ impl Default for AppConfig {
             sing_box_path: None,
             xray_path: None,
             usque_path: None,
+            warp_masque_engine: None,
+            warp_masque_sni: None,
+            warp_masque_sni_candidates: Vec::new(),
+            applied_defaults_format: None,
+            warp_masque_sni_env: None,
             linux_tun_auto_redirect: true,
             subscription_http_warning: true,
             restore_on_start: neko_domain::RestoreOnStart::Off,
@@ -145,30 +217,104 @@ impl AppConfig {
     /// a refusal rather than a fallback to the default: a user who asked for 3055 and silently got 2080
     /// would read the wrong ports off a screen that looks like it is working.
     pub fn load_or_create(paths: &AppPaths) -> Result<Self, PublicError> {
+        Self::load_or_create_with(paths, FirstRunDefaults::discover())
+    }
+
+    /// [`Self::load_or_create`] with the packaged defaults supplied by the caller.
+    ///
+    /// Split out for tests, which cannot write the process environment (this workspace forbids
+    /// `set_var`) and must not depend on whatever file happens to sit beside the test binary.
+    ///
+    /// Two different situations reach the seed, and both are one-shot:
+    /// * the file does not exist — it is written with the defaults already in it;
+    /// * the file exists but has **never** seen packaged defaults
+    ///   ([`Self::applied_defaults_format`] is `None`) — the missing values are merged into it,
+    ///   preserving every key the seed does not own, after a backup copy is made.
+    ///
+    /// A file that already carries the marker is never rewritten, even if its name is empty: that is
+    /// what keeps a deliberate deletion deleted. A failure to write the merge is a warning and no
+    /// change — the same configuration is read again next start, so the behaviour never differs
+    /// between two runs because of a half-applied seed.
+    fn load_or_create_with(
+        paths: &AppPaths,
+        defaults: Option<FirstRunDefaults>,
+    ) -> Result<Self, PublicError> {
         let path = paths.config_file();
         if !path.exists() {
-            // The file gets the *default*, and the override is applied to the value that is returned:
-            // the file records what the installation is configured to be, and the variable moves the
-            // block for this run only.
-            let cfg = Self::default();
+            // The file gets the *defaults*, and the override is applied to the value that is
+            // returned: the file records what the installation is configured to be, and the variable
+            // moves the block for this run only.
+            let cfg = Self::default().with_packaged_defaults(defaults.as_ref());
             cfg.store(paths)?;
             return cfg.with_environment_overrides();
         }
         let bytes = std::fs::read(&path).map_err(|error| io_error(&error))?;
         match serde_json::from_slice::<Self>(&bytes) {
-            Ok(cfg) => {
+            Ok(mut cfg) => {
                 cfg.validate()?;
+                if cfg.applied_defaults_format.is_none()
+                    && let Some(defaults) = defaults.as_ref()
+                {
+                    let seeded = cfg.clone().with_packaged_defaults(Some(defaults));
+                    match backup_and_persist_seed(&path, &seeded) {
+                        Ok(()) => cfg = seeded,
+                        Err(error) => {
+                            let detail = error.detail.unwrap_or_default();
+                            eprintln!(
+                                "warning: packaged defaults were not applied to {}: {} {detail}",
+                                path.display(),
+                                error.message
+                            );
+                        }
+                    }
+                }
                 cfg.with_environment_overrides()
             }
             Err(err) => {
                 let corrupt = path.with_extension(format!("corrupt.{}", unix_ms()));
                 std::fs::rename(&path, &corrupt).map_err(|error| io_error(&error))?;
-                let cfg = Self::default();
+                // A quarantined file is a fresh installation by every definition the user can see:
+                // the next start has no configuration either way, so it is seeded like one.
+                let cfg = Self::default().with_packaged_defaults(defaults.as_ref());
                 cfg.store(paths)?;
                 eprintln!("warning: malformed config was quarantined: {err}");
                 cfg.with_environment_overrides()
             }
         }
+    }
+
+    /// Apply the bundle's defaults to this configuration, once.
+    ///
+    /// Only a name that is absent or blank is filled, so a value the user wrote always wins. The
+    /// candidates are filled only when the list is empty. The **marker is set even when nothing was
+    /// filled**, and that is deliberate: it is the evidence that this installation has seen the
+    /// packaged defaults, so deleting the seeded name later does not bring it back.
+    ///
+    /// The seeded name is a normal configuration value from that point on: the runtime's four-level
+    /// priority is unchanged, and `warp status` reports it as `config`, not as a hidden fifth level.
+    ///
+    /// Seeded values are deliberately **not** validated here. The authority on what a TLS name may be
+    /// is `neko_runtime::warp::sni::validate` (in `neko-runtime`, which this crate cannot depend on
+    /// without a cycle); a bad package would be refused there with the source named, and the shipped
+    /// file is pinned by `verify-static.py` and by the parser's own test.
+    #[must_use]
+    pub fn with_packaged_defaults(mut self, defaults: Option<&FirstRunDefaults>) -> Self {
+        let Some(defaults) = defaults else {
+            return self;
+        };
+        let has_name = self
+            .warp_masque_sni
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        if !has_name {
+            self.warp_masque_sni.clone_from(&defaults.masque_sni);
+        }
+        if self.warp_masque_sni_candidates.is_empty() {
+            self.warp_masque_sni_candidates
+                .clone_from(&defaults.masque_sni_candidates);
+        }
+        self.applied_defaults_format = Some(crate::first_run::SUPPORTED_FORMAT);
+        self
     }
 
     /// The configuration with every environment override applied.
@@ -181,7 +327,41 @@ impl AppConfig {
     ///
     /// [`ErrorCode::InvalidArgument`] when `NEKOTUI_BASE_PORT` names an unusable port.
     pub fn with_environment_overrides(self) -> Result<Self, PublicError> {
-        self.with_base_port_override()?.with_restore_override()
+        self.with_base_port_override()?
+            .with_restore_override()?
+            .with_masque_sni_override(std::env::var(MASQUE_SNI_ENV).ok())
+    }
+
+    /// The configuration with `NEKOTUI_WARP_MASQUE_SNI` recorded for this run.
+    ///
+    /// Never written back and never merged into [`Self::warp_masque_sni`], so the resolver can say
+    /// whether the name came from the environment or from the file. Takes the raw value as an
+    /// argument for the reason `resolve_restore` does: this workspace forbids `set_var`, so a test
+    /// supplies the value rather than mutating the process.
+    ///
+    /// # Errors
+    ///
+    /// Never; the shape matches the other overrides.
+    pub fn with_masque_sni_override(mut self, raw: Option<String>) -> Result<Self, PublicError> {
+        self.warp_masque_sni_env = raw
+            .map(|value| value.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        Ok(self)
+    }
+
+    /// The engine a MASQUE node is rendered by on this run.
+    ///
+    /// Deprecated with the setting it reads (`ADR-0203`): the answer is `Xray` for every
+    /// installation that does not deliberately ask for the transitional rollback.
+    #[must_use]
+    #[deprecated(
+        since = "0.1.74",
+        note = "MASQUE runs on Xray; read `WarpEngineKind::Xray` directly (ADR-0203)"
+    )]
+    #[allow(deprecated)]
+    pub fn masque_engine(&self) -> neko_domain::warp::WarpEngineKind {
+        self.warp_masque_engine
+            .unwrap_or(neko_domain::warp::WarpEngineKind::Xray)
     }
 
     /// The configuration with `NEKOTUI_RESTORE` applied, if the environment sets it.
@@ -272,37 +452,107 @@ impl AppConfig {
     }
 
     pub fn store(&self, paths: &AppPaths) -> Result<(), PublicError> {
-        let path = paths.config_file();
-        // `store` is also reached long after startup — an explicit JSON export re-reads the settings
-        // to embed them in the backup — so the configuration directory is re-created here instead of
-        // failing with `ENOENT` once it is gone (for example after the state directory was removed
-        // underneath a running process).
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
-            crate::paths::set_private_dir(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
             PublicError::new(ErrorCode::Internal, "config serialization failed")
                 .detail(e.to_string())
         })?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|error| io_error(&error))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| io_error(&error))?;
-        }
-        file.write_all(&bytes).map_err(|error| io_error(&error))?;
-        file.sync_all().map_err(|error| io_error(&error))?;
-        drop(file);
-        std::fs::rename(tmp, path).map_err(|error| io_error(&error))
+        write_private_config(&paths.config_file(), &bytes)
     }
+}
+
+/// Write configuration bytes atomically and privately.
+///
+/// `store` is also reached long after startup — an explicit JSON export re-reads the settings to
+/// embed them in the backup — so the directory is re-created here instead of failing with `ENOENT`
+/// once it is gone (for example after the state directory was removed underneath a running process).
+/// The temporary name carries the pid: two processes seeding the same file at start-up must not write
+/// the same temporary file and rename half of each other's content into place.
+fn write_private_config(path: &Path, bytes: &[u8]) -> Result<(), PublicError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
+        crate::paths::set_private_dir(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("config-v1.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|error| io_error(&error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| io_error(&error))?;
+    }
+    file.write_all(bytes).map_err(|error| io_error(&error))?;
+    file.sync_all().map_err(|error| io_error(&error))?;
+    drop(file);
+    std::fs::rename(tmp, path).map_err(|error| io_error(&error))
+}
+
+/// Back up an existing configuration, then merge the seed into it.
+///
+/// The backup is the answer to "nothing may be lost": the file already holds a user's ports, modes,
+/// restore policy and whatever a newer binary wrote, and a first-start merge is still a rewrite. The
+/// merged writer below works on the raw JSON rather than on [`AppConfig`], so a key this version does
+/// not know survives instead of being dropped by a round-trip through the struct.
+fn backup_and_persist_seed(path: &Path, cfg: &AppConfig) -> Result<(), PublicError> {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("config-v1.json");
+    let backup = path.with_file_name(format!("{file_name}.pre-defaults-{}", unix_ms()));
+    std::fs::copy(path, &backup).map_err(|error| io_error(&error))?;
+    persist_seed(path, cfg)
+}
+
+/// Merge the three seeded keys into the file that is actually on disk.
+fn persist_seed(path: &Path, cfg: &AppConfig) -> Result<(), PublicError> {
+    let raw = std::fs::read(path).map_err(|error| io_error(&error))?;
+    let mut value: serde_json::Value = serde_json::from_slice(&raw).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "the configuration file changed while the packaged defaults were being applied",
+        )
+        .detail(error.to_string())
+    })?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "the configuration file is not a JSON object",
+        )
+    })?;
+    if let Some(name) = &cfg.warp_masque_sni {
+        object.insert(
+            "warp_masque_sni".to_owned(),
+            serde_json::Value::String(name.clone()),
+        );
+    }
+    if !cfg.warp_masque_sni_candidates.is_empty() {
+        object.insert(
+            "warp_masque_sni_candidates".to_owned(),
+            serde_json::to_value(&cfg.warp_masque_sni_candidates).map_err(|error| {
+                PublicError::new(ErrorCode::Internal, "config serialization failed")
+                    .detail(error.to_string())
+            })?,
+        );
+    }
+    if let Some(format) = cfg.applied_defaults_format {
+        object.insert(
+            "applied_defaults_format".to_owned(),
+            serde_json::Value::from(format),
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| {
+        PublicError::new(ErrorCode::Internal, "config serialization failed")
+            .detail(error.to_string())
+    })?;
+    write_private_config(path, &bytes)
 }
 fn unix_ms() -> i64 {
     std::time::SystemTime::now()
@@ -348,6 +598,245 @@ mod tests {
             AppConfig::load_or_create(&paths).expect("the freshly stored config must load again");
         assert_eq!(restored, AppConfig::default());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The MASQUE SNI has one persistent home (the configuration file) and one per-run override
+    /// (the environment), and the two are separable so the resolver can name which level won.
+    ///
+    /// This is the platform half of `ADR-0203`: a daemon reads `config-v1.json` at its own start, so
+    /// the file is the only setting that survives a TUI restart; the environment is recorded apart
+    /// and never written back.
+    #[test]
+    fn the_masque_sni_loads_from_the_file_and_the_environment_is_a_separate_level() {
+        let (paths, root) = scratch_paths("config-masque-sni");
+        let stored = AppConfig {
+            warp_masque_sni: Some("yandex.ru".to_owned()),
+            warp_masque_sni_candidates: vec!["ozon.ru".to_owned()],
+            ..AppConfig::default()
+        };
+        stored.store(&paths).expect("store the configured name");
+
+        let loaded = AppConfig::load_or_create(&paths).expect("the file loads");
+        assert_eq!(loaded.warp_masque_sni.as_deref(), Some("yandex.ru"));
+        assert_eq!(loaded.warp_masque_sni_candidates, ["ozon.ru"]);
+        assert_eq!(
+            loaded.warp_masque_sni_env, None,
+            "the file does not invent an environment level"
+        );
+
+        let overridden = loaded
+            .with_masque_sni_override(Some("  ozon.ru  ".to_owned()))
+            .expect("the override never refuses");
+        assert_eq!(overridden.warp_masque_sni_env.as_deref(), Some("ozon.ru"));
+        assert_eq!(
+            overridden.warp_masque_sni.as_deref(),
+            Some("yandex.ru"),
+            "the override is recorded aside; the file is not rewritten"
+        );
+        assert_eq!(
+            overridden
+                .with_masque_sni_override(Some("   ".to_owned()))
+                .expect("blank is not a name")
+                .warp_masque_sni_env,
+            None,
+            "a blank variable means 'not set', not an empty name"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn packaged(label: &str) -> (FirstRunDefaults, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nekotui-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join(crate::DEFAULTS_FILE_NAME);
+        std::fs::write(
+            &path,
+            "format = 1\n[warp.masque]\nsni = \"yandex.ru\"\ncandidates = [\"yandex.ru\"]\n",
+        )
+        .expect("write packaged defaults");
+        let defaults = FirstRunDefaults::from_path(&path).expect("packaged defaults parse");
+        (defaults, dir)
+    }
+
+    /// A fresh installation copies the bundle's name into its own configuration **once**, and from
+    /// then on the seed is indistinguishable from a name the user typed (`ADR-0203`): it is stored in
+    /// `config-v1.json`, it is what `warp status` calls `config`, and removing the packaged file
+    /// afterwards changes nothing.
+    #[test]
+    fn a_new_configuration_is_seeded_from_the_packaged_defaults() {
+        let (paths, root) = scratch_paths("config-first-run-seed");
+        let (defaults, packaged_root) = packaged("config-first-run-seed-file");
+
+        let created =
+            AppConfig::load_or_create_with(&paths, Some(defaults.clone())).expect("first run");
+        assert_eq!(created.warp_masque_sni.as_deref(), Some("yandex.ru"));
+        assert_eq!(created.warp_masque_sni_candidates, ["yandex.ru"]);
+        assert_eq!(
+            created.applied_defaults_format,
+            Some(crate::first_run::SUPPORTED_FORMAT),
+            "the file records that the seed ran"
+        );
+        assert_eq!(
+            created.warp_masque_sni_env, None,
+            "a seed is not an environment override"
+        );
+
+        let stored: AppConfig = serde_json::from_slice(
+            &std::fs::read(paths.config_file()).expect("the seed was written to disk"),
+        )
+        .expect("the file is valid JSON");
+        assert_eq!(stored.warp_masque_sni.as_deref(), Some("yandex.ru"));
+
+        // The file is gone, the installation keeps the name: the seed is not a live level.
+        std::fs::remove_dir_all(&packaged_root).expect("remove packaged defaults");
+        let reloaded = AppConfig::load_or_create_with(&paths, None).expect("reload");
+        assert_eq!(reloaded.warp_masque_sni.as_deref(), Some("yandex.ru"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The upgrade path: an installation that already has a configuration is seeded **once**, and
+    /// every value it already holds is preserved.
+    ///
+    /// The fixture is the shape the maintainer's machine is in: a `config-v1.json` written by an
+    /// earlier release, a catalog that exists, and no SNI field. The merge must fill the name without
+    /// moving the ports, the modes or a key this build does not know, and must leave a backup behind.
+    #[test]
+    fn an_existing_configuration_is_seeded_once_and_keeps_every_other_value() {
+        let (paths, root) = scratch_paths("config-seed-existing");
+        AppConfig {
+            socks_port: 3055,
+            effects: EffectsMode::Off,
+            ..AppConfig::default()
+        }
+        .store(&paths)
+        .expect("store an existing config");
+        // A key this build does not know: the merge must not drop it.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.config_file()).expect("read back"))
+                .expect("valid JSON");
+        raw["future_setting"] = serde_json::json!({"enabled": true});
+        std::fs::write(
+            paths.config_file(),
+            serde_json::to_vec_pretty(&raw).expect("encode"),
+        )
+        .expect("write the unknown key");
+        let (defaults, packaged_root) = packaged("config-seed-existing-file");
+
+        let first = AppConfig::load_or_create_with(&paths, Some(defaults.clone())).expect("load");
+        assert_eq!(first.warp_masque_sni.as_deref(), Some("yandex.ru"));
+        assert_eq!(
+            first.applied_defaults_format,
+            Some(crate::first_run::SUPPORTED_FORMAT)
+        );
+        assert_eq!(
+            first.socks_port, 3055,
+            "the seed owns two keys, not the file"
+        );
+        assert_eq!(first.effects, EffectsMode::Off);
+
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.config_file()).expect("read"))
+                .expect("JSON");
+        assert_eq!(on_disk["warp_masque_sni"], "yandex.ru");
+        assert_eq!(
+            on_disk["applied_defaults_format"],
+            crate::first_run::SUPPORTED_FORMAT
+        );
+        assert_eq!(
+            on_disk["future_setting"]["enabled"], true,
+            "an unknown key survives the merge"
+        );
+
+        let backups = std::fs::read_dir(&paths.config_dir)
+            .expect("config dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".pre-defaults-")
+            })
+            .count();
+        assert_eq!(backups, 1, "the pre-seed file is kept");
+
+        // A second start neither seeds again nor rewrites the file.
+        let before = std::fs::read(paths.config_file()).expect("bytes");
+        let second = AppConfig::load_or_create_with(&paths, Some(defaults)).expect("second load");
+        assert_eq!(second.warp_masque_sni.as_deref(), Some("yandex.ru"));
+        assert_eq!(std::fs::read(paths.config_file()).expect("bytes"), before);
+
+        let _ = std::fs::remove_dir_all(&packaged_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A user's own name always wins, and the seed still records that it ran — so deleting that name
+    /// later does **not** bring the packaged one back.
+    #[test]
+    fn a_users_name_wins_and_is_not_resurrected_after_deletion() {
+        let (paths, root) = scratch_paths("config-seed-user-name");
+        AppConfig {
+            warp_masque_sni: Some("ozon.ru".to_owned()),
+            ..AppConfig::default()
+        }
+        .store(&paths)
+        .expect("store the user's choice");
+        let (defaults, packaged_root) = packaged("config-seed-user-name-file");
+
+        let loaded = AppConfig::load_or_create_with(&paths, Some(defaults.clone())).expect("load");
+        assert_eq!(loaded.warp_masque_sni.as_deref(), Some("ozon.ru"));
+        assert_eq!(
+            loaded.applied_defaults_format,
+            Some(crate::first_run::SUPPORTED_FORMAT)
+        );
+
+        let mut cleared = AppConfig::load_or_create_with(&paths, None).expect("load without seed");
+        cleared.warp_masque_sni = None;
+        cleared.store(&paths).expect("the user deletes the name");
+
+        let after = AppConfig::load_or_create_with(&paths, Some(defaults)).expect("load again");
+        assert_eq!(
+            after.warp_masque_sni, None,
+            "the marker, not the empty field, decides that the seed already ran"
+        );
+
+        let _ = std::fs::remove_dir_all(&packaged_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A build without packaged defaults does not touch an existing file — no marker, no rewrite.
+    #[test]
+    fn no_packaged_defaults_leaves_an_existing_configuration_byte_identical() {
+        let (paths, root) = scratch_paths("config-seed-none");
+        AppConfig::default().store(&paths).expect("store");
+        let before = std::fs::read(paths.config_file()).expect("bytes");
+
+        let loaded = AppConfig::load_or_create_with(&paths, None).expect("load");
+
+        assert_eq!(loaded.applied_defaults_format, None);
+        assert_eq!(std::fs::read(paths.config_file()).expect("bytes"), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Seeding fills only what is unset — a defensive property, because the caller may hand this a
+    /// configuration that came from somewhere else in a future refactor.
+    #[test]
+    fn seeding_does_not_overwrite_a_name_the_configuration_already_has() {
+        let (defaults, packaged_root) = packaged("config-seed-no-overwrite");
+        let cfg = AppConfig {
+            warp_masque_sni: Some("ozon.ru".to_owned()),
+            warp_masque_sni_candidates: vec!["ozon.ru".to_owned()],
+            ..AppConfig::default()
+        }
+        .with_packaged_defaults(Some(&defaults));
+        assert_eq!(cfg.warp_masque_sni.as_deref(), Some("ozon.ru"));
+        assert_eq!(cfg.warp_masque_sni_candidates, ["ozon.ru"]);
+        assert_eq!(
+            cfg.applied_defaults_format,
+            Some(crate::first_run::SUPPORTED_FORMAT),
+            "the marker is recorded even when the user's name wins"
+        );
+        let _ = std::fs::remove_dir_all(&packaged_root);
     }
 
     /// The same path is hit when a running process loses its whole state directory: `load_or_create`

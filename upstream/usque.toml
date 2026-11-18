@@ -3,6 +3,20 @@ source_repository = "https://github.com/Diniboy1123/usque"
 github_repository = "Diniboy1123/usque"
 license = "MIT"
 
+# DEPRECATED (`ADR-0203`, iteration 74). MASQUE runs on the Xray sidecar, which already ships in
+# `bin/xray`; this manifest, the `just usque` fetch and the `bin/usque` members in the packaging
+# scripts exist for **one release** as the rollback behind `warp_masque_engine = "usque"`.
+#
+# Removal checklist for the next release (they go together, because nothing may keep pointing at a
+# binary that is no longer shipped):
+#   * this file and the `usque` recipe in `justfile` (also the `upstreams` aggregate);
+#   * `bin/usque`/`bin\usque.exe` in `scripts/archive-release.py`, `scripts/verify-release-bundle.py`,
+#     `scripts/verify-static.py`, `scripts/package.{sh,ps1}`, `scripts/install.{sh,ps1}` and the
+#     `run-package` wrappers — and the `NEKOTUI_USQUE` exports there;
+#   * `UsqueResolver`/`UsqueInfo`, `WarpEngineKind::Usque`, `warp::spec::render`,
+#     `AppConfig::{usque_path, warp_masque_engine}` and the `#[allow(deprecated)]` boundaries that
+#     name them — all marked `#[deprecated]` in this iteration.
+#
 # The WARP engine. **Fetched, and shipped inside the release archive** — which is the opposite of how
 # the two zapret engines are treated, and the reason is a property of the subsystem rather than of the
 # licence (ADR-0078, handbook rule §22.20).

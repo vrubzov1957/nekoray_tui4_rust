@@ -33,7 +33,16 @@ pub enum ProtocolKind {
     /// sidecar — and it is spelled here rather than composed from a transport and a backend, because
     /// it is a name a user reads in the `proto` column.
     Wgx,
-    /// Cloudflare WARP over MASQUE, built by the `usque` sidecar (`ADR-0113`).
+    /// Cloudflare WARP over MASQUE, rendered by the `xray` sidecar since `ADR-0203`.
+    ///
+    /// New nodes are written as `Mx`. The label means "this build's MASQUE path"; the engine is not
+    /// derived from it.
+    Mx,
+    /// The **legacy** MASQUE badge written before iteration 74.
+    ///
+    /// Read, never written: an existing `servers.spec_json` says `"protocol": "mu"`, and rewriting it
+    /// would change the label under a user who did nothing. It runs through Xray like `Mx` — a
+    /// `Mu` node is not "a usque node" (`ADR-0203`).
     Mu,
 }
 
@@ -50,6 +59,7 @@ impl fmt::Display for ProtocolKind {
             Self::Naive => "NAIVE",
             Self::AnyTls => "ANYTLS",
             Self::Wgx => "WGx",
+            Self::Mx => "Mx",
             Self::Mu => "Mu",
         };
         f.write_str(label)
@@ -673,7 +683,12 @@ pub enum ServerSpec {
     /// spec is **self-contained** — keys in `spec_json` like every ordinary protocol, no profile
     /// catalogue, no secrets file, no stored sidecar port (`ADR-0117`).
     Wgx(WgWarpSpec),
-    /// A Cloudflare WARP tunnel over MASQUE (`ADR-0117`).
+    /// A Cloudflare WARP tunnel over MASQUE rendered by Xray (`ADR-0203`).
+    Mx(MasqueWarpSpec),
+    /// A Cloudflare WARP tunnel over MASQUE written before `ADR-0203` (legacy `Mu`).
+    ///
+    /// The same payload and the same engine as [`Self::Mx`]; kept so a stored `"protocol":"mu"` is
+    /// read rather than migrated, and so the badge a user has seen does not change under them.
     Mu(MasqueWarpSpec),
 }
 
@@ -690,7 +705,7 @@ impl fmt::Debug for ServerSpec {
             Self::Naive(v) => v.fmt(f),
             Self::AnyTls(v) => v.fmt(f),
             Self::Wgx(v) => v.fmt(f),
-            Self::Mu(v) => v.fmt(f),
+            Self::Mx(v) | Self::Mu(v) => v.fmt(f),
         }
     }
 }
@@ -716,6 +731,7 @@ impl ServerSpec {
             Self::Naive(_) => ProtocolKind::Naive,
             Self::AnyTls(_) => ProtocolKind::AnyTls,
             Self::Wgx(_) => ProtocolKind::Wgx,
+            Self::Mx(_) => ProtocolKind::Mx,
             Self::Mu(_) => ProtocolKind::Mu,
         }
     }
@@ -780,6 +796,7 @@ impl ServerSpec {
             | Self::Naive(_)
             | Self::AnyTls(_)
             | Self::Wgx(_)
+            | Self::Mx(_)
             | Self::Mu(_) => false,
         } {
             RequiredBackend::Xray
@@ -801,7 +818,7 @@ impl ServerSpec {
             Self::Naive(v) => &v.source,
             Self::AnyTls(v) => &v.source,
             Self::Wgx(v) => &v.source,
-            Self::Mu(v) => &v.source,
+            Self::Mx(v) | Self::Mu(v) => &v.source,
         }
     }
 
@@ -824,7 +841,7 @@ impl ServerSpec {
             Self::Naive(v) => &v.endpoint,
             Self::AnyTls(v) => &v.endpoint,
             Self::Wgx(v) => &v.tunnel,
-            Self::Mu(v) => &v.tunnel,
+            Self::Mx(v) | Self::Mu(v) => &v.tunnel,
         }
     }
 
@@ -844,7 +861,7 @@ impl ServerSpec {
     pub fn warp_tunnel(&self) -> Option<&Endpoint> {
         match self {
             Self::Wgx(v) => Some(&v.tunnel),
-            Self::Mu(v) => Some(&v.tunnel),
+            Self::Mx(v) | Self::Mu(v) => Some(&v.tunnel),
             _ => None,
         }
     }
@@ -1051,24 +1068,32 @@ mod warp_node_tests {
                 created_at_ms: 0,
             },
             decoy: WarpDecoy::none(),
+            masque_sni: None,
             source: source(),
         }
     }
 
     #[test]
-    fn the_two_transports_are_two_protocol_labels() {
+    fn the_three_warp_badges_are_three_protocol_labels() {
         assert_eq!(ServerSpec::Wgx(wg_node()).protocol().to_string(), "WGx");
+        assert_eq!(ServerSpec::Mx(masque_node()).protocol().to_string(), "Mx");
         assert_eq!(ServerSpec::Mu(masque_node()).protocol().to_string(), "Mu");
-        // …and they are two kinds, not one kind with a flag: the badge is the name, and a match on
-        // the protocol has to be able to tell them apart.
-        assert_ne!(ProtocolKind::Wgx, ProtocolKind::Mu);
+        // …and they are kinds, not one kind with a flag: the badge is the name, and a match on the
+        // protocol has to be able to tell them apart. `Mu` and `Mx` are two labels for the same
+        // engine (ADR-0203): the letter records what wrote the row, not what runs it.
+        assert_ne!(ProtocolKind::Wgx, ProtocolKind::Mx);
+        assert_ne!(ProtocolKind::Mx, ProtocolKind::Mu);
     }
 
     /// The node describes itself as the tunnel, and **no accessor hands out a sidecar address or a
     /// profile id**: the dial address is a start-time decision over the ordinary AUX pool.
     #[test]
     fn the_node_describes_itself_as_the_tunnel_and_carries_its_own_secrets() {
-        for spec in [ServerSpec::Wgx(wg_node()), ServerSpec::Mu(masque_node())] {
+        for spec in [
+            ServerSpec::Wgx(wg_node()),
+            ServerSpec::Mx(masque_node()),
+            ServerSpec::Mu(masque_node()),
+        ] {
             assert_eq!(&*spec.endpoint().host, "162.159.192.8");
             assert_eq!(spec.endpoint().port, 2408);
             // The Debug of either spec is redacted by the account types' own impls: a struct dump
@@ -1088,7 +1113,11 @@ mod warp_node_tests {
     /// the traffic the user turned the TUN on to capture.
     #[test]
     fn only_a_warp_node_reports_a_tunnel_of_its_own() {
-        for spec in [ServerSpec::Wgx(wg_node()), ServerSpec::Mu(masque_node())] {
+        for spec in [
+            ServerSpec::Wgx(wg_node()),
+            ServerSpec::Mx(masque_node()),
+            ServerSpec::Mu(masque_node()),
+        ] {
             assert_eq!(spec.warp_tunnel(), Some(&tunnel()));
         }
         // Same address, same port — and still `None`, because this node is a *client* of that
@@ -1109,7 +1138,11 @@ mod warp_node_tests {
     /// reading `WGxx`.
     #[test]
     fn a_warp_node_runs_on_sing_box_and_its_label_is_complete() {
-        for spec in [ServerSpec::Wgx(wg_node()), ServerSpec::Mu(masque_node())] {
+        for spec in [
+            ServerSpec::Wgx(wg_node()),
+            ServerSpec::Mx(masque_node()),
+            ServerSpec::Mu(masque_node()),
+        ] {
             assert_eq!(spec.required_backend(), RequiredBackend::SingBox);
         }
     }
@@ -1123,6 +1156,7 @@ mod warp_node_tests {
     fn the_node_round_trips_through_its_wire_form() {
         for (spec, tag) in [
             (ServerSpec::Wgx(wg_node()), "wgx"),
+            (ServerSpec::Mx(masque_node()), "mx"),
             (ServerSpec::Mu(masque_node()), "mu"),
         ] {
             let json = serde_json::to_string(&spec).expect("a WARP node serializes");
@@ -1134,7 +1168,7 @@ mod warp_node_tests {
             assert!(
                 match &back {
                     ServerSpec::Wgx(v) => v.account.is_usable(),
-                    ServerSpec::Mu(v) => v.account.is_usable(),
+                    ServerSpec::Mx(v) | ServerSpec::Mu(v) => v.account.is_usable(),
                     _ => false,
                 },
                 "the round-tripped node carries a usable account: {json}"

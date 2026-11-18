@@ -1305,6 +1305,14 @@ async fn package(target: Option<&str>) -> Result<()> {
             std::fs::copy(name, root.join(name))?;
         }
     }
+    // The first-run defaults (`ADR-0203`). `AppConfig::load_or_create` seeds `warp_masque_sni` from
+    // this file once, when it creates `config-v1.json`, and never reads it again. It is staged beside
+    // the binaries because that is the anchor a daemon started by launchd or systemd has
+    // (`current_exe`), and the copy is **required**: a package that silently lost it would fall back
+    // to the compiled Cloudflare name and look like a network failure on the line this build targets.
+    let defaults = Path::new("packaging/defaults/nekotui-defaults.toml");
+    std::fs::copy(defaults, root.join("nekotui-defaults.toml"))
+        .with_context(|| format!("copy {}", defaults.display()))?;
     // The launch pair (iteration 64). A staged bundle is a directory that gets handed to somebody,
     // and "which binary, which variables, which working directory" is three answers they should not
     // have to look up: `start_nekotui` runs the bundle beside itself and `start_nekotui_sticky` runs `start_nekotui` with

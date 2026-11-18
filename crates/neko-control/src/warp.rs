@@ -48,9 +48,13 @@ use neko_domain::{ChainHop, ErrorCode, GroupId, PublicError, ServerId, WarpDecoy
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::warp::account::AccountStore;
 use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths, sweep_all};
-use neko_runtime::warp::profile::{WarpSecrets, WireGuardMaterial, attempts_for};
+use neko_runtime::warp::profile::{
+    WarpSecrets, WireGuardMaterial, attempts_for, without_quic_over_hop,
+};
 use neko_runtime::warp::profile_store::ProfileStore;
+#[allow(deprecated)]
 use neko_runtime::warp::resolver::{UsqueInfo, UsqueResolver};
+use neko_runtime::warp::sni::{SniInputs, SniSource, auto_candidates, resolve as resolve_sni};
 use neko_runtime::warp::spec::render_for;
 use neko_runtime::warp::{RegisterOptions, WgRegistration, probe, register, register_wg};
 use neko_runtime::{XrayInfo, XrayResolver};
@@ -85,7 +89,9 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 /// caller.
 pub struct WarpEngineContext {
     pub paths: AppPaths,
-    /// How `usque` is found: the MASQUE engine.
+    /// How the legacy `usque` engine is found — deprecated (`ADR-0203`), kept for the transitional
+    /// `warp_masque_engine = "usque"` rollback and removed with it.
+    #[allow(deprecated)]
     pub resolver: UsqueResolver,
     /// How `xray` is found: the WireGuard engine (`ADR-0099`).
     ///
@@ -131,6 +137,10 @@ enum Command {
         /// ordinary mode, and the sidecar's config is then byte-for-byte what it is without chain
         /// mode (`R3`).
         hop: Option<ChainHop>,
+        /// The node's own TLS server name, when it has one (`ADR-0203`). The first level of the
+        /// priority the actor resolves; `None` leaves the choice to the environment, the
+        /// configuration and the default.
+        profile_sni: Option<String>,
         reply: oneshot::Sender<Result<u16, PublicError>>,
     },
     /// Stop every sidecar whose key is not in `keep`.
@@ -211,9 +221,12 @@ impl WarpEngineHandle {
                         key,
                         secrets,
                         hop,
+                        profile_sni,
                         reply,
                     } => {
-                        let result = actor.up_spec(&key, secrets, hop.as_ref()).await;
+                        let result = actor
+                            .up_spec(&key, secrets, hop.as_ref(), profile_sni.as_deref())
+                            .await;
                         let _ = reply.send(result);
                     }
                     Command::Retain { keep, reply } => {
@@ -246,6 +259,7 @@ impl WarpEngineHandle {
     /// Asked of the resolver on demand rather than cached, because the version probe is a **process
     /// spawn** and the acquire surface asks for it once per command.
     #[must_use]
+    #[allow(deprecated)]
     pub fn engine_info(&self) -> Option<UsqueInfo> {
         self.ctx
             .resolver
@@ -271,6 +285,7 @@ impl WarpEngineHandle {
         key: &'a str,
         secrets: WarpSecrets,
         hop: Option<ChainHop>,
+        profile_sni: Option<String>,
     ) -> BoxFuture<'a, Result<u16, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
@@ -278,6 +293,7 @@ impl WarpEngineHandle {
                 key: key.to_owned(),
                 secrets,
                 hop,
+                profile_sni,
                 reply,
             })?;
             answer.await.map_err(|_| actor_gone())?
@@ -379,8 +395,9 @@ fn actor_gone() -> PublicError {
 /// One of the two engine binaries, resolved and ready to be spawned.
 ///
 /// A small enum rather than a `PathBuf` because the version is worth keeping in a log line: "the
-/// WireGuard engine is 26.3.27" is a sentence that only means something with both halves.
+/// `WireGuard` engine is 26.3.27" is a sentence that only means something with both halves.
 #[derive(Debug, Clone)]
+#[allow(deprecated)]
 enum BinaryInfo {
     Usque(UsqueInfo),
     Xray(XrayInfo),
@@ -388,6 +405,7 @@ enum BinaryInfo {
 
 impl BinaryInfo {
     fn path(&self) -> &Path {
+        #[allow(deprecated)]
         match self {
             Self::Usque(info) => &info.path,
             Self::Xray(info) => &info.path,
@@ -395,6 +413,7 @@ impl BinaryInfo {
     }
 
     fn describe(&self) -> String {
+        #[allow(deprecated)]
         match self {
             Self::Usque(info) => format!("usque {}", info.version),
             Self::Xray(info) => format!("xray {}", info.version),
@@ -477,6 +496,9 @@ struct Actor {
     /// one. An entry that is absent is re-resolved on demand, because a binary that appeared after
     /// start-up is a real state and refusing to look again would make an installation the user just
     /// completed require a restart.
+    ///
+    /// Deprecated (`ADR-0203`): only the transitional `usque` rollback fills it.
+    #[allow(deprecated)]
     binary: Option<UsqueInfo>,
     /// The `WireGuard` engine, cached the same way and for the same reason as [`Self::binary`].
     ///
@@ -500,9 +522,16 @@ struct Actor {
     /// back), the map is bounded by the number of nodes this process brought up, and a restart simply
     /// starts cold — the same place the product is today.
     last_ok: std::collections::HashMap<String, String>,
+    /// The TLS server name that last tunnelled, per node (`ADR-0203`).
+    ///
+    /// The same mechanism as [`Self::last_ok`] and for the same reason: with `auto` configured, the
+    /// candidate list is a guess and the name that worked is the best predictor. In-memory for the
+    /// same reason too — the symptom is within a session.
+    last_ok_sni: std::collections::HashMap<String, String>,
 }
 
 impl Actor {
+    #[allow(deprecated)]
     fn new(ctx: Arc<WarpEngineContext>) -> Self {
         match startup_reconcile(&ctx.paths) {
             StartupReconcile::Sweep => {
@@ -535,6 +564,7 @@ impl Actor {
             binary,
             xray,
             last_ok: std::collections::HashMap::new(),
+            last_ok_sni: std::collections::HashMap::new(),
         }
     }
 
@@ -555,9 +585,11 @@ impl Actor {
     /// The engine binary for `engine`, re-resolving once so a binary installed after start-up is
     /// found.
     ///
-    /// Which binary that is depends on the node's transport (`ADR-0099`): `usque` for MASQUE, `xray`
-    /// for WireGuard. Resolving them from one cache would answer the second question with the first
-    /// one's binary, and the failure would surface as a port that never binds.
+    /// Both transports are Xray's since `ADR-0203`. The `Usque` arm survives one release behind
+    /// `AppConfig::warp_masque_engine`: it is the rollback path the migration guide asks for, and a
+    /// machine that has no `usque` is perfectly able to run a MASQUE node (the Xray arm is the
+    /// default).
+    #[allow(deprecated)]
     fn binary(&mut self, engine: neko_domain::WarpEngineKind) -> Result<BinaryInfo, PublicError> {
         match engine {
             neko_domain::WarpEngineKind::Usque => {
@@ -572,11 +604,12 @@ impl Actor {
                 self.binary.clone().map(BinaryInfo::Usque).ok_or_else(|| {
                     PublicError::new(
                         ErrorCode::WarpEngineUnavailable,
-                        "the WARP engine (usque) is not installed",
+                        "the legacy WARP engine (usque) is not installed",
                     )
                     .detail(
-                        "the release ships it as bin/usque; for a development build run `just \
-                         usque`, or point `usque_path` at it in the configuration",
+                        "`warp_masque_engine = \"usque\"` asks for the previous release's renderer; \
+                         either install it (`just usque`, or `usque_path` in the configuration) or \
+                         remove the setting to use Xray, which is the product's own path",
                     )
                 })
             }
@@ -587,11 +620,11 @@ impl Actor {
                 self.xray.clone().map(BinaryInfo::Xray).ok_or_else(|| {
                     PublicError::new(
                         ErrorCode::WarpEngineUnavailable,
-                        "the WireGuard engine (xray) is not installed",
+                        "the WARP engine (xray) is not installed",
                     )
                     .detail(
-                        "a WARP node registered as WireGuard runs through bin/xray; install the \
-                         release bundle, or point `xray_path` at the binary in the configuration",
+                        "a WARP node of either transport runs through bin/xray; install the release \
+                         bundle, or point `xray_path` at the binary in the configuration",
                     )
                 })
             }
@@ -622,6 +655,7 @@ impl Actor {
         key: &str,
         secrets: WarpSecrets,
         hop: Option<&ChainHop>,
+        profile_sni: Option<&str>,
     ) -> Result<u16, PublicError> {
         /// What to do with the record `up_spec` found for this node.
         enum Disposition {
@@ -637,9 +671,13 @@ impl Actor {
         // started for. A restart tries the held port first (`CD-10`): the sidecar is stopped before
         // the new one binds, so the port it held is normally free, and the AUX plan that dials it
         // does not have to be rebuilt.
+        // The TLS server name is resolved **before** the digest, because a node started with another
+        // name is another config: reusing the live process would keep presenting the old SNI and read
+        // as "the new name does not pass this network" (`ADR-0203`).
+        let snis = self.snis_for(key, profile_sni)?;
         let held = self.running.get(key).map(|live| live.port);
         let previous_epoch = self.running.get(key).and_then(|live| live.epoch);
-        let wanted = spec_digest(&secrets, hop);
+        let wanted = spec_digest(&secrets, hop, &snis.join(","));
         let disposition = match self.running.get_mut(key) {
             None => Disposition::Gone,
             Some(live) if !reusable(&live.spec, &wanted) => {
@@ -695,8 +733,36 @@ impl Actor {
                 "the WireGuard sidecar was restarted"
             );
         }
-        self.up_inner(key, port, &secrets, hop).await?;
+        self.up_inner(key, port, &secrets, hop, &snis).await?;
         Ok(port)
+    }
+
+    /// The TLS server names to try for `key`, best first (`ADR-0203`).
+    ///
+    /// A fixed value yields exactly one name. `auto` yields the candidate list with the name that
+    /// tunnelled last time moved to the front, ending with the documented default when the list is
+    /// empty. The empty answer is impossible: the default is always present.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when the value in force is not a DNS name — refused before a
+    /// process is started, because the engine could only report it as a failed handshake.
+    fn snis_for(&self, key: &str, profile_sni: Option<&str>) -> Result<Vec<String>, PublicError> {
+        let choice = resolve_sni(SniInputs {
+            profile: profile_sni,
+            environment: self.ctx.cfg.warp_masque_sni_env.as_deref(),
+            config: self.ctx.cfg.warp_masque_sni.as_deref(),
+            last_ok: self.last_ok_sni.get(key).map(String::as_str),
+            candidates: &self.ctx.cfg.warp_masque_sni_candidates,
+        })?;
+        if choice.auto {
+            Ok(auto_candidates(
+                &self.ctx.cfg.warp_masque_sni_candidates,
+                Some(choice.name.as_str()),
+            ))
+        } else {
+            Ok(vec![choice.name])
+        }
     }
 
     /// Stop every sidecar whose key is **not** in `keep` (`ADR-0118`).
@@ -742,14 +808,23 @@ impl Actor {
     }
 
     /// The shared start loop: secrets in, one sidecar out, every attempt measured.
+    #[allow(deprecated)]
     async fn up_inner(
         &mut self,
         key: &str,
         port: u16,
         secrets: &WarpSecrets,
         hop: Option<&ChainHop>,
+        snis: &[String],
     ) -> Result<(), PublicError> {
-        let binary = self.binary(secrets.engine())?;
+        // A MASQUE node is rendered by Xray (`ADR-0203`) unless the transitional flag asks for the
+        // previous release's engine. The choice is a property of the *rendering*, not of the badge:
+        // a legacy `Mu` row follows it too.
+        let masque_engine = match secrets {
+            WarpSecrets::Masque(_) => self.ctx.cfg.masque_engine(),
+            WarpSecrets::WireGuard(_) => neko_domain::WarpEngineKind::Xray,
+        };
+        let binary = self.binary(masque_engine)?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
         // them: a log that says "could not parse config" without saying which engine produced it is
         // half a diagnostic (the same class as `ADR-0094`'s dropped stderr, one layer up).
@@ -770,6 +845,8 @@ impl Actor {
         let table = attempts_for(secrets, None, remembered.as_deref()).inspect_err(|_| {
             tracing::info!(target: "warp", node = %key, "no variant to try");
         })?;
+        // The hop is TCP, so the QUIC attempt cannot cross it (`ADR-0203` §5).
+        let table = without_quic_over_hop(table, hop);
         // Decided once, before the loop: the verdict that admits a variant and the question the
         // supervisor later asks that same sidecar have to be the same question, and asking
         // `secrets` twice is how they could come to disagree. See `ADR-0154`.
@@ -783,71 +860,96 @@ impl Actor {
         let mut tried: Vec<String> = Vec::new();
         let mut first_start_error: Option<PublicError> = None;
 
+        let many_names = snis.len() > 1;
         for attempt in table {
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            let label = attempt.label();
-            let launch = match render_for(secrets, &attempt, port, &paths.config, hop) {
-                Ok(launch) => launch,
-                Err(error) => {
-                    // The same shape as a start that failed: a launch that cannot be rendered is an
-                    // attempt that never happened, and it has to appear in the report or the answer
-                    // would claim fewer things were tried.
-                    first_start_error.get_or_insert_with(|| error.clone());
-                    tried.push(format!("{label}: could not be rendered"));
-                    continue;
+            for sni in snis {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
                 }
-            };
-            let cancellation = CancellationToken::new();
-            match RunningWarp::start(binary.path(), &launch, port, paths.clone(), cancellation)
-                .await
-            {
-                Ok(running) => {
-                    let socks = Self::probe_address(port);
-                    // A WARP sidecar must prove it is WARP (`warp=on|plus`), not merely that
-                    // something answered. A plain WireGuard link has no such answer to give, so it
-                    // is asked the generic question instead; using the WARP probe on it would
-                    // condemn a working tunnel and restart it forever (`ADR-0154`).
-                    let (carrying, verdict) = if requires_warp_probe {
-                        let report = probe(&label, socks, now_ms()).await;
-                        (report.is_success(), report.verdict.as_str().to_owned())
-                    } else {
-                        let report = neko_runtime::upstream::probe(socks).await;
-                        (
-                            report.is_reachable(),
-                            report
-                                .detail
-                                .unwrap_or_else(|| "the upstream did not answer".to_owned()),
-                        )
-                    };
-                    if carrying {
-                        self.last_ok.insert(key.to_owned(), label.clone());
-                        self.running.insert(
-                            key.to_owned(),
-                            Live {
-                                process: running,
-                                variant: label,
-                                port,
-                                spec: spec_digest(secrets, hop),
-                                epoch: hop.map(|hop| hop.epoch),
-                                requires_warp_probe,
-                            },
-                        );
-                        tracing::info!(target: "warp", node = %key, variant = %self.running[key].variant, port, "the sidecar is up");
-                        return Ok(());
+                let label = attempt.label();
+                let described = if many_names {
+                    format!("{label}@{sni}")
+                } else {
+                    label.clone()
+                };
+                let launch = match render_for(
+                    secrets,
+                    &attempt,
+                    port,
+                    &paths.config,
+                    hop,
+                    sni,
+                    masque_engine,
+                ) {
+                    Ok(launch) => launch,
+                    Err(error) => {
+                        // The same shape as a start that failed: a launch that cannot be rendered
+                        // is an attempt that never happened, and it has to appear in the report
+                        // or the answer would claim fewer things were tried.
+                        first_start_error.get_or_insert_with(|| error.clone());
+                        tried.push(format!("{described}: could not be rendered"));
+                        continue;
                     }
-                    // Not tunnelled: this variant is stopped before the next one is tried, so two
-                    // processes never hold the same port.
-                    tried.push(format!("{label}: {verdict}"));
-                    let _ = running.stop().await;
-                }
-                Err(error) => {
-                    first_start_error.get_or_insert_with(|| error.clone());
-                    tried.push(format!(
-                        "{label}: {}",
-                        neko_runtime::warp::redact(&error.message)
-                    ));
+                };
+                let cancellation = CancellationToken::new();
+                match RunningWarp::start(binary.path(), &launch, port, paths.clone(), cancellation)
+                    .await
+                {
+                    Ok(running) => {
+                        let socks = Self::probe_address(port);
+                        // A WARP sidecar must prove it is WARP (`warp=on|plus`), not merely that
+                        // something answered. A plain WireGuard link has no such answer to give, so
+                        // it is asked the generic question instead; using the WARP probe on it would
+                        // condemn a working tunnel and restart it forever (`ADR-0154`).
+                        //
+                        // For MASQUE this probe is also the key-pin check (`ADR-0203`): the handshake
+                        // only completes against the pinned endpoint key, so `warp=on` is a statement
+                        // that both the name and the pin held.
+                        let (carrying, verdict) = if requires_warp_probe {
+                            let report = probe(&label, socks, now_ms()).await;
+                            (report.is_success(), report.verdict.as_str().to_owned())
+                        } else {
+                            let report = neko_runtime::upstream::probe(socks).await;
+                            (
+                                report.is_reachable(),
+                                report
+                                    .detail
+                                    .unwrap_or_else(|| "the upstream did not answer".to_owned()),
+                            )
+                        };
+                        if carrying {
+                            self.last_ok.insert(key.to_owned(), label.clone());
+                            if matches!(secrets, WarpSecrets::Masque(_)) {
+                                // Remembered for the next start, so `auto` begins with the name that
+                                // worked instead of the first candidate every time.
+                                self.last_ok_sni.insert(key.to_owned(), sni.clone());
+                            }
+                            self.running.insert(
+                                key.to_owned(),
+                                Live {
+                                    process: running,
+                                    variant: label,
+                                    port,
+                                    spec: spec_digest(secrets, hop, &snis.join(",")),
+                                    epoch: hop.map(|hop| hop.epoch),
+                                    requires_warp_probe,
+                                },
+                            );
+                            tracing::info!(target: "warp", node = %key, variant = %self.running[key].variant, port, sni = %sni, "the sidecar is up");
+                            return Ok(());
+                        }
+                        // Not tunnelled: this attempt is stopped before the next one is tried, so two
+                        // processes never hold the same port.
+                        tried.push(format!("{described}: {verdict}"));
+                        let _ = running.stop().await;
+                    }
+                    Err(error) => {
+                        first_start_error.get_or_insert_with(|| error.clone());
+                        tried.push(format!(
+                            "{described}: {}",
+                            neko_runtime::warp::redact(&error.message)
+                        ));
+                    }
                 }
             }
         }
@@ -866,6 +968,7 @@ impl Actor {
         // The whole table failed, so the remembered preference is stale: drop it and start from the
         // top next time rather than repeating a probe that just proved useless.
         self.last_ok.remove(key);
+        self.last_ok_sni.remove(key);
         tracing::warn!(target: "warp", node = %key, message = %error.message, "the WARP sidecar did not come up");
         Err(error)
     }
@@ -996,10 +1099,24 @@ pub struct WarpStatus {
     pub group_id: Option<GroupId>,
     /// How many nodes the labelled group holds.
     pub nodes: usize,
-    /// Whether `xray` — the WireGuard engine — resolves on this machine.
+    /// Whether `xray` — the engine behind both transports since `ADR-0203` — resolves here.
     pub wireguard_engine: bool,
-    /// Whether `usque` — the MASQUE engine — resolves on this machine.
+    /// Whether the engine a MASQUE node would actually run under resolves here.
+    ///
+    /// With the product's path this is the same answer as [`Self::wireguard_engine`], because both
+    /// transports are Xray. It stays a separate field because the transitional
+    /// `warp_masque_engine = "usque"` makes the two answers differ, and a caller that wants to know
+    /// "can this machine acquire a MASQUE node" must not have to read the configuration itself.
     pub masque_engine: bool,
+    /// The engine a MASQUE node runs under on this machine: `xray` or `usque`.
+    pub masque_engine_kind: String,
+    /// The TLS server name a newly started MASQUE node would present (`ADR-0203`).
+    pub masque_sni: String,
+    /// Which level that name came from: `profile`, `env`, `config` or `default`.
+    pub masque_sni_source: String,
+    /// A sentence for `doctor` when the name in force is one a hostile network blocks first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masque_sni_warning: Option<String>,
 }
 
 /// The acquire surface: the `a` modal's engine, and the fold that retires the old model.
@@ -1018,6 +1135,9 @@ pub struct WarpAcquire {
     /// The **legacy** per-profile secrets directory, for the same reason and with the same lifetime:
     /// the fold reads it, and then it is deleted.
     profiles: ProfileStore,
+    /// The deprecated `usque` resolver — the transitional engine, removed with the flag
+    /// (`ADR-0203`).
+    #[allow(deprecated)]
     resolver: UsqueResolver,
     xray: XrayResolver,
     cfg: AppConfig,
@@ -1034,6 +1154,7 @@ impl std::fmt::Debug for WarpAcquire {
 impl WarpAcquire {
     /// The surface over these handles.
     #[must_use]
+    #[allow(deprecated)]
     pub fn new(
         paths: AppPaths,
         db: DbHandle,
@@ -1060,20 +1181,45 @@ impl WarpAcquire {
     ///
     /// Whatever the database reports. An engine that does not resolve is **not** an error: "xray is
     /// not installed" is the answer the caller asked for, not a failure to answer.
+    #[allow(deprecated)]
     pub async fn status(&self) -> Result<WarpStatus, PublicError> {
         let groups = self.db.list_groups().await?;
         let labelled = groups.iter().find(|group| group.warp_label);
+        let xray = self
+            .xray
+            .resolve_optional(&self.cfg)
+            .is_ok_and(|found| found.is_some());
+        let usque = self
+            .resolver
+            .resolve_optional(&self.cfg)
+            .is_ok_and(|found| found.is_some());
+        let engine = self.cfg.masque_engine();
+        let sni = resolve_sni(SniInputs {
+            profile: None,
+            environment: self.cfg.warp_masque_sni_env.as_deref(),
+            config: self.cfg.warp_masque_sni.as_deref(),
+            last_ok: None,
+            candidates: &self.cfg.warp_masque_sni_candidates,
+        })?;
         Ok(WarpStatus {
             group_id: labelled.map(|group| group.id),
             nodes: labelled.map_or(0, |group| group.server_count as usize),
-            wireguard_engine: self
-                .xray
-                .resolve_optional(&self.cfg)
-                .is_ok_and(|found| found.is_some()),
-            masque_engine: self
-                .resolver
-                .resolve_optional(&self.cfg)
-                .is_ok_and(|found| found.is_some()),
+            wireguard_engine: xray,
+            masque_engine: match engine {
+                neko_domain::WarpEngineKind::Xray => xray,
+                neko_domain::WarpEngineKind::Usque => usque,
+            },
+            masque_engine_kind: engine.as_str().to_owned(),
+            masque_sni_warning: neko_runtime::warp::sni::is_cloudflare_name(&sni.name).then(|| {
+                format!(
+                    "the MASQUE SNI {} is a Cloudflare name; many providers cut it. Set \
+                     `warp_masque_sni` (or {}) to a name this network lets through",
+                    sni.name,
+                    neko_platform::config::MASQUE_SNI_ENV
+                )
+            }),
+            masque_sni: sni.name,
+            masque_sni_source: sni.source.as_str().to_owned(),
         })
     }
 
@@ -1291,7 +1437,7 @@ impl WarpAcquire {
                 continue;
             };
             readable += 1;
-            let (spec, dedupe_key) = spec_from_secrets("fold", &row.id, &secrets);
+            let (spec, dedupe_key) = spec_from_secrets("fold", &row.id, &secrets, None);
             self.db
                 .warp_fold_node(row.server_id, group, row.name.clone(), dedupe_key, spec)
                 .await?;
@@ -1306,6 +1452,7 @@ impl WarpAcquire {
                 "legacy",
                 &account.device_id.clone(),
                 &WarpSecrets::Masque(account),
+                None,
             );
             self.db
                 .warp_fold_node(
@@ -1353,11 +1500,47 @@ impl WarpAcquire {
             .iter()
             .find(|summary| summary.id == group)
             .map_or(0, |summary| summary.revision);
-        let (spec, dedupe_key) = spec_from_secrets(kind, key, secrets);
+        // The name is resolved once, here, for a MASQUE node (`ADR-0203`): the daemon's own config is
+        // read at start, so the node has to carry the name it was made for. A WireGuard node has no
+        // TLS layer and resolves nothing.
+        let masque_sni = match secrets {
+            WarpSecrets::Masque(_) => sni_for_new_node(&self.cfg)?,
+            WarpSecrets::WireGuard(_) => None,
+        };
+        let (spec, dedupe_key) = spec_from_secrets(kind, key, secrets, masque_sni.as_deref());
         self.db
             .warp_insert_node(group, revision, name.to_owned(), dedupe_key, spec)
             .await
     }
+}
+
+/// The TLS name a newly written node should carry, if a level above the default names one
+/// (`ADR-0203`).
+///
+/// This is the acquire side of the priority in [`neko_runtime::warp::sni`]: the same four levels,
+/// resolved **once, when the node is created**, and written into `MasqueWarpSpec::masque_sni`. The
+/// reason is architectural rather than cosmetic — a daemon reads `config-v1.json` at its own start,
+/// so a value that lived only in the configuration would be invisible to a registration performed by
+/// a daemon launched before the edit, and an environment variable set in the TUI's terminal would
+/// never reach that daemon at all. Writing the resolved name onto the node makes the *node* the
+/// carrier, which is exactly how `ADR-0117` keeps every other part of WARP self-contained.
+///
+/// Two states are deliberately **not** written:
+/// * the documented default, so a future release can change it for old rows;
+/// * `auto`, because the node has to keep walking the candidate list (with the name that tunnelled
+///   last moved to the front) rather than being pinned to today's first guess.
+///
+/// A value that is not a DNS name is an error here, before the registration is made: a node that
+/// cannot start is worse than a create that explains why.
+fn sni_for_new_node(cfg: &AppConfig) -> Result<Option<String>, PublicError> {
+    let choice = resolve_sni(SniInputs {
+        profile: None,
+        environment: cfg.warp_masque_sni_env.as_deref(),
+        config: cfg.warp_masque_sni.as_deref(),
+        last_ok: None,
+        candidates: &cfg.warp_masque_sni_candidates,
+    })?;
+    Ok((choice.source != SniSource::Default && !choice.auto).then_some(choice.name))
 }
 
 /// The digest of one sidecar's spec: every secret and recipe it is started with, plus the chain hop
@@ -1369,7 +1552,11 @@ impl WarpAcquire {
 /// handbook says must restart the sidecar (`CD-09`). The spec is serialised rather than hashed field
 /// by field, so a field added to `WarpSecrets` joins the digest without a second list to keep in
 /// step. The digest lives in memory only.
-fn spec_digest<T: serde::Serialize + ?Sized>(spec: &T, hop: Option<&ChainHop>) -> String {
+fn spec_digest<T: serde::Serialize + ?Sized>(
+    spec: &T,
+    hop: Option<&ChainHop>,
+    sni: &str,
+) -> String {
     use sha2::{Digest as _, Sha256};
     let mut hasher = Sha256::new();
     match serde_json::to_vec(spec) {
@@ -1378,6 +1565,9 @@ fn spec_digest<T: serde::Serialize + ?Sized>(spec: &T, hop: Option<&ChainHop>) -
         // failure can only restart a sidecar, never keep a stale one.
         Err(_) => return String::new(),
     }
+    // The TLS name is part of what the process is: another name is another config, and reusing the
+    // live sidecar would keep presenting the old one (`ADR-0203`).
+    hasher.update(sni.as_bytes());
     if let Some(hop) = hop {
         // Hashing the secret is not a leak: the digest lives in memory only and is never shown.
         hasher.update(hop.port.to_be_bytes());
@@ -1473,7 +1663,7 @@ fn endpoint_address(raw: &str) -> Option<String> {
 ///
 /// A **move**, not a translation: both sides speak the same credential types, because `neko_domain`
 /// owns them (the spec embeds them) and iteration 39's cleanup deleted the field-for-field copies
-/// this function used to carry. The one thing worth knowing is what is *not* filled in — a WireGuard
+/// this function used to carry. The one thing worth knowing is what is *not* filled in — a `WireGuard`
 /// node whose registration advertised no ports leaves `endpoint_ports` empty, and
 /// [`neko_runtime::warp::profile::attempts_for`] falls back to `REGISTERED_ENDPOINT_PORTS`, which is
 /// where that default lives now instead of being written into the account on the way past.
@@ -1483,9 +1673,24 @@ pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> 
         neko_domain::ServerSpec::Wgx(v) => Some(WarpSecrets::WireGuard(WireGuardMaterial {
             account: v.account.clone(),
             decoy: v.decoy.clone(),
-            endpoint: v.tunnel.host.to_string(),
+            endpoint: v.tunnel.host.clone(),
         })),
-        neko_domain::ServerSpec::Mu(v) => Some(WarpSecrets::Masque(v.account.clone())),
+        neko_domain::ServerSpec::Mx(v) | neko_domain::ServerSpec::Mu(v) => {
+            Some(WarpSecrets::Masque(v.account.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The node's own TLS server name, when it carries one (`ADR-0203`).
+///
+/// A separate reader from [`secrets_from_spec`] because the name is not a secret and is not part of
+/// the engine's credential shape: it is a *choice about the network*, and the actor resolves the
+/// remaining three levels itself.
+#[must_use]
+pub fn sni_from_spec(spec: &neko_domain::ServerSpec) -> Option<String> {
+    match spec {
+        neko_domain::ServerSpec::Mx(v) | neko_domain::ServerSpec::Mu(v) => v.masque_sni.clone(),
         _ => None,
     }
 }
@@ -1501,6 +1706,7 @@ fn spec_from_secrets(
     kind: &str,
     key: &str,
     secrets: &WarpSecrets,
+    masque_sni: Option<&str>,
 ) -> (neko_domain::ServerSpec, String) {
     let source = neko_domain::SourceMeta {
         source_kind: neko_domain::SourceKind::Manual,
@@ -1519,7 +1725,7 @@ fn spec_from_secrets(
                 .unwrap_or_else(|| neko_runtime::warp::wgconf::own_endpoint_port(&[]));
             let spec = neko_domain::ServerSpec::Wgx(neko_domain::WgWarpSpec {
                 tunnel: neko_domain::Endpoint {
-                    host: material.endpoint.clone().into(),
+                    host: material.endpoint.clone(),
                     port,
                 },
                 account: material.account.clone(),
@@ -1534,13 +1740,18 @@ fn spec_from_secrets(
                 .find(|value| !value.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| account.ipv4.clone());
-            let spec = neko_domain::ServerSpec::Mu(neko_domain::MasqueWarpSpec {
+            let spec = neko_domain::ServerSpec::Mx(neko_domain::MasqueWarpSpec {
                 tunnel: neko_domain::Endpoint {
-                    host: host.into(),
+                    host,
                     port: neko_runtime::warp::profile::MASQUE_DIAL_PORT,
                 },
                 account: account.clone(),
                 decoy: neko_domain::WarpDecoy::none(),
+                // The acquire resolves the name and writes it here (`sni_for_new_node`): a node made
+                // while `warp_masque_sni = "yandex.ru"` keeps presenting that name even after the
+                // daemon is restarted with a different configuration. The fold passes `None` because
+                // the retired catalogue never carried a name; the start-time levels still apply.
+                masque_sni: masque_sni.map(str::to_owned),
                 source,
             });
             (spec, dedupe_key)
@@ -1657,18 +1868,18 @@ mod spec_key_tests {
     /// P0.3: the digest follows the spec, and only the spec.
     #[test]
     fn the_spec_digest_follows_the_spec_and_nothing_else() {
-        let a = spec_digest(&json!({"private_key": "k1", "decoy": "d"}), None);
+        let a = spec_digest(&json!({"private_key": "k1", "decoy": "d"}), None, "");
         assert_eq!(
             a,
-            spec_digest(&json!({"private_key": "k1", "decoy": "d"}), None)
+            spec_digest(&json!({"private_key": "k1", "decoy": "d"}), None, "")
         );
         assert_ne!(
             a,
-            spec_digest(&json!({"private_key": "k2", "decoy": "d"}), None)
+            spec_digest(&json!({"private_key": "k2", "decoy": "d"}), None, "")
         );
         assert_ne!(
             a,
-            spec_digest(&json!({"private_key": "k1", "decoy": "e"}), None)
+            spec_digest(&json!({"private_key": "k1", "decoy": "e"}), None, "")
         );
     }
 
@@ -1679,14 +1890,23 @@ mod spec_key_tests {
     fn the_spec_digest_follows_the_chain_hop() {
         let spec = json!({"private_key": "k1", "decoy": "d"});
         let hop_a = hop(20_417, "secret", 1);
-        let base = spec_digest(&spec, Some(&hop_a));
-        assert_eq!(base, spec_digest(&spec, Some(&hop(20_417, "secret", 1))));
+        let base = spec_digest(&spec, Some(&hop_a), "");
+        assert_eq!(
+            base,
+            spec_digest(&spec, Some(&hop(20_417, "secret", 1)), "")
+        );
         // No hop is not the same as a hop.
-        assert_ne!(base, spec_digest(&spec, None));
+        assert_ne!(base, spec_digest(&spec, None, ""));
         // A moved epoch restarts the sidecar; so does a changed port or password.
-        assert_ne!(base, spec_digest(&spec, Some(&hop(20_417, "secret", 2))));
-        assert_ne!(base, spec_digest(&spec, Some(&hop(20_418, "secret", 1))));
-        assert_ne!(base, spec_digest(&spec, Some(&hop(20_417, "other", 1))));
+        assert_ne!(
+            base,
+            spec_digest(&spec, Some(&hop(20_417, "secret", 2)), "")
+        );
+        assert_ne!(
+            base,
+            spec_digest(&spec, Some(&hop(20_418, "secret", 1)), "")
+        );
+        assert_ne!(base, spec_digest(&spec, Some(&hop(20_417, "other", 1)), ""));
     }
 
     /// A running sidecar serves only the spec it was started from, and an empty digest matches
@@ -1696,5 +1916,57 @@ mod spec_key_tests {
         assert!(reusable("abc", "abc"));
         assert!(!reusable("abc", "abd"));
         assert!(!reusable("", ""));
+    }
+
+    /// The name a new node carries is the same four-level choice the start loop makes, resolved
+    /// **once** (`ADR-0203`). The default and `auto` are deliberately absent: the first must remain
+    /// changeable in a future release, and `auto` must keep walking at start rather than being pinned
+    /// to today's first candidate.
+    #[test]
+    fn a_new_masque_node_carries_a_named_level_but_not_the_default_or_auto() {
+        let cfg = |stored: Option<&str>, env: Option<&str>, candidates: &[&str]| AppConfig {
+            warp_masque_sni: stored.map(str::to_owned),
+            warp_masque_sni_env: env.map(str::to_owned),
+            warp_masque_sni_candidates: candidates.iter().map(|v| (*v).to_owned()).collect(),
+            ..AppConfig::default()
+        };
+
+        assert_eq!(
+            sni_for_new_node(&cfg(Some("yandex.ru"), None, &[]))
+                .expect("a name")
+                .as_deref(),
+            Some("yandex.ru"),
+            "the configuration file is the persistent level"
+        );
+        assert_eq!(
+            sni_for_new_node(&cfg(None, Some("ozon.ru"), &[]))
+                .expect("a name")
+                .as_deref(),
+            Some("ozon.ru"),
+            "the environment is a one-run level and wins over the file"
+        );
+        assert_eq!(
+            sni_for_new_node(&cfg(Some("yandex.ru"), Some("ozon.ru"), &[]))
+                .expect("a name")
+                .as_deref(),
+            Some("ozon.ru")
+        );
+        assert_eq!(
+            sni_for_new_node(&cfg(None, None, &[])).expect("the default"),
+            None,
+            "the documented default stays unwritten"
+        );
+        assert_eq!(
+            sni_for_new_node(&cfg(Some("auto"), None, &["yandex.ru"])).expect("auto"),
+            None,
+            "auto stays a start-time walk"
+        );
+        assert_eq!(
+            sni_for_new_node(&cfg(Some("162.159.198.2"), None, &[]))
+                .expect_err("an address is not a name")
+                .code,
+            ErrorCode::InvalidArgument,
+            "the acquire refuses a name the sidecar could only fail on"
+        );
     }
 }

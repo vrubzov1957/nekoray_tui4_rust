@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased — iteration 74
+
+### The daemon survives its terminal, MASQUE rides Xray, and the acquire form names its path
+
+- **Closing the terminal no longer touches the backend daemon.** `nekotui` installed no signal
+  handler, so a terminal close killed it at an arbitrary instruction — including in the one window
+  where a "switch engine" had already stopped and unregistered the daemon and the replacement
+  embedded owner did not exist yet. `SIGHUP`/`SIGTERM` are now a **request** handled at the render
+  loop's safe point: an embedded backend stops its own runtime, a daemon backend is told nothing, and
+  an ordinary quit never changes the service (`ADR-0204`). The unified log still records what the old
+  build did at 06:55:03: `launchctl bootout` called from `nekotui` itself, daemon removed, plist
+  re-registered 11 s later.
+- **A failed handoff restores the service.** If the embedded owner cannot be created after the daemon
+  was stopped, `main` installs and starts the background service again before returning the error, so
+  the installation is never left with no owner.
+- **MASQUE runs on the Xray sidecar** (`masqueSettings.warp`), not on `usque` (`ADR-0203`). The
+  loopback SOCKS listener, the AUX bridge, the port pool and the chain's `dialerProxy` rule are
+  unchanged; a MASQUE node can now stand in a chain, and `h3` attempts are dropped when a TCP hop is
+  present. `usque` remains an optional, deprecated rollback behind
+  `warp_masque_engine = "usque"` for one release, with its path, binary, engine variant and
+  `--http2` flag marked for removal.
+- **The MASQUE TLS name is a setting with four levels**: the node's `masque_sni`, then
+  `NEKOTUI_WARP_MASQUE_SNI`, then `warp_masque_sni`, then the documented default; `auto` walks
+  `warp_masque_sni_candidates`, beginning with the name that tunnelled last for that node. Empty
+  values, IP literals and non-names are refused before the sidecar starts; a Cloudflare name is
+  allowed but warned about, because it is the one most networks cut first.
+- **`Mx` is the badge for new MASQUE rows.** `Mu` stays readable forever and runs through Xray too;
+  the badge records provenance, never the renderer. Store spelling, import/export, the row colour,
+  the sidecar notice and the details pane handle both.
+- **Schema version 23** (`0023_warp_masque_on_xray.sql`) rebuilds the retired `warp_profiles`
+  catalogue to accept `masque + xray` while keeping every row, column and index and still accepting
+  `usque` for the transitional flag. The step runs **only when the table exists**: an installation
+  that has already retired it (`ADR-0117` drops it after the one-shot fold) records version 23 and
+  keeps the catalogue gone. Running it unconditionally is what made the first packaged 0.1.74 build
+  fail at launch with `no such table: warp_profiles` behind the generic "SQLite operation failed".
+- **The acquire modal gains a `Via` row.** It lists every **live** loopback SOCKS5 endpoint of the
+  applied plan — Primary, AUX and running zapret exits alike, by the port the runtime actually bound
+  (`:2080`, `:2085`, …) — and defaults to `—` (direct). The chosen port is sent to the registration
+  as `socks5h://127.0.0.1:<port>`, and a port that stopped reads as `—` rather than being passed to
+  Cloudflare. The `Create` row is drawn as the footer's active chip: a solid accent block with the
+  base colour for text, bold.
+- **A fresh installation is seeded from the bundle's `nekotui-defaults.toml`.** The package stages
+  the build's configured `[warp.masque].sni` beside its binaries; `AppConfig::load_or_create` copies
+  it into the new `config-v1.json` **once** (first run, or after a corrupt file was quarantined) and
+  never reads the packaged file again. An installation that already has a configuration is seeded
+  the same way on the first start of this build, once: only an unset name is filled, a name the user
+  wrote wins, the merge keeps every other key (including ones this version does not know), and a
+  backup copy is made first. The `applied_defaults_format` marker is what keeps a later deletion
+  deleted. The shipped name is a property of the jurisdiction the build targets — not a global
+  recommendation — and the file's comments explain where to change it and how to fall back to the
+  compiled default. The packaged file is never used to set environment variables.
+
 ## Unreleased — iteration 73
 
 ### The TUI can attach to a daemon that outlived the OS temp sweep

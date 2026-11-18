@@ -228,7 +228,7 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         // profile's key, and the key is deliberately not in the spec (§22.11). `y`/`Y` therefore
         // copy nothing for such a row, which is exactly what `ADR-0037` requires — a capability is
         // not drawn when it is not there (`ADR-0113`).
-        ServerSpec::Wgx(_) | ServerSpec::Mu(_) => None,
+        ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => None,
     }
 }
 

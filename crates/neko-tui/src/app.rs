@@ -22,6 +22,10 @@ use neko_domain::{
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
     io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -212,6 +216,9 @@ enum WarpIntent {
         source: u8,
         /// The transport a generated profile registers as; ignored by the import arm.
         transport: neko_domain::WarpTunnelKind,
+        /// The loopback SOCKS5 port the registration is sent through, when the user picked one from
+        /// the modal's `Via` row. `None` is a direct request.
+        via: Option<u16>,
         /// The path the import arm reads.
         path: String,
     },
@@ -261,6 +268,8 @@ enum WarpMessage {
         /// What the user had typed, so the reopened modal is the one they left.
         source: u8,
         transport: neko_domain::WarpTunnelKind,
+        /// The via port they chose, so the reopened form still offers the same path.
+        via: Option<u16>,
         path: String,
     },
 }
@@ -526,10 +535,72 @@ struct PlaneOutcome {
     message: PlaneMessage,
 }
 
+/// What a termination signal asks the backend to do at the next safe point.
+///
+/// The distinction is the whole fix for the maintainer's report: a **daemon** backend belongs to
+/// another process and outlives this one, so a closed terminal must not send it anything; an
+/// **embedded** backend belongs to this process, and leaving without stopping it leaves its engines
+/// holding ports and its journal claiming a runtime that no longer has an owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminationExit {
+    StopThenQuit,
+    Quit,
+}
+
+#[must_use]
+pub(crate) const fn termination_exit(mode: BackendMode) -> TerminationExit {
+    match mode {
+        BackendMode::Embedded => TerminationExit::StopThenQuit,
+        BackendMode::Daemon => TerminationExit::Quit,
+    }
+}
+
+/// Ask the process to leave at the next safe point instead of dying on the signal.
+///
+/// A terminal close delivers `SIGHUP`, and a `kill` delivers `SIGTERM`. Before this existed the
+/// process died wherever it happened to be — including between "the daemon has stopped its runtime
+/// for the handoff" and "the replacement embedded owner exists", which is the window in which the
+/// reported installation was left without a backend. The flag is read by the render loop, which is
+/// the only place that may perform a backend call, so the gesture that was already in progress
+/// finishes rather than being cut in half (`ADR-0204`).
+#[cfg(unix)]
+fn spawn_termination_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let raised = Arc::clone(&flag);
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut hup) = signal(SignalKind::hangup()) else {
+            return;
+        };
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        tokio::select! {
+            _ = hup.recv() => {}
+            _ = term.recv() => {}
+        }
+        raised.store(true, Ordering::SeqCst);
+        tracing::info!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            "a termination signal arrived; the interface will leave at a safe point"
+        );
+    });
+    flag
+}
+
+#[cfg(not(unix))]
+fn spawn_termination_flag() -> Arc<AtomicBool> {
+    // Windows reports a console close as `CTRL_CLOSE_EVENT`, which the runtime cannot turn into a
+    // callback without `unsafe`; the terminal is gone either way, and the daemon is unaffected. The
+    // embedded case is covered by the same journal recovery the daemon's own start performs.
+    Arc::new(AtomicBool::new(false))
+}
+
 pub async fn run(client: Client) -> Result<RunOutcome, neko_domain::PublicError> {
     // The log clock's zone table is read once, here, so that no frame ever opens a file (`R-05`):
     // every log line asks for the offset in force at its own instant, and the draw path has a budget.
     crate::local_time::warm();
+    let terminated = spawn_termination_flag();
     let bootstrap = client.bootstrap().await?;
     let service =
         client
@@ -549,13 +620,13 @@ pub async fn run(client: Client) -> Result<RunOutcome, neko_domain::PublicError>
         }
     });
     let handle = tokio::runtime::Handle::current();
-    let result =
-        tokio::task::spawn_blocking(move || run_blocking(client, bootstrap, service, rx, handle))
-            .await
-            .map_err(|e| {
-                neko_domain::PublicError::new(ErrorCode::Internal, "TUI task failed")
-                    .detail(e.to_string())
-            });
+    let result = tokio::task::spawn_blocking(move || {
+        run_blocking(client, bootstrap, service, rx, handle, terminated)
+    })
+    .await
+    .map_err(|e| {
+        neko_domain::PublicError::new(ErrorCode::Internal, "TUI task failed").detail(e.to_string())
+    });
     // Backend switching can re-enter the TUI several times in one process. Abort the old event
     // pump explicitly so a quiet SSE/local stream cannot survive forever after its UI receiver is
     // dropped and retain a stale backend connection.
@@ -569,6 +640,7 @@ fn run_blocking(
     service: neko_domain::ServiceSnapshot,
     mut backend_rx: mpsc::Receiver<neko_domain::EventEnvelope>,
     rt: tokio::runtime::Handle,
+    terminated: Arc<AtomicBool>,
 ) -> Result<RunOutcome, neko_domain::PublicError> {
     let mut guard = TerminalGuard::enter()?;
     // Declared **after** the guard so it is dropped first: the reader stops and restores the console's
@@ -599,6 +671,23 @@ fn run_blocking(
     // user quits Docker, without them having to reopen the view.
     let mut last_router_check = Instant::now();
     loop {
+        if terminated.load(Ordering::SeqCst) {
+            // A safe point: no keystroke is being processed and no transaction is half-applied by
+            // this thread. An embedded owner stops its planes before leaving, so its engines and
+            // their ports go with it; a daemon owner is **not told anything** — it outlives this
+            // process by design, and the reported failure was a TUI taking its backend down.
+            if termination_exit(state.mode) == TerminationExit::StopThenQuit {
+                match rt.block_on(client.stop_runtime()) {
+                    Ok(runtime) => state.replace_runtime(runtime),
+                    Err(error) => tracing::warn!(
+                        message = %error.message,
+                        detail = ?error.detail,
+                        "the embedded runtime could not be stopped on the way out"
+                    ),
+                }
+            }
+            break;
+        }
         while let Ok(env) = backend_rx.try_recv() {
             match apply_backend_event(&mut state, env, &client, &rt) {
                 UiInvalidation::None => {}
@@ -969,7 +1058,7 @@ fn warp_notice(error: &neko_domain::PublicError) -> String {
             "WARP требует согласия с условиями Cloudflare: повторите создание через `a` или выполните `nekotui warp setup --accept-tos`".to_owned()
         }
         ErrorCode::WarpEngineUnavailable => {
-            "движок WARP (usque) не найден: установите релизный архив или задайте NEKOTUI_USQUE"
+            "движок WARP (xray) не найден: установите релизный архив или задайте `xray_path`"
                 .to_owned()
         }
         ErrorCode::WarpUnreachable => {
@@ -1259,7 +1348,9 @@ fn is_warp_node(state: &UiState, id: neko_domain::ServerId) -> bool {
     state.catalog.row(id).is_some_and(|row| {
         matches!(
             row.protocol,
-            neko_domain::ProtocolKind::Wgx | neko_domain::ProtocolKind::Mu
+            neko_domain::ProtocolKind::Wgx
+                | neko_domain::ProtocolKind::Mx
+                | neko_domain::ProtocolKind::Mu
         )
     })
 }
@@ -4200,6 +4291,7 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
         WarpIntent::Add {
             source,
             transport,
+            via,
             path,
         } => {
             // The terms are accepted **by the action**, not by a tick: pressing create on the
@@ -4207,8 +4299,13 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
             // The backend's gate is unchanged and still refuses a caller that has not accepted —
             // this passes `true` because the user just did (handbook §11.4 is about defaults).
             let added = if source == 0 {
+                // The registration is what needs the path: Cloudflare's API is what a blocked network
+                // cannot reach, and the modal's `Via` row names the loopback SOCKS listener to send it
+                // through. `socks5h` is deliberate — the proxy resolves the API host name, so a
+                // split-DNS or a hosts file on this machine cannot change what is dialled.
+                let via_url = via.map(|port| format!("socks5h://127.0.0.1:{port}"));
                 client
-                    .warp_profile_add_generated(transport, None, true)
+                    .warp_profile_add_generated(transport, via_url.as_deref(), true)
                     .await
             } else if path.is_empty() {
                 return WarpOutcome {
@@ -4219,6 +4316,7 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
                         ),
                         source,
                         transport,
+                        via,
                         path,
                     }),
                 };
@@ -4242,6 +4340,7 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
                         error,
                         source,
                         transport,
+                        via,
                         path,
                     }),
                 },
@@ -4304,6 +4403,7 @@ fn apply_pending_warp(
             error,
             source,
             transport,
+            via,
             path,
         } => {
             // The modal comes back with the refusal inside it, because every ordinary refusal here is
@@ -4315,7 +4415,8 @@ fn apply_pending_warp(
                 source,
                 transport,
                 path,
-                field: if source == 0 { 3 } else { 2 },
+                via,
+                field: if source == 0 { 4 } else { 3 },
                 error: Some(warp_notice(&error)),
             });
             false
@@ -4575,21 +4676,30 @@ const fn flip_transport(current: neko_domain::WarpTunnelKind) -> neko_domain::Wa
 /// `error` is cleared by every movement and every change, because the refusal it held was about the
 /// value that has just stopped being the value.
 #[cfg(feature = "warp")]
+/// The acquire modal's cursor list.
+///
+/// Eight parameters is one more than clippy's limit, and the alternative — a temporary borrow struct
+/// for five references that live for exactly one key press — would be a second shape for the same
+/// state. The function is private, named for its one caller, and every parameter is a distinct part
+/// of the modal, so the long signature is the honest one.
+#[allow(clippy::too_many_arguments)]
 fn warp_add_row_key(
     source: &mut u8,
     transport: &mut neko_domain::WarpTunnelKind,
+    via: &mut Option<u16>,
     path: &mut String,
     field: &mut u8,
     error: &mut Option<String>,
+    ports: &[u16],
     key: crossterm::event::KeyEvent,
 ) {
     match key.code {
         KeyCode::Tab | KeyCode::Down => {
-            *field = (*field + 1) % 4;
+            *field = (*field + 1) % 5;
             *error = None;
         }
         KeyCode::BackTab | KeyCode::Up => {
-            *field = (*field + 3) % 4;
+            *field = (*field + 4) % 5;
             *error = None;
         }
         // `Enter` on a setting row flips it, so the cursor list has one "do the thing" key rather
@@ -4603,15 +4713,50 @@ fn warp_add_row_key(
             *transport = flip_transport(*transport);
             *error = None;
         }
+        // The via row is a **cycle over the live list**, not a text field: `—` (direct), then every
+        // loopback SOCKS endpoint the applied plan is listening on. `Left` steps back so the row can
+        // be corrected without going all the way round; the others step forward, which keeps `Enter`
+        // meaning "the next value" like every other setting.
+        KeyCode::Left if *field == 2 => {
+            cycle_warp_via(via, ports, -1);
+            *error = None;
+        }
+        KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') if *field == 2 => {
+            cycle_warp_via(via, ports, 1);
+            *error = None;
+        }
         KeyCode::Enter => {}
         // The path row is a text field, so every remaining key goes to the editor. It is the last
         // arm for exactly that reason: nothing may fall through it.
-        _ if *field == 2 => {
+        _ if *field == 3 => {
             edit_text(path, key, false);
             *error = None;
         }
         _ => {}
     }
+}
+
+/// Move the acquire modal's via choice by `step`, over `—` followed by every live port.
+///
+/// The default is `—` (direct). A stored port that is no longer in `ports` is treated as the
+/// default for the purpose of stepping, so a plan that changed under a reopened modal cannot leave
+/// the cursor on a listener that is gone.
+fn cycle_warp_via(via: &mut Option<u16>, ports: &[u16], step: isize) {
+    let current = via
+        .and_then(|port| ports.iter().position(|candidate| *candidate == port))
+        .map_or(0, |index| index + 1);
+    // Computed in `i64` so `Left` can step below zero without a signed cast of the list length. The
+    // list comes from the applied plan and is bounded far below `i64::MAX`, so both conversions are
+    // total in practice; `unwrap_or` keeps the function total if that ever stops being true.
+    let len = i64::try_from(ports.len() + 1).unwrap_or(i64::MAX);
+    let current = i64::try_from(current).unwrap_or(0);
+    let step = i64::try_from(step).unwrap_or(0);
+    let next = usize::try_from((current + step).rem_euclid(len)).unwrap_or(0);
+    *via = if next == 0 {
+        None
+    } else {
+        Some(ports[next - 1])
+    };
 }
 
 fn handle_modal_key(
@@ -4867,6 +5012,7 @@ fn handle_modal_key(
         ModalState::WarpAdd {
             source,
             transport,
+            via,
             path,
             field,
             error,
@@ -4877,10 +5023,14 @@ fn handle_modal_key(
             // "requesting a config" notice impossible — there was no frame in between to draw it in.
             // The decision is made here; `run_warp_intent` does the work; `apply_pending_warp` lands
             // the result, reopening this modal with the refusal inside it when the create failed.
-            if submit || (key.code == KeyCode::Enter && *field == 3) {
+            if submit || (key.code == KeyCode::Enter && *field == 4) {
+                // Only a port that is still live is passed: the list is derived from the applied plan,
+                // and a selection whose listener went away is the default `—`, not a dead proxy.
+                let via = state.warp_via_selected(*via);
                 let create = WarpIntent::Add {
                     source: *source,
                     transport: *transport,
+                    via,
                     path: path.trim().to_owned(),
                 };
                 // The modal closes and the notice explains the wait. A refusal reopens it, so the
@@ -4893,7 +5043,8 @@ fn handle_modal_key(
             // between rows and `Left`/`Right` change the value **on the row it is on**. `Tab`/`Shift+Tab`
             // keep working as the second way to move, because they are what a user of the old modal
             // already has in their fingers and nothing about a cursor list makes them wrong.
-            warp_add_row_key(source, transport, path, field, error, key);
+            let ports = state.warp_via_ports();
+            warp_add_row_key(source, transport, via, path, field, error, &ports, key);
             state.modal = Some(modal);
         }
         ModalState::EditGroup {
@@ -7357,6 +7508,7 @@ mod warp_transition_tests {
                     error,
                     source: 1,
                     transport: WarpTunnelKind::WireGuard,
+                    via: None,
                     path: "/tmp/wg.conf".to_owned(),
                 }),
             }),
@@ -7385,43 +7537,61 @@ mod warp_transition_tests {
 /// whatever fell through — so every one of those has a test here, beside the new `Up`/`Down`/`Enter`.
 #[cfg(all(test, feature = "warp"))]
 mod warp_add_row_tests {
-    use super::warp_add_row_key;
+    use super::{cycle_warp_via, warp_add_row_key};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use neko_domain::WarpTunnelKind;
 
-    /// The modal's four fields, as a fixture: source 0 (generate), `WireGuard`, an empty path, the
+    /// The modal's five rows, as a fixture: generate, `WireGuard`, direct (`—`), an empty path, the
     /// cursor on the first row.
-    fn a_form() -> (u8, WarpTunnelKind, String, u8, Option<String>) {
-        (0, WarpTunnelKind::WireGuard, String::new(), 0, None)
+    struct Form {
+        source: u8,
+        transport: WarpTunnelKind,
+        via: Option<u16>,
+        path: String,
+        field: u8,
+        error: Option<String>,
     }
 
-    fn press(form: &mut (u8, WarpTunnelKind, String, u8, Option<String>), code: KeyCode) {
-        let (source, transport, path, field, error) = form;
+    fn a_form() -> Form {
+        Form {
+            source: 0,
+            transport: WarpTunnelKind::WireGuard,
+            via: None,
+            path: String::new(),
+            field: 0,
+            error: None,
+        }
+    }
+
+    /// The live endpoints the fixture offers: a Primary at `:2080` and an AUX at `:2085`.
+    const PORTS: [u16; 2] = [2080, 2085];
+
+    fn press(form: &mut Form, code: KeyCode) {
         warp_add_row_key(
-            source,
-            transport,
-            path,
-            field,
-            error,
+            &mut form.source,
+            &mut form.transport,
+            &mut form.via,
+            &mut form.path,
+            &mut form.field,
+            &mut form.error,
+            &PORTS,
             KeyEvent::new(code, KeyModifiers::NONE),
         );
     }
 
-    /// The cursor walks the four rows in both directions and wraps, which is what every other list in
+    /// The cursor walks the five rows in both directions and wraps, which is what every other list in
     /// this interface does — the same property the server table's cursor has.
     #[test]
     fn the_cursor_walks_the_rows_in_both_directions() {
         let mut form = a_form();
+        for expected in [1, 2, 3, 4] {
+            press(&mut form, KeyCode::Down);
+            assert_eq!(form.field, expected, "Down moves to the next row");
+        }
         press(&mut form, KeyCode::Down);
-        assert_eq!(form.3, 1, "Down moves to the next row");
-        press(&mut form, KeyCode::Down);
-        assert_eq!(form.3, 2);
-        press(&mut form, KeyCode::Down);
-        assert_eq!(form.3, 3, "the action row is a row");
-        press(&mut form, KeyCode::Down);
-        assert_eq!(form.3, 0, "and it wraps, like the three tables");
+        assert_eq!(form.field, 0, "and it wraps, like the three tables");
         press(&mut form, KeyCode::Up);
-        assert_eq!(form.3, 3, "Up is the other direction");
+        assert_eq!(form.field, 4, "Up is the other direction");
     }
 
     /// The old binding survives: `Tab` still advances and `Shift+Tab` still goes back, because a user
@@ -7430,9 +7600,9 @@ mod warp_add_row_tests {
     fn tab_still_moves_the_cursor() {
         let mut form = a_form();
         press(&mut form, KeyCode::Tab);
-        assert_eq!(form.3, 1);
+        assert_eq!(form.field, 1);
         press(&mut form, KeyCode::BackTab);
-        assert_eq!(form.3, 0);
+        assert_eq!(form.field, 0);
     }
 
     /// `Enter` activates the row under the cursor, and on a setting that is the setting. This is what
@@ -7442,39 +7612,108 @@ mod warp_add_row_tests {
     fn enter_activates_the_row_it_is_on() {
         let mut form = a_form();
         press(&mut form, KeyCode::Enter);
-        assert_eq!(form.0, 1, "Enter on the source row flips the source");
-        assert_eq!(form.1, WarpTunnelKind::WireGuard, "and nothing else");
+        assert_eq!(form.source, 1, "Enter on the source row flips the source");
+        assert_eq!(
+            form.transport,
+            WarpTunnelKind::WireGuard,
+            "and nothing else"
+        );
 
         let mut form = a_form();
-        form.3 = 1;
+        form.field = 1;
         press(&mut form, KeyCode::Enter);
-        assert_eq!(form.1, WarpTunnelKind::Masque, "Enter on the transport row");
-        assert_eq!(form.0, 0, "and not the source");
+        assert_eq!(
+            form.transport,
+            WarpTunnelKind::Masque,
+            "Enter on the transport row"
+        );
+        assert_eq!(form.source, 0, "and not the source");
+
+        let mut form = a_form();
+        form.field = 2;
+        press(&mut form, KeyCode::Enter);
+        assert_eq!(
+            form.via,
+            Some(2080),
+            "Enter on the via row takes the first live port"
+        );
+        press(&mut form, KeyCode::Enter);
+        assert_eq!(form.via, Some(2085), "then the next");
+        press(&mut form, KeyCode::Enter);
+        assert_eq!(form.via, None, "and wraps back to direct");
 
         // On the action row the caller has already taken the key, so this function must leave the
         // form alone rather than half-activating something on its way out.
         let mut form = a_form();
-        form.3 = 3;
+        form.field = 4;
         press(&mut form, KeyCode::Enter);
-        assert_eq!((form.0, form.1, form.3), (0, WarpTunnelKind::WireGuard, 3));
+        assert_eq!(
+            (form.source, form.transport, form.field),
+            (0, WarpTunnelKind::WireGuard, 4)
+        );
     }
 
     /// The old `Left`/`Right`/`Space` bindings still change the row they are on, and only that row.
     #[test]
     fn the_old_value_keys_still_work() {
         let mut form = a_form();
-        form.3 = 1;
+        form.field = 1;
         press(&mut form, KeyCode::Right);
-        assert_eq!(form.1, WarpTunnelKind::Masque);
+        assert_eq!(form.transport, WarpTunnelKind::Masque);
         press(&mut form, KeyCode::Char(' '));
-        assert_eq!(form.1, WarpTunnelKind::WireGuard, "Space is a second way");
+        assert_eq!(
+            form.transport,
+            WarpTunnelKind::WireGuard,
+            "Space is a second way"
+        );
         press(&mut form, KeyCode::Left);
-        assert_eq!(form.1, WarpTunnelKind::Masque);
+        assert_eq!(form.transport, WarpTunnelKind::Masque);
 
         let mut form = a_form();
         press(&mut form, KeyCode::Right);
-        assert_eq!(form.0, 1, "on the source row the same keys flip the source");
-        assert_eq!(form.1, WarpTunnelKind::WireGuard);
+        assert_eq!(
+            form.source, 1,
+            "on the source row the same keys flip the source"
+        );
+        assert_eq!(form.transport, WarpTunnelKind::WireGuard);
+
+        // `Left` steps back from the default to the last live endpoint rather than getting stuck.
+        let mut form = a_form();
+        form.field = 2;
+        press(&mut form, KeyCode::Left);
+        assert_eq!(form.via, Some(2085));
+    }
+
+    /// A stored port that is no longer live is treated as direct when stepping, so a plan that
+    /// changed under a reopened modal cannot move the cursor through a listener that is gone.
+    #[test]
+    fn a_via_port_that_stopped_is_the_default_again() {
+        let mut form = a_form();
+        form.field = 2;
+        form.via = Some(9999);
+        press(&mut form, KeyCode::Enter);
+        assert_eq!(
+            form.via,
+            Some(2080),
+            "stepping starts from direct, not from 9999"
+        );
+    }
+
+    /// The cycles themselves, away from the key map: no ports, one port, and a wrap in both
+    /// directions.
+    #[test]
+    fn the_cycle_visits_every_option_exactly_once() {
+        let mut via = None;
+        cycle_warp_via(&mut via, &[], 1);
+        assert_eq!(via, None, "nothing live means direct is the only option");
+
+        let mut seen = Vec::new();
+        let mut via = None;
+        for _ in 0..3 {
+            cycle_warp_via(&mut via, &PORTS, 1);
+            seen.push(via);
+        }
+        assert_eq!(seen, vec![Some(2080), Some(2085), None]);
     }
 
     /// The path row is a text field: printable keys go into it and nothing else happens. This is the
@@ -7482,14 +7721,14 @@ mod warp_add_row_tests {
     #[test]
     fn the_path_row_edits_text() {
         let mut form = a_form();
-        form.3 = 2;
+        form.field = 3;
         for ch in "/tmp/wg0.conf".chars() {
             press(&mut form, KeyCode::Char(ch));
         }
-        assert_eq!(form.2, "/tmp/wg0.conf");
-        assert_eq!(form.3, 2, "and the cursor did not move");
+        assert_eq!(form.path, "/tmp/wg0.conf");
+        assert_eq!(form.field, 3, "and the cursor did not move");
         press(&mut form, KeyCode::Backspace);
-        assert_eq!(form.2, "/tmp/wg0.con");
+        assert_eq!(form.path, "/tmp/wg0.con");
     }
 
     /// A refusal is cleared by the movement or the change that answers it, and by nothing else: a
@@ -7498,22 +7737,25 @@ mod warp_add_row_tests {
     #[test]
     fn a_refusal_is_cleared_by_the_change_that_answers_it() {
         let mut form = a_form();
-        form.4 = Some("a path is required to import a profile".to_owned());
-        form.3 = 2;
+        form.error = Some("a path is required to import a profile".to_owned());
+        form.field = 3;
         press(&mut form, KeyCode::Char('x'));
-        assert_eq!(form.4, None, "typing in the path answers a path refusal");
+        assert_eq!(
+            form.error, None,
+            "typing in the path answers a path refusal"
+        );
 
         let mut form = a_form();
-        form.4 = Some("something was refused".to_owned());
+        form.error = Some("something was refused".to_owned());
         press(&mut form, KeyCode::Down);
-        assert_eq!(form.4, None, "and moving on clears it too");
+        assert_eq!(form.error, None, "and moving on clears it too");
 
         // An unrelated key on a row that has nothing to do with it leaves the refusal where it is.
         let mut form = a_form();
-        form.3 = 3;
-        form.4 = Some("something was refused".to_owned());
+        form.field = 4;
+        form.error = Some("something was refused".to_owned());
         press(&mut form, KeyCode::Char('q'));
-        assert_eq!(form.4.as_deref(), Some("something was refused"));
+        assert_eq!(form.error.as_deref(), Some("something was refused"));
     }
 }
 
@@ -8943,6 +9185,7 @@ mod raw_tier_tests {
 
         /// The service over the private root. Built inside the test's runtime, because
         /// `RuntimeManager` spawns its actor and that needs a reactor to spawn onto.
+        #[allow(deprecated)]
         async fn service(&self) -> AppService {
             let cfg = AppConfig {
                 socks_port: neko_domain::ports::DEFAULT_BASE_PORT,
@@ -9317,5 +9560,31 @@ mod restore_flash_tests {
                 "{level:?} must be shown"
             );
         }
+    }
+}
+
+/// The terminal-close decision, asserted on its own because the consequence is a backend that must
+/// not be touched (`ADR-0204`).
+#[cfg(test)]
+mod termination_tests {
+    use super::{TerminationExit, termination_exit};
+    use neko_domain::BackendMode;
+
+    /// The whole point of the fix: a daemon is another process's runtime, and the TUI's death is not
+    /// an instruction to it. Sending `stop_runtime` here is the reported "shutting the TUI down broke
+    /// the backend".
+    #[test]
+    fn a_daemon_backend_is_never_told_anything_on_the_way_out() {
+        assert_eq!(termination_exit(BackendMode::Daemon), TerminationExit::Quit);
+    }
+
+    /// An embedded backend is this process's own runtime. Leaving without stopping it is what left
+    /// engines holding the AUX ports and the next start reporting `PortBusy`.
+    #[test]
+    fn an_embedded_backend_is_stopped_before_the_process_leaves() {
+        assert_eq!(
+            termination_exit(BackendMode::Embedded),
+            TerminationExit::StopThenQuit
+        );
     }
 }

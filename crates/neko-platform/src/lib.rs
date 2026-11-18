@@ -5,6 +5,7 @@ pub mod config;
 pub mod dns_host_port;
 pub mod dns_probe;
 pub mod elevation;
+pub mod first_run;
 pub mod fs_private;
 pub mod identity;
 pub mod logging;
@@ -25,7 +26,8 @@ pub mod tun_helper_ipc;
 // `zapret_daemon.rs.deprecated` until the whole track is green without it, then deleted.
 // pub mod zapret_daemon;
 
-pub use config::{AppConfig, EffectsMode, FileLogMode, UpdateChannel};
+pub use config::{AppConfig, EffectsMode, FileLogMode, MASQUE_SNI_ENV, UpdateChannel};
+pub use first_run::{DEFAULTS_FILE_ENV, DEFAULTS_FILE_NAME, FirstRunDefaults};
 pub use identity::{ProcessIdentity, ProcessInstance};
 pub use logging::{LogComponent, LogPaths, LoggingGuards, init_logging};
 pub use owner_lock::{OwnerLock, OwnerRecord, live_owner_excluding};

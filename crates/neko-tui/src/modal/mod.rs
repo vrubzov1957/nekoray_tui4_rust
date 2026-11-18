@@ -16,7 +16,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
     style::{Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use std::net::Ipv4Addr;
@@ -532,12 +532,12 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         // The two arms are one modal on purpose: the first question is where the profile comes from,
         // and both answers share everything after it.
         //
-        // The four rows are a **cursor list** (`ADR-0109`), and the shape is the one every list in
+        // The rows are a **cursor list** (`ADR-0109`), and the shape is the one every list in
         // this interface already has: a `>` marks the row the cursor is on, the arrows move it, and
         // `Enter` does what the row says. The alternative — one field at a time with `Tab`, which is
         // what this was — makes the user learn a second navigation idiom inside a modal that is only
-        // four rows tall, and hides the shape of the form: with a cursor the user can *see* that there
-        // are three settings and one action.
+        // five rows tall, and hides the shape of the form: with a cursor the user can *see* that there
+        // are four settings and one action.
         //
         // The last row is the action rather than a fourth setting. A cursor list whose bottom row is
         // what the user came to do is what lets plain `Enter` mean "do it" without a modifier, and the
@@ -547,17 +547,19 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         ModalState::WarpAdd {
             source,
             transport,
+            via,
             path,
             field,
             error,
         } => {
-            // The cursor marker, one per row, so the four lines are the same width and the eye can
-            // find the cursor without the row shifting when it arrives.
-            let (c0, c1, c2, c3) = (
+            // The cursor marker, one per row, so the lines are the same width and the eye can find
+            // the cursor without the row shifting when it arrives.
+            let (c0, c1, c2, c3, c4) = (
                 if *field == 0 { ">" } else { " " },
                 if *field == 1 { ">" } else { " " },
                 if *field == 2 { ">" } else { " " },
                 if *field == 3 { ">" } else { " " },
+                if *field == 4 { ">" } else { " " },
             );
             let (generate, import) = if *source == 0 {
                 ("(*)", "( )")
@@ -568,6 +570,17 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 ("(*)", "( )")
             } else {
                 ("( )", "(*)")
+            };
+            // The via row lists the **live** plan on every draw (`UiState::warp_via_ports`): the
+            // Primary, every AUX channel, and every running zapret exit, by the loopback port the
+            // runtime actually bound. `—` is a direct request. The import arm reads a local file and
+            // has nothing to route, so the row says that rather than pretending to be a setting.
+            let via_value = if *source == 0 {
+                state
+                    .warp_via_selected(*via)
+                    .map_or_else(|| "— (direct)".to_owned(), |port| format!(":{port}"))
+            } else {
+                "— (an import reads no network)".to_owned()
             };
             // The path row is drawn on both arms, and on the generate arm it says why it is inert
             // rather than going away: a row that disappears and reappears as the cursor moves is the
@@ -585,15 +598,53 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
             } else {
                 "Importing registers nothing, so no terms are accepted."
             };
-            let error_line = error
-                .as_deref()
-                .map_or(String::new(), |value| format!("\n\nError: {value}"));
+            // The action row is the footer's active-chip shape: a solid block of the accent with the
+            // base colour for text, bold — the same `CHAIN ACTIVE`/key-hint treatment (`ADR-0209`).
+            // It is the thing the user came to do, and it should read as pressable rather than as a
+            // fifth line of prose.
+            let chip = Style::default()
+                .bg(theme::BLUE)
+                .fg(theme::BASE)
+                .add_modifier(Modifier::BOLD);
+            let mut lines = vec![
+                Line::from(
+                    "! Cloudflare's registration endpoint is blocked by many providers.",
+                ),
+                Line::from(
+                    "  Connect through a server (or a zapret exit) that can reach",
+                ),
+                Line::from(
+                    "  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.",
+                ),
+                Line::from(""),
+                Line::from(format!(
+                    "{c0} Source      {generate} Generate here   {import} Import file"
+                )),
+                Line::from(format!(
+                    "{c1} Transport   {wireguard} WireGuard — bundled xray engine   {masque} MASQUE — Xray"
+                )),
+                Line::from(format!("{c2} Via         {via_value}")),
+                Line::from(format!("{c3} Path        {path_value}")),
+                Line::from(vec![
+                    Span::raw(format!("{c4} ")),
+                    Span::styled(" Create ", chip),
+                    Span::raw("    obtain the profile now"),
+                ]),
+                Line::from(""),
+                Line::from(terms),
+                Line::from(""),
+                Line::from(
+                    "↑/↓ or Tab moves · ←/→ or Space changes the row · Enter activates the row · Esc cancels",
+                ),
+            ];
+            if let Some(value) = error {
+                lines.push(Line::from(""));
+                lines.push(Line::from(format!("Error: {value}")));
+            }
             frame.render_widget(
-                Paragraph::new(format!(
-                    "! Cloudflare's registration endpoint is blocked by many providers.\n  Connect through a server (or a zapret exit) that can reach\n  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.\n\n{c0} Source      {generate} Generate here   {import} Import file\n{c1} Transport   {wireguard} WireGuard — bundled xray engine   {masque} MASQUE — usque\n{c2} Path        {path_value}\n{c3} Create      obtain the profile now\n\n{terms}\n\n↑/↓ or Tab moves · ←/→ or Space changes the row · Enter activates the row · Esc cancels{error_line}"
-                ))
-                .block(block.title(" Add a WARP profile "))
-                .wrap(Wrap { trim: false }),
+                Paragraph::new(Text::from(lines))
+                    .block(block.title(" Add a WARP profile "))
+                    .wrap(Wrap { trim: false }),
                 area,
             );
         }
@@ -1931,6 +1982,113 @@ mod chain_modal_render_tests {
         assert!(screen.contains("Disable chain mode?"), "{screen}");
         assert!(screen.contains("keeps working as usual"), "{screen}");
         assert!(screen.contains("disable"), "{screen}");
+    }
+}
+
+/// The `a` modal's new **via** row and its inverted Create chip, asserted on a rendered buffer.
+#[cfg(all(test, feature = "warp"))]
+mod warp_add_render_tests {
+    use super::render;
+    use crate::state::{ModalState, test_state};
+    use crate::theme;
+    use neko_domain::{AppliedConnection, ServerId, WarpTunnelKind};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 40;
+
+    /// A connection the applied plan reports as listening.
+    fn connection(addr: &str) -> AppliedConnection {
+        AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: addr.parse().expect("a literal address"),
+            primary: true,
+            share_lan: false,
+        }
+    }
+
+    /// Render the modal and return the terminal plus its buffer text, so a test can read either.
+    fn draw(via: Option<u16>) -> (Terminal<TestBackend>, String) {
+        let mut state = test_state();
+        state.runtime.applied.connections =
+            vec![connection("127.0.0.1:2080"), connection("127.0.0.1:2085")];
+        state.modal = Some(ModalState::WarpAdd {
+            source: 0,
+            transport: WarpTunnelKind::WireGuard,
+            via,
+            path: String::new(),
+            field: 4,
+            error: None,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        let text = (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (terminal, text)
+    }
+
+    /// The row names the live plan in the units the runtime uses — the loopback port it actually
+    /// bound — and the default is the em dash (`—`), not an empty field.
+    #[test]
+    fn the_via_row_names_the_live_port_and_defaults_to_direct() {
+        let (_, text) = draw(Some(2085));
+        assert!(text.contains("Via         :2085"), "{text}");
+        assert!(
+            text.contains("MASQUE — Xray"),
+            "the transport line names the engine that runs it: {text}"
+        );
+
+        let (_, text) = draw(None);
+        assert!(text.contains("Via         — (direct)"), "{text}");
+    }
+
+    /// The action row is the footer's inverted chip: the accent as a block, the base colour for the
+    /// text, bold. The property is asserted on the **cells of the word**, because a style on a `Span`
+    /// that the widget never paints would still pass a string comparison.
+    #[test]
+    fn the_create_row_is_an_inverted_chip() {
+        let (terminal, text) = draw(None);
+        let buffer = terminal.backend().buffer();
+        let y = (0..HEIGHT)
+            .find(|y| {
+                let row: String = (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, *y)).map(|cell| cell.symbol().to_owned()))
+                    .collect();
+                row.contains("Create")
+            })
+            .expect("the create row is drawn");
+        let row: String = (0..WIDTH)
+            .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+            .collect();
+        // `String::find` is a **byte** offset, and the border glyph is multi-byte: convert to a cell
+        // column before indexing the buffer, or the assertion reads a cell three columns to the right.
+        let x = u16::try_from(
+            row[..row.find("Create").expect("the word is on the row")]
+                .chars()
+                .count(),
+        )
+        .expect("the row is inside the test terminal");
+        for offset in 0..u16::try_from(" Create ".len()).expect("a literal width") {
+            let cell = buffer
+                .cell((x - 1 + offset, y))
+                .expect("the chip's cells are painted");
+            assert_eq!(cell.bg, theme::BLUE, "the chip is a solid accent block");
+            assert_eq!(cell.fg, theme::BASE, "and its text is the base colour");
+            assert!(
+                cell.modifier.contains(Modifier::BOLD),
+                "the active chip is bold, like `CHAIN ACTIVE`"
+            );
+        }
+        assert!(text.contains("obtain the profile now"), "{text}");
     }
 }
 

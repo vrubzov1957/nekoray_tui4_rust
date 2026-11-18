@@ -26,6 +26,9 @@
 //! with the command and the reason rather than claiming them. Writing them against a fake engine
 //! would assert the fake.
 
+// The fixture wires the deprecated `usque` resolver into `AppContext` for one release (`ADR-0203`).
+#![allow(deprecated)]
+
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{
     BackendMode, ChainOutcome, Endpoint, ErrorCode, GroupKind, ImportFormat, InstanceId,

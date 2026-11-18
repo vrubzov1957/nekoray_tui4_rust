@@ -199,7 +199,7 @@ fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
 bundle="$tmp/nekotui-$platform"
-for file in nekotui nekotuid bin/sing-box bin/xray bin/usque; do
+for file in nekotui nekotuid bin/sing-box bin/xray bin/usque nekotui-defaults.toml; do
     [ -f "$bundle/$file" ] || { echo "release archive is incomplete: missing $file" >&2; exit 1; }
 done
 

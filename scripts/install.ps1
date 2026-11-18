@@ -66,7 +66,7 @@ try {
 
     Expand-Archive -Path (Join-Path $temp $asset) -DestinationPath $temp -Force
     $bundle = Join-Path $temp "nekotui-$platform"
-    foreach ($file in @("nekotui.exe", "nekotuid.exe", "nekotuid-background.exe", "bin\sing-box.exe", "bin\xray.exe", "bin\usque.exe")) {
+    foreach ($file in @("nekotui.exe", "nekotuid.exe", "nekotuid-background.exe", "bin\sing-box.exe", "bin\xray.exe", "bin\usque.exe", "nekotui-defaults.toml")) {
         if (-not (Test-Path (Join-Path $bundle $file))) { throw "Release archive is incomplete: missing $file" }
     }
 

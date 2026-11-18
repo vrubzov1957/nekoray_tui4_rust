@@ -54,9 +54,9 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             // A `WGx`/`Mu` node wears one colour for both transports (`ADR-0113`): the badge text is
             // the distinction, and the column reads this straight off `ProtocolKind` — the same match
             // that paints a VLESS row, with no branch anywhere about where the node came from.
-            neko_domain::ProtocolKind::Wgx | neko_domain::ProtocolKind::Mu => {
-                Style::default().fg(theme::BROWN)
-            }
+            neko_domain::ProtocolKind::Wgx
+            | neko_domain::ProtocolKind::Mx
+            | neko_domain::ProtocolKind::Mu => Style::default().fg(theme::BROWN),
             _ => Style::default().fg(theme::YELLOW),
         };
         let (result, result_style) = test_result_display(s);

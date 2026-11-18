@@ -24,6 +24,9 @@
 //! compiler, and the coordinator's own `epoch` bookkeeping is covered there too. The gap is named in
 //! the iteration report rather than papered over with a fake engine.
 
+// The fixture wires the deprecated `usque` resolver into `AppContext` for one release (`ADR-0203`).
+#![allow(deprecated)]
+
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{
     BackendMode, Endpoint, ErrorCode, GroupKind, ImportFormat, InstanceId, RuntimeCompatibility,

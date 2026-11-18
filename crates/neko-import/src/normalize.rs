@@ -441,7 +441,10 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 return Err("WireGuard reserved must be empty or exactly three bytes".into());
             }
         }
-        ServerSpec::Mu(_) => {}
+        // A MASQUE node is not built from a share link; it arrives through the acquire flow or the
+        // one-shot fold, and both already validate the account. `Mx` is the same node as `Mu`
+        // (`ADR-0203`) and is validated by the renderer, not here.
+        ServerSpec::Mx(_) | ServerSpec::Mu(_) => {}
     }
 
     Ok(MappingOutcome {
@@ -487,7 +490,7 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         // `ADR-0117`). There is no stored sidecar address to normalize: it is loopback by
         // construction, with a port chosen at start time.
         ServerSpec::Wgx(v) => &mut v.tunnel,
-        ServerSpec::Mu(v) => &mut v.tunnel,
+        ServerSpec::Mx(v) | ServerSpec::Mu(v) => &mut v.tunnel,
     };
     endpoint.host = endpoint
         .host

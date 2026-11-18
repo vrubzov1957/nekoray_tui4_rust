@@ -14,12 +14,13 @@
 //! Run it with:
 //!
 //! ```text
-//! NEKOTUI_USQUE=dist/darwin-arm64/bin/usque \
-//!   cargo test -p neko-runtime --test warp_live -- --ignored --nocapture
+//! cargo test -p neko-runtime --test warp_live -- --ignored --nocapture
 //! ```
 //!
-//! The pins it reads are the ones the product reads: `NEKOTUI_USQUE` names the binary, and the
-//! registration goes through `DEFAULT_API_HOSTS` in the order the findings measured.
+//! The pins it reads are the ones the product reads: the Xray sidecar at `dist/darwin-arm64/bin/xray`
+//! (or `NEKOTUI_XRAY`) renders the MASQUE account (`ADR-0203`), the TLS server name is
+//! `NEKOTUI_WARP_MASQUE_SNI` when set and the documented default otherwise, and the registration goes
+//! through `DEFAULT_API_HOSTS` in the order the findings measured.
 //!
 //! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_runtime::warp` behind the
 //! `warp` feature, which `ADR-0105` turned **on** by default — so an ordinary `cargo test` now
@@ -47,18 +48,18 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// The binary under test: `NEKOTUI_USQUE`, else the release bundle's own `bin/usque`.
+/// The binary under test: `NEKOTUI_XRAY`, else the release bundle's own `bin/xray`.
 ///
 /// A **relative** name is resolved against the workspace root, because `cargo test` runs an
 /// integration test with the *package* directory as its cwd — `crates/neko-runtime`, not the repo
-/// root — so the recipe's own `dist/darwin-arm64/bin/usque` would otherwise resolve to a path that
+/// root — so the recipe's own `dist/darwin-arm64/bin/xray` would otherwise resolve to a path that
 /// does not exist. That failure is invisible if it is only recorded as a verdict: the spike would
 /// measure "no such file" and report it as though the network had refused.
-fn usque_binary() -> PathBuf {
-    let named = std::env::var_os("NEKOTUI_USQUE").map(PathBuf::from);
+fn xray_binary() -> PathBuf {
+    let named = std::env::var_os("NEKOTUI_XRAY").map(PathBuf::from);
     let path = named
         .clone()
-        .unwrap_or_else(|| PathBuf::from("dist/darwin-arm64/bin/usque"));
+        .unwrap_or_else(|| PathBuf::from("dist/darwin-arm64/bin/xray"));
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
@@ -74,7 +75,7 @@ fn usque_binary() -> PathBuf {
         .cloned()
         .unwrap_or_else(|| {
             panic!(
-                "no usque binary: tried {}, set NEKOTUI_USQUE to an absolute path",
+                "no xray binary: tried {}, set NEKOTUI_XRAY to an absolute path",
                 candidates
                     .iter()
                     .map(|c| c.display().to_string())
@@ -147,8 +148,12 @@ async fn register_a_device_and_measure_every_transport() {
         account
     };
 
-    let binary = usque_binary();
+    let binary = xray_binary();
     println!("warp-live: engine {}", binary.display());
+    let sni = std::env::var("NEKOTUI_WARP_MASQUE_SNI")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| neko_runtime::warp::sni::DEFAULT_MASQUE_SNI.to_owned());
     let mut measurements: Vec<(&str, Attempt)> = Vec::new();
     for (index, (id, transport)) in [("h3", WarpTransport::H3), ("h2", WarpTransport::H2)]
         .into_iter()
@@ -170,6 +175,8 @@ async fn register_a_device_and_measure_every_transport() {
             port,
             &paths.config,
             None,
+            &sni,
+            neko_domain::warp::WarpEngineKind::Xray,
         ) {
             Ok(launch) => launch,
             Err(error) => {
