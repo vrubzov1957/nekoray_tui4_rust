@@ -19,7 +19,7 @@ pin in `rust-toolchain.toml`, so a build measured with it measures a different c
 ## 1. Task
 
 The user asked for four things, all of them "implement what the three reports recommend"
-(`zapret-yt-lab-202611/docs/{zapret-strategy-audit,tester-extensions,zscout}-2026-11-11.md`).
+(`{zapret-strategy-audit,tester-extensions,zscout}-2026-11-11.md`).
 
 | # | Task item | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|
@@ -40,7 +40,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - Uncommitted changes at start (`git status`): `?? packaging/zapret-pack/known-bad.toml` (written by the
   previous session; a format and seven measured entries, not read by any code yet)
 - Work done by a previous contributor and how it was verified (if continuing): the audit, the tester
-  extension measurements and the zscout run are in `/Users/user/Dev/zapret-yt-lab-202611/docs/`. Their
+  extension measurements and the zscout run are in lab-docs. Their
   claims are re-checked against the code in §4 rather than trusted.
 - `repo_recon.py` output: not run (the tree is known: 8 crates, Rust 1.99/ed.2024, no new deps unless
   §6 says otherwise)

@@ -463,7 +463,7 @@ failure).
 breaks the browser from a 7/7 that works", and it needs the signal §11.3 now produces: a strategy that
 answered every endpoint over h1 and lost one over h2 is not a 7/7, whatever the run's own table says.
 The other project's run data already carries the h2 and `yt_dlp` observations
-(`zapret-yt-lab-202611/docs/zscout-2026-11-11.md`), so the work is a ranking rule over data that
+(`zscout-2026-11-11.md`), so the work is a ranking rule over data that
 exists, not a new measurement.
 
 **The audit's `harmful` numbers item (§4.4 item 2) — declined, with a reason.** It asks for

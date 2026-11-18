@@ -3,7 +3,7 @@
 # BuiltinVersion: 2.11
 #
 # `general ALT13` plus an idle watchdog (`stallaware.lua`), vendored from the measurement bundle in
-# `zapret-yt-lab-202611/lab/mvp/`. The body below is that bundle's `argv.txt` verbatim, translated
+# `lab/mvp/`. The body below is that bundle's `argv.txt` verbatim, translated
 # into preset syntax: `@/opt/zapret2/lua/…` and `@/etc/zapret/…` become `@lua/…`, a bare
 # `@tls_clienthello_www_google_com.bin` becomes `@bin/…`, and the two Windows-only `--wf-*-out`
 # window flags are added because the container needs a window to render a rule from (G4). `--qnum`

@@ -8,7 +8,7 @@
 ## 1. Task
 
 The maintainer's brief, and the audit that produced it
-(`zapret-yt-lab-202611/docs/zapret-unusable-and-z2-translation-2026-11-11.md`), agree on this list.
+(`zapret-unusable-and-z2-translation-2026-11-11.md`), agree on this list.
 
 | # | Task item | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|
