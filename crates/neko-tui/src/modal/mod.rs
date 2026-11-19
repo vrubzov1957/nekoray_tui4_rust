@@ -544,8 +544,9 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         // The `a` modal (`ADR-0104`). The note at the top is the reason this modal exists rather than
         // a decoration on it: on many networks the registration endpoint is blocked, and a user who
         // presses `a` on a bare connection gets a timeout that reads like a defect in this product.
-        // The note names the two things that make it work — an unblocked egress and TUN — *before* the
-        // fields, because it is the answer to the question the user is about to have.
+        // The note names what makes it work — a way out that can reach the registration host, whether
+        // TUN or a live channel picked in `Via` — *before* the fields, because it is the answer to the
+        // question the user is about to have.
         //
         // The two arms are one modal on purpose: the first question is where the profile comes from,
         // and both answers share everything after it.
@@ -639,10 +640,10 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                     "! Cloudflare's registration endpoint is blocked by many providers.",
                 ),
                 Line::from(
-                    "  Connect through a server (or a zapret exit) that can reach",
+                    "  The request needs a way out that reaches api.devices.cloudflare.com:",
                 ),
                 Line::from(
-                    "  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.",
+                    "  TUN, a live tunnel, or a zapret exit in Via. Direct often times out.",
                 ),
                 Line::from(""),
             ];
@@ -2094,7 +2095,7 @@ mod warp_add_render_tests {
         assert!(import.contains("Path        /tmp/wg.conf"), "{import}");
         assert!(!import.contains("Via         "), "{import}");
         assert!(
-            generate.contains("Connect through a server (or a zapret exit)"),
+            generate.contains("TUN, a live tunnel, or a zapret exit in Via"),
             "the reason the modal exists stays on top: {generate}"
         );
     }
