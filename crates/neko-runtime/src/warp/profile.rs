@@ -8,10 +8,10 @@
 //! type in the subsystem that holds a private key *and* is used by the launcher.
 //!
 //! An **attempt** is one thing to try: for MASQUE a transport (`h3`, `h2`), for WireGuard an address
-//! and a port. It exists because the two engines do not share a notion of "variant": `usque` chooses
-//! a transport by a flag, while the Xray-WG renderer dials an `IP:port` and the transport is
-//! whatever the profile's recipe is. [`WarpAttempt`] is the common shape the sweep, the probe and
-//! the snapshot all name, and [`WarpAttempt::label`] is the string they store.
+//! and a port. The two differ in what a variant *means*: a MASQUE attempt names a transport, while
+//! the Xray-WG renderer dials an `IP:port` and the transport is whatever the profile's recipe is.
+//! [`WarpAttempt`] is the common shape the sweep, the probe and the snapshot all name, and
+//! [`WarpAttempt::label`] is the string they store.
 //!
 //! # Why the engine is derived rather than stored
 //!
@@ -59,7 +59,7 @@ pub struct WireGuardMaterial {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarpSecrets {
-    /// A MASQUE profile — `usque`'s ten-field account.
+    /// A MASQUE profile — the ten-field account Cloudflare registers.
     Masque(MasqueAccount),
     /// A WireGuard profile — an Xray `wireguard` outbound plus a decoy.
     WireGuard(WireGuardMaterial),
@@ -72,14 +72,11 @@ impl WarpSecrets {
     /// transport" is this layer's fact: the domain names the transport, and the runtime is the only
     /// thing that knows `xray` speaks both `WireGuard` and — since `ADR-0203` — MASQUE.
     ///
-    /// `usque` is no longer the answer for MASQUE. Its renderer survives one release behind
-    /// `AppConfig::warp_masque_engine`, which is a *rendering* choice in the control layer; this
-    /// function answers which engine the product runs, and that is Xray.
+    /// Both transports are Xray's since `ADR-0203`, and `ADR-0207` removed the one-release
+    /// alternative. Written as a constant rather than a match: the transport distinction lives in
+    /// the renderer the caller chooses, not in this answer.
     #[must_use]
     pub const fn engine(&self) -> WarpEngineKind {
-        // Both transports are Xray's since `ADR-0203`. Written as a constant rather than a match so
-        // the deprecation of the `Usque` variant does not force a second, empty-looking arm here;
-        // the transport distinction lives in the renderer the caller chooses, not in this answer.
         WarpEngineKind::Xray
     }
 
@@ -202,8 +199,8 @@ impl WarpAttempt {
 
     /// Which engine runs this attempt.
     ///
-    /// Xray for both: a MASQUE attempt is an Xray `masque` outbound since `ADR-0203`. The usque
-    /// renderer is a transitional choice made per start, not a property of the attempt.
+    /// Xray for both: a MASQUE attempt is an Xray `masque` outbound since `ADR-0203`, and there is no
+    /// other engine in the product since `ADR-0207`.
     #[must_use]
     pub const fn engine(&self) -> WarpEngineKind {
         WarpEngineKind::Xray
@@ -367,9 +364,9 @@ pub fn attempts_for(
 /// The port a MASQUE tunnel dials when neither the profile nor the account names one.
 ///
 /// The account's endpoint fields are bare addresses — `endpoint_v4` is what the registration answered
-/// and `endpoint_h2_v4` is the client's own constant — and the `config.json` `usque` reads carries no
-/// port at all, so the port is the engine's default. Both transports use it: the H2 path exists for
-/// networks that drop UDP/443, not for a different port.
+/// and `endpoint_h2_v4` is the client's own constant — so the port is the engine's default rather
+/// than a stored value. Both transports use it: the H2 path exists for networks that drop UDP/443,
+/// not for a different port.
 pub const MASQUE_DIAL_PORT: u16 = 443;
 
 /// The endpoint a profile's tunnel is built to — the address a `WGx`/`Mu` node is *about*.

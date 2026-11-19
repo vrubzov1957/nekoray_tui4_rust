@@ -36,7 +36,7 @@
 //! # What is *not* in the block: the WARP sidecar
 //!
 //! A WARP node is an ordinary `servers` row whose peer is a loopback process this product owns — the
-//! xray sidecar for `WireGuard`, `usque` for MASQUE (`ADR-0099`). That process's SOCKS port is an
+//! Xray sidecar, for both `WireGuard` and MASQUE since `ADR-0203`. That process's SOCKS port is an
 //! **internal** address: nothing a user types ever names it, and the plan that dials it is recompiled
 //! with whatever port the process actually bound. It is therefore chosen the way
 //! [`crate::ports`]'s neighbour `neko-runtime::xray` chooses the xhttp sidecar's port — by the

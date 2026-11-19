@@ -27,10 +27,11 @@ const MIGRATION_20: &str = include_str!("../migrations/0020_runtime_layer.sql");
 const MIGRATION_21: &str = include_str!("../migrations/0021_runtime_layer_auto.sql");
 const MIGRATION_22: &str = include_str!("../migrations/0022_zapret_test_reason.sql");
 const MIGRATION_23: &str = include_str!("../migrations/0023_warp_masque_on_xray.sql");
+const MIGRATION_24: &str = include_str!("../migrations/0024_warp_one_engine.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 23;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 24;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -479,6 +480,25 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(23, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 24 {
+        // `0024` — one engine, spelled `xray` (`ADR-0207`, iteration 76). The rebuild narrows the
+        // CHECK `0023` widened and converts every `engine = 'usque'` row to `xray`: the secrets are
+        // an ordinary MASQUE account the Xray `masque` outbound renders, so the row is migrated
+        // rather than dropped.
+        //
+        // Follows `0023`'s guard for the same reason: the catalogue is retired after the one-shot
+        // fold (`ADR-0117`), and a machine that has already folded arrives here with no table. The
+        // version is recorded either way; nothing recreates the retired catalogue.
+        let tx = conn.unchecked_transaction()?;
+        if table_exists(&tx, "warp_profiles")? {
+            tx.execute_batch(MIGRATION_24)?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(24, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -2223,16 +2243,16 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// `0023` rebuilds the retired profile catalogue, and the rebuild keeps every row, column and
-    /// index while widening exactly one CHECK (`ADR-0203`).
+    /// `0023` widens the catalogue's engine CHECK and `0024` narrows it again, and between them
+    /// every row, column and index survives (`ADR-0203`, `ADR-0207`).
     ///
-    /// The fixture is a v21 database, so the table it rebuilds is the one `0015` and `0016` wrote —
-    /// including `server_id`/`sidecar_slot`, the two columns a careless rebuild is most likely to
-    /// forget. The step's whole point is that the condition now accepts `masque + xray`; the other
-    /// half is that it keeps accepting everything it accepted before, so `masque + usque` and
-    /// `wireguard + xray` are asserted too.
+    /// The fixture is a v21 database, so the table the rebuilds touch is the one `0015` and `0016`
+    /// wrote — including `server_id`/`sidecar_slot`, the two columns a careless rebuild is most
+    /// likely to forget. The end state is what matters here: a `usque` row is **converted** to
+    /// `xray` (its secrets are an ordinary MASQUE account), `masque + xray` is legal, and both
+    /// spellings that named the removed engine are refused.
     #[test]
-    fn migration_23_rebuilds_the_profile_catalogue_and_widens_the_engine_set() {
+    fn migration_23_and_24_leave_one_engine_and_keep_every_row() {
         let path = std::env::temp_dir().join(format!(
             "nekotui-migrate-v23-warp-profiles-{}.sqlite3",
             uuid::Uuid::now_v7()
@@ -2264,32 +2284,31 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .expect("the legacy row survives the rebuild with 0016's columns");
-        assert_eq!(engine, "usque");
+        assert_eq!(
+            engine, "xray",
+            "0024 converts the removed engine's row instead of dropping a registration"
+        );
         assert_eq!(server.as_deref(), Some("server-legacy"));
         assert_eq!(slot, Some(3));
 
-        // The new pair is legal, and the old pairs are still legal.
+        // The product's pair is legal, and the removed engine is refused under both transports.
         conn.execute(
             "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
              VALUES('new-xray','new','generated','masque','xray',1002,1002)",
             [],
         )
-        .expect("0023 must accept masque + xray");
-        conn.execute(
-            "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
-             VALUES('new-usque','new','generated','masque','usque',1003,1003)",
-            [],
-        )
-        .expect("0023 must keep accepting masque + usque for the transitional flag");
-        assert!(
-            conn.execute(
-                "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
-                 VALUES('bad','bad','generated','wireguard','usque',1004,1004)",
-                [],
-            )
-            .is_err(),
-            "the transport still decides the engine: wireguard + usque must stay refused"
-        );
+        .expect("the product's masque + xray pair must be accepted");
+        for (id, transport) in [("bad-masque", "masque"), ("bad-wireguard", "wireguard")] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,updated_at) \
+                     VALUES(?1,?1,'generated',?2,'usque',1004,1004)",
+                    params![id, transport],
+                )
+                .is_err(),
+                "the removed engine must be refused for {transport}"
+            );
+        }
 
         for index in [
             "idx_warp_profiles_active",
@@ -2313,15 +2332,16 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// `0023` is a **no-op** on the state every machine that has started a build since the `ADR-0117`
-    /// fold is in: schema 22, and `warp_profiles` already dropped after the one-shot fold.
+    /// `0023`/`0024` are **no-ops** on the state every machine that has started a build since the
+    /// `ADR-0117` fold is in: schema 22, and `warp_profiles` already dropped after the one-shot
+    /// fold.
     ///
     /// This is the regression that made the packaged 0.1.74 build refuse to start with the generic
     /// "SQLite operation failed" (`no such table: warp_profiles` inside `0023`). The version must
     /// still be recorded, or the next start would retry the same step forever, and the table must
     /// **not** come back: the retired catalogue is not resurrected by a migration.
     #[test]
-    fn migration_23_is_a_no_op_when_the_catalogue_was_already_folded_away() {
+    fn the_catalogue_steps_are_no_ops_when_the_catalogue_was_already_folded_away() {
         let path = std::env::temp_dir().join(format!(
             "nekotui-migrate-v23-folded-{}.sqlite3",
             uuid::Uuid::now_v7()
@@ -2339,16 +2359,18 @@ mod tests {
         conn.execute("DROP TABLE warp_profiles", [])
             .expect("simulate the fold's drop after the catalogue was read");
 
-        migrate(&conn).expect("a folded installation upgrades to 23");
+        migrate(&conn).expect("a folded installation upgrades to the current schema");
 
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(1) FROM schema_migrations WHERE version = 23"
-            ),
-            1,
-            "the step must be recorded even when it had nothing to rebuild"
-        );
+        for version in [23, 24] {
+            assert_eq!(
+                count(
+                    &conn,
+                    &format!("SELECT COUNT(1) FROM schema_migrations WHERE version = {version}")
+                ),
+                1,
+                "the step must be recorded even when it had nothing to rebuild"
+            );
+        }
         assert!(
             !table_exists(&conn, "warp_profiles").expect("sqlite_master is readable"),
             "the retired catalogue must not be recreated"

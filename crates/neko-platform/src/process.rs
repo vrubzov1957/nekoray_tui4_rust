@@ -145,22 +145,21 @@ pub fn no_console_window(command: &mut Command) -> &mut Command {
 ///
 /// # Why this list exists
 ///
-/// Every engine this product starts is a network program, and two of the three (Go's `net/http` and
-/// therefore `usque`, `xray` and `sing-box`'s helpers) consult the ambient proxy configuration when
-/// they make an outbound connection of their own. That is a *user* convenience for a command-line
-/// tool and a defect for a sidecar: the product owns the child's configuration completely — it writes
-/// the config file, it writes the argv — and a variable the user set for an unrelated reason must not
-/// be able to move the sidecar's traffic.
+/// Every engine this product starts is a network program, and Go's `net/http` — which `xray` and
+/// `sing-box`'s helpers use — consults the ambient proxy configuration when it makes an outbound
+/// connection of its own. That is a *user* convenience for a command-line tool and a defect for a
+/// sidecar: the product owns the child's configuration completely — it writes the config file, it
+/// writes the argv — and a variable the user set for an unrelated reason must not be able to move
+/// the sidecar's traffic.
 ///
 /// # The measurement that put it here
 ///
-/// `usque`'s HTTP/2 transport is built with `http.ProxyFromEnvironment`
-/// (`api/masque.go:235` in the pinned v4.2.1). On a host with `HTTPS_PROXY` set, `usque --http2`
-/// dials the **proxy** instead of Cloudflare, the TLS handshake terminates somewhere that does not
-/// hold the pinned key, and the engine reports
-/// `x509: no valid chains built: remote endpoint has a different public key than what we trust in
-/// config.json` — a message that names the WARP account and is about a proxy the user forgot about.
-/// Measured on this machine: the same account fails with the variable set and connects without it.
+/// An HTTP/2 transport built with `http.ProxyFromEnvironment` dials the **proxy** instead of
+/// Cloudflare when `HTTPS_PROXY` is set, the TLS handshake terminates somewhere that does not hold the
+/// pinned key, and the engine reports `x509: no valid chains built: remote endpoint has a different
+/// public key than what we trust in config.json` — a message that names the WARP account and is about
+/// a proxy the user forgot about. Measured on this machine, first on the engine that preceded `xray`:
+/// the same account fails with the variable set and connects without it.
 ///
 /// # Why every spelling
 ///

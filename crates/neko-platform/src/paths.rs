@@ -386,14 +386,14 @@ impl AppPaths {
     /// Engine-neutral, and duplicated in the runtime crate rather than imported because
     /// `neko-platform` does not depend on it. The two are pinned to each other by a test in
     /// `neko-runtime::warp::engine`; see [`AppPaths::warp_sidecar_log_file`] for why the name is not
-    /// `usque.log`.
+    /// the engine's own.
     pub const WARP_SIDECAR_LOG_NAME: &str = "engine.log";
 
     /// The WARP account file itself, mode `0600`.
     ///
-    /// The name `account.json` is usque's, because this file is not ours to read: `usque socks -c`
-    /// parses it, and its field names are the wire format this product has to reproduce exactly
-    /// (`ADR-0078` decision 1). We write it; the engine reads it.
+    /// The name `account.json` is the previous client's, because the file is not ours to read: its
+    /// field names are the wire format this product has to reproduce exactly (`ADR-0078` decision 1).
+    /// It is the **legacy** single-account file — the iteration-39 fold reads it once and deletes it.
     #[must_use]
     pub fn warp_account_file(&self) -> PathBuf {
         self.warp_data_dir().join("account.json")
@@ -404,7 +404,7 @@ impl AppPaths {
     /// One file per catalogue row (`ADR-0100`), each mode `0600` like [`AppPaths::warp_account_file`]
     /// and for the same reason: the directory is inside the owner-only `data_dir` tree, is never
     /// copied by a database backup and never walked by an export. The legacy single `account.json`
-    /// stays where it is, because `usque` reads that exact path.
+    /// stays where it is, because the fold and older builds look for that exact path.
     #[must_use]
     pub fn warp_profiles_dir(&self) -> PathBuf {
         self.warp_data_dir().join("profiles")
@@ -434,11 +434,11 @@ impl AppPaths {
         self.runtime_dir.join("warp")
     }
 
-    /// The `config.json` handed to `usque socks -c`, mode `0600`.
+    /// The `config.json` handed to the sidecar, mode `0600`.
     ///
-    /// A fixed name in a runtime directory rather than a per-run name: `usque` is given an explicit
-    /// path, so the file's name is ours to choose, and a stable one means an orphaned file from a
-    /// killed process is recognisable instead of accumulating.
+    /// A fixed name in a runtime directory rather than a per-run name: the engine is given an
+    /// explicit path, so the file's name is ours to choose, and a stable one means an orphaned file
+    /// from a killed process is recognisable instead of accumulating.
     #[must_use]
     pub fn warp_sidecar_config_file(&self) -> PathBuf {
         self.warp_runtime_dir().join("config.json")
@@ -460,13 +460,13 @@ impl AppPaths {
     /// and the main journal is copied around by diagnostics and support bundles in a way this file is
     /// not. `neko-runtime::warp::engine` redacts every line on the way in (handbook §15.1).
     ///
-    /// Named for the **sidecar**, not for an engine: which binary wrote it depends on the profile's
-    /// transport (`usque` for MASQUE, `xray` for `WireGuard` — `ADR-0099`). The name is a const here
-    /// and in `neko-runtime::warp::engine::LOG_NAME` rather than a string literal in both, because
-    /// the two paths must agree and a disagreement is a diagnostic that cannot find its log.
+    /// Named for the **sidecar**, not for the binary: the engine is `xray` for both transports since
+    /// `ADR-0203`, and a name tied to one engine would outlive it. The name is a const here and in
+    /// `neko-runtime::warp::engine::LOG_NAME` rather than a string literal in both, because the two
+    /// paths must agree and a disagreement is a diagnostic that cannot find its log.
     ///
-    /// Handbook §8.4 writes `<runtime_dir>/warp/usque.log`; the rename is a deliberate, recorded
-    /// deviation (iteration 35), for the reason above.
+    /// Handbook §8.4 named the file after the engine of that time; the rename is a deliberate,
+    /// recorded deviation (iteration 35), for the reason above.
     #[must_use]
     pub fn warp_sidecar_log_file(&self) -> PathBuf {
         self.warp_runtime_dir().join(Self::WARP_SIDECAR_LOG_NAME)

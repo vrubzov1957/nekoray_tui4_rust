@@ -110,23 +110,10 @@ zapret-pack-check:
     cargo run -p xtask --locked -- zapret-pack-check
     cargo run -p xtask --locked -- zapret-pack-check --curated packaging/zapret-pack/bobr/curated.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/bobr.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-bobr --out packaging/zapret-pack/bobr/bobr-v1.jsonl.deflate
 
-# The WARP engine, `usque`, from its pinned release and verified twice: the archive digest and the
-# extracted member's own.
-#
-# **Deprecated (`ADR-0203`, iteration 74).** MASQUE runs on the Xray sidecar that already ships in
-# `bin/xray`; this recipe and the `bin/usque` copies in the packaging scripts exist for one release as
-# the `warp_masque_engine = "usque"` rollback. The removal checklist is in `upstream/usque.toml`.
-#
-# It is the one engine that is meant to end up **inside** the release bundle, because WARP is the
-# emergency channel and the moment it is needed is the moment nothing can be downloaded (ADR-0078).
-# It goes to the host tier's tools root — `target/nekotui-tools`, beside `xray` — because it is a host
-# process, not something the exit image carries.
-#
-# Its version banner is the `version` **subcommand**: `usque --version` exits 1 with `unknown flag`.
-usque:
-    cargo run -p xtask --locked -- usque
-
-upstreams: sing-box xray usque
+# The two engines the product runs: sing-box for the plan, Xray for the auxiliary backend and for
+# both WARP transports (`ADR-0203`). Xray is also what makes WARP the emergency channel that needs no
+# download when the network is already gone, so there is no third WARP binary (`ADR-0207`).
+upstreams: sing-box xray
 
 # ── The container exit's raw tier (`zapret-ctr-*`) ──────────────────────────────────────────────
 #
@@ -571,7 +558,7 @@ warp-check:
 # in CI: it creates a device on a third party's service and needs the network, which are exactly the
 # two things an ordinary `cargo test` must not do. It reuses a device if one is already in the temp
 # directory, so re-running it does not pile up registrations; delete that directory to register
-# afresh. `NEKOTUI_USQUE` names the pinned engine; without it the release bundle's `bin/usque` is used.
+# afresh. `NEKOTUI_XRAY` names the sidecar; without it the release bundle's `bin/xray` is used.
 #
 # `--features warp` for the same reason as `warp-check`: the file itself is `#![cfg(feature = "warp")]`,
 # so a build without the feature compiles it to an empty binary and `--ignored` finds no tests.
@@ -603,7 +590,7 @@ chain-check: chain-spikes
     cargo test -p neko-control --locked
 
 # The release-side smokes, network-free: five fabricated platform bundles through the real archivist
-# and metadata script (which is where `bin/usque` is required), then the generated installer
+# and metadata script (which is where `bin/xray` is required), then the generated installer
 # unpacking one of them and launching the stub. Runs in a temp directory, so a real `dist/` produced
 # by `just package` is never touched.
 smoke-packaging:

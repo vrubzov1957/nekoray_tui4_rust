@@ -1,6 +1,7 @@
 # ADR-0099 — a transport chooses the engine, and the engine is a property of a profile
 
-**Status:** Accepted
+**Status:** **Superseded** by `ADR-0203` (MASQUE moves to the Xray sidecar) and `ADR-0207` (the
+second engine is removed). It was Accepted while the product ran two binaries.
 **Date:** 2026-10-08
 **Introduced by:** iteration 35. The user asked to «оживить WARP» and reported that the current
 implementation «блоуируется провайдером dpi туннель, не верно устаналиваем». `docs/architecture/warp-w0-findings.md`

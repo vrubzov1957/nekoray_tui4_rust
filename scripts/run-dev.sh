@@ -17,11 +17,6 @@ fi
 
 sing_box="$root/target/nekotui-tools/bin/sing-box"
 xray="$root/target/nekotui-tools/bin/xray"
-# The WARP engine is the one optional tool of the three: `just usque` fetches it, but a development
-# run that never touches WARP must not require the fetch. So it is exported only when it is there —
-# a `NEKOTUI_USQUE` naming a path that does not exist is a `NotFound` from the resolver, not the
-# "no engine installed" state the product reports for an absent one.
-usque="$root/target/nekotui-tools/bin/usque"
 daemon_bin="$root/target/debug/nekotuid"
 launcher="$root/target/nekotui-dev/bin/nekotuid"
 
@@ -29,7 +24,6 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         sing_box="$root/target/nekotui-tools/bin/sing-box.exe"
         xray="$root/target/nekotui-tools/bin/xray.exe"
-        usque="$root/target/nekotui-tools/bin/usque.exe"
         daemon_bin="$root/target/debug/nekotuid.exe"
         launcher="$daemon_bin"
         ;;
@@ -63,9 +57,6 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$root/target/nekotui-tools/bin/sing-box"
 export NEKOTUI_XRAY="$root/target/nekotui-tools/bin/xray"
-if [ -f "$root/target/nekotui-tools/bin/usque" ]; then
-    export NEKOTUI_USQUE="$root/target/nekotui-tools/bin/usque"
-fi
 # The first-run seed (`ADR-0203`): a `NEKOTUI_HOME` without a `config-v1.json` yet is seeded from the
 # repository's packaged defaults, so `just dev` starts with the same name a package would. This is a
 # path, not a value — an existing configuration is never touched.
@@ -93,9 +84,6 @@ esac
 export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$sing_box"
 export NEKOTUI_XRAY="$xray"
-if [ -f "$usque" ]; then
-    export NEKOTUI_USQUE="$usque"
-fi
 # The first-run seed (`ADR-0203`), the same file the bundle stages beside its binaries. Only a
 # configuration that does not exist yet is seeded; a daemon attached to an existing home keeps it.
 export NEKOTUI_DEFAULTS_FILE="$root/packaging/defaults/nekotui-defaults.toml"

@@ -1162,10 +1162,9 @@ def check_architecture_constants() -> None:
         ),
         (
             "packaging refuses incomplete bundles and the smoke cannot destroy a real dist",
-            'REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque")'
+            'REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")'
             in archive_release
-            and '"bin/usque"' in archive_release
-            and '"bin/usque"' in read("scripts/verify-release-bundle.py")
+            and '"bin/xray"' in read("scripts/verify-release-bundle.py")
             and "verify_staging" in archive_release
             and "nekotui-win-helper.exe" in archive_release
             and 'work="$tmp/dist"' in packaging_smoke
@@ -1377,7 +1376,6 @@ def check_dns_subsystem() -> None:
     warp_spec = read("crates/neko-runtime/src/warp/spec.rs")
     warp_engine = read("crates/neko-runtime/src/warp/engine.rs")
     warp_probe = read("crates/neko-runtime/src/warp/probe.rs")
-    warp_resolver = read("crates/neko-runtime/src/warp/resolver.rs")
     # W-3 (handbook §18.2): the control layer, the row's single writer, and the one line the
     # coordinator is allowed to carry. Read for the same reason as the W-2 set: every claim below is a
     # property of *text* — a boundary, an ordering, a table that must not be able to hold a secret.
@@ -1800,10 +1798,18 @@ def check_dns_subsystem() -> None:
         # account file's shape, the redaction rule, the registration's refusal to run without consent,
         # and the boundary rule that keeps the store and the control layer away from the secrets.
         (
-            "the WARP engine is pinned twice on every staged platform (ADR-0078)",
-            (ROOT / "upstream/usque.toml").exists()
-            and read("upstream/usque.toml").count("member_sha256 = ") == 5
-            and read("upstream/usque.toml").count("sha256 = ") >= 5,
+            "the product ships no WARP engine beyond Xray (ADR-0207)",
+            # Iteration 76 removed the one-release alternate engine together with its manifest, its
+            # fetch command and every packaging slot. Asserted as an absence because a leftover
+            # reference is exactly what a rename hides: the binary would be fetched, staged and
+            # required by a build that has nothing able to run it.
+            not (ROOT / "upstream/usque.toml").exists()
+            and "usque" not in xtask_src.lower()
+            and "usque" not in archive_release.lower()
+            and "usque" not in install_sh.lower()
+            and "usque" not in install_ps1.lower()
+            and "usque" not in run_package.lower()
+            and "usque" not in run_package_ps1.lower(),
         ),
         (
             "the account file is the engine's own wire format, secrets wrapped and Debug written by hand",
@@ -1856,7 +1862,7 @@ def check_dns_subsystem() -> None:
             "the SEC1 key encoding is the one Go's decoder accepts",
             # The invariant is the **bytes**, not who writes them. On `p256` 0.13 the crate's
             # `to_sec1_der` omitted the `[0]` curve element and Go's `x509.ParseECPrivateKey` — the
-            # call `usque` makes on `account.json` — rejected the key with "unknown elliptic curve",
+            # call a Go client makes on `account.json` — rejected the key with "unknown elliptic curve",
             # so this module hand-wrote the DER. `p256` 0.14 emits the element and its output equals
             # the Go vector byte-for-byte, so the workaround was deleted and the golden test now
             # compares the crate's encoder with `GOLDEN_SEC1`.
@@ -1874,24 +1880,25 @@ def check_dns_subsystem() -> None:
         # three scripts must agree on, the boundary rule over *every* file of the subsystem, the
         # sidecar's own lifecycle assertions, and the ADRs this handbook's steps introduced.
         (
-            "the WARP engine ships in the release archive, from the fetch to the installer",
-            # Rule §22.20 and handbook §20.1. One member, five places: `xtask package` stages it,
-            # the archivist and the bundle verifier require it, the installers copy and chmod it, and
-            # `run-package` refuses a bundle without it. A change that drops any one of them produces
-            # an install where `warp up` answers `WarpEngineUnavailable` while the archive still looks
-            # complete to the other four.
-            "let usque = fetch_usque(Some(target)).await?" in xtask_src
-            and '"usque.exe"' in xtask_src
-            and '"bin/usque"' in archive_release
-            and '"bin/usque"' in verify_release
-            and "bin/usque" in install_sh
-            and 'bin\\usque.exe' in install_ps1
-            and "NEKOTUI_USQUE" in install_sh
-            and "NEKOTUI_USQUE" in install_ps1
-            and "bin/usque" in run_package
-            and 'bin\\usque.exe' in run_package_ps1
-            and "NEKOTUI_USQUE" in run_package
-            and "NEKOTUI_USQUE" in run_package_ps1,
+            "the WARP sidecar is the Xray the bundle already ships, and nothing requires another",
+            # Rule §22.20 and handbook §20.1, restated by `ADR-0203`/`ADR-0207`: the emergency channel
+            # needs a binary that is in the archive, and Xray is that binary for both transports.
+            # One member, four places — `xtask package` stages it, the archivist and the bundle
+            # verifier require it, the installers and `run-package` resolve it — and the removal of
+            # the second engine is the absence this asserts, because a leftover fetch would ship a
+            # binary nothing in the product can start.
+            '"xray.exe"' in xtask_src
+            and '"bin/xray"' in archive_release
+            and '"bin/xray"' in verify_release
+            and "bin/xray" in install_sh
+            and 'bin\\xray.exe' in install_ps1
+            and "NEKOTUI_XRAY" in install_sh
+            and "NEKOTUI_XRAY" in install_ps1
+            and "bin/xray" in run_package
+            and 'bin\\xray.exe' in run_package_ps1
+            and "NEKOTUI_XRAY" in run_package
+            and "NEKOTUI_XRAY" in run_package_ps1
+            and "usque" not in xtask_src.lower(),
         ),
         (
             "no file in the WARP runtime reaches for the store or the control layer (rule §22.14)",
@@ -1935,16 +1942,15 @@ def check_dns_subsystem() -> None:
             and "the_table_lists_the_engines_two_transports_in_default_order" in warp_variants
             and "an_account_with_no_usable_endpoint_is_an_explained_refusal_not_a_silent_default"
             in warp_variants
-            and "rendering_is_pure" in warp_spec
-            and "the_config_carries_exactly_the_ten_fields_usque_reads" in warp_spec
+            and "both_renderers_name_the_xray_engine" in warp_spec
+            and "an_attempt_and_a_profile_that_disagree_are_refused" in warp_spec
             # Readiness is not `Up` (rule §22.18): the engine answers "bound", the probe answers
             # "tunnelled", and the module docs must keep the two apart.
             and "readiness is not up" in warp_engine.lower()
             and "only_on_and_plus_are_a_tunnel" in warp_probe
             and "a_body_without_a_warp_line_is_an_error_and_not_off" in warp_probe
-            # The search order stops where ADR-0015 decision 7 says it stops: no `PATH` in release.
-            and "ENV_OVERRIDE" in warp_resolver
-            and "release_mode_never_reads_the_environment" in warp_resolver,
+            # One engine for both transports: the dispatch has no second arm left (`ADR-0207`).
+            and "WarpEngineKind::Usque" not in warp_spec
         ),
         (
             "ADR-0076 through ADR-0079 exist and carry a status (handbook §18.2)",
@@ -1964,6 +1970,40 @@ def check_dns_subsystem() -> None:
                     ROOT / "docs/adr/ADR-0079-warp-variant-is-a-transport-not-a-host.md",
                 )
             ),
+        ),
+        (
+            "the removed WARP engine is recorded as superseded, not silently dropped (ADR-0207)",
+            # `ADR-0207` is the record of the removal, and the two ADRs it replaces have to point at
+            # it: a reader who opens `ADR-0078` or `ADR-0099` and finds an unchanged `Accepted` would
+            # implement a contract no build still has. `ADR-0203`'s rollback is likewise marked
+            # completed. Asserted as text because the links are the whole value of an ADR chain.
+            (
+                ROOT
+                / "docs/adr/ADR-0207-one-warp-engine-and-it-is-the-xray-the-bundle-already-ships.md"
+            ).exists()
+            and "ADR-0207"
+            in (ROOT / "docs/adr/ADR-0078-warp-account-is-ten-measured-fields.md").read_text(
+                encoding="utf-8"
+            )
+            and "superseded in part"
+            in (ROOT / "docs/adr/ADR-0078-warp-account-is-ten-measured-fields.md")
+            .read_text(encoding="utf-8")
+            .lower()
+            and "**Status:** **Superseded**"
+            in (
+                ROOT
+                / "docs/adr/ADR-0099-a-transport-chooses-the-engine-and-the-engine-is-a-property-of-a-profile.md"
+            ).read_text(encoding="utf-8")
+            and "ADR-0207"
+            in (
+                ROOT
+                / "docs/adr/ADR-0099-a-transport-chooses-the-engine-and-the-engine-is-a-property-of-a-profile.md"
+            ).read_text(encoding="utf-8")
+            and "Completed (iteration 76, `ADR-0207`)"
+            in (
+                ROOT
+                / "docs/adr/ADR-0203-masque-rides-the-xray-sidecar-and-its-tls-name-is-a-setting.md"
+            ).read_text(encoding="utf-8"),
         ),
         (
             "ADR-0080 exists and carries a status (handbook §18.2, §5 W-3)",
@@ -2267,13 +2307,15 @@ def check_dns_subsystem() -> None:
             and "WarpAcquire::new(" in warp_slice,
         ),
         (
-            "the coordinator carries exactly one line of WARP (rule §22.15)",
-            # The whole WARP presence in `coordinator.rs` is the sidecar's path in the TUN rule's
-            # `process_path`. Anything else — a WARP-specific branch, a second push, a check on the
-            # variant — is an ADR, so the count of WARP mentions in the file's own code is the check.
-            "runtime_process_paths.push(warp.path.to_string_lossy().into_owned());" in coordinator
-            and "warp: Option<&UsqueInfo>," in coordinator
-            and coordinator.count("UsqueInfo") <= 4,
+            "the coordinator names no WARP engine of its own (rule §22.15, ADR-0207)",
+            # The sidecar's path in the TUN rule used to be the coordinator's one line of WARP.
+            # Since `ADR-0203` the sidecar **is** Xray, whose path is already pushed as the auxiliary
+            # backend, so the honest statement is now an absence: no engine resolver parameter, no
+            # second push, and no engine name for a branch to key on. A change that reintroduces one
+            # is an ADR, not a detail.
+            "runtime_process_paths.push(info.path.to_string_lossy().into_owned());" in coordinator
+            and "UsqueInfo" not in coordinator
+            and "usque" not in coordinator.lower(),
         ),
         (
             "the warp_slice suite pins the acquire surface (ADR-0117)",
@@ -3120,15 +3162,16 @@ def check_layer_invariants() -> None:
         "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
-    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 23 by iteration 74,
-    #    which widened the retired `warp_profiles` CHECK (`0023`, `ADR-0203`); the assertion's meaning
-    #    is unchanged — the number the store migrates to must be the number this file pins, so a
-    #    migration that is written and never wired into `CURRENT_SCHEMA_VERSION` fails here.
+    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 24 by iteration 76,
+    #    which narrowed the retired `warp_profiles` CHECK to one engine (`0024`, `ADR-0207`); the
+    #    assertion's meaning is unchanged — the number the store migrates to must be the number this
+    #    file pins, so a migration that is written and never wired into `CURRENT_SCHEMA_VERSION` fails
+    #    here.
     migrations = sources["crates/neko-store/src/migrations.rs"]
     require(
-        "layer: CURRENT_SCHEMA_VERSION is 23 (§6.1, ADR-0166)",
-        "CURRENT_SCHEMA_VERSION: i64 = 23;" in migrations,
-        "the schema version is not 23",
+        "layer: CURRENT_SCHEMA_VERSION is 24 (§6.1, ADR-0166)",
+        "CURRENT_SCHEMA_VERSION: i64 = 24;" in migrations,
+        "the schema version is not 24",
     )
 
     # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.

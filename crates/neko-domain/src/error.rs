@@ -112,9 +112,8 @@ pub enum ErrorCode {
     /// *before* the registration request is made, so a refused setup never creates a device.
     #[cfg(feature = "warp")]
     WarpTosRequired,
-    /// The `usque` binary is not where the resolver looked, or it could not be started. Reported the
-    /// way Xray's absence is: with the places that were searched, so the fix is a path rather than a
-    /// guess.
+    /// The WARP engine (`xray`) is not where the resolver looked, or it could not be started.
+    /// Reported with the places that were searched, so the fix is a path rather than a guess.
     #[cfg(feature = "warp")]
     WarpEngineUnavailable,
     /// No transport variant produced `warp=on|plus`. The detail carries the per-variant probe table,

@@ -2535,8 +2535,6 @@ mod remedy_tests {
                 capabilities: Default::default(),
             },
             None,
-            #[cfg(feature = "warp")]
-            None,
             ZapretEngineResolver::new(root.join("install"), false),
             ZapretPlacement::Embed,
             RuntimeOwner::EmbeddedTui,
@@ -2554,11 +2552,6 @@ mod remedy_tests {
                 instance_id: InstanceId::new(),
                 paths: paths.clone(),
                 app_config: cfg,
-                #[cfg(feature = "warp")]
-                warp_resolver: neko_runtime::warp::resolver::UsqueResolver {
-                    install_root: root.join("install"),
-                    release_mode: false,
-                },
                 #[cfg(feature = "warp")]
                 warp_xray_resolver: neko_runtime::XrayResolver {
                     install_root: root.join("install"),

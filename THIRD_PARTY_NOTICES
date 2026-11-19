@@ -78,29 +78,6 @@ daemon runs as root; it is installed lazily on the first strategy activation, un
 own label, socket, pf anchor and data directory, so it shares nothing with an independent upstream
 installation (see `docs/adr/ADR-0029-zapret-macos-daemon.md`).
 
-usque (the WARP engine)
-----------------------
-Upstream: https://github.com/Diniboy1123/usque
-Pinned bootstrap version: 4.2.1
-License: MIT. Read out of the pinned release rather than asserted: every asset of v4.2.1 carries a
-         `LICENSE.md` whose first line is "The MIT License (MIT)".
-Runtime model: external executable; not linked into the Rust application. A loopback process that
-         publishes an ordinary SOCKS row on `ports::warp_port(base)`, so WARP takes part in Primary,
-         AUX, TUN and the system proxy through paths that already exist and need no WARP-specific
-         code.
-
-Unlike every other row above, this engine is **shipped inside the release bundle** as `bin/usque[.exe]`
-(since iteration 24: staged by `xtask package`, required by `scripts/archive-release.py` and
-`scripts/verify-release-bundle.py`, copied and `chmod 0755` by `scripts/install.sh`). The reason is
-not the licence and it is not convenience: WARP is the emergency
-channel, and the moment it is needed is the moment there is no working exit to build an image with and
-no working connection to download anything over. See `docs/adr/ADR-0078-warp-account-is-ten-measured-fields.md`.
-
-The bits of its behaviour this product depends on are measured, not assumed, and the measurements
-live in `docs/architecture/warp-w0-findings.md`: the registration protocol, the `config.json` layout,
-and the command line of `usque socks`. Two of them contradict the design handbook, and the code follows
-the measurement.
-
 zapret strategy corpus (test data only)
 Upstream: https://github.com/Flowseal/zapret-discord-youtube
 Pinned bootstrap version: tag 1.10.3, and commit 3b6023c for the parity corpus

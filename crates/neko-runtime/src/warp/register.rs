@@ -1,13 +1,12 @@
 //! Registering a Cloudflare WARP device (handbook §11.4, W5, rules §22.21; `ADR-0078` decisions 3–5).
 //!
-//! # Why this is our code and not `usque register`
+//! # Why this is our code and not somebody else's registration command
 //!
-//! Because the pinned client can only register through one host — `api.cloudflareclient.com` — and the
-//! networks this product exists for are the ones where that host may be silent. A built-in registration
-//! that fails in exactly the situation it was needed is not a fallback. So the protocol is
-//! re-implemented here, against the **measured** request and response shapes of `usque` v4.2.1
-//! (`api/cloudflare.go`, `models/register.go`, `internal/consts.go`, `cmd/register.go`), and the client
-//! keeps a host `usque` does not know as the first one it tries.
+//! Because a third-party client can only register through one host — `api.cloudflareclient.com` — and
+//! the networks this product exists for are the ones where that host may be silent. A built-in
+//! registration that fails in exactly the situation it was needed is not a fallback. So the protocol
+//! is implemented here, against the **measured** request and response shapes of the reference client
+//! (`ADR-0078`), and the product keeps a host that client does not know as the first one it tries.
 //!
 //! # The two steps, and why both are mandatory
 //!
@@ -369,7 +368,7 @@ impl RegistrationKeys {
     ///
     /// **`p256` 0.14 fixed the encoder this used to work around.** On 0.13, `SecretKey::to_sec1_der`
     /// omitted the `[0] parameters` element naming the curve, and Go's `x509.ParseECPrivateKey` — the
-    /// function `usque` calls on this file — rejected it with `x509: unknown elliptic curve`. This
+    /// function a Go client calls on this file — rejected it with `x509: unknown elliptic curve`. This
     /// module therefore hand-wrote the DER. On `p256` 0.14 the crate emits the `[0]` element, and its
     /// output is byte-for-byte the Go vector (`sec1_matches_go_byte_for_byte` asserts that, so the claim
     /// is measured rather than assumed). The hand-written encoder is gone: one encoder is better than a
@@ -972,7 +971,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-/// Decode the base64 SEC1 key an account file holds, for the caller that has to hand it to `usque`.
+/// Decode the base64 SEC1 key an account file holds, for the caller that has to re-encode it.
 pub fn decode_private_key(account: &MasqueAccount) -> Result<Vec<u8>, PublicError> {
     base64_decode(account.private_key.expose())
 }
@@ -1045,7 +1044,7 @@ mod tests {
     /// The account's private key is byte-for-byte what Go writes for the same scalar.
     ///
     /// This is the assertion that caught the original defect, so it is worth stating what it protects.
-    /// Go's `ParseECPrivateKey` — the exact call `usque` makes on `account.json` — rejects a SEC1 blob
+    /// Go's `ParseECPrivateKey` — the call the reference client makes on `account.json` — rejects a SEC1 blob
     /// without the `[0]` curve element (`x509: unknown elliptic curve`). The account would be written,
     /// reported as registered, and the tunnel would come up never, with no error from upstream: the
     /// parse happens before the socket is bound.
@@ -1311,7 +1310,7 @@ mod protocol {
         }
     }
 
-    /// A registration answer, with the shape `usque` v4.2.1 decodes.
+    /// A registration answer, with the measured response shape (`ADR-0078`).
     fn registration_answer() -> String {
         format!(
             r#"{{"id":"dev-0001","token":"{TOKEN}","model":"PC","tunnel_type":"wireguard","config":{{"peers":[],"interface":{{"addresses":{{"v4":"172.16.0.9","v6":""}}}}}}}}"#

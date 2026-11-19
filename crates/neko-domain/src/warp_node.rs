@@ -27,8 +27,8 @@ pub const WARP_GROUP_NAME: &str = "WARP";
 /// The protocol a WARP node's tunnel speaks.
 ///
 /// The transport is a property of the **registration** (Cloudflare stores one key type per device),
-/// and it decides which engine renders the tunnel: `WireGuard` rides the xray sidecar that already
-/// carries xhttp, MASQUE rides `usque` (`ADR-0099`).
+/// and it decides what is rendered: a `WireGuard` outbound with `finalmask` noise, or a `masque`
+/// outbound with `masqueSettings.warp`. Both are rendered by the Xray sidecar (`ADR-0203`).
 ///
 /// It is a *request* type as well as a stored one: the acquire modal's second row picks it, and
 /// `WarpAcquireRequest::Generate` carries it to the registrar.
@@ -42,7 +42,7 @@ pub enum WarpTunnelKind {
     /// be prettified.
     #[serde(rename = "wireguard")]
     WireGuard,
-    /// MASQUE (HTTP/3 or HTTP/2), `usque`'s protocol.
+    /// MASQUE (HTTP/3 or HTTP/2), as an Xray `masque` outbound.
     Masque,
 }
 
@@ -57,7 +57,8 @@ impl WarpTunnelKind {
     }
 }
 
-/// A MASQUE device, as `usque` v4.2.1's `config.Config` names the fields (`ADR-0078` decision 1).
+/// A MASQUE device, with the fields the measured registration wire format names (`ADR-0078`
+/// decision 1).
 ///
 /// Two fields are secrets ([`SecretString`]); the other eight are what a diagnostic may show. The
 /// type was `WarpAccount` in `neko-runtime` before it moved here; the serde names are the file

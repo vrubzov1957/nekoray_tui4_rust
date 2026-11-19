@@ -23,7 +23,6 @@ use neko_platform::{
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
 #[allow(deprecated)]
-use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
 };
@@ -70,9 +69,6 @@ struct Discovery {
 ///
 /// Anything that prevents the daemon from serving: an unusable application home, a runtime this
 /// installation does not own, a missing sing-box, an address that cannot be bound.
-// The daemon resolves the deprecated `usque` engine for the TUN process list only; MASQUE runs on
-// Xray (`ADR-0203`), and this call is removed with the resolver next release.
-#[allow(deprecated)]
 pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
     if !addr.ip().is_loopback() {
         return Err(anyhow::anyhow!("daemon address must be loopback"));
@@ -135,28 +131,10 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             None
         }
     };
-    // Resolved once, beside Xray: the coordinator must not search for a binary per apply
-    // (handbook §13.2). `None` is an ordinary state — nothing is installed.
-    //
-    // Gated with the subsystem (`ADR-0084`), with the `spawn` argument and the
-    // `AppServiceConfig` field below. The daemon is the process that owns the sidecar, so this is
-    // the one place a remote `warp up` would have got its engine from.
-    #[cfg(feature = "warp")]
-    let usque = UsqueResolver {
-        install_root: install_root(),
-        release_mode: false,
-    }
-    .resolve_optional(&cfg)
-    .unwrap_or_else(|error| {
-        tracing::warn!(message=%error.message, detail=?error.detail, "the WARP engine is unavailable");
-        None
-    });
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
-        #[cfg(feature = "warp")]
-        usque,
         // The raw-tier engine is resolved lazily by the coordinator, on the first `ZapretApply`, so
         // an installation without zapret pays nothing at startup and gains no new startup failure
         // mode. Only the *search* is deferred: it is the one step that must not repeat per apply.
@@ -183,11 +161,6 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
-            #[cfg(feature = "warp")]
-            warp_resolver: UsqueResolver {
-                install_root: install_root(),
-                release_mode: false,
-            },
             #[cfg(feature = "warp")]
             warp_xray_resolver: XrayResolver {
                 install_root: install_root(),

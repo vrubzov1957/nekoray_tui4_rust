@@ -12,7 +12,6 @@ use neko_platform::{
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
 #[allow(deprecated)]
-use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
 };
@@ -362,9 +361,6 @@ async fn auto_backend(
     }
 }
 
-// The embedded runtime resolves the deprecated `usque` engine for the TUN process list only; MASQUE
-// runs on Xray (`ADR-0203`), and this call is removed with the resolver next release.
-#[allow(deprecated)]
 async fn embedded(
     paths: &AppPaths,
     cfg: AppConfig,
@@ -403,28 +399,10 @@ async fn embedded(
             None
         }
     };
-    // Resolved once, here, for the same reason Xray is: the coordinator must not search for a
-    // binary per apply (handbook §13.2). `None` is an ordinary state — nothing is installed.
-    //
-    // Gated with the subsystem (`ADR-0084`), together with the `spawn` argument and the
-    // `AppServiceConfig` field it feeds. A build without the feature has nothing to resolve and
-    // nothing to pass.
-    #[cfg(feature = "warp")]
-    let usque = UsqueResolver {
-        install_root: install_root(),
-        release_mode: false,
-    }
-    .resolve_optional(&cfg)
-    .unwrap_or_else(|error| {
-        tracing::warn!(message=%error.message, detail=?error.detail, "the WARP engine is unavailable");
-        None
-    });
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
-        #[cfg(feature = "warp")]
-        usque.clone(),
         // See `nekotuid`: the raw-tier engine is searched for lazily, on the first `ZapretApply`.
         ZapretEngineResolver {
             install_root: install_root(),
@@ -449,11 +427,6 @@ async fn embedded(
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
-            #[cfg(feature = "warp")]
-            warp_resolver: UsqueResolver {
-                install_root: install_root(),
-                release_mode: false,
-            },
             #[cfg(feature = "warp")]
             warp_xray_resolver: XrayResolver {
                 install_root: install_root(),

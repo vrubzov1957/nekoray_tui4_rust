@@ -92,7 +92,6 @@ dist/darwin-arm64/
 ├── start_nekotui_sticky.sh       # the same, with the restore policy set
 ├── bin/sing-box
 ├── bin/xray
-├── bin/usque
 ├── README.md
 └── THIRD_PARTY_NOTICES
 ```
@@ -117,8 +116,8 @@ dist/darwin-arm64/start_nekotui_sticky.sh     # the same, with NEKOTUI_RESTORE=f
 `start_nekotui` does three things and nothing else: it finds the binary beside itself, clears the two
 variables a **development** shell leaves behind (`NEKOTUI_HOME`, `NEKOTUI_DAEMON_EXE` — they would
 point the bundle at `target/dev-home` and at a daemon from a build tree), and executes it with the
-arguments it was given. It sets **no** engine path: the product resolves `bin/sing-box`, `bin/xray` and
-`bin/usque` beside itself and prefers them over the environment (`ADR-0018`), so a launcher that
+arguments it was given. It sets **no** engine path: the product resolves `bin/sing-box` and
+`bin/xray` beside itself and prefers them over the environment (`ADR-0018`), so a launcher that
 exported paths could only disagree with the directory it was shipped in. It also selects no backend —
 a running daemon wins, otherwise the runtime is owned embedded (`ADR-0063`).
 

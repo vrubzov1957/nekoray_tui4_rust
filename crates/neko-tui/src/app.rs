@@ -1042,8 +1042,8 @@ fn zapret_no_selector_notice(state: &UiState) -> String {
 ///
 /// One sentence per code, because the codes are states with different fixes (handbook §14.5): not
 /// registered is `warp setup`; TOS is the confirmation; no engine is the release bundle or
-/// `NEKOTUI_USQUE`; unreachable is the network or `--via`. A single "WARP failed" would send every
-/// one of those users to the same place, which is the wrong place for three of them.
+/// `xray_path`; unreachable is the network or `--via`. A single "WARP failed" would send every one
+/// of those users to the same place, which is the wrong place for three of them.
 ///
 /// Gated with the four error codes it reads (`ADR-0084`): `ErrorCode::Warp*` does not exist without
 /// the feature, and a notice for a key that cannot be pressed is unreachable code by construction.
@@ -9307,8 +9307,6 @@ mod raw_tier_tests {
                     capabilities: SingBoxCapabilities::default(),
                 },
                 None,
-                #[cfg(feature = "warp")]
-                None,
                 ZapretEngineResolver::new(self.root.join("install"), false),
                 ZapretPlacement::Embed,
                 RuntimeOwner::EmbeddedTui,
@@ -9326,11 +9324,6 @@ mod raw_tier_tests {
                     instance_id: InstanceId::new(),
                     paths: self.paths.clone(),
                     app_config: cfg,
-                    #[cfg(feature = "warp")]
-                    warp_resolver: neko_runtime::warp::resolver::UsqueResolver {
-                        install_root: self.root.join("install"),
-                        release_mode: false,
-                    },
                     #[cfg(feature = "warp")]
                     warp_xray_resolver: neko_runtime::XrayResolver {
                         install_root: self.root.join("install"),

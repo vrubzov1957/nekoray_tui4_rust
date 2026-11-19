@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — iteration 76
+
+### `usque` leaves the product: Xray is the only WARP engine
+
+- **One WARP engine, and it is the Xray the bundle already ships.** The one-release rollback that
+  `ADR-0203` defined is complete: `WarpEngineKind` has a single variant (`Xray`), `render_for` no
+  longer takes an engine, and the renderer that wrote a different binary's `config.json` is gone
+  (`ADR-0207`). Both transports — `WireGuard` and MASQUE — are rendered by `xray_wg` / `xray_masque`.
+- **The engine can no longer be found, because there is nothing to find.** `UsqueResolver`,
+  `UsqueInfo`, `NEKOTUI_USQUE` and the control layer's per-transport binary dispatch are removed. A
+  WARP node of either transport resolves `bin/xray` once and caches it, so a connect never pays for a
+  process spawn. `doctor` and `warp status` report Xray for both transports; `masque_engine_kind`
+  stays in the DTO as `"xray"`.
+- **A `0.1.74`/`0.1.75` configuration file still loads.** `AppConfig::usque_path` and
+  `warp_masque_engine` are removed from the struct and, because the loader does not deny unknown
+  fields, the two keys are **silently ignored** rather than refused. The rollback was a per-run
+  setting, not stored state: a machine that asked for it now runs MASQUE on Xray.
+- **Schema version 24** (`0024_warp_one_engine.sql`) converts a stored `warp_profiles.engine =
+  'usque'` to `xray` and narrows the CHECK to `engine = 'xray'`. The row keeps its id, name, endpoint,
+  decoy, verdict and slot — its secrets are an ordinary MASQUE account the Xray outbound renders, so
+  the engine changed and the registration did not. Like `0023`, the step runs only when the retired
+  catalogue still exists and records the version either way.
+- **Packaging requires one engine fewer.** `xtask usque`, `upstream/usque.toml` and `just usque` are
+  deleted; `just upstreams` is `sing-box xray`. `bin/usque` is removed from the archivist, the bundle
+  verifier, both installers, both `run-package` scripts, the launchers, the bundle smokes, the
+  `NEKOTUI_USQUE` exports and `THIRD_PARTY_NOTICES`. WARP is still an emergency channel that needs no
+  download when the network is gone, because Xray was already in the archive for `WireGuard`.
+- **The absence is a check, not a hope.** `scripts/verify-static.py` fails if the manifest returns,
+  if `usque` appears in the fetch/archive/install/run scripts, if the coordinator names a WARP engine
+  of its own, or if `ADR-0078`/`ADR-0099` lose their supersession pointer to `ADR-0207`.
+- **History is not rewritten.** `ADR-0078` is marked superseded in part (its account *wire shape*
+  still holds), `ADR-0099` is superseded, and `ADR-0203` decision 5 is marked completed. Migration
+  `0023` and its test data keep the old spelling because they describe the schema at v23.
+
 ## Unreleased — iteration 75
 
 ### The acquire path lists every channel, and a `.conf` is just another file the importer reads

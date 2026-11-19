@@ -89,6 +89,11 @@ presence in the coordinator (§22.15), and `compile_plan` carries it into the ex
 `{"inbound":["tun-in"],"process_path":[…],"outbound":"direct"}` rule that already protects sing-box,
 xray and `nekotui`.
 
+> **Amended (iteration 76, `ADR-0207`).** The parameter and the second push are gone: since `ADR-0203`
+> the WARP sidecar **is** Xray, whose path is already in that list, so the coordinator names no WARP
+> engine at all. The shape this decision describes was correct while a second binary existed; a reader
+> implementing it today would add a slot for nothing.
+
 ## Why
 
 * **Rule §22.13 is a design constraint, not a slogan.** No `ServerSpec::Warp`, no `GroupKind::Warp`,

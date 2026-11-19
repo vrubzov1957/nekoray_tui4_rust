@@ -199,7 +199,7 @@ fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
 bundle="$tmp/nekotui-$platform"
-for file in nekotui nekotuid bin/sing-box bin/xray bin/usque nekotui-defaults.toml; do
+for file in nekotui nekotuid bin/sing-box bin/xray nekotui-defaults.toml; do
     [ -f "$bundle/$file" ] || { echo "release archive is incomplete: missing $file" >&2; exit 1; }
 done
 
@@ -209,7 +209,7 @@ staged="$install_root/versions/.${release_version}.tmp.$$"
 rm -rf "$staged"
 mkdir -p "$staged"
 cp -R "$bundle/." "$staged/"
-chmod 0755 "$staged/nekotui" "$staged/nekotuid" "$staged/bin/sing-box" "$staged/bin/xray" "$staged/bin/usque"
+chmod 0755 "$staged/nekotui" "$staged/nekotuid" "$staged/bin/sing-box" "$staged/bin/xray"
 rm -rf "$release_dir"
 mv "$staged" "$release_dir"
 
@@ -226,7 +226,6 @@ root='$root_escaped'
 version=\$(tr -d '\\r\\n ' < "\$root/current")
 export NEKOTUI_SING_BOX="\$root/versions/\$version/bin/sing-box"
 export NEKOTUI_XRAY="\$root/versions/\$version/bin/xray"
-export NEKOTUI_USQUE="\$root/versions/\$version/bin/usque"
 export NEKOTUI_DAEMON_EXE='$daemon_escaped'
 exec "\$root/versions/\$version/$name" "\$@"
 LAUNCHER

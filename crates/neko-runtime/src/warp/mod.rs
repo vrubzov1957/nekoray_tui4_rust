@@ -3,10 +3,10 @@
 //! # What is here, and what is not
 //!
 //! **W-1** brought the account file and the registration client. **W-2** brings the sidecar: the
-//! resolver that finds `usque`, the compile-time variant table, the rendered `config.json`, the process
-//! that runs it, and the probe that decides whether traffic is really going through the tunnel. What
-//! remains is W-3 — `WarpService` in the control layer, the `warp_state` table, and the `w`/Primary
-//! algorithm — and W-4/W-5 after that.
+//! compile-time variant table, the rendered `config.json`, the process that runs it, and the probe
+//! that decides whether traffic is really going through the tunnel. What remains is W-3 —
+//! `WarpService` in the control layer, the `warp_state` table, and the `w`/Primary algorithm — and
+//! W-4/W-5 after that.
 //!
 //! # The four rules this module exists to hold
 //!
@@ -44,7 +44,6 @@ pub mod profile;
 pub mod profile_store;
 pub mod redact;
 pub mod register;
-pub mod resolver;
 pub mod sni;
 pub mod spec;
 pub mod variants;
@@ -65,15 +64,8 @@ pub use profile::{
 pub use profile_store::ProfileStore;
 pub use redact::redact;
 pub use register::{RegisterOptions, register, register_wg};
-// Deprecated for one release: `UsqueInfo`/`UsqueResolver` stay reachable so the rollback wiring in
-// the binaries compiles without a path change (`ADR-0203`).
-#[allow(deprecated)]
-pub use resolver::{UsqueInfo, UsqueResolver};
 pub use sni::{DEFAULT_MASQUE_SNI, SniChoice, SniInputs, SniSource};
-// The deprecated `usque` renderer stays re-exported for one release so the rollback path is reachable
-// through the same name it had (`ADR-0203`).
-#[allow(deprecated)]
-pub use spec::{WarpLaunch, render, render_for};
+pub use spec::{WarpLaunch, render_for};
 pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};
 pub use wgconf::{WgImport, WgRegistration};
 
@@ -87,15 +79,15 @@ fn secret(text: &str) -> neko_domain::SecretString {
     neko_domain::SecretString::new(text)
 }
 
-/// Test-only: write a stand-in for the `usque` binary and return its path.
+/// Test-only: write a stand-in for the engine binary and return its path.
 ///
 /// Shared because "a fake engine" is needed by the resolver's version parsing, by the engine's
 /// lifecycle tests and by anything added later that has to start a process. It writes a shell (or
 /// batch) script, so it is portable to whatever shell the host has and needs no build step.
 #[cfg(test)]
-fn fake_usque(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+fn fake_engine(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(dir).expect("the fake engine's directory");
-    let path = dir.join(if cfg!(windows) { "usque.cmd" } else { "usque" });
+    let path = dir.join(if cfg!(windows) { "xray.cmd" } else { "xray" });
     let script = if cfg!(windows) {
         format!("@echo off\r\n{body}\r\n")
     } else {

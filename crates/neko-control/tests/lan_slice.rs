@@ -25,9 +25,6 @@
 //! as gaps to close on a stand rather than papered over with a fake engine — the same treatment
 //! `chain_slice.rs` gives "enable with a Primary connected".
 
-// The fixture wires the deprecated `usque` resolver into `AppContext` for one release (`ADR-0203`).
-#![allow(deprecated)]
-
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{
     BackendMode, Endpoint, ErrorCode, GroupKind, ImportFormat, InstanceId, RuntimeCompatibility,
@@ -77,8 +74,6 @@ impl TempRoot {
                 capabilities: SingBoxCapabilities::default(),
             },
             None,
-            #[cfg(feature = "warp")]
-            None,
             ZapretEngineResolver::new(self.root.join("install"), false),
             ZapretPlacement::Embed,
             RuntimeOwner::EmbeddedTui,
@@ -96,11 +91,6 @@ impl TempRoot {
                 instance_id: InstanceId::new(),
                 paths: self.paths.clone(),
                 app_config: cfg,
-                #[cfg(feature = "warp")]
-                warp_resolver: neko_runtime::warp::resolver::UsqueResolver {
-                    install_root: self.root.join("install"),
-                    release_mode: false,
-                },
                 #[cfg(feature = "warp")]
                 warp_xray_resolver: neko_runtime::XrayResolver {
                     install_root: self.root.join("install"),

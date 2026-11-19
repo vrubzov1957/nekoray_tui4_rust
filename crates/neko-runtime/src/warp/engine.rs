@@ -1,4 +1,4 @@
-//! Owning the `usque` sidecar process (handbook §7.2, §12.3 — W-2).
+//! Owning the WARP sidecar process (handbook §7.2, §12.3 — W-2).
 //!
 //! # This is a process owner, not an actor
 //!
@@ -107,9 +107,9 @@ pub struct WarpRuntimePaths {
 impl WarpRuntimePaths {
     /// The three paths under `dir`, which is [`neko_platform::AppPaths::warp_runtime_dir`].
     ///
-    /// The log is named for the **sidecar**, not for the engine: it holds whichever binary ran
-    /// (`usque` for MASQUE, `xray` for WireGuard — `ADR-0099`). A file called `usque.log` while
-    /// `xray` is what wrote it is a diagnostic that lies about what the user is looking at.
+    /// The log is named for the **sidecar**, not for the binary: it holds whatever the engine wrote,
+    /// and the engine is `xray` for both transports since `ADR-0203`. A log named after one engine is
+    /// a diagnostic that lies about what the user is looking at the day the engine changes.
     #[must_use]
     pub fn under(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
@@ -156,7 +156,7 @@ impl WarpRuntimePaths {
     }
 }
 
-/// A running `usque` sidecar.
+/// A running WARP sidecar.
 ///
 /// `Drop` removes the config and the pid file. It cannot kill the child — `Drop` is not async and
 /// must not block — so an abandoned `RunningWarp` leaves a process holding a port and a config file
@@ -254,17 +254,17 @@ impl RunningWarp {
         })?;
 
         let mut command = Command::new(binary);
-        // The sidecar must not inherit the ambient proxy configuration: `usque`'s HTTP/2 transport
-        // is built with `http.ProxyFromEnvironment`, so an `HTTPS_PROXY` the user set for something
-        // else would make the MASQUE dial go to *that* proxy — and the pinning check would then fail
-        // with a message about the WARP account (iteration 52, `ADR-0143`).
+        // The sidecar must not inherit the ambient proxy configuration: an `HTTPS_PROXY` the user set
+        // for something else is a policy for that program, not for this tunnel, and a MASQUE dial
+        // routed through it fails with a message about the WARP account three layers away
+        // (iteration 52, `ADR-0143`).
         crate::engine_env::without_proxy_environment(&mut command);
         command
-            // The **whole** argv, not `argv[1..]`: `WarpLaunch::argv` is `["socks", …]`, where
-            // `argv[0]` is the engine's subcommand rather than the binary's own name (`render`
+            // The **whole** argv, not `argv[1..]`: `WarpLaunch::argv` is `["run", …]`, where
+            // `argv[0]` is the engine's subcommand rather than the binary's own name (a renderer
             // never names the binary — the caller already chose it). Stripping the first token
-            // therefore runs `usque -b 127.0.0.1 …` at the root command, which has no `-b`, and
-            // every start dies with `unknown shorthand flag: 'b'` before the tunnel exists.
+            // therefore runs the renderer's flags at the root command, which has no `run`, and every
+            // start dies before the tunnel exists.
             .args(&launch.argv)
             .current_dir(&paths.dir)
             // Null stdin: ADR-0057 — a child must never inherit the terminal, or a `w` press leaves
@@ -733,7 +733,7 @@ mod tests {
     use super::*;
     use crate::warp::decoy::WarpDecoy;
     #[cfg(unix)]
-    use crate::warp::fake_usque;
+    use crate::warp::fake_engine;
     use crate::warp::profile::{WarpAttempt, WarpSecrets, WireGuardMaterial};
     use crate::warp::secret;
     use crate::warp::spec::{WarpLaunch, render_for};
@@ -795,7 +795,6 @@ mod tests {
             config,
             None,
             crate::warp::sni::DEFAULT_MASQUE_SNI,
-            WarpEngineKind::Xray,
         )
         .expect("render")
     }
@@ -860,7 +859,7 @@ mod tests {
     ///
     /// The port is read out of the **config the launch names on `-c`**, exactly as the real engine
     /// reads it: since `ADR-0203` the MASQUE sidecar is Xray, whose argv carries no `-p`, and a fake
-    /// that demanded one would be asserting the retired `usque` contract. A wrong renderer (a config
+    /// that demanded one would be asserting a contract no renderer has. A wrong renderer (a config
     /// without an inbound port, or no `-c` at all) fails the fake the way it would fail the real
     /// thing.
     ///
@@ -892,7 +891,7 @@ mod tests {
     async fn a_fake_engine_that_binds_the_port_reaches_ready() {
         let dir = scratch("ready");
         let port = free_port();
-        let binary = fake_usque(&dir, listener_script());
+        let binary = fake_engine(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
         let running = RunningWarp::start(
@@ -919,7 +918,7 @@ mod tests {
         .expect("identity record parses");
         assert_eq!(
             recorded.pid, child_pid,
-            "the pid file names xray/usque, not nekotui"
+            "the pid file names xray, not nekotui"
         );
         use std::os::unix::fs::PermissionsExt as _;
         for path in [&paths.config, &paths.run_pid, &paths.log] {
@@ -946,7 +945,7 @@ mod tests {
     async fn an_engine_that_exits_during_startup_leaves_nothing_behind() {
         let dir = scratch("exits");
         let port = free_port();
-        let binary = fake_usque(&dir, "echo 'boom: no such key' >&2\nexit 1");
+        let binary = fake_engine(&dir, "echo 'boom: no such key' >&2\nexit 1");
         let paths = WarpRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
         let error = RunningWarp::start(
@@ -973,7 +972,7 @@ mod tests {
     async fn a_sidecar_that_dies_is_observed_and_swept() {
         let dir = scratch("dies");
         let port = free_port();
-        let binary = fake_usque(&dir, listener_script());
+        let binary = fake_engine(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
         let mut running = RunningWarp::start(
@@ -1124,7 +1123,7 @@ mod tests {
         let dir = scratch("busy");
         let holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let port = holder.local_addr().expect("addr").port();
-        let binary = fake_usque(&dir, listener_script());
+        let binary = fake_engine(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
         let error = RunningWarp::start(
@@ -1176,7 +1175,7 @@ mod tests {
     async fn a_cancelled_start_does_not_leave_a_config_behind() {
         let dir = scratch("cancelled");
         let port = free_port();
-        let binary = fake_usque(&dir, listener_script());
+        let binary = fake_engine(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -1226,7 +1225,7 @@ mod tests {
         );
         assert_eq!(LOG_NAME, "engine.log");
         assert!(
-            !LOG_NAME.contains("usque") && !LOG_NAME.contains("xray"),
+            !LOG_NAME.contains("xray"),
             "the sidecar's log must not name one of the two engines: {LOG_NAME}"
         );
         let dir = scratch("log-name");
@@ -1268,7 +1267,6 @@ mod tests {
             Path::new("/run/warp/config.json"),
             None,
             crate::warp::sni::DEFAULT_MASQUE_SNI,
-            WarpEngineKind::Xray,
         )
         .expect("render");
         assert_eq!(masque.label, "h3");
@@ -1284,7 +1282,6 @@ mod tests {
             Path::new("/run/warp/config.json"),
             None,
             crate::warp::sni::DEFAULT_MASQUE_SNI,
-            WarpEngineKind::Xray,
         )
         .expect("render");
         assert_eq!(wg.label, "wg:162.159.195.1:2408");
@@ -1310,7 +1307,6 @@ mod tests {
             Path::new("/run/warp/config.json"),
             None,
             crate::warp::sni::DEFAULT_MASQUE_SNI,
-            WarpEngineKind::Xray,
         )
         .expect_err("a MASQUE account has no WireGuard endpoint");
         assert_eq!(error.code, ErrorCode::InvalidArgument);

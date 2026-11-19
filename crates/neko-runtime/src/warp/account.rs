@@ -1,12 +1,14 @@
 //! The WARP account **file**: the one place a WARP secret is ever stored on disk (handbook W4, §8.3,
 //! §13.4, rules §22.11–§22.12; `ADR-0078` decisions 1, 5, 7).
 //!
-//! # The file is usque's, not ours
+//! # The wire shape is the registration's, not a model of it
 //!
-//! [`AccountStore`] exists so that this product can *write* the file; `usque socks -c` is the reader.
-//! The field names, their order of meaning and — crucially — their encodings are therefore `usque`'s
-//! wire format, measured from the pinned v4.2.1 source (`config/config.go`), and not a model of it.
-//! Two consequences are load-bearing:
+//! The field names, their order of meaning and — crucially — their encodings are the wire format the
+//! Cloudflare client used when the registration was measured (`ADR-0078`), and not a model of it. A
+//! MASQUE node no longer runs through a client that reads this file: since `ADR-0203` the Xray sidecar
+//! renders the account, and `ADR-0207` removed the last engine that consumed it. What remains here is
+//! the **legacy** single-account file that the iteration-39 fold reads once and deletes.
+//! Two consequences of the wire shape are load-bearing:
 //!
 //! * The private key is **SEC1** DER in standard base64, because that is what
 //!   `x509.MarshalECPrivateKey` produces. A PKCS#8 encoding of the same scalar parses as a different
@@ -21,7 +23,7 @@
 //! iteration 39's cleanup deleted the field-for-field copy this module used to keep — the two drifted
 //! the moment either gained a field, and a secret type is the worst place to discover that. What
 //! remains here is what is genuinely this layer's: the path, the mode, the atomic write, and the two
-//! endpoint constants `usque` falls back to.
+//! fallback endpoint constants the client shipped.
 //!
 //! # Where it is, and what backs it up
 //!
@@ -36,13 +38,13 @@ use neko_domain::{ErrorCode, MasqueAccount, PublicError};
 use neko_platform::fs_private;
 use std::path::{Path, PathBuf};
 
-/// The HTTP/2 endpoint `usque` falls back to when `endpoint_h2_v4` is absent.
+/// The HTTP/2 endpoint the client falls back to when `endpoint_h2_v4` is absent.
 ///
 /// Read out of the pinned client's source (`config/endpoints.go`,
 /// `DefaultEndpointH2V4 = "162.159.198.2"`), not from memory and not invented: the value is written
 /// into a file the engine reads back, and a guessed address is a tunnel that connects to nothing while
 /// reporting no error. `endpoint_h2_v6` is the empty string there, and an empty value makes
-/// `usque --http2 --ipv6` fail loudly, which is the intended outcome on a host without `IPv6` to the tunnel.
+/// an H2 `ipv6` attempt fail loudly, which is the intended outcome on a host without `IPv6` to the tunnel.
 pub const DEFAULT_ENDPOINT_H2_V4: &str = "162.159.198.2";
 /// See [`DEFAULT_ENDPOINT_H2_V4`]; upstream's `DefaultEndpointH2V6`.
 pub const DEFAULT_ENDPOINT_H2_V6: &str = "";
@@ -251,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn the_file_is_written_with_usques_field_names_and_nothing_else() {
+    fn the_file_is_written_with_the_measured_field_names_and_nothing_else() {
         // A field this product invents is a field the engine's decoder has to survive, and one it
         // recognises as a secret is a secret in a file we did not mean to write. So the JSON keys are
         // asserted exactly rather than spot-checked.
@@ -279,7 +281,7 @@ mod tests {
                 "private_key",
             ]
         );
-        // The three names usque itself spells, and the two it must NOT find.
+        // The names the measured wire format spells, and the two it must NOT find.
         assert!(json.get("id").is_some());
         assert!(
             json.get("token").is_none(),
@@ -393,7 +395,7 @@ mod tests {
     #[test]
     fn the_http2_endpoint_default_is_the_clients_own_value() {
         // Asserted as a literal so a change here is a deliberate one: this string is written into a
-        // file `usque` reads back, and a wrong address is a tunnel that connects to nothing without
+        // file the fold reads back, and a wrong address is a tunnel that connects to nothing without
         // saying so.
         assert_eq!(DEFAULT_ENDPOINT_H2_V4, "162.159.198.2");
         assert_eq!(DEFAULT_ENDPOINT_H2_V6, "");

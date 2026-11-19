@@ -955,9 +955,9 @@ impl Carrier {
     ///   machine with no container runtime does — which is the only state in which the layer suite is
     ///   safe to run against a live daemon.
     ///
-    /// This is the same shape `neko_runtime::warp`'s `UsqueResolver::resolve_with_env` uses, and for
-    /// the same reason. `None` means "no runtime was named", which is the ordinary case on every
-    /// machine that does not set the variable.
+    /// This is the same shape `neko_runtime::xray::XrayResolver` uses for its environment override,
+    /// and for the same reason. `None` means "no runtime was named", which is the ordinary case on
+    /// every machine that does not set the variable.
     ///
     /// # Errors
     ///

@@ -7,8 +7,9 @@ This script adds the content contract the generated installers depend on:
 * every archive holds exactly one top-level ``nekotui-<platform>`` directory — that is the
   directory ``install.sh`` / ``install.ps1`` unpack into, so a rename here would break ``curl | sh``
   for every user while every other check stayed green;
-* that directory carries ``nekotui``, ``nekotuid``, all three digest-verified runtimes — sing-box,
-  Xray and the WARP engine ``usque`` — and, on Windows, the elevated TUN helper;
+* that directory carries ``nekotui``, ``nekotuid``, both digest-verified runtimes — sing-box and
+  Xray, the engine behind both WARP transports since ``ADR-0203`` — and, on Windows, the elevated
+  TUN helper;
 * ``version.txt`` is a ``vX.Y.Z`` tag matching the workspace version;
 * ``checksums.txt`` covers exactly the archives plus the installer assets, and every recorded
   digest matches the file on disk.
@@ -86,7 +87,7 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
         raise RuntimeError(
             f"{archive.name}: expected one top-level directory {bundle}, found {sorted(roots)}"
         )
-    required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque"]
+    required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray"]
     # The launch pair (iteration 64). Its members carry their own extension, so they are checked
     # without the executable suffix the three binaries get.
     launch = ["start_nekotui.cmd", "start_nekotui_sticky.cmd"] if suffix else ["start_nekotui.sh", "start_nekotui_sticky.sh"]

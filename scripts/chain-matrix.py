@@ -38,7 +38,7 @@ So the request genuinely crosses **two** proxy protocols: the primary's and the 
 
 Environment: the engines are taken from `target/nekotui-tools/bin` unless `NEKOTUI_SING_BOX` /
 `NEKOTUI_XRAY` override them. Proxy variables are stripped from every child **and** from this
-process's own view, because `usque` taught us that lesson (see `ADR-0143`).
+process's own view, because a Go engine taught us that lesson (see `ADR-0143`).
 """
 
 from __future__ import annotations
@@ -712,9 +712,10 @@ def inbound_port_of(config: dict, tag: str) -> int:
 # Printed with the matrix so the table has no silent holes: a reader can see exactly what was not run.
 UNMEASURABLE: list[tuple[str, str]] = [
     ("mu",
-     "WARP MASQUE needs a live `usque` account, and `usque` has **no upstream-proxy option at all** "
-     "(`usque socks --help`, measured; `CD-25`). A MASQUE node cannot be told to dial through a "
-     "chain, so this cell is impossible rather than deferred."),
+     "WARP MASQUE needs a live Cloudflare registration and a running Xray sidecar, which this rig "
+     "does not create. The node is chainable in the product since `ADR-0203` (the hop rides "
+     "`sockopt.dialerProxy`, and a TCP hop drops the QUIC attempt), so the cell is deferred rather "
+     "than impossible."),
 ]
 
 
@@ -727,7 +728,10 @@ def aux_policy(aux: Kind) -> tuple[str, str]:
     it, and the hop lives inside the sidecar's own config (`CD-04`).
     """
     if aux.name == "mu":
-        return ("refused", "Mu: usque has no upstream-proxy option (CD-25)")
+        # Since `ADR-0203` MASQUE is an Xray outbound with `sockopt.dialerProxy`, so the product
+        # supports it in a chain. The rig cannot measure it without a registration (see
+        # `UNMEASURABLE`), and the policy is still the product's answer, not the rig's.
+        return ("supported", "")
     if aux.name.startswith("wgx"):
         return ("supported", "")
     if aux.backend == "xray":

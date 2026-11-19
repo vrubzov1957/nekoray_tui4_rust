@@ -46,7 +46,6 @@ use neko_platform::{AppConfig, AppPaths, OwnerLock, owner_lock::OwnerKind};
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
 #[allow(deprecated)]
-use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
     zapret::tester::{HttpsProbe, ZapretTestConfig, ZapretTestReport},
@@ -1038,25 +1037,10 @@ fn session(
     }
     .resolve_optional(cfg)
     .unwrap_or(None);
-    // This subcommand still owns every runtime plane, so the WARP path is resolved here too — it
-    // feeds the TUN rule's `process_path` and nothing else in this command.
-    //
-    // Gated with the subsystem (`ADR-0084`), with the `spawn` argument below. The `zapret` command
-    // never touches WARP itself; it resolves the path only because it happens to be the process that
-    // owns the runtime.
-    #[cfg(feature = "warp")]
-    let usque = UsqueResolver {
-        install_root: root.to_path_buf(),
-        release_mode: false,
-    }
-    .resolve_optional(cfg)
-    .unwrap_or(None);
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing,
         xray,
-        #[cfg(feature = "warp")]
-        usque,
         ZapretEngineResolver {
             install_root: root.to_path_buf(),
             release_mode: false,

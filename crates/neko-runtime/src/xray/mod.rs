@@ -462,9 +462,9 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
         }
         // A WARP node is never rendered by this *plan* builder: `required_backend()` answers
         // `SingBox`, because the plan's outbound is an ordinary SOCKS dial to the sidecar and the
-        // sidecar — `xray` itself for `WGx`, `usque` for `Mu` — is launched by the WARP subsystem,
-        // not by the plan (`ADR-0113`). The arm exists because the match is total, and it refuses
-        // rather than emits a config that would dial Cloudflare from this process.
+        // sidecar — `xray` itself for both transports since `ADR-0203` — is launched by the WARP
+        // subsystem, not by the plan (`ADR-0113`). The arm exists because the match is total, and it
+        // refuses rather than emits a config that would dial Cloudflare from this process.
         ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
             return Err(unsupported(format!(
                 "protocol {} is built by its own sidecar, not by the Xray plan",

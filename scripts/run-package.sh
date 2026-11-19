@@ -29,14 +29,13 @@ ui="$dir/nekotui$exe"
 daemon="$dir/nekotuid$exe"
 sing_box="$dir/bin/sing-box$exe"
 xray="$dir/bin/xray$exe"
-usque="$dir/bin/usque$exe"
 
 if [ ! -d "$dir" ]; then
     echo "no staged release bundle for $platform: $dir" >&2
     echo "run: just package" >&2
     exit 1
 fi
-for required in "$ui" "$daemon" "$sing_box" "$xray" "$usque"; do
+for required in "$ui" "$daemon" "$sing_box" "$xray"; do
     if [ ! -f "$required" ]; then
         echo "staged bundle is incomplete: missing $required" >&2
         echo "run: just package" >&2
@@ -79,7 +78,6 @@ fi
 unset NEKOTUI_HOME || true
 export NEKOTUI_SING_BOX="$sing_box"
 export NEKOTUI_XRAY="$xray"
-export NEKOTUI_USQUE="$usque"
 
 # The packaged daemon needs no launcher wrapper: it is a sibling of `nekotui`, it discovers the
 # bundled sing-box/Xray in the bundle's own `bin/` directory, and it resolves the same platform

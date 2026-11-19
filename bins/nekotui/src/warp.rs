@@ -35,8 +35,6 @@ use neko_control::WarpAcquire;
 use neko_domain::WarpTunnelKind;
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
-#[allow(deprecated)]
-use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
 use std::path::{Path, PathBuf};
 
@@ -214,19 +212,13 @@ async fn run_local(
 
 /// The acquire surface over the database, with no coordinator.
 ///
-/// Both resolvers are pointed at the installation root so the status can answer "is the engine
-/// installed" — the one question this path asks of them, and one it answers without starting
-/// anything.
-#[allow(deprecated)]
+/// The resolver is pointed at the installation root so the status can answer "is the engine
+/// installed" — the one question this path asks of it, and one it answers without starting anything.
 fn local_acquire(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> Result<WarpAcquire> {
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
     Ok(WarpAcquire::new(
         paths.clone(),
         db,
-        UsqueResolver {
-            install_root: root.to_path_buf(),
-            release_mode: false,
-        },
         XrayResolver {
             install_root: root.to_path_buf(),
             release_mode: false,
@@ -246,12 +238,9 @@ pub(crate) async fn doctor_line(paths: &AppPaths, cfg: &AppConfig, root: &Path) 
         return "WARP: cannot read the catalogue".to_owned();
     };
     let engines = match (status.wireguard_engine, status.masque_engine) {
-        (true, true) if status.masque_engine_kind == "xray" => "xray (both transports)".to_owned(),
-        (true, true) => "xray + legacy usque for MASQUE".to_owned(),
-        (true, false) => {
-            "xray, but the configured MASQUE engine is missing (usque is optional)".to_owned()
-        }
-        (false, true) => "usque only (xray is required for WireGuard)".to_owned(),
+        (true, true) => "xray (both transports)".to_owned(),
+        (true, false) => "xray for WireGuard, but the MASQUE engine did not resolve".to_owned(),
+        (false, true) => "xray resolves for MASQUE but not for WireGuard".to_owned(),
         (false, false) => "none installed".to_owned(),
     };
     format!(

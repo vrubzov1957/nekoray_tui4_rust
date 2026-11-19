@@ -2,11 +2,11 @@
 //!
 //! # Why the engine changed and the contract did not
 //!
-//! `usque` has no upstream dialler: its only hook is `HTTPS_PROXY` for the H2 transport, so a
-//! MASQUE node could never stand in a chain, and its SNI was an external constant this product did
-//! not pass. The pinned Xray (`26.10.31`) carries a `masque` outbound with `masqueSettings.warp`, a
-//! configurable `tlsSettings.serverName` and `sockopt.dialerProxy`. Measured on 2026-11-18: `warp=on`
-//! both directly (h2 and h3) and through a SOCKS hop.
+//! The previous engine had no upstream dialler: its only hook was `HTTPS_PROXY` for the H2 transport,
+//! so a MASQUE node could never stand in a chain, and its SNI was an external constant this product
+//! did not pass. The pinned Xray (`26.10.31`) carries a `masque` outbound with `masqueSettings.warp`,
+//! a configurable `tlsSettings.serverName` and `sockopt.dialerProxy`. Measured on 2026-11-18:
+//! `warp=on` both directly (h2 and h3) and through a SOCKS hop.
 //!
 //! What the rest of the product sees is unchanged: the sidecar still listens on a loopback SOCKS
 //! port, so `singbox::compiler`, the synthetic SOCKS spec, the AUX pool and the port allocator are

@@ -36,7 +36,7 @@ mkdir -p "$release_dir" "$bundle/bin" "$tmp/home" "$tmp/bin"
 
 cat > "$bundle/nekotui" <<'EOF_UI'
 #!/bin/sh
-printf 'nekotui fake v0.1.2 daemon=%s sing=%s usque=%s\n' "${NEKOTUI_DAEMON_EXE:-}" "${NEKOTUI_SING_BOX:-}" "${NEKOTUI_USQUE:-}"
+printf 'nekotui fake v0.1.2 daemon=%s sing=%s xray=%s\n' "${NEKOTUI_DAEMON_EXE:-}" "${NEKOTUI_SING_BOX:-}" "${NEKOTUI_XRAY:-}"
 EOF_UI
 
 cat > "$bundle/nekotuid" <<'EOF_DAEMON'
@@ -57,13 +57,16 @@ fi
 printf 'nekotuid fake v0.1.2 daemon=%s\n' "${NEKOTUI_DAEMON_EXE:-}"
 EOF_DAEMON
 
-for file in bin/sing-box bin/xray bin/usque; do
+for file in bin/sing-box bin/xray; do
     cat > "$bundle/$file" <<EOF_RUNTIME
 #!/bin/sh
 printf '%s\n' '$file fake v0.1.2'
 EOF_RUNTIME
 done
-chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/bin/xray" "$bundle/bin/usque"
+# `install.sh` requires the packaged defaults (`ADR-0203`), so the fake bundle carries one. The
+# content is irrelevant to this smoke; only the member's presence is contractual.
+printf 'format = 1\n' > "$bundle/nekotui-defaults.toml"
+chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/bin/xray"
 
 (
     cd "$tmp"
@@ -90,11 +93,10 @@ sh -c 'curl -fsSL "file://$1" | bash -s -- --force' sh "$tmp/install" >/dev/null
 [ -x "$tmp/app/versions/v0.1.2/nekotuid" ]
 [ -x "$tmp/app/versions/v0.1.2/bin/sing-box" ]
 [ -x "$tmp/app/versions/v0.1.2/bin/xray" ]
-[ -x "$tmp/app/versions/v0.1.2/bin/usque" ]
 output="$(HOME="$tmp/home" "$tmp/bin/nekotui")"
 printf '%s\n' "$output" | grep -Fq "daemon=$tmp/bin/nekotuid"
 printf '%s\n' "$output" | grep -Fq "sing=$tmp/app/versions/v0.1.2/bin/sing-box"
-printf '%s\n' "$output" | grep -Fq "usque=$tmp/app/versions/v0.1.2/bin/usque"
+printf '%s\n' "$output" | grep -Fq "xray=$tmp/app/versions/v0.1.2/bin/xray"
 
 # Simulate an older installed service definition. Reinstall must refresh it through the stable
 # launcher, so future version switches do not pin the service to an obsolete version directory.

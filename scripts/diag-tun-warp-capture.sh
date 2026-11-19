@@ -253,7 +253,6 @@ cfg = {
             {"inbound": ["tun-in"], "process_path": [
                 f"{bin_dir}/sing-box",
                 f"{bin_dir}/xray",
-                f"{bin_dir}/usque",
             ], "outbound": "direct"},
             {"inbound": ["tun-in"], "action": "sniff", "timeout": "1s"},
             {"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"},

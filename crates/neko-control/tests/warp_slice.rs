@@ -24,15 +24,11 @@
 //! this file, and flipping the eight defaults back to `[]` `cfg`s it out again.
 
 #![cfg(feature = "warp")]
-// The harness still wires the deprecated `usque` resolver into `AppContext`, because the struct owns
-// the field for one release (`ADR-0203`). The tests themselves assert the Xray path.
-#![allow(deprecated)]
 
 use neko_control::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle};
 use neko_domain::{ErrorCode, GroupId, MasqueAccount};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
-use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
 
 // ── the fixture ──────────────────────────────────────────────────────────────────────────────────
@@ -63,7 +59,7 @@ impl TempRoot {
 
     /// The acquire surface over this root, with **no engine installed**.
     ///
-    /// Both resolvers point at an empty install root on purpose: nothing in this file starts a
+    /// The resolver points at an empty install root on purpose: nothing in this file starts a
     /// sidecar, and a resolver that *could* find a binary would make "the engine is not installed"
     /// untestable.
     fn acquire(&self) -> WarpAcquire {
@@ -71,10 +67,6 @@ impl TempRoot {
         WarpAcquire::new(
             self.paths.clone(),
             self.db.clone(),
-            UsqueResolver {
-                install_root: self.root.join("install"),
-                release_mode: false,
-            },
             XrayResolver {
                 install_root: self.root.join("install"),
                 release_mode: false,
@@ -87,10 +79,6 @@ impl TempRoot {
     fn actor(&self) -> WarpEngineHandle {
         WarpEngineHandle::spawn(WarpEngineContext {
             paths: self.paths.clone(),
-            resolver: UsqueResolver {
-                install_root: self.root.join("install"),
-                release_mode: false,
-            },
             xray: XrayResolver {
                 install_root: self.root.join("install"),
                 release_mode: false,
@@ -153,7 +141,7 @@ const WARP_CONF_SECOND_DEVICE: &str = "[Interface]\nPrivateKey = <placeholder-tw
 /// never connect.
 const NOT_WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = aGVsbG8td29ybGQtcGxhY2Vob2xkZXItbm90LWtleQ=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n";
 
-/// A MASQUE account shaped like `usque` v4.2.1's `config.Config`, with no live device.
+/// A MASQUE account with the measured wire shape (`ADR-0078`), with no live device.
 ///
 /// The secrets are syntactically valid base64 and nothing else: this file never registers anything
 /// and never reaches the network. It exists so the fold has a real account file to read (rule §22.11
@@ -368,7 +356,7 @@ async fn the_fold_turns_the_legacy_account_into_a_node() {
 /// A node whose engine is not installed is refused **by name**, before any process is started.
 ///
 /// The error code is the contract: [`ErrorCode::WarpEngineUnavailable`] is what a connect to a `WGx`
-/// or `Mu` node on a machine without `xray`/`usque` has to report, and it has to be distinguishable
+/// or `Mu` node on a machine without `xray` has to report, and it has to be distinguishable
 /// from "the tunnel did not come up" — the first is a missing file the user can fix, the second is a
 /// network the user cannot.
 #[tokio::test]

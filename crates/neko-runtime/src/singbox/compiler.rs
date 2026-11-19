@@ -1635,7 +1635,7 @@ mod tests {
             final_outbound: RuleAction::Proxy,
             active: true,
         };
-        let with_usque = tun_config(
+        let with_three = tun_config(
             &profile,
             &[],
             9098,
@@ -1644,12 +1644,12 @@ mod tests {
             &[
                 "/opt/nekotui/bin/sing-box".into(),
                 "/opt/nekotui/bin/xray".into(),
-                "/opt/nekotui/bin/usque".into(),
+                "/opt/nekotui/bin/nekotui-helper".into(),
             ],
             &NOTHING_EXCLUDED,
         )
         .expect("tun config");
-        let rule = &with_usque["route"]["rules"][1];
+        let rule = &with_three["route"]["rules"][1];
         assert_eq!(rule["outbound"], "direct");
         let paths: Vec<&str> = rule["process_path"]
             .as_array()
@@ -1660,17 +1660,16 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "/opt/nekotui/bin/nekotui-helper",
                 "/opt/nekotui/bin/sing-box",
-                "/opt/nekotui/bin/usque",
                 "/opt/nekotui/bin/xray",
             ],
             "the list is sorted and deduplicated, so a missing path changes the whole vector"
         );
 
-        // The other half: a machine with no WARP engine installed must produce exactly the rule it
-        // produced before this step. `None` is an ordinary state (handbook §13.2), and it must not
-        // add a placeholder or an empty string to a rule sing-box would reject.
-        let without_usque = tun_config(
+        // The other half: an installation whose process list holds only the two engines must not
+        // gain a placeholder or an empty string in a rule sing-box would reject.
+        let without_third = tun_config(
             &profile,
             &[],
             9098,
@@ -1683,7 +1682,7 @@ mod tests {
             &NOTHING_EXCLUDED,
         )
         .expect("tun config");
-        let before: Vec<String> = without_usque["route"]["rules"][1]["process_path"]
+        let before: Vec<String> = without_third["route"]["rules"][1]["process_path"]
             .as_array()
             .expect("process_path")
             .iter()

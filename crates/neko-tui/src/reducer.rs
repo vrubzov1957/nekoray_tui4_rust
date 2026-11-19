@@ -174,9 +174,10 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
 /// for the default transport to drift out of step with this one.
 ///
 /// The default transport is **`WireGuard`**, which is the measured one: iteration 35 established that
-/// `WireGuard` through the bundled Xray engine tunnels here, and that MASQUE through `usque` does not
-/// connect on this network at all. A modal that opened on the arm known not to work would be a
-/// default the user has to undo before anything can succeed.
+/// `WireGuard` through the bundled Xray engine tunnels here, and the MASQUE engine of that time did
+/// not connect on this network at all (MASQUE now rides the same Xray sidecar, `ADR-0203`). A modal
+/// that opened on an arm not measured on this network would be a default the user has to undo before
+/// anything can succeed.
 ///
 /// The rows start on the **source** row, which is the first question, and the terms are not a field
 /// at all: the acceptance is the *action* — pressing create is what agrees to Cloudflare's rules, and

@@ -176,7 +176,6 @@ async fn register_a_device_and_measure_every_transport() {
             &paths.config,
             None,
             &sni,
-            neko_domain::warp::WarpEngineKind::Xray,
         ) {
             Ok(launch) => launch,
             Err(error) => {

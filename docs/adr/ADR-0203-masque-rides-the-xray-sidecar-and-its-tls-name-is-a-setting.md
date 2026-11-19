@@ -1,6 +1,7 @@
 # ADR-0203 — MASQUE rides the Xray sidecar, and its TLS name is a setting
 
-**Status:** Accepted (iteration 74).
+**Status:** Accepted (iteration 74). Decision 5's one-release rollback is **completed** by
+`ADR-0207` (iteration 76), which removed the second engine, its binary and its settings.
 **Date:** 2026-11-18
 **Related:** `ADR-0099` (WireGuard through the Xray sidecar), `ADR-0113` (a WARP node is a
 self-contained row), `ADR-0117` (the profile catalogue is retired), `ADR-0078` (the pinned `usque`
@@ -104,6 +105,14 @@ user writes it. `doctor`/`warp status` report a missing `usque` as an unavailabl
 never as a failure to start WARP. The resolver, the renderer, `usque_path`, `NEKOTUI_USQUE`, the
 `Usque` engine and its `--http2` flag are marked `#[deprecated]` with a removal checklist; the next
 release deletes them together, with no data migration (the flag is not stored on a node).
+
+> **Completed (iteration 76, `ADR-0207`).** The release after `0.1.74` removed every item on that
+> checklist, plus `xtask usque`, `upstream/usque.toml` and `bin/usque` from the packaging scripts.
+> One thing did need a migration: `0024` converts a stored `warp_profiles.engine = 'usque'` to
+> `xray`, because the row's secrets are an account Xray renders and deleting it would discard a
+> registration. The configuration keys are gone from the struct and are silently ignored on load —
+> the "no data migration" above still holds for a node, and for the file it holds in the sense that
+> no value has to be rewritten.
 
 **6. The retired catalogue's CHECK is widened by a rebuild.** `0015` pinned
 `masque → usque`; SQLite cannot alter a CHECK, so `0023` creates a new `warp_profiles`, copies every

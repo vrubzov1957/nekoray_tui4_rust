@@ -52,8 +52,6 @@ use neko_runtime::warp::profile::{
     WarpSecrets, WireGuardMaterial, attempts_for, without_quic_over_hop,
 };
 use neko_runtime::warp::profile_store::ProfileStore;
-#[allow(deprecated)]
-use neko_runtime::warp::resolver::{UsqueInfo, UsqueResolver};
 use neko_runtime::warp::sni::{SniInputs, SniSource, auto_candidates, resolve as resolve_sni};
 use neko_runtime::warp::spec::render_for;
 use neko_runtime::warp::{RegisterOptions, WgRegistration, probe, register, register_wg};
@@ -84,19 +82,12 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// What the actor needs that is not the process it owns.
 ///
-/// A struct rather than four parameters, because the actor is spawned once and the caller should not
-/// have to remember which of them may be absent: `release_mode` belongs to the binary, not to the
-/// caller.
+/// A struct rather than a parameter list, because the actor is spawned once and the caller should
+/// not have to remember which of them may be absent: `release_mode` belongs to the binary, not to
+/// the caller.
 pub struct WarpEngineContext {
     pub paths: AppPaths,
-    /// How the legacy `usque` engine is found — deprecated (`ADR-0203`), kept for the transitional
-    /// `warp_masque_engine = "usque"` rollback and removed with it.
-    #[allow(deprecated)]
-    pub resolver: UsqueResolver,
-    /// How `xray` is found: the WireGuard engine (`ADR-0099`).
-    ///
-    /// Both are here because a node's transport decides which one runs, and the actor is what starts
-    /// it — so the actor, not a caller, must be able to resolve either.
+    /// How `xray` is found — the one engine both transports run on since `ADR-0203`.
     pub xray: XrayResolver,
     pub cfg: AppConfig,
 }
@@ -254,20 +245,6 @@ impl WarpEngineHandle {
         Self { tx, ctx: shared }
     }
 
-    /// Where `usque` is and what it says it is.
-    ///
-    /// Asked of the resolver on demand rather than cached, because the version probe is a **process
-    /// spawn** and the acquire surface asks for it once per command.
-    #[must_use]
-    #[allow(deprecated)]
-    pub fn engine_info(&self) -> Option<UsqueInfo> {
-        self.ctx
-            .resolver
-            .resolve_optional(&self.ctx.cfg)
-            .ok()
-            .flatten()
-    }
-
     /// Bring one node's sidecar up and answer **the port it bound**.
     ///
     /// The port is the actor's answer, not the caller's, and that is the fix of `ADR-0118`: a node's
@@ -392,35 +369,6 @@ fn actor_gone() -> PublicError {
     .detail("another runtime owns the sidecar, or this one is shutting down")
 }
 
-/// One of the two engine binaries, resolved and ready to be spawned.
-///
-/// A small enum rather than a `PathBuf` because the version is worth keeping in a log line: "the
-/// `WireGuard` engine is 26.3.27" is a sentence that only means something with both halves.
-#[derive(Debug, Clone)]
-#[allow(deprecated)]
-enum BinaryInfo {
-    Usque(UsqueInfo),
-    Xray(XrayInfo),
-}
-
-impl BinaryInfo {
-    fn path(&self) -> &Path {
-        #[allow(deprecated)]
-        match self {
-            Self::Usque(info) => &info.path,
-            Self::Xray(info) => &info.path,
-        }
-    }
-
-    fn describe(&self) -> String {
-        #[allow(deprecated)]
-        match self {
-            Self::Usque(info) => format!("usque {}", info.version),
-            Self::Xray(info) => format!("xray {}", info.version),
-        }
-    }
-}
-
 /// One node's live sidecar.
 ///
 /// The variant and the port travel with the process because both are per-node facts: the variant is
@@ -497,15 +445,8 @@ struct Actor {
     /// start-up is a real state and refusing to look again would make an installation the user just
     /// completed require a restart.
     ///
-    /// Deprecated (`ADR-0203`): only the transitional `usque` rollback fills it.
-    #[allow(deprecated)]
-    binary: Option<UsqueInfo>,
-    /// The `WireGuard` engine, cached the same way and for the same reason as [`Self::binary`].
-    ///
-    /// It was **not** cached, and the asymmetry was the defect: the `Xray` arm re-ran the resolver —
-    /// a `canonicalize` and a blocking `xray version` spawn — on *every* `up_spec`, while the `Usque`
-    /// arm paid for its probe once. So a WARP node registered as `WireGuard` spawned a process on the
-    /// connect path every time it was started: a cost on the keystroke, and a blocking call on a
+    /// Cached because the probe is a `canonicalize` and a blocking `xray version` spawn: re-running
+    /// it on *every* `up_spec` would put a process spawn on the keystroke and a blocking call on a
     /// worker thread that is supposed to be running the async runtime.
     xray: Option<XrayInfo>,
     /// The variant that last tunnelled, per node — `warp_state.last_ok_variant`, brought back as one
@@ -531,7 +472,6 @@ struct Actor {
 }
 
 impl Actor {
-    #[allow(deprecated)]
     fn new(ctx: Arc<WarpEngineContext>) -> Self {
         match startup_reconcile(&ctx.paths) {
             StartupReconcile::Sweep => {
@@ -553,15 +493,13 @@ impl Actor {
                 "the runtime owner could not be read; the WARP orphan sweep was skipped"
             ),
         }
-        let binary = ctx.resolver.resolve_optional(&ctx.cfg).ok().flatten();
-        // The second engine is resolved here too, and not lazily on the first WireGuard connect: the
-        // whole point of the cache is that no connect pays for a process spawn, and a lazy first fill
-        // would move that cost onto exactly the keystroke this exists to keep free.
+        // Resolved here, not lazily on the first connect: the whole point of the cache is that no
+        // connect pays for a process spawn, and a lazy first fill would move that cost onto exactly
+        // the keystroke this exists to keep free.
         let xray = ctx.xray.resolve_optional(&ctx.cfg).ok().flatten();
         Self {
             ctx,
             running: std::collections::HashMap::new(),
-            binary,
             xray,
             last_ok: std::collections::HashMap::new(),
             last_ok_sni: std::collections::HashMap::new(),
@@ -582,53 +520,23 @@ impl Actor {
         std::net::SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    /// The engine binary for `engine`, re-resolving once so a binary installed after start-up is
-    /// found.
+    /// The engine binary, re-resolving once so a binary installed after start-up is found.
     ///
-    /// Both transports are Xray's since `ADR-0203`. The `Usque` arm survives one release behind
-    /// `AppConfig::warp_masque_engine`: it is the rollback path the migration guide asks for, and a
-    /// machine that has no `usque` is perfectly able to run a MASQUE node (the Xray arm is the
-    /// default).
-    #[allow(deprecated)]
-    fn binary(&mut self, engine: neko_domain::WarpEngineKind) -> Result<BinaryInfo, PublicError> {
-        match engine {
-            neko_domain::WarpEngineKind::Usque => {
-                if self.binary.is_none() {
-                    self.binary = self
-                        .ctx
-                        .resolver
-                        .resolve_optional(&self.ctx.cfg)
-                        .ok()
-                        .flatten();
-                }
-                self.binary.clone().map(BinaryInfo::Usque).ok_or_else(|| {
-                    PublicError::new(
-                        ErrorCode::WarpEngineUnavailable,
-                        "the legacy WARP engine (usque) is not installed",
-                    )
-                    .detail(
-                        "`warp_masque_engine = \"usque\"` asks for the previous release's renderer; \
-                         either install it (`just usque`, or `usque_path` in the configuration) or \
-                         remove the setting to use Xray, which is the product's own path",
-                    )
-                })
-            }
-            neko_domain::WarpEngineKind::Xray => {
-                if self.xray.is_none() {
-                    self.xray = self.ctx.xray.resolve_optional(&self.ctx.cfg).ok().flatten();
-                }
-                self.xray.clone().map(BinaryInfo::Xray).ok_or_else(|| {
-                    PublicError::new(
-                        ErrorCode::WarpEngineUnavailable,
-                        "the WARP engine (xray) is not installed",
-                    )
-                    .detail(
-                        "a WARP node of either transport runs through bin/xray; install the release \
-                         bundle, or point `xray_path` at the binary in the configuration",
-                    )
-                })
-            }
+    /// Both transports are Xray's since `ADR-0203`, so there is one binary to resolve.
+    fn engine(&mut self) -> Result<XrayInfo, PublicError> {
+        if self.xray.is_none() {
+            self.xray = self.ctx.xray.resolve_optional(&self.ctx.cfg).ok().flatten();
         }
+        self.xray.clone().ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::WarpEngineUnavailable,
+                "the WARP engine (xray) is not installed",
+            )
+            .detail(
+                "a WARP node of either transport runs through bin/xray; install the release \
+                 bundle, or point `xray_path` at the binary in the configuration",
+            )
+        })
     }
 
     /// Bring one node's sidecar up, trying variants in the order §7.2 prescribes.
@@ -808,7 +716,6 @@ impl Actor {
     }
 
     /// The shared start loop: secrets in, one sidecar out, every attempt measured.
-    #[allow(deprecated)]
     async fn up_inner(
         &mut self,
         key: &str,
@@ -817,21 +724,15 @@ impl Actor {
         hop: Option<&ChainHop>,
         snis: &[String],
     ) -> Result<(), PublicError> {
-        // A MASQUE node is rendered by Xray (`ADR-0203`) unless the transitional flag asks for the
-        // previous release's engine. The choice is a property of the *rendering*, not of the badge:
-        // a legacy `Mu` row follows it too.
-        let masque_engine = match secrets {
-            WarpSecrets::Masque(_) => self.ctx.cfg.masque_engine(),
-            WarpSecrets::WireGuard(_) => neko_domain::WarpEngineKind::Xray,
-        };
-        let binary = self.binary(masque_engine)?;
+        // Both transports are rendered by Xray (`ADR-0203`); a legacy `Mu` row takes the same path.
+        let engine = self.engine()?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
         // them: a log that says "could not parse config" without saying which engine produced it is
         // half a diagnostic (the same class as `ADR-0094`'s dropped stderr, one layer up).
         tracing::debug!(
             target: "warp",
             node = %key,
-            engine = %binary.describe(),
+            engine = %format!("xray {}", engine.version),
             port,
             "starting the WARP sidecar"
         );
@@ -872,15 +773,7 @@ impl Actor {
                 } else {
                     label.clone()
                 };
-                let launch = match render_for(
-                    secrets,
-                    &attempt,
-                    port,
-                    &paths.config,
-                    hop,
-                    sni,
-                    masque_engine,
-                ) {
+                let launch = match render_for(secrets, &attempt, port, &paths.config, hop, sni) {
                     Ok(launch) => launch,
                     Err(error) => {
                         // The same shape as a start that failed: a launch that cannot be rendered
@@ -892,7 +785,7 @@ impl Actor {
                     }
                 };
                 let cancellation = CancellationToken::new();
-                match RunningWarp::start(binary.path(), &launch, port, paths.clone(), cancellation)
+                match RunningWarp::start(&engine.path, &launch, port, paths.clone(), cancellation)
                     .await
                 {
                     Ok(running) => {
@@ -1089,10 +982,10 @@ pub struct WarpProfileAdded {
 
 /// What `GET /v1/warp` reports: whether this machine can acquire, and what it has acquired.
 ///
-/// Four facts, and none of them is a subsystem state: there is no phase, no variant and no port,
-/// because a WARP node's phase is the plan's and its port is chosen per start. What a caller needs
-/// before opening the modal is "is there a group to put a node in, how many are in it, and are the
-/// two engines this build can drive actually installed".
+/// None of these is a subsystem state: there is no phase, no variant and no port, because a WARP
+/// node's phase is the plan's and its port is chosen per start. What a caller needs before opening
+/// the modal is "is there a group to put a node in, how many are in it, and is the engine this build
+/// drives actually installed".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WarpStatus {
     /// The labelled group, when one exists.
@@ -1101,14 +994,14 @@ pub struct WarpStatus {
     pub nodes: usize,
     /// Whether `xray` — the engine behind both transports since `ADR-0203` — resolves here.
     pub wireguard_engine: bool,
-    /// Whether the engine a MASQUE node would actually run under resolves here.
+    /// Whether the engine a MASQUE node runs under resolves here.
     ///
-    /// With the product's path this is the same answer as [`Self::wireguard_engine`], because both
-    /// transports are Xray. It stays a separate field because the transitional
-    /// `warp_masque_engine = "usque"` makes the two answers differ, and a caller that wants to know
-    /// "can this machine acquire a MASQUE node" must not have to read the configuration itself.
+    /// The same answer as [`Self::wireguard_engine`], because both transports are Xray since
+    /// `ADR-0203`. It stays a separate field so a caller asking "can this machine acquire a MASQUE
+    /// node" reads one boolean rather than a transport-to-engine mapping.
     pub masque_engine: bool,
-    /// The engine a MASQUE node runs under on this machine: `xray` or `usque`.
+    /// The engine a MASQUE node runs under on this machine. Always `xray`; a string rather than an
+    /// enum so an older reader can compare it without depending on this crate's types.
     pub masque_engine_kind: String,
     /// The TLS server name a newly started MASQUE node would present (`ADR-0203`).
     pub masque_sni: String,
@@ -1135,10 +1028,6 @@ pub struct WarpAcquire {
     /// The **legacy** per-profile secrets directory, for the same reason and with the same lifetime:
     /// the fold reads it, and then it is deleted.
     profiles: ProfileStore,
-    /// The deprecated `usque` resolver — the transitional engine, removed with the flag
-    /// (`ADR-0203`).
-    #[allow(deprecated)]
-    resolver: UsqueResolver,
     xray: XrayResolver,
     cfg: AppConfig,
 }
@@ -1154,14 +1043,7 @@ impl std::fmt::Debug for WarpAcquire {
 impl WarpAcquire {
     /// The surface over these handles.
     #[must_use]
-    #[allow(deprecated)]
-    pub fn new(
-        paths: AppPaths,
-        db: DbHandle,
-        resolver: UsqueResolver,
-        xray: XrayResolver,
-        cfg: AppConfig,
-    ) -> Self {
+    pub fn new(paths: AppPaths, db: DbHandle, xray: XrayResolver, cfg: AppConfig) -> Self {
         let accounts = AccountStore::new(paths.warp_account_file());
         let profiles = ProfileStore::new(paths.warp_profiles_dir());
         Self {
@@ -1169,7 +1051,6 @@ impl WarpAcquire {
             db,
             accounts,
             profiles,
-            resolver,
             xray,
             cfg,
         }
@@ -1181,19 +1062,15 @@ impl WarpAcquire {
     ///
     /// Whatever the database reports. An engine that does not resolve is **not** an error: "xray is
     /// not installed" is the answer the caller asked for, not a failure to answer.
-    #[allow(deprecated)]
     pub async fn status(&self) -> Result<WarpStatus, PublicError> {
         let groups = self.db.list_groups().await?;
         let labelled = groups.iter().find(|group| group.warp_label);
+        // One binary for both transports since `ADR-0203`: a MASQUE node is exactly as available as a
+        // WireGuard one. The two report fields stay so an older client keeps reading a shape it knows.
         let xray = self
             .xray
             .resolve_optional(&self.cfg)
             .is_ok_and(|found| found.is_some());
-        let usque = self
-            .resolver
-            .resolve_optional(&self.cfg)
-            .is_ok_and(|found| found.is_some());
-        let engine = self.cfg.masque_engine();
         let sni = resolve_sni(SniInputs {
             profile: None,
             environment: self.cfg.warp_masque_sni_env.as_deref(),
@@ -1205,11 +1082,8 @@ impl WarpAcquire {
             group_id: labelled.map(|group| group.id),
             nodes: labelled.map_or(0, |group| group.server_count as usize),
             wireguard_engine: xray,
-            masque_engine: match engine {
-                neko_domain::WarpEngineKind::Xray => xray,
-                neko_domain::WarpEngineKind::Usque => usque,
-            },
-            masque_engine_kind: engine.as_str().to_owned(),
+            masque_engine: xray,
+            masque_engine_kind: neko_domain::warp::WarpEngineKind::Xray.as_str().to_owned(),
             masque_sni_warning: neko_runtime::warp::sni::is_cloudflare_name(&sni.name).then(|| {
                 format!(
                     "the MASQUE SNI {} is a Cloudflare name; many providers cut it. Set \

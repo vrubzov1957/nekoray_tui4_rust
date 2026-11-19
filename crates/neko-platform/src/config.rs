@@ -53,38 +53,6 @@ pub struct AppConfig {
     pub update_channel: UpdateChannel,
     pub sing_box_path: Option<String>,
     pub xray_path: Option<String>,
-    /// Where the WARP engine (`usque`) is, when it is not the bundled one.
-    ///
-    /// Deprecated (`ADR-0203`): MASQUE runs on the Xray sidecar and nothing resolves `usque` unless
-    /// `warp_masque_engine = "usque"` explicitly asks for the transitional renderer. Scheduled for
-    /// removal together with [`Self::warp_masque_engine`] in the release after `0.1.74`.
-    ///
-    /// `serde-default`, so a configuration file written before WARP existed loads unchanged. The
-    /// resolution order is this field, then `<install_root>/bin/usque[.exe]`, then — in development
-    /// builds only — `NEKOTUI_USQUE`; a release build does not search `PATH`, for the same reason
-    /// ADR-0015 decision 7 gives for Xray: a binary that happens to be on `PATH` is not a binary whose
-    /// digest was pinned in `upstream/usque.toml`.
-    #[serde(default)]
-    #[deprecated(
-        since = "0.1.74",
-        note = "MASQUE runs on Xray (`ADR-0203`); `usque` is removed in the next release"
-    )]
-    pub usque_path: Option<String>,
-    /// Which engine renders a MASQUE node (`ADR-0203`).
-    ///
-    /// `None` — every file written before iteration 74 — means `xray`, the product's path. `usque`
-    /// keeps the previous release's renderer alive for one release so a rollback is a configuration
-    /// change rather than a downgrade. It is **not** what the badge says: `Mu` is a legacy label, not
-    /// "runs under usque".
-    ///
-    /// Deprecated: the field and the engine it can name are removed in the release after `0.1.74`;
-    /// see [`neko_domain::warp::WarpEngineKind::Usque`]'s removal checklist.
-    #[serde(default)]
-    #[deprecated(
-        since = "0.1.74",
-        note = "drop this setting to run MASQUE on Xray; the usque rollback is removed next release"
-    )]
-    pub warp_masque_engine: Option<neko_domain::warp::WarpEngineKind>,
     /// The TLS server name a MASQUE node presents, when the node itself does not name one.
     ///
     /// One of the four levels `neko_runtime::warp::sni` documents; `auto` means "walk
@@ -148,7 +116,6 @@ pub struct AppConfig {
     pub restore_note: Option<String>,
 }
 impl Default for AppConfig {
-    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             schema_version: 1,
@@ -159,8 +126,6 @@ impl Default for AppConfig {
             update_channel: UpdateChannel::Stable,
             sing_box_path: None,
             xray_path: None,
-            usque_path: None,
-            warp_masque_engine: None,
             warp_masque_sni: None,
             warp_masque_sni_candidates: Vec::new(),
             applied_defaults_format: None,
@@ -347,21 +312,6 @@ impl AppConfig {
             .map(|value| value.trim().to_owned())
             .filter(|v| !v.is_empty());
         Ok(self)
-    }
-
-    /// The engine a MASQUE node is rendered by on this run.
-    ///
-    /// Deprecated with the setting it reads (`ADR-0203`): the answer is `Xray` for every
-    /// installation that does not deliberately ask for the transitional rollback.
-    #[must_use]
-    #[deprecated(
-        since = "0.1.74",
-        note = "MASQUE runs on Xray; read `WarpEngineKind::Xray` directly (ADR-0203)"
-    )]
-    #[allow(deprecated)]
-    pub fn masque_engine(&self) -> neko_domain::warp::WarpEngineKind {
-        self.warp_masque_engine
-            .unwrap_or(neko_domain::warp::WarpEngineKind::Xray)
     }
 
     /// The configuration with `NEKOTUI_RESTORE` applied, if the environment sets it.
@@ -640,6 +590,54 @@ mod tests {
                 .warp_masque_sni_env,
             None,
             "a blank variable means 'not set', not an empty name"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The upgrade path from a build that still carried the second WARP engine (`ADR-0207`).
+    ///
+    /// `0.1.74` and `0.1.75` could write `usque_path` and `warp_masque_engine`. Both keys are gone
+    /// from the struct, and the loader deliberately does not deny unknown fields: refusing to start
+    /// over a setting that described a removed rollback would trade a wrong preference for a product
+    /// that does not open. The rest of the file must still load, and the two keys must be the **only**
+    /// thing that changed — a forgotten field would silently reset a port or a mode.
+    ///
+    /// The second half is the type-level removal: `AppConfig` no longer serializes either key, so a
+    /// build that writes the file cannot reintroduce a setting nothing reads.
+    #[test]
+    fn a_configuration_from_the_release_with_the_second_engine_loads() {
+        let (paths, root) = scratch_paths("config-second-engine");
+        AppConfig {
+            socks_port: 3055,
+            effects: EffectsMode::Off,
+            warp_masque_sni: Some("yandex.ru".to_owned()),
+            ..AppConfig::default()
+        }
+        .store(&paths)
+        .expect("store a configuration written by the previous release");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.config_file()).expect("read back"))
+                .expect("valid JSON");
+        raw["usque_path"] = serde_json::json!("/opt/nekotui/bin/usque");
+        raw["warp_masque_engine"] = serde_json::json!("usque");
+        std::fs::write(
+            paths.config_file(),
+            serde_json::to_vec_pretty(&raw).expect("encode"),
+        )
+        .expect("write the two removed keys");
+
+        let loaded = AppConfig::load_or_create(&paths).expect("a file from 0.1.75 must load");
+        assert_eq!(
+            loaded.socks_port, 3055,
+            "the removed keys cost nothing else"
+        );
+        assert_eq!(loaded.effects, EffectsMode::Off);
+        assert_eq!(loaded.warp_masque_sni.as_deref(), Some("yandex.ru"));
+
+        let written = serde_json::to_value(AppConfig::default()).expect("serialize");
+        assert!(
+            written.get("usque_path").is_none() && written.get("warp_masque_engine").is_none(),
+            "the removed settings must not be written back: {written}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

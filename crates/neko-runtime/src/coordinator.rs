@@ -11,12 +11,6 @@ use crate::{
         ZapretEngineSlot, ZapretPlacement,
     },
 };
-// The resolved WARP engine, imported separately from the group above because an attribute on a
-// nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`.
-// Only `spawn`'s parameter and `apply`'s single `process_path` push need it; both are gated too.
-#[cfg(feature = "warp")]
-#[allow(deprecated)]
-use crate::warp::UsqueInfo;
 use neko_domain::{
     AppliedChain, AppliedConnection, AppliedRuntime, ChainRoute, ChainSnapshot, DesiredRuntime,
     Endpoint, ErrorCode, InstanceId, ObservedRuntime, ObservedSlot, Profile, PublicError,
@@ -115,26 +109,11 @@ impl RuntimeManager {
     /// the same reason `sing_box` and `xray` are: the actor owns the *process*, not the search for
     /// the binary, and the search is the one part that must not be repeated per apply.
     #[allow(clippy::too_many_arguments)]
-    #[allow(deprecated)]
     #[must_use]
     pub fn spawn(
         paths: AppPaths,
         sing_box: SingBoxInfo,
         xray: Option<XrayInfo>,
-        // The WARP engine, resolved once by the binary exactly as Xray is (handbook §13.2). `None`
-        // when nothing is installed, which is an ordinary state: the TUN rule then names one process
-        // fewer, and `warp up` answers `WarpEngineUnavailable` with its own remedy.
-        //
-        // `cfg`-gated rather than replaced by a placeholder (`ADR-0084`): with the feature off there
-        // is no engine to resolve and no `warp up` to answer, so the honest signature has one
-        // parameter fewer. The three call sites in `bins/*` gate the argument the same way.
-        //
-        // Deprecated (`ADR-0203`): MASQUE runs through Xray, whose path is already in the TUN rule's
-        // process list. This slot only keeps the transitional `usque` rollback excluded from the
-        // tunnel and is removed with `UsqueResolver`.
-        #[cfg(feature = "warp")]
-        #[allow(deprecated)]
-        warp: Option<UsqueInfo>,
         zapret_engines: ZapretEngineResolver,
         // Where the raw-tier engine lives on the one platform that has a choice (D1): an embedded
         // runtime's daemon is its child, a daemon runtime's is the installed service. Ignored off
@@ -192,8 +171,6 @@ impl RuntimeManager {
                                     &paths,
                                     &sing_box,
                                     xray.as_ref(),
-                                    #[cfg(feature = "warp")]
-                                    warp.as_ref(),
                                     &mut primary,
                                     &mut primary_xray,
                                     &mut tun,
@@ -1085,13 +1062,10 @@ fn apply_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(deprecated)]
 async fn apply(
     paths: &AppPaths,
     sing: &SingBoxInfo,
     xray: Option<&XrayInfo>,
-    // Gated with `spawn`'s parameter, which is the only place it is produced (`ADR-0084`).
-    #[cfg(feature = "warp")] warp: Option<&UsqueInfo>,
     primary: &mut Option<RunningSlot>,
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
@@ -1265,19 +1239,10 @@ async fn apply(
     if let Some(info) = xray {
         runtime_process_paths.push(info.path.to_string_lossy().into_owned());
     }
-    // Handbook §13.3, and the **only** WARP code in this file (rule §22.15): the sidecar dials out
-    // directly, so it must be in the TUN rule's `process_path` list beside sing-box, xray and this
-    // process. Without it, `Primary = WARP` with TUN on would route the tunnel's own packets back
-    // into the tunnel.
-    //
-    // The rule §22.15 budget is spent on one `push` and this is it — gating the whole block is what
-    // keeps that sentence true in the configuration where the sidecar cannot exist at all
-    // (`ADR-0084`). The `process_path` list itself, and `compile_plan`'s handling of it, are
-    // unconditional: they are the TUN rule's, not WARP's.
-    #[cfg(feature = "warp")]
-    if let Some(warp) = warp {
-        runtime_process_paths.push(warp.path.to_string_lossy().into_owned());
-    }
+    // Handbook §13.3: the sidecar dials out directly, so it must be in the TUN rule's
+    // `process_path` list beside sing-box and this process. Without it, `Primary = WARP` with TUN on
+    // would route the tunnel's own packets back into the tunnel. Since `ADR-0203` the sidecar **is**
+    // Xray, whose path is pushed above, so there is no second engine to name here (`ADR-0207`).
     if let Ok(current_exe) = std::env::current_exe() {
         runtime_process_paths.push(current_exe.to_string_lossy().into_owned());
     }

@@ -1,7 +1,16 @@
 # ADR-0078: The WARP account is ten measured fields, and registration is our own HTTP client
 
-Status: Accepted
+Status: Accepted for the account contract; **superseded in part** by `ADR-0203` and `ADR-0207`
+where the engine contract is concerned.
 Date: 2026-10-05
+
+> **Superseded in part (iteration 76, `ADR-0207`).** Decisions 1 and 5 below describe the account
+> file as the document `usque` reads, and decision 5 names the binary this product pinned and shipped.
+> Since `ADR-0203` MASQUE is rendered by the Xray sidecar, and `ADR-0207` removed `usque`, its
+> resolver, its binary and the two settings that selected it. What remains true, and is why this ADR
+> is still cited, is the **wire shape**: the ten measured fields, their encodings, and the
+> registration protocol. The file is now legacy input to the one-shot fold, not a live engine's
+> configuration.
 
 Relates to: the zapret2 + WARP foundation handbook
 (`docs/architecture/nekors-zapret2-implementation-foundation-handbook-v1.md`) §5 (W-1), §6.2, §6.3, §8.3,

@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_named_secret_is_blanked_at_any_depth_and_whitespace_is_kept() {
-        // The real risk is a secret nested inside `config`, and the real text is `usque`'s own
+        // The real risk is a secret nested inside `config`, and the real text is an engine's own
         // pretty-printed output rather than something this crate produced.
         let body = format!(
             "{{\n  \"account\": {{\n    \"private_key\": \"{}\",\n    \"license\": \"warp-plus-key\",\n    \"id\": \"abc\"\n  }}\n}}",
@@ -322,10 +322,10 @@ mod tests {
     fn a_long_base64_run_is_blanked_even_without_a_key_name() {
         // The body quoted after a parse failure may have no key name at all, and a PEM-ish blob the
         // engine prints at startup is exactly that case.
-        let line = format!("usque: loaded key {} for endpoint", token(3));
+        let line = format!("engine: loaded key {} for endpoint", token(3));
         let redacted = redact(&line);
         assert!(!redacted.contains(&token(3)));
-        assert!(redacted.starts_with("usque: loaded key "));
+        assert!(redacted.starts_with("engine: loaded key "));
         assert!(redacted.ends_with(" for endpoint"));
     }
 

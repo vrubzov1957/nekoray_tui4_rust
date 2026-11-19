@@ -45,9 +45,6 @@ use neko_store::{DbHandle, SpeedSample, StoredServer, SystemProxyPersistedState}
 use crate::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle, WarpProfileAdded, WarpSetup};
 #[cfg(feature = "warp")]
 use neko_domain::WarpTunnelKind;
-#[cfg(feature = "warp")]
-#[allow(deprecated)]
-use neko_runtime::warp::resolver::UsqueResolver;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -212,24 +209,14 @@ pub struct AppServiceConfig {
     /// name a runtime that resolves to nothing and see the machine a runtime-free user has, rather
     /// than reaching the developer's live daemon (`ADR-0150`, `Carrier::detect_with`).
     pub zapret_runtime: Option<String>,
-    /// How `usque` is found (handbook §13.2).
+    /// How `xray` is found — the engine behind **both** WARP transports (`ADR-0099`, `ADR-0203`).
     ///
     /// Passed in rather than built here for the same reason `RuntimeManager::spawn` takes
     /// `sing_box`/`xray`: the install root and `release_mode` are properties of the **binary**, and a
     /// control layer that re-derived them would be a second source of truth for "is this a release".
     ///
-    /// Gated with the rest of the subsystem (`ADR-0084`). The three binaries build this struct, so
-    /// the same `cfg` appears on the field they fill in — a struct whose fields depend on a feature
-    /// is the cost of not shipping a resolver for a subsystem that is compiled out.
-    #[cfg(feature = "warp")]
-    #[allow(deprecated)]
-    pub warp_resolver: UsqueResolver,
-    /// How `xray` is found — the **WireGuard** engine (`ADR-0099`).
-    ///
-    /// The same shape as `warp_resolver` and for the same reason, but it is a separate field because
-    /// the two are different binaries: WARP's WireGuard path rides the Xray that already ships with
-    /// the product, and a resolver that answered "which engine do I start" from one search would
-    /// make the WireGuard profile depend on `usque` being installed.
+    /// Gated with the rest of the subsystem (`ADR-0084`): a struct whose fields depend on a feature is
+    /// the cost of not shipping a resolver for a subsystem that is compiled out.
     #[cfg(feature = "warp")]
     pub warp_xray_resolver: neko_runtime::XrayResolver,
 }
@@ -252,7 +239,7 @@ pub(crate) struct Inner {
     /// [`WarpAcquire`] is built per call the way every other service here is.
     ///
     /// Gated with the subsystem it owns (`ADR-0084`). Note the asymmetry with [`Inner::cfg`]'s
-    /// `warp_resolver`: that one is a *fact the binary resolved*, this one is the *process*.
+    /// `warp_xray_resolver`: that one is a *fact the binary resolved*, this one is the *process*.
     #[cfg(feature = "warp")]
     warp: WarpEngineHandle,
     pub(crate) events: EventHub,
@@ -374,12 +361,11 @@ impl AppService {
         //
         // Gated with the subsystem (`ADR-0084`): with the feature off there is no actor to spawn and
         // no `warp` field to fill, so the `let` and the field initialiser carry the same `cfg`. The
-        // process is not started lazily anywhere — a WARP-free build has no code path that starts
-        // `usque` at all.
+        // process is not started lazily anywhere — a WARP-free build has no code path that starts the
+        // sidecar at all.
         #[cfg(feature = "warp")]
         let warp = WarpEngineHandle::spawn(WarpEngineContext {
             paths: cfg.paths.clone(),
-            resolver: cfg.warp_resolver.clone(),
             xray: cfg.warp_xray_resolver.clone(),
             cfg: cfg.app_config.clone(),
         });
@@ -5936,7 +5922,6 @@ impl AppService {
         WarpAcquire::new(
             self.inner.cfg.paths.clone(),
             self.inner.db.clone(),
-            self.inner.cfg.warp_resolver.clone(),
             self.inner.cfg.warp_xray_resolver.clone(),
             self.inner.cfg.app_config.clone(),
         )
@@ -5959,9 +5944,9 @@ impl AppService {
     ///
     /// # Errors
     ///
-    /// Whatever the actor reports — including [`ErrorCode::WarpEngineUnavailable`] when the node's
-    /// engine is not installed, which is the answer a connect to a `WGx`/`Mu` node on a machine
-    /// without `xray` or `usque` should give.
+    /// Whatever the actor reports — including [`ErrorCode::WarpEngineUnavailable`] when the engine is
+    /// not installed, which is the answer a connect to a `WGx`/`Mu` node on a machine without `xray`
+    /// should give.
     #[cfg(feature = "warp")]
     async fn ensure_sidecar_for(
         &self,
