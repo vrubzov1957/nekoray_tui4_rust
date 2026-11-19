@@ -1417,10 +1417,28 @@ impl AppService {
         expected_revision: u64,
         token: String,
     ) -> Result<neko_domain::ImportApplyResult, PublicError> {
+        // The destination rule for imported WireGuard/AmneziaWG nodes is the backend's, not the
+        // TUI's (ADR-0206). The WARP group's rows are acquired devices with a provenance the
+        // acquisition flow owns, and a zapret group is the raw tier's storage partition: neither is
+        // a place a pasted or dropped `.conf` may land. `peek` leaves the preview for a retry after
+        // the user selects an ordinary group.
+        let groups = self.inner.db.list_groups().await?;
+        if let Some(group) = groups.iter().find(|group| group.id == group_id)
+            && (group.warp_label || group.kind == GroupKind::Zapret)
+            && self.inner.imports.carries_wgx(token.clone()).await?
+            && let Some(error) = wgx_import_destination_refusal(true, group)
+        {
+            return Err(error);
+        }
         let preview = self.inner.imports.take(token).await?;
         let found = preview.found;
         let invalid = preview.invalid.len();
         let input_dupes = preview.duplicates_in_input;
+        // One node is a node, not a subscription list. A local file that yields a single server —
+        // a `.conf`, a `.vpn` with one connection, a one-outbound Xray JSON — goes to the selected
+        // group like pasted text; the source branch would wrap it in a subscription group named
+        // after the file (ADR-0206). A multi-node file is still a list and keeps that behaviour.
+        let single_node_file = is_single_node_file(preview.source_kind, preview.servers.len());
         let source_url = preview.source_url.clone();
         let source_kind = preview.source_kind;
         let source_name = preview
@@ -1431,6 +1449,7 @@ impl AppService {
 
         if let Some(source_url) = source_url.filter(|url| !url.trim().is_empty())
             && matches!(source_kind, Some(SourceKind::Url | SourceKind::File))
+            && !single_node_file
         {
             let servers = preview
                 .servers
@@ -8052,6 +8071,44 @@ fn with_primary(
     conns
 }
 
+/// Whether a preview is one file-backed node rather than a subscription list.
+///
+/// A path is not a subscription URL: a file that holds one server is a node the user asked to add
+/// to the group they are looking at. A file with many servers is a list and keeps the source-import
+/// path (a group refreshable from that path). A URL is always a subscription, even when it answers
+/// with one server, because its value is the refresh.
+fn is_single_node_file(source_kind: Option<SourceKind>, servers: usize) -> bool {
+    source_kind == Some(SourceKind::File) && servers == 1
+}
+
+/// The destination rule for a preview that carries a `Wgx` draft (ADR-0206).
+///
+/// The WARP group is the acquisition catalogue (`a` writes its rows, with the device identity the
+/// flow registered) and a zapret group is the raw tier's storage partition. A `.conf` or a
+/// `wireguard://` link is an ordinary imported server, so its home is an ordinary group. The
+/// function is separate from [`AppService::apply_import`] so the rule is testable without a
+/// database or a live runtime.
+fn wgx_import_destination_refusal(carries_wgx: bool, group: &GroupSummary) -> Option<PublicError> {
+    if !carries_wgx || !(group.warp_label || group.kind == GroupKind::Zapret) {
+        return None;
+    }
+    Some(
+        PublicError::new(
+            ErrorCode::InvalidArgument,
+            "a WireGuard/AmneziaWG profile cannot be imported into this group",
+        )
+        .detail(format!(
+            "`{}` is the {}, so choose an ordinary group as the destination",
+            group.name,
+            if group.warp_label {
+                "WARP group — `a` acquires its nodes"
+            } else {
+                "zapret group — it holds strategies, not servers"
+            }
+        )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8065,6 +8122,62 @@ mod tests {
             primary,
             share_lan: false,
         }
+    }
+
+    fn summary_group(kind: GroupKind, warp_label: bool, name: &str) -> GroupSummary {
+        GroupSummary {
+            id: GroupId::new(),
+            name: name.to_owned(),
+            kind,
+            revision: 1,
+            server_count: 0,
+            zapret_strategy_count: 0,
+            warp_label,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// A one-node local file is a node, not a subscription. A multi-node file and a URL keep the
+    /// source-import behaviour.
+    #[test]
+    fn a_one_node_local_file_is_not_a_subscription() {
+        assert!(is_single_node_file(Some(SourceKind::File), 1));
+        assert!(!is_single_node_file(Some(SourceKind::File), 2));
+        assert!(!is_single_node_file(Some(SourceKind::Url), 1));
+        assert!(!is_single_node_file(Some(SourceKind::Clipboard), 1));
+    }
+
+    /// The WARP and zapret groups refuse an imported WireGuard/AmneziaWG node; an ordinary group
+    /// accepts it (ADR-0206). The rule is about the **destination**, so a preview without a `Wgx`
+    /// draft is never refused by this check.
+    #[test]
+    fn a_wgx_draft_is_refused_only_by_the_warp_and_zapret_groups() {
+        let ordinary = summary_group(GroupKind::Manual, false, "ordinary");
+        assert!(
+            wgx_import_destination_refusal(true, &ordinary).is_none(),
+            "an ordinary group is the destination this path exists for"
+        );
+
+        let warp = summary_group(GroupKind::Manual, true, "WARP");
+        assert!(
+            wgx_import_destination_refusal(false, &warp).is_none(),
+            "a preview without a Wgx draft is not refused"
+        );
+        let error =
+            wgx_import_destination_refusal(true, &warp).expect("the WARP group refuses the node");
+        assert!(
+            error.message.contains("cannot be imported"),
+            "{}",
+            error.message
+        );
+        assert!(error.detail.unwrap_or_default().contains("WARP group"));
+
+        let zapret = summary_group(GroupKind::Zapret, false, "zapret");
+        let error = wgx_import_destination_refusal(true, &zapret).expect("zapret refuses");
+        assert!(error.detail.unwrap_or_default().contains("zapret group"));
     }
 
     /// P0.1: a plan with no Primary keeps every AUX channel when a Primary is connected.

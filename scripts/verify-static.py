@@ -534,6 +534,32 @@ def check_architecture_constants() -> None:
             and "Service: [not installed]" in render,
         ),
         (
+            "the acquire via list accepts a wildcard listener and still refuses a foreign one",
+            "ip.is_loopback() || ip.is_unspecified()" in traffic,
+        ),
+        (
+            "a one-node local file is inserted into the selected group, not a subscription group",
+            "is_single_node_file(preview.source_kind, preview.servers.len())"
+            in read("crates/neko-control/src/app.rs"),
+        ),
+        (
+            "the smart importer reads a wg-quick/AmneziaWG .conf by structure",
+            "looks_like_wg_quick" in read("crates/neko-import/src/protocols/wgconf.rs")
+            and "AmneziaWg" in domain_server
+            and "parse_amnezia_wg" in importer,
+        ),
+        (
+            "a rejected import entry states its reason and a vpn file is sent to the right door",
+            "Rejected entries" in tui_modal
+            and "invalid_reasons" in tui
+            and "vpn_export_refusal" in read("crates/neko-control/src/warp.rs"),
+        ),
+        (
+            "a WGx node writes an AmneziaWG .conf and the backend keeps it out of WARP/zapret groups",
+            "to_amnezia_wg_conf" in read("crates/neko-domain/src/warp_node.rs")
+            and "wgx_import_destination_refusal" in read("crates/neko-control/src/app.rs"),
+        ),
+        (
             "import detector keeps cheap early classification and bounded malformed fallback",
             "trimmed.to_ascii_lowercase()" not in detector
             and "starts_with_ascii_case_insensitive" in detector

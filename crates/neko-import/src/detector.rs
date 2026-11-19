@@ -45,6 +45,12 @@ pub fn detect_format(input: &str) -> ImportFormat {
     if starts_with_ascii_case_insensitive(trimmed, crate::zapret::codec::ZAPRET_SCHEME) {
         return ImportFormat::Zapret;
     }
+    // A `wg-quick`/AmneziaWG file is recognised by its structure, not by a path extension: the
+    // importer also sees pasted text. The parser and the acquisition path share the grammar
+    // (`neko_domain::wgconf`), so this branch only decides which pipeline receives the text.
+    if crate::protocols::wgconf::looks_like_wg_quick(trimmed) {
+        return ImportFormat::AmneziaWg;
+    }
     if starts_with_ascii_case_insensitive(trimmed, "vpn://")
         || starts_with_ascii_case_insensitive(trimmed, "amnezia://")
     {
@@ -146,6 +152,26 @@ mod tests {
         assert_ne!(
             detect_format("vless://id@example.com:443"),
             ImportFormat::Zapret
+        );
+    }
+
+    /// The detector names a `wg-quick`/`AmneziaWG` file by its structure, not by a path extension:
+    /// the smart importer sees pasted text as well as files. A line list that merely mentions the
+    /// section name is not a file.
+    #[test]
+    fn a_wg_quick_file_is_classified_by_its_structure() {
+        let conf = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2\n\
+                    [Peer]\nPublicKey = key\n";
+        assert_eq!(detect_format(conf), ImportFormat::AmneziaWg);
+        assert_eq!(
+            detect_format("# exported\n\n[Interface]\nPrivateKey = x\n"),
+            ImportFormat::AmneziaWg,
+            "comments and a missing [Peer] do not change what the file is"
+        );
+        assert_ne!(
+            detect_format("[Interface]\nAddress = 172.16.0.2\n"),
+            ImportFormat::AmneziaWg,
+            "without a PrivateKey there is nothing to import"
         );
     }
 

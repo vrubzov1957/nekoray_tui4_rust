@@ -909,12 +909,14 @@ pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredI
         .and_then(Value::as_array)
         .ok_or("Amnezia containers are missing")?;
     let preferred = str_field(&cfg, &["defaultContainer"]);
+    let supports_client = |container: &&Value| {
+        xray_last_config(container).is_some() || awg_last_config(container).is_some()
+    };
     let selected = preferred
         .as_ref()
         .and_then(|want| {
             containers.iter().find(|c| {
-                str_field(c, &["container"]).as_deref() == Some(want.as_str())
-                    && xray_last_config(c).is_some()
+                str_field(c, &["container"]).as_deref() == Some(want.as_str()) && supports_client(c)
             })
         })
         .or_else(|| {
@@ -923,14 +925,30 @@ pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredI
                     && xray_last_config(c).is_some()
             })
         })
-        .or_else(|| containers.iter().find(|c| xray_last_config(c).is_some()))
-        .ok_or("Amnezia profile does not contain a supported Xray last_config")?;
+        .or_else(|| {
+            containers
+                .iter()
+                .find(|c| is_awg_container(c) && awg_last_config(c).is_some())
+        })
+        .or_else(|| containers.iter().find(supports_client))
+        .ok_or_else(|| server_only_amnezia_message(containers))?;
+    let base_name =
+        str_field(&cfg, &["description", "hostName"]).unwrap_or_else(|| "Amnezia VPN".into());
+
+    // An AWG container carries a complete `wg-quick` file in `last_config`; the same parser the
+    // smart importer uses for a `.conf` reads it, so the two paths cannot disagree about what a
+    // profile means.
+    if let Some(last) = awg_last_config(selected) {
+        let mut parsed = crate::protocols::wgconf::parse_amnezia_wg(&last, source)
+            .map_err(|e| format!("Amnezia AWG container `{}`: {e}", container_name(selected)))?;
+        parsed.draft.name = base_name;
+        return Ok(vec![StructuredItem::Server(parsed)]);
+    }
+
     let last = xray_last_config(selected).ok_or("Amnezia Xray last_config is empty")?;
     let xray: Value =
         serde_json::from_str(&last).map_err(|e| format!("parse Amnezia Xray last_config: {e}"))?;
     let mut items = parse_xray(&xray, source).ok_or("Amnezia Xray config contains no outbounds")?;
-    let base_name =
-        str_field(&cfg, &["description", "hostName"]).unwrap_or_else(|| "Amnezia VPN".into());
     let item_count = items.len();
     for (i, item) in items.iter_mut().enumerate() {
         if let StructuredItem::Server(parsed) = item {
@@ -942,6 +960,52 @@ pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredI
         }
     }
     Ok(items)
+}
+
+/// The `last_config` of an `AmneziaWG` container, when the export carries a client configuration.
+fn awg_last_config(v: &Value) -> Option<String> {
+    ["awg", "wireguard"]
+        .iter()
+        .filter_map(|key| v.get(key))
+        .find_map(|inner| {
+            inner
+                .get("last_config")
+                .or_else(|| inner.get("lastConfig"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned)
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// Whether a container is the AWG side, by its name or by carrying an `awg` object.
+fn is_awg_container(v: &Value) -> bool {
+    v.get("awg").is_some() || container_name(v).to_ascii_lowercase().contains("awg")
+}
+
+/// The container's name, for a message that tells the user which container it looked at.
+fn container_name(v: &Value) -> String {
+    str_field(v, &["container"]).unwrap_or_else(|| "unnamed".into())
+}
+
+/// The refusal for an export that is a **server installation** token, not a client config.
+///
+/// Amnezia's server export carries `hostName`, SSH `userName`/`password` and container settings but
+/// no `last_config`: there is no private key or peer key in it, and inventing one would be a node
+/// that cannot connect. The names of the containers are included because that is what the user sees
+/// in Amnezia when deciding which client to export.
+fn server_only_amnezia_message(containers: &[Value]) -> String {
+    let names = containers
+        .iter()
+        .map(container_name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "the Amnezia export carries no client configuration (`last_config`) in any container: \
+         containers are {names}. It is a server installation profile — server settings and SSH \
+         host/login, with no WireGuard private key, peer key or address and no Xray UUID — so \
+         nothing in it can authenticate a client. Export the connection from a client that already \
+         connects to this server (the export that carries `last_config`) and import that file."
+    )
 }
 
 pub fn decode_happ_payload(text: &str) -> Result<Option<String>, String> {
@@ -1486,6 +1550,54 @@ mod tests {
         );
     }
 
+    /// A VLESS + Reality outbound carries every client field in the Reality block. The export shape
+    /// this was checked against (an Amnezia client config) keeps them all inside `streamSettings`.
+    #[test]
+    fn xray_reality_outbound_keeps_every_client_field() {
+        let value = serde_json::json!({
+            "protocol":"vless",
+            "settings":{
+                "vnext":[{
+                    "address":"example.com",
+                    "port":443,
+                    "users":[{
+                        "id":"00000000-0000-4000-8000-000000000001",
+                        "flow":"xtls-rprx-vision",
+                        "encryption":"none"
+                    }]
+                }]
+            },
+            "streamSettings":{
+                "network":"tcp",
+                "security":"reality",
+                "realitySettings":{
+                    "fingerprint":"chrome",
+                    "publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "serverName":"example.com",
+                    "shortId":"0123456789abcdef",
+                    "spiderX":""
+                }
+            }
+        });
+        let parsed = xray_outbound(&value, source()).expect("xray mapping");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(spec.tls.mode, neko_domain::TlsMode::Reality);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("example.com"));
+        assert_eq!(spec.tls.utls_fingerprint.as_deref(), Some("chrome"));
+        let reality = spec.tls.reality.as_ref().expect("reality options");
+        assert_eq!(
+            reality.public_key,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        );
+        assert_eq!(reality.short_id.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(spec.flow.as_deref(), Some("xtls-rprx-vision"));
+        assert_eq!(spec.transport, neko_domain::Transport::Tcp);
+        assert_eq!(spec.endpoint.host, "example.com");
+        assert_eq!(spec.endpoint.port, 443);
+    }
+
     #[test]
     fn clash_obfs_plugin_options_map_to_sip003_syntax() {
         let value = serde_json::json!({
@@ -1724,6 +1836,143 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.code == "repair_reality_inferred")
+        );
+    }
+}
+
+/// The Amnezia inline (`vpn://`) container selection, including the AWG side and the honest refusal
+/// for a server installation token.
+#[cfg(test)]
+mod amnezia_container_tests {
+    use super::*;
+    use flate2::{Compression, write::ZlibEncoder};
+    use neko_domain::{ImportFormat, ServerSpec, SourceKind};
+    use std::io::Write as _;
+
+    fn source() -> SourceMeta {
+        SourceMeta {
+            source_kind: SourceKind::File,
+            source_name: Some("amnezia_config.vpn".into()),
+            imported_at_ms: 0,
+            original_format: ImportFormat::Amnezia,
+        }
+    }
+
+    /// The wire form Amnezia writes: `vpn://` + base64url(4-byte big-endian length + zlib JSON).
+    fn payload(value: &Value) -> String {
+        let text = serde_json::to_vec(value).expect("JSON");
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&text).expect("zlib");
+        let compressed = encoder.finish().expect("zlib finish");
+        let mut raw = u32::try_from(text.len())
+            .expect("a small fixture")
+            .to_be_bytes()
+            .to_vec();
+        raw.extend(compressed);
+        format!("vpn://{}", general_purpose::URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    const CONF: &str = "\
+[Interface]
+PrivateKey = <placeholder-not-a-real-key>
+Address = 172.16.0.2, fd00:1234:5678:9abc::2
+MTU = 1280
+S1 = 0
+Jc = 4
+Jmin = 40
+Jmax = 70
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = <b 0xc0ffee00a1b2c3d4e5f6>
+
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.7:51820
+";
+
+    /// An AWG container with a client `last_config` is the same node a `.conf` import produces.
+    #[test]
+    fn an_awg_container_carries_its_client_config_into_the_same_parser() {
+        let text = payload(&serde_json::json!({
+            "format_version": 1,
+            "description": "host-knz",
+            "defaultContainer": "amnezia-awg2",
+            "containers": [{
+                "container": "amnezia-awg2",
+                "awg": { "port": "37330", "last_config": CONF }
+            }]
+        }));
+        let items = decode_amnezia(&text, &source()).expect("a client config");
+        assert_eq!(items.len(), 1);
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("one server");
+        };
+        assert_eq!(parsed.draft.name, "host-knz");
+        let ServerSpec::Wgx(node) = &parsed.draft.spec else {
+            panic!("WGx");
+        };
+        assert_eq!(node.tunnel.host, "198.51.100.7");
+        assert_eq!(node.tunnel.port, 51820);
+        assert!(!node.decoy.is_effectively_empty());
+    }
+
+    /// The Xray path is unchanged: a container with an Xray `last_config` still becomes its
+    /// outbounds, even when an AWG container is listed beside it.
+    #[test]
+    fn an_xray_container_still_wins_when_it_has_the_client_config() {
+        let xray = serde_json::json!({
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": { "vnext": [{
+                    "address": "example.com",
+                    "port": 443,
+                    "users": [{ "id": "00000000-0000-4000-8000-000000000001" }]
+                }]},
+                "streamSettings": { "network": "tcp" }
+            }]
+        });
+        let text = payload(&serde_json::json!({
+            "format_version": 1,
+            "defaultContainer": "amnezia-xray",
+            "containers": [
+                { "container": "amnezia-awg2", "awg": { "port": "37330" } },
+                { "container": "amnezia-xray", "xray": { "last_config": xray.to_string() } }
+            ]
+        }));
+        let items = decode_amnezia(&text, &source()).expect("an Xray client config");
+        assert_eq!(items.len(), 1);
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("one server");
+        };
+        assert!(matches!(parsed.draft.spec, ServerSpec::Vless(_)));
+    }
+
+    /// The maintainer's sample is a **server installation** token: no `last_config`, no keys. The
+    /// refusal names the containers and the thing to export instead, rather than "nothing found".
+    #[test]
+    fn a_server_only_export_is_refused_with_the_reason_and_the_containers() {
+        let text = payload(&serde_json::json!({
+            "format_version": 1,
+            "hostName": "203.0.113.9",
+            "port": 22,
+            "userName": "root",
+            "password": "not-a-real-password",
+            "defaultContainer": "amnezia-xray",
+            "containers": [
+                { "container": "amnezia-awg2", "awg": { "port": "37330", "Jc": "6" } },
+                { "container": "amnezia-xray", "xray": { "port": "443", "xray_sni": "example.com" } }
+            ]
+        }));
+        let error = decode_amnezia(&text, &source()).expect_err("no client config");
+        assert!(error.contains("no client configuration"), "{error}");
+        assert!(error.contains("amnezia-awg2"), "{error}");
+        assert!(error.contains("amnezia-xray"), "{error}");
+        assert!(
+            error.contains("Export the connection from a client"),
+            "{error}"
         );
     }
 }

@@ -109,6 +109,10 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         | ModalState::TunAuxZapret { .. }
         | ModalState::SystemProxyAuxConfirm { .. }
         | ModalState::SystemProxyAuxNeedsAux { .. } => (74, 50),
+        // A preview is a report before it is an action: the rejected entry's reason is a sentence or
+        // two, and a default-height box would cut the footer off the one screen that has to explain
+        // why nothing will be imported.
+        ModalState::ImportPreview { .. } => (74, 86),
         // The Share modal is the tallest: its Ready screen carries the address, the URI, a 19-row code
         // and an eighteen-line hint, and `HB` §9.5 fixes 96 % of the terminal as the height it may use.
         // The default `(74, 72)` would cut the code off at 30 rows, which is the size the handbook
@@ -184,12 +188,26 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         }
         ModalState::AddServers { input, title, .. } => frame.render_widget(
             Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter/F2 preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
-        ModalState::ServerDetails { title, body, .. } => frame.render_widget(
-            Paragraph::new(body.as_str())
-                .block(block.title(format!(" {title} · Y copy URI · E edit · D delete · Esc close ")))
-                .wrap(Wrap { trim: false }),
-            area,
-        ),
+        ModalState::ServerDetails {
+            title,
+            body,
+            amnezia_conf,
+            ..
+        } => {
+            // `C copy .conf` appears only on the node kind that has one (ADR-0206): a title that
+            // promises an export the key then refuses is worse than a shorter title.
+            let keys = if amnezia_conf.is_some() {
+                " Y copy URI · C copy .conf · E edit · D delete · Esc close "
+            } else {
+                " Y copy URI · E edit · D delete · Esc close "
+            };
+            frame.render_widget(
+                Paragraph::new(body.as_str())
+                    .block(block.title(format!(" {title} ·{keys}")))
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         ModalState::EditServer { input, .. } => frame.render_widget(
             Paragraph::new(input.as_str()).block(block.title(" Edit server · one URI/config · Ctrl+Enter/F2 save · Esc cancel ")).wrap(Wrap { trim: false }), area),
         ModalState::ConfirmDelete => frame.render_widget(Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.").block(block.title(" Confirm delete ")), area),
@@ -573,22 +591,32 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
             };
             // The via row lists the **live** plan on every draw (`UiState::warp_via_ports`): the
             // Primary, every AUX channel, and every running zapret exit, by the loopback port the
-            // runtime actually bound. `—` is a direct request. The import arm reads a local file and
-            // has nothing to route, so the row says that rather than pretending to be a setting.
-            let via_value = if *source == 0 {
-                state
-                    .warp_via_selected(*via)
-                    .map_or_else(|| "— (direct)".to_owned(), |port| format!(":{port}"))
+            // runtime actually bound — a wildcard bind included, because `_` publishes one and
+            // `127.0.0.1` still reaches it. `—` is a direct request.
+            let via_value = state
+                .warp_via_selected(*via)
+                .map_or_else(|| "— (direct)".to_owned(), |port| format!(":{port}"));
+            // Each arm draws only the rows it uses (`ADR-0205`). The generate arm reads no file and
+            // the import arm reads no network: an inert `Path` under `Generate` is the row the
+            // maintainer reported, and an inert `Via` under `Import` would be the same mistake in
+            // the other direction. `Enter` on `Source` is how the user gets back.
+            let arms = if *source == 0 {
+                vec![
+                    Line::from(format!(
+                        "{c0} Source      {generate} Generate here   {import} Import file"
+                    )),
+                    Line::from(format!(
+                        "{c1} Transport   {wireguard} WireGuard — bundled xray engine   {masque} MASQUE — Xray"
+                    )),
+                    Line::from(format!("{c2} Via         {via_value}")),
+                ]
             } else {
-                "— (an import reads no network)".to_owned()
-            };
-            // The path row is drawn on both arms, and on the generate arm it says why it is inert
-            // rather than going away: a row that disappears and reappears as the cursor moves is the
-            // jump this shape exists to remove.
-            let path_value = if *source == 0 {
-                "— (a generated profile reads no file)".to_owned()
-            } else {
-                path.clone()
+                vec![
+                    Line::from(format!(
+                        "{c0} Source      {generate} Generate here   {import} Import file"
+                    )),
+                    Line::from(format!("{c3} Path        {path}")),
+                ]
             };
             // The acceptance line replaces the tick that used to be here. It is a statement of what
             // the button below it does, not a control: nothing to tab to, nothing to forget, and the
@@ -617,26 +645,21 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                     "  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.",
                 ),
                 Line::from(""),
-                Line::from(format!(
-                    "{c0} Source      {generate} Generate here   {import} Import file"
-                )),
-                Line::from(format!(
-                    "{c1} Transport   {wireguard} WireGuard — bundled xray engine   {masque} MASQUE — Xray"
-                )),
-                Line::from(format!("{c2} Via         {via_value}")),
-                Line::from(format!("{c3} Path        {path_value}")),
-                Line::from(vec![
-                    Span::raw(format!("{c4} ")),
-                    Span::styled(" Create ", chip),
-                    Span::raw("    obtain the profile now"),
-                ]),
+            ];
+            lines.extend(arms);
+            lines.push(Line::from(vec![
+                Span::raw(format!("{c4} ")),
+                Span::styled(" Create ", chip),
+                Span::raw("    obtain the profile now"),
+            ]));
+            lines.extend([
                 Line::from(""),
                 Line::from(terms),
                 Line::from(""),
                 Line::from(
                     "↑/↓ or Tab moves · ←/→ or Space changes the row · Enter activates the row · Esc cancels",
                 ),
-            ];
+            ]);
             if let Some(value) = error {
                 lines.push(Line::from(""));
                 lines.push(Line::from(format!("Error: {value}")));
@@ -713,10 +736,27 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 area,
             );
         }
-        ModalState::ImportPreview { format, valid, invalid, duplicates, warnings, .. } => {
-            let warning_text = if warnings.is_empty() { "none".into() } else { warnings.iter().take(12).map(|x| format!("• {x}")).collect::<Vec<_>>().join("\n") };
+        ModalState::ImportPreview { format, valid, invalid, duplicates, warnings, invalid_reasons, .. } => {
+            let warning_text = if warnings.is_empty() { "none".into() } else { warnings.iter().take(8).map(|x| format!("• {x}")).collect::<Vec<_>>().join("\n") };
+            // A count alone cannot be acted on. The importer's reason is the difference between
+            // "this file is broken" and "this file is a server installation, export a client".
+            let invalid_text = if invalid_reasons.is_empty() {
+                if *invalid == 0 { "none".into() } else { "no reason was reported".into() }
+            } else {
+                let shown = invalid_reasons.iter().take(4).map(|x| format!("• {x}")).collect::<Vec<_>>().join("\n");
+                if invalid_reasons.len() > 4 {
+                    format!("{shown}\n• … and {} more rejected entries", invalid_reasons.len() - 4)
+                } else {
+                    shown
+                }
+            };
+            let footer = if *valid == 0 {
+                "Nothing to import · Esc close"
+            } else {
+                "Enter applies atomically · Esc cancels"
+            };
             frame.render_widget(Paragraph::new(format!(
-                "Detected: {format}\nValid: {valid}\nDuplicates: {duplicates}\nInvalid: {invalid}\n\nMapping / repair warnings:\n{warning_text}\n\nEnter applies atomically · Esc cancels"
+                "Detected: {format}\nValid: {valid} · Duplicates: {duplicates} · Invalid: {invalid}\n\nRejected entries:\n{invalid_text}\n\nMapping / repair warnings:\n{warning_text}\n\n{footer}"
             )).block(block.title(" Import preview ")).wrap(Wrap { trim: false }), area);
         }
         ModalState::ConfigImportConfirm { source, bytes, .. } => {
@@ -2007,16 +2047,17 @@ mod warp_add_render_tests {
         }
     }
 
-    /// Render the modal and return the terminal plus its buffer text, so a test can read either.
-    fn draw(via: Option<u16>) -> (Terminal<TestBackend>, String) {
+    /// Render the modal on the given arm and return the terminal plus its buffer text, so a test can
+    /// read either.
+    fn draw_arm(source: u8, via: Option<u16>, path: &str) -> (Terminal<TestBackend>, String) {
         let mut state = test_state();
         state.runtime.applied.connections =
             vec![connection("127.0.0.1:2080"), connection("127.0.0.1:2085")];
         state.modal = Some(ModalState::WarpAdd {
-            source: 0,
+            source,
             transport: WarpTunnelKind::WireGuard,
             via,
-            path: String::new(),
+            path: path.to_owned(),
             field: 4,
             error: None,
         });
@@ -2034,6 +2075,28 @@ mod warp_add_render_tests {
             .collect::<Vec<_>>()
             .join("\n");
         (terminal, text)
+    }
+
+    /// Render the generate arm, which is what most opens show.
+    fn draw(via: Option<u16>) -> (Terminal<TestBackend>, String) {
+        draw_arm(0, via, "")
+    }
+
+    /// Each arm draws only what it uses (ADR-0205): `Generate` has no inert `Path`, `Import` has no
+    /// inert `Via`. The old form drew both on both arms, which is the empty row the maintainer saw.
+    #[test]
+    fn each_arm_draws_only_the_rows_it_uses() {
+        let (_, generate) = draw(None);
+        assert!(generate.contains("Via         — (direct)"), "{generate}");
+        assert!(!generate.contains("Path        "), "{generate}");
+
+        let (_, import) = draw_arm(1, None, "/tmp/wg.conf");
+        assert!(import.contains("Path        /tmp/wg.conf"), "{import}");
+        assert!(!import.contains("Via         "), "{import}");
+        assert!(
+            generate.contains("Connect through a server (or a zapret exit)"),
+            "the reason the modal exists stays on top: {generate}"
+        );
     }
 
     /// The row names the live plan in the units the runtime uses — the loopback port it actually
@@ -2877,5 +2940,81 @@ mod help_render_tests {
         assert_eq!(first, second, "the clamp settles instead of drifting");
         let (_, down) = drawn(second.saturating_add(1));
         assert_eq!(down, second, "and one more row past the end stays put");
+    }
+}
+
+/// The windows here make promises in their text, and a promise is worth a test.
+#[cfg(test)]
+mod window_render_tests {
+    use super::render;
+    use crate::state::{ModalState, test_state};
+    use neko_domain::ServerId;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn drawn(modal: ModalState) -> String {
+        let mut state = test_state();
+        state.modal = Some(modal);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..20)
+            .map(|y| {
+                (0..120)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn drawn_title(amnezia_conf: Option<String>) -> String {
+        drawn(ModalState::ServerDetails {
+            server_id: ServerId::new(),
+            title: "one".to_owned(),
+            body: "body".to_owned(),
+            canonical_uri: None,
+            amnezia_conf,
+        })
+    }
+
+    /// `C copy .conf` is a promise: it appears only when the node has a `.conf`, and a `Wgx` row
+    /// therefore shows one more key than a VLESS row (ADR-0206).
+    #[test]
+    fn the_conf_key_is_shown_only_when_there_is_something_to_copy() {
+        let plain = drawn_title(None);
+        assert!(plain.contains("Y copy URI"), "{plain}");
+        assert!(!plain.contains("C copy .conf"), "{plain}");
+
+        let exportable = drawn_title(Some("[Interface]\n".into()));
+        assert!(exportable.contains("C copy .conf"), "{exportable}");
+    }
+
+    /// A preview with no valid entry is not something to apply, and "Invalid: 1" must come with the
+    /// importer's reason: it is the difference between a broken file and a server installation.
+    #[test]
+    fn a_rejected_entry_states_its_reason_and_the_footer_does_not_promise_an_apply() {
+        let text = drawn(ModalState::ImportPreview {
+            token: "token".to_owned(),
+            format: "Amnezia".to_owned(),
+            valid: 0,
+            invalid: 1,
+            duplicates: 0,
+            warnings: Vec::new(),
+            invalid_reasons: vec![
+                "the Amnezia export carries no client configuration (`last_config`) in any container: \
+                 containers are amnezia-awg2, amnezia-xray. It is a server installation profile — \
+                 server settings and SSH host/login, with no WireGuard private key, peer key or \
+                 address and no Xray UUID — so nothing in it can authenticate a client. Export the \
+                 connection from a client that already connects to this server and import that file."
+                    .to_owned(),
+            ],
+        });
+        assert!(text.contains("Invalid: 1"), "{text}");
+        assert!(text.contains("no client configuration"), "{text}");
+        assert!(text.contains("server installation"), "{text}");
+        assert!(text.contains("Nothing to import"), "{text}");
+        assert!(!text.contains("Enter applies atomically"), "{text}");
     }
 }

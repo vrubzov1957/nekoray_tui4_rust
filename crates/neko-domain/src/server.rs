@@ -358,6 +358,11 @@ pub enum ImportFormat {
     XrayJson,
     Happ,
     Amnezia,
+    /// An AmneziaWG/`wg-quick` `.conf` file: a `[Interface]`/`[Peer]` file, recognised by its
+    /// structure rather than by a scheme. The smart importer turns it into a `Wgx` node; any peer
+    /// key is accepted, and the `S`/`H` parameters are refused because the Xray WireGuard outbound
+    /// cannot render AmneziaWG's obfuscation.
+    AmneziaWg,
     NekoJson,
     /// A zapret-style DPI-bypass strategy (`zapret://` link or a winws `.bat` file) rather than a
     /// proxy node. The strategy pipeline is a separate track from the server importer (handbook

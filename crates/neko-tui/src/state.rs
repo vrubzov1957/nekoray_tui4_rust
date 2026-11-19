@@ -529,6 +529,12 @@ pub enum ModalState {
         title: String,
         body: String,
         canonical_uri: Option<String>,
+        /// The AmneziaWG `.conf` text this node can export, when it is a `Wgx` node.
+        ///
+        /// Formatted where the details are read, not on the keypress: a `Wgx` spec is
+        /// self-contained and does not change while the window is open, and the title needs to know
+        /// whether `C` does anything **before** the user presses it.
+        amnezia_conf: Option<String>,
     },
     EditServer {
         server_id: ServerId,
@@ -649,6 +655,12 @@ pub enum ModalState {
         invalid: usize,
         duplicates: usize,
         warnings: Vec<String>,
+        /// Why each rejected entry was rejected, in the importer's own words.
+        ///
+        /// A count alone is not an answer: "Invalid: 1" on a nine-line plan and a server-only
+        /// Amnezia export is indistinguishable to the user, and the reason is the only thing that
+        /// says what to do next (`ADR-0206`).
+        invalid_reasons: Vec<String>,
     },
     /// The `a` modal inside the `WARP` group (`ADR-0104`): where a profile is generated or imported.
     ///
@@ -1503,15 +1515,20 @@ impl UiState {
     /// A port that is not listening cannot be offered, which is the whole reason this is computed
     /// rather than remembered.
     ///
-    /// Non-loopback addresses are skipped: a SOCKS listener published to the LAN for a phone is not a
-    /// path from this machine's own registrar, and `reqwest` would dial a route that does not exist.
+    /// **A wildcard bind is offered, a specific foreign address is not.** `_` (LAN sharing) makes the
+    /// runtime bind `0.0.0.0`/`::`, which is still reachable at `127.0.0.1:<port>` — that is what a
+    /// wildcard means. Filtering on `is_loopback()` hid the whole Primary/AUX plan of every user who
+    /// had ever shared a channel, and left only the zapret exits in the row. The list therefore
+    /// accepts a loopback **or an unspecified** address and skips only a listener pinned to another
+    /// interface, which this machine's registrar cannot dial through loopback.
     /// Duplicates are collapsed — the same port can be both an applied connection and an exit only if
     /// the plan is broken, and offering it twice would make `←/→` look stuck.
     #[must_use]
     pub fn warp_via_ports(&self) -> Vec<u16> {
         let mut ports = Vec::new();
         for connection in &self.runtime.applied.connections {
-            if connection.socks_addr.ip().is_loopback() {
+            let ip = connection.socks_addr.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
                 let port = connection.socks_addr.port();
                 if !ports.contains(&port) {
                     ports.push(port);
@@ -2927,6 +2944,10 @@ mod warp_via_tests {
 
     /// The selector's list is the **live plan**: every loopback listener the runtime reports, the
     /// running exits, no duplicates, and nothing that would not answer.
+    ///
+    /// A `0.0.0.0` bind is the shape `_` (LAN sharing) produces, and it **is** a path from this
+    /// machine: the wildcard includes loopback. The old filter dropped it, which is why a plan with
+    /// one Primary and three AUX channels showed only the zapret exits.
     #[test]
     fn the_selector_lists_the_live_loopback_plan_once() {
         let mut state = test_state();
@@ -2934,8 +2955,10 @@ mod warp_via_tests {
             connection("127.0.0.1:2080", true),
             connection("127.0.0.1:2085", false),
             connection("127.0.0.1:2080", false),
-            // Published to the LAN for another device: not a path from this machine's registrar.
+            // Published to the LAN: a wildcard bind, still dialable on loopback.
             connection("0.0.0.0:2090", false),
+            // A specific foreign interface is not a loopback path, whatever the port holds.
+            connection("192.168.1.10:2091", false),
         ];
         state.zapret_exits = Some(ZapretExitStatus {
             runtime: Some("docker".to_owned()),
@@ -2951,7 +2974,7 @@ mod warp_via_tests {
             guidance: None,
         });
 
-        assert_eq!(state.warp_via_ports(), vec![2080, 2085, 2081]);
+        assert_eq!(state.warp_via_ports(), vec![2080, 2085, 2090, 2081]);
     }
 
     /// A plan with nothing running offers only `—`, which is the direct request the modal defaults

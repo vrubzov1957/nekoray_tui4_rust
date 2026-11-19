@@ -1326,6 +1326,12 @@ impl WarpAcquire {
             PublicError::new(ErrorCode::IoError, "cannot read the WARP profile file")
                 .detail(format!("{}: {error}", path.display()))
         })?;
+        // A `.vpn` file is an Amnezia container list, not a `wg-quick` profile. Saying "not a
+        // WireGuard configuration" would be true and useless; the user put the right file in the
+        // wrong door, and the right door is the smart importer.
+        if let Some(error) = vpn_export_refusal(&text) {
+            return Err(error);
+        }
         let import = neko_runtime::warp::wgconf::parse(&text)?;
         for note in &import.notes {
             tracing::info!(target: "warp", note = %note, "WARP import note");
@@ -1601,6 +1607,26 @@ fn now_ms() -> i64 {
 ///
 /// The peer key is deliberately **not** the identity: every WARP `wg-quick` file carries the same
 /// peer, so deduping by it would merge two genuinely different devices into one node.
+/// The WARP group's import reads a `wg-quick` file; an Amnezia `vpn://` export is not one.
+fn vpn_export_refusal(text: &str) -> Option<PublicError> {
+    let trimmed = text.trim_start();
+    let lower = trimmed.get(..12).unwrap_or(trimmed).to_ascii_lowercase();
+    if !(lower.starts_with("vpn://") || lower.starts_with("amnezia://")) {
+        return None;
+    }
+    Some(
+        PublicError::new(
+            ErrorCode::WarpProfileImportRejected,
+            "this is an Amnezia `vpn://` export, not a `wg-quick` profile",
+        )
+        .detail(
+            "the WARP group's import reads a `.conf`. An Amnezia export is a container list: import \
+             it with the smart importer (`p`) while an ordinary group is selected. The preview says \
+             whether it is a client connection or only a server installation.",
+        ),
+    )
+}
+
 fn key_digest(private_key: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(private_key.as_bytes());
@@ -1807,6 +1833,22 @@ mod tests {
         let (paths, root) = scratch_paths("free");
         assert_eq!(startup_reconcile(&paths), StartupReconcile::Sweep);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An Amnezia export in the WARP group is refused by name and pointed at the right door: the
+    /// WARP import reads a `wg-quick` file, and a `vpn://` container list is a different format.
+    #[test]
+    fn an_amnezia_export_is_not_a_wg_quick_file() {
+        let error = vpn_export_refusal("vpn://AAAOvnjatVdtc5s4EP6eX9Hhc")
+            .expect("an Amnezia export is refused");
+        assert!(
+            error.message.contains("not a `wg-quick` profile"),
+            "{}",
+            error.message
+        );
+        let detail = error.detail.unwrap_or_default();
+        assert!(detail.contains("smart importer"), "{detail}");
+        assert!(vpn_export_refusal("[Interface]\nPrivateKey = x\n").is_none());
     }
 
     /// The caller's **own** record is not somebody else's, so it must not stop the sweep. This is the

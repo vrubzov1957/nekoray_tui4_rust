@@ -582,6 +582,107 @@ impl std::fmt::Debug for WgWarpSpec {
     }
 }
 
+impl WgWarpSpec {
+    /// Render this node as an `AmneziaWG` `wg-quick` file.
+    ///
+    /// The node is self-contained (`ADR-0117`), so this is a projection of the spec rather than a
+    /// second source of truth. It is the text the WARP details window copies (`c`), and the smart
+    /// importer reads it back through the same grammar — the round trip is a test, not a hope.
+    ///
+    /// `S1…S4` and `H1…H4` are written as `Cloudflare`'s own values (`0` and `1,2,3,4`). Only a WARP
+    /// profile gets here: the parser refuses anything else, and a generated node has those values by
+    /// construction, so writing the defaults is lossless for every node this product can hold.
+    ///
+    /// The decoy is emitted as one `I1` line. `WarpDecoy` stores the chain as a flat sequence; the
+    /// WARP corpus has one `I1` per profile, and a multi-`I` file re-imports as the same bytes in
+    /// one chain, which is what the renderer consumes.
+    #[must_use]
+    pub fn to_amnezia_wg_conf(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let _ = writeln!(out, "[Interface]");
+        let _ = writeln!(out, "PrivateKey = {}", self.account.private_key.expose());
+        let mut addresses = Vec::new();
+        if !self.account.address_v4.trim().is_empty() {
+            addresses.push(self.account.address_v4.trim().to_owned());
+        }
+        if !self.account.address_v6.trim().is_empty() {
+            addresses.push(self.account.address_v6.trim().to_owned());
+        }
+        let _ = writeln!(out, "Address = {}", addresses.join(", "));
+        let _ = writeln!(
+            out,
+            "DNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001"
+        );
+        let _ = writeln!(out, "MTU = {}", self.account.mtu);
+        for index in 1..=4 {
+            let _ = writeln!(out, "S{index} = 0");
+        }
+        let _ = writeln!(out, "Jc = {}", self.decoy.jc);
+        let _ = writeln!(out, "Jmin = {}", self.decoy.jmin);
+        let _ = writeln!(out, "Jmax = {}", self.decoy.jmax);
+        for (key, value) in [("H1", 1), ("H2", 2), ("H3", 3), ("H4", 4)] {
+            let _ = writeln!(out, "{key} = {value}");
+        }
+        if !self.decoy.chain.is_empty() {
+            let mut chain = String::new();
+            for part in &self.decoy.chain {
+                if !chain.is_empty() {
+                    chain.push(' ');
+                }
+                match part {
+                    DecoyPart::Bytes(bytes) => {
+                        chain.push_str("<b 0x");
+                        for byte in bytes {
+                            let _ = write!(chain, "{byte:02x}");
+                        }
+                        chain.push('>');
+                    }
+                    DecoyPart::Random(count) => {
+                        let _ = write!(chain, "<r {count}>");
+                    }
+                }
+            }
+            let _ = writeln!(out, "I1 = {chain}");
+        }
+        if let Some(reserved) = &self.account.reserved
+            && !reserved.is_empty()
+        {
+            let _ = writeln!(
+                out,
+                "Reserved = {}",
+                reserved
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[Peer]");
+        let _ = writeln!(out, "PublicKey = {}", self.account.peer_public_key.trim());
+        if let Some(key) = &self.account.pre_shared_key
+            && !key.expose().trim().is_empty()
+        {
+            let _ = writeln!(out, "PresharedKey = {}", key.expose().trim());
+        }
+        let _ = writeln!(out, "AllowedIPs = 0.0.0.0/0, ::/0");
+        let host = if self.tunnel.host.contains(':') && !self.tunnel.host.starts_with('[') {
+            format!("[{}]", self.tunnel.host)
+        } else {
+            self.tunnel.host.clone()
+        };
+        let _ = writeln!(out, "Endpoint = {host}:{}", self.tunnel.port);
+        if let Some(keepalive) = self.account.keepalive
+            && keepalive != 0
+        {
+            let _ = writeln!(out, "PersistentKeepalive = {keepalive}");
+        }
+        out
+    }
+}
+
 /// A Cloudflare WARP tunnel over MASQUE, as a self-contained ordinary node (`ADR-0117`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MasqueWarpSpec {
@@ -630,7 +731,7 @@ mod tests {
             endpoint_v6: String::new(),
             endpoint_h2_v4: "162.159.198.2".to_owned(),
             endpoint_h2_v6: String::new(),
-            ipv4: "172.16.0.2".to_owned(),
+            ipv4: "10.99.0.2".to_owned(),
             ipv6: "2606:4700:110:8a1b:c0f8:1c2d:3e4f:5a6b".to_owned(),
             created_at_ms: 1_700_000_000_000,
         }
@@ -727,5 +828,61 @@ mod tests {
         // are written into the spec a tunnel is rendered from.
         assert_eq!(DEFAULT_WG_MTU, 1280);
         assert_eq!(empty_secret().expose(), "");
+    }
+
+    /// The details window's export is the same tunnel the importer reads. The grammar lives in this
+    /// crate (`wgconf`), so the round trip can be asserted without a runtime or a database.
+    #[test]
+    fn an_exported_conf_reimports_as_the_same_node() {
+        const CONF: &str = "\
+[Interface]
+PrivateKey = <placeholder-not-a-real-key>
+Address = 10.99.0.2, fd00:1234:5678:9abc::2
+MTU = 1280
+S1 = 0
+Jc = 4
+Jmin = 40
+Jmax = 70
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = <b 0xc0ffee00a1b2c3d4e5f6>
+
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.7:51820
+";
+        let import = crate::wgconf::parse(CONF).expect("a WARP conf");
+        let node = WgWarpSpec {
+            tunnel: Endpoint {
+                host: "198.51.100.7".into(),
+                port: 51820,
+            },
+            account: import.account,
+            decoy: import.decoy,
+            source: SourceMeta {
+                source_kind: crate::SourceKind::File,
+                source_name: Some("sample-awg.conf".into()),
+                imported_at_ms: 0,
+                original_format: crate::ImportFormat::AmneziaWg,
+            },
+        };
+        let text = node.to_amnezia_wg_conf();
+        assert!(text.starts_with("[Interface]\nPrivateKey = "));
+        assert!(text.contains("Jc = 4"));
+        assert!(text.contains("I1 = <b 0xc0ffee00a1b2c3d4e5f6>"));
+        assert!(text.contains("Endpoint = 198.51.100.7:51820"));
+        let round = crate::wgconf::parse(&text).expect("re-import");
+        assert_eq!(
+            round.account.private_key.expose(),
+            node.account.private_key.expose()
+        );
+        assert_eq!(round.account.address_v4, node.account.address_v4);
+        assert_eq!(round.account.address_v6, node.account.address_v6);
+        assert_eq!(round.account.peer_public_key, node.account.peer_public_key);
+        assert_eq!(round.decoy, node.decoy);
+        assert_eq!(round.endpoint.as_deref(), Some("198.51.100.7:51820"));
     }
 }

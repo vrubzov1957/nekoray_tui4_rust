@@ -21,6 +21,10 @@ pub mod server;
 #[cfg(feature = "warp")]
 pub mod warp;
 pub mod warp_node;
+// The `wg-quick`/AmneziaWG grammar. **Not** behind `warp`: an imported `.conf` is an ordinary
+// server that the smart importer must understand whether or not the WARP acquisition surface is
+// compiled in, and the node types it fills live in the unconditional `warp_node` module.
+pub mod wgconf;
 pub mod zapret;
 
 pub use build_meta::*;

@@ -3296,11 +3296,16 @@ fn perform_action(
                 let details = rt.block_on(client.server_details(id))?;
                 let title = details.summary.name.to_string();
                 let body = server_details::format(&details);
+                let amnezia_conf = match &details.spec {
+                    neko_domain::ServerSpec::Wgx(node) => Some(node.to_amnezia_wg_conf()),
+                    _ => None,
+                };
                 state.modal = Some(ModalState::ServerDetails {
                     server_id: id,
                     title,
                     body,
                     canonical_uri: details.canonical_uri,
+                    amnezia_conf,
                 });
             }
         }
@@ -3878,6 +3883,14 @@ fn apply_pending_import(
             let valid = preview.servers.len();
             let invalid = preview.invalid.len();
             let duplicates = preview.duplicates_in_input;
+            // Keep the importer's reason, not only the count: the modal is the only place the user
+            // can read why an entry was refused (`ADR-0206`). The machine code adds nothing here —
+            // the message is already written for a person.
+            let invalid_reasons = preview
+                .invalid
+                .iter()
+                .map(|entry| entry.message.clone())
+                .collect::<Vec<_>>();
             state.modal = Some(ModalState::ImportPreview {
                 token: preview.token,
                 format: format!("{:?}", preview.detected_format),
@@ -3889,9 +3902,10 @@ fn apply_pending_import(
                     .into_iter()
                     .map(|w| format!("{}: {}", w.code, w.message))
                     .collect(),
+                invalid_reasons,
             });
             state.set_flash(format!(
-                "imported successfully · {valid} valid · {duplicates} duplicates · {invalid} invalid"
+                "import preview · {valid} valid · {duplicates} duplicates · {invalid} invalid"
             ));
         }
         Err(err) => show_error(state, err),
@@ -4695,11 +4709,11 @@ fn warp_add_row_key(
 ) {
     match key.code {
         KeyCode::Tab | KeyCode::Down => {
-            *field = (*field + 1) % 5;
+            *field = warp_add_next_field(*source, *field, 1);
             *error = None;
         }
         KeyCode::BackTab | KeyCode::Up => {
-            *field = (*field + 4) % 5;
+            *field = warp_add_next_field(*source, *field, -1);
             *error = None;
         }
         // `Enter` on a setting row flips it, so the cursor list has one "do the thing" key rather
@@ -4726,14 +4740,52 @@ fn warp_add_row_key(
             *error = None;
         }
         KeyCode::Enter => {}
-        // The path row is a text field, so every remaining key goes to the editor. It is the last
-        // arm for exactly that reason: nothing may fall through it.
-        _ if *field == 3 => {
+        // The path row belongs to the import arm (`ADR-0205`): it is a text field, so every
+        // remaining key goes to the editor there. On the generate arm this arm cannot be reached —
+        // the cursor never lands on row 3 — and the fall-through stays a no-op.
+        _ if *field == 3 && *source == 1 => {
             edit_text(path, key, false);
             *error = None;
         }
         _ => {}
     }
+}
+
+/// Whether the acquire modal draws row `field` for the arm `source` selects.
+///
+/// The two arms share a `Source` row and an action row and nothing else: `Generate` reads no file,
+/// `Import` reads no network. Drawing the other arm's row is the inert `Path` the maintainer
+/// reported, so the cursor is built from this predicate rather than from a fixed `0..5` (ADR-0205).
+const fn warp_add_row_used(source: u8, field: u8) -> bool {
+    match field {
+        0 | 4 => true,
+        1 | 2 => source == 0,
+        3 => source == 1,
+        _ => false,
+    }
+}
+
+/// The next visible row in `direction`, wrapping at both ends.
+///
+/// `field` is expected to be visible; a stale value (only reachable by editing state by hand) lands
+/// on `Source`, which is always drawn.
+fn warp_add_next_field(source: u8, field: u8, direction: i8) -> u8 {
+    const ROWS: u8 = 5;
+    if !warp_add_row_used(source, field) {
+        return 0;
+    }
+    let mut row = field;
+    for _ in 0..ROWS {
+        row = if direction < 0 {
+            (row + ROWS - 1) % ROWS
+        } else {
+            (row + 1) % ROWS
+        };
+        if warp_add_row_used(source, row) {
+            return row;
+        }
+    }
+    field
 }
 
 /// Move the acquire modal's via choice by `step`, over `—` followed by every live port.
@@ -4869,6 +4921,7 @@ fn handle_modal_key(
         ModalState::ServerDetails {
             server_id,
             canonical_uri,
+            amnezia_conf,
             ..
         } => {
             match key.code {
@@ -4887,6 +4940,25 @@ fn handle_modal_key(
                         return Ok(true);
                     }
                     state.set_flash("canonical server URI copied".into());
+                }
+                // The export is the node's own text, and it contains the private key: the notice
+                // says so, because a clipboard is not a private file (ADR-0206).
+                KeyCode::Char('c' | 'C') => {
+                    let Some(conf) = amnezia_conf.as_deref() else {
+                        state.modal = Some(modal);
+                        return Ok(true);
+                    };
+                    if let Err(error) = neko_platform::clipboard::write_text(conf) {
+                        state.modal = Some(ModalState::Error {
+                            message: error.message,
+                        });
+                        return Ok(true);
+                    }
+                    state.set_flash(
+                        "AmneziaWG .conf copied — it carries the private key; paste it into an \
+                         ordinary group to import"
+                            .into(),
+                    );
                 }
                 KeyCode::Char('e' | 'E') => {
                     let input = canonical_uri.clone().unwrap_or_default();
@@ -5158,7 +5230,17 @@ fn handle_modal_key(
             ));
             return Ok(true);
         }
-        ModalState::ImportPreview { token, .. } if key.code == KeyCode::Enter => {
+        ModalState::ImportPreview { token, valid, .. } if key.code == KeyCode::Enter => {
+            // A preview with nothing valid is a report, not a pending action: applying it would
+            // consume the token and flash "imported 0", which reads like a failure of the import
+            // rather than an answer about the file.
+            if *valid == 0 {
+                state.set_notice(
+                    "nothing to import · the preview has no valid entry; the reasons are in the window"
+                        .into(),
+                );
+                return Ok(true);
+            }
             // The second guard (`ADR-0110` decision 4): the commit is reachable without the key, and
             // it is the only place that turns text into servers.
             if let Some(warning) = paste_refusal(state) {
@@ -7579,19 +7661,31 @@ mod warp_add_row_tests {
         );
     }
 
-    /// The cursor walks the five rows in both directions and wraps, which is what every other list in
-    /// this interface does — the same property the server table's cursor has.
+    /// The cursor walks only the rows the arm draws, in both directions and wraps: on `Generate`
+    /// that is Source → Transport → Via → Create, on `Import` Source → Path → Create. The old
+    /// fixed five-row walk is what let the cursor land on a row that did nothing.
     #[test]
-    fn the_cursor_walks_the_rows_in_both_directions() {
+    fn the_cursor_walks_the_visible_rows_in_both_directions() {
         let mut form = a_form();
-        for expected in [1, 2, 3, 4] {
+        for expected in [1, 2, 4] {
             press(&mut form, KeyCode::Down);
-            assert_eq!(form.field, expected, "Down moves to the next row");
+            assert_eq!(form.field, expected, "Down moves to the next visible row");
         }
         press(&mut form, KeyCode::Down);
         assert_eq!(form.field, 0, "and it wraps, like the three tables");
         press(&mut form, KeyCode::Up);
         assert_eq!(form.field, 4, "Up is the other direction");
+
+        let mut form = a_form();
+        form.source = 1;
+        for expected in [3, 4] {
+            press(&mut form, KeyCode::Down);
+            assert_eq!(form.field, expected, "import arm: Source → Path → Create");
+        }
+        press(&mut form, KeyCode::Down);
+        assert_eq!(form.field, 0);
+        press(&mut form, KeyCode::Up);
+        assert_eq!(form.field, 4);
     }
 
     /// The old binding survives: `Tab` still advances and `Shift+Tab` still goes back, because a user
@@ -7716,11 +7810,13 @@ mod warp_add_row_tests {
         assert_eq!(seen, vec![Some(2080), Some(2085), None]);
     }
 
-    /// The path row is a text field: printable keys go into it and nothing else happens. This is the
-    /// arm that must not fall through, so it is tested with a key that would otherwise be a command.
+    /// The path row is a text field on the import arm: printable keys go into it and nothing else
+    /// happens. This is the arm that must not fall through, so it is tested with a key that would
+    /// otherwise be a command.
     #[test]
     fn the_path_row_edits_text() {
         let mut form = a_form();
+        form.source = 1;
         form.field = 3;
         for ch in "/tmp/wg0.conf".chars() {
             press(&mut form, KeyCode::Char(ch));
@@ -7731,6 +7827,17 @@ mod warp_add_row_tests {
         assert_eq!(form.path, "/tmp/wg0.con");
     }
 
+    /// The path editor exists only where the path is used. On `Generate` the same keys are inert;
+    /// they must not silently type into a field the arm does not draw.
+    #[test]
+    fn the_generate_arm_has_no_path_editor() {
+        let mut form = a_form();
+        form.field = 3;
+        press(&mut form, KeyCode::Char('x'));
+        assert_eq!(form.path, "");
+        assert_eq!(form.field, 3);
+    }
+
     /// A refusal is cleared by the movement or the change that answers it, and by nothing else: a
     /// modal that kept showing "a path is required" after the path was typed would be the same defect
     /// one layer down.
@@ -7738,6 +7845,7 @@ mod warp_add_row_tests {
     fn a_refusal_is_cleared_by_the_change_that_answers_it() {
         let mut form = a_form();
         form.error = Some("a path is required to import a profile".to_owned());
+        form.source = 1;
         form.field = 3;
         press(&mut form, KeyCode::Char('x'));
         assert_eq!(

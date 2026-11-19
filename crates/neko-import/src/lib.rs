@@ -199,6 +199,26 @@ fn parse_container(
         }
     }
 
+    // A `wg-quick`/AmneziaWG file is a proxy node like any other the smart importer accepts. The
+    // detector names it by structure; a mixed paste that merely *contains* one is not treated as a
+    // file, because the `[Interface]` section is the whole unit and it cannot be extracted from a
+    // line list safely.
+    if matches!(state.detected, ImportFormat::AmneziaWg)
+        || crate::protocols::wgconf::looks_like_wg_quick(trimmed)
+    {
+        match crate::protocols::wgconf::parse_amnezia_wg(trimmed, &source) {
+            Ok(parsed) => {
+                state.structured(vec![StructuredItem::Server(parsed)])?;
+                return Ok(());
+            }
+            Err(e) => {
+                state.bump()?;
+                state.bad(e);
+                return Ok(());
+            }
+        }
+    }
+
     if matches!(state.detected, ImportFormat::Zapret)
         || crate::zapret::codec::is_zapret_uri(trimmed)
     {
@@ -541,6 +561,67 @@ mod tests {
     fn mixed_text_extracts_embedded_uri() {
         let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
         assert_eq!(p.servers.len(), 1);
+    }
+
+    /// A `.conf` is a file the smart importer understands as well as JSON or a URI list. The preview
+    /// names the format, produces one `Wgx` draft and keeps the parser's warnings.
+    #[test]
+    fn an_amneziawg_conf_previews_as_one_wgx_node() {
+        let conf = "\
+[Interface]
+PrivateKey = <placeholder-not-a-real-key>
+Address = 10.99.0.2, fd00:1234:5678:9abc::2
+MTU = 1280
+S1 = 0
+Jc = 4
+Jmin = 40
+Jmax = 70
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = <b 0xc0ffee00a1b2c3d4e5f6>
+
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.7:51820
+";
+        let preview = preview_text(conf, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(preview.detected_format, ImportFormat::AmneziaWg);
+        assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
+        let draft = &preview.servers[0];
+        assert!(matches!(draft.spec, neko_domain::ServerSpec::Wgx(_)));
+        assert_eq!(
+            draft.spec.endpoint().port,
+            51820,
+            "the node is the tunnel, not a loopback sidecar"
+        );
+    }
+
+    /// A `.conf` for a real `AmneziaWG` server is an invalid entry with the field named, not a panic
+    /// and not a silently de-obfuscated tunnel.
+    #[test]
+    fn an_awg_server_conf_is_an_invalid_entry_with_the_reason() {
+        let conf = "\
+[Interface]
+PrivateKey = <placeholder>
+Address = 10.99.0.2
+S1 = 32
+
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Endpoint = 192.0.2.1:51820
+";
+        let preview = preview_text(conf, source(), SourceLimits::default()).expect("preview");
+        assert!(preview.servers.is_empty());
+        assert_eq!(preview.invalid.len(), 1);
+        assert!(
+            preview.invalid[0].message.contains("peer")
+                || preview.invalid[0].message.contains("S1"),
+            "{:?}",
+            preview.invalid
+        );
     }
 
     /// A `zapret://` link handed to the *server* importer is routed out with a warning rather than

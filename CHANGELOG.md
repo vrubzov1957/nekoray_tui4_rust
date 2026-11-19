@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased — iteration 75
+
+### The acquire path lists every channel, and a `.conf` is just another file the importer reads
+
+- **A listener shared on the LAN is a channel again.** `_` makes the runtime bind `0.0.0.0`, and the
+  acquire modal filtered every non-loopback address out — so a plan with one Primary and three AUX
+  channels offered only the zapret exits, not even `:2080`. `warp_via_ports` now accepts a loopback
+  **or wildcard** address (both are reachable at `127.0.0.1:<port>`) and still refuses a listener
+  pinned to a specific foreign interface. The regression test carries all three shapes in one plan.
+- **The acquire form draws the rows its arm uses.** `Generate` has `Source`, `Transport`, `Via`,
+  `Create`; `Import` has `Source`, `Path`, `Create`. The inert `Path` the maintainer reported is
+  gone, and so is the mirror-case inert `Via`; the cursor walks the visible rows and wraps.
+- **The smart importer reads AmneziaWG `.conf` files.** A `[Interface]`/`PrivateKey` file — pasted
+  text or a path — is detected by structure (`ImportFormat::AmneziaWg`), parsed into a `Wgx` draft
+  and previewed like JSON or a URI list. A profile without a decoy gets the measured QUIC recipe and
+  an explicit warning. A non-WARP peer or an AWG server's `S`/`H` parameters are refused by field;
+  the Xray WireGuard outbound cannot render them, and a silent de-obfuscation would be a tunnel that
+  never comes up.
+- **The destination rule is the backend's.** `apply_import` refuses a preview carrying a `Wgx` draft
+  when the selected group is the WARP group (`warp_label`) or a zapret group — with the group named
+  and the preview left usable for a retry. Ordinary groups accept it.
+- **A WARP node exports its own `.conf`.** `C` in the server details window copies an AmneziaWG
+  `wg-quick` file built from the self-contained `WgWarpSpec` (keys, addresses, MTU, endpoint,
+  reserved, keepalive, AWG `S/H/J/I` and the decoy). The title shows the key only for `Wgx`, and the
+  notice says the text carries the private key. A round trip through the importer is a test.
+- **`vpn://` selects the container that actually has a client config.** An AWG container's
+  `last_config` goes through the same `.conf` parser as the smart importer. An export with no
+  `last_config` anywhere — a server installation token with SSH credentials and no keys — is refused
+  with its container names and the thing to export instead, rather than "nothing found". Verified
+  against both client exports supplied for the check: a `.vpn` carrying an Xray `last_config` and the
+  same connection as a standalone Xray JSON each import as one VLESS + Reality node with the SNI,
+  uTLS fingerprint, Reality key, short ID and flow preserved.
+- **A one-node file lands in the selected group.** A `.vpn` carrying one client connection, a
+  one-outbound Xray JSON or a `.conf` is a node, not a subscription: `apply_import` inserts it where
+  the cursor is. Before this, any file-path import created a `file://` subscription group named after
+  the file. A multi-node file still becomes a refreshable source, and a URL is still a subscription.
+- **The preview says why an entry was rejected.** `Invalid: 1` alone cannot be acted on, and it is
+  the same word for a broken file and for a server installation profile. The window now prints the
+  importer's own reason, says "Nothing to import" when there is no valid entry (so `Enter` does not
+  apply an empty preview), and the WARP group's `a` → `Import` door names a `vpn://` file and points
+  at the smart importer instead of answering "not a WireGuard configuration".
+- **One `wg-quick` grammar.** The pure parser moved from `neko-runtime` to `neko_domain::wgconf`, so
+  acquisition and the importer cannot drift; the runtime module keeps the endpoint pool and
+  re-exports the parser under its old path.
+
 ## Unreleased — iteration 74
 
 ### The daemon survives its terminal, MASQUE rides Xray, and the acquire form names its path
