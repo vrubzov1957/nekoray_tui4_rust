@@ -53,6 +53,7 @@ use neko_runtime::{
 use neko_store::DbHandle;
 use serde::{Deserialize, Serialize};
 use std::{
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -3164,6 +3165,7 @@ impl ZapretService {
                 name: name.clone(),
                 host_port,
                 container_port: config.network.socks_port,
+                controller_port: self.controller_port()?,
                 strategy: &strategy.name,
                 engine: strategy.engine,
                 queue: exported.queue,
@@ -3300,6 +3302,102 @@ impl ZapretService {
             guidance: None,
         })
     }
+
+    /// The running **transport** exits whose traffic can be accounted right now.
+    ///
+    /// A separate read from [`Self::exit_status`], and deliberately lighter: the graph asks this
+    /// every few seconds, so it must not pay for the daemon probe and the image check that
+    /// `exit_status` needs to answer "can this machine start an exit". An exit the runtime does not
+    /// call running, a measurement's probe, and a container started before the controller label
+    /// existed are all absent — the graph must not present a test or an unreadable API as traffic.
+    ///
+    /// Best effort by construction: no carrier, no daemon and a failed `docker ps` all read as "no
+    /// measurable exits", which is the state in which the other scopes keep working.
+    pub async fn running_exit_controllers(&self) -> Vec<ExitController> {
+        let config = ZapretExitConfig::from_env();
+        let Ok(carrier) = Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await
+        else {
+            return Vec::new();
+        };
+        let Ok(records) = carrier.list().await else {
+            return Vec::new();
+        };
+        measurable_exits(records)
+    }
+
+    /// A free loopback port for an exit's Clash API (`ADR-0208`).
+    ///
+    /// The operating system picks it on `127.0.0.1:0` and it is released immediately, the same
+    /// reservation the WARP sidecar uses (`ADR-0118`): the container binds it a moment later. It is
+    /// deliberately **not** drawn from the AUX block — the API is not a channel, and a free operating
+    /// system port that happened to land in the AUX block or the chain range is skipped rather than
+    /// published.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PortBusy`] when no acceptable port could be reserved, and [`ErrorCode::IoError`]
+    /// when the loopback interface cannot be bound at all.
+    fn controller_port(&self) -> Result<u16, PublicError> {
+        let first_aux = neko_domain::ports::first_aux_port(self.base_port);
+        let last_aux = first_aux.saturating_add(neko_domain::ports::AUX_SPAN);
+        for _ in 0..8 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| {
+                PublicError::new(
+                    ErrorCode::IoError,
+                    "cannot reserve a loopback port for the exit's traffic API",
+                )
+                .detail(error.to_string())
+            })?;
+            let port = listener.local_addr().map_err(|error| {
+                PublicError::new(ErrorCode::IoError, "cannot read the reserved loopback port")
+                    .detail(error.to_string())
+            })?;
+            let port = port.port();
+            drop(listener);
+            if neko_domain::is_chain_port(self.base_port, port)
+                || (self.base_port..=last_aux).contains(&port)
+            {
+                continue;
+            }
+            return Ok(port);
+        }
+        Err(PublicError::new(
+            ErrorCode::PortBusy,
+            "no free loopback port for the exit's traffic API",
+        ))
+    }
+}
+
+/// One running exit whose Clash API answers.
+///
+/// The three fields the accounting reader needs and nothing else: the name keys the dedupe of
+/// connection lines across polls, the channel port is what a log line names, and the controller port
+/// is where the JSON is (`ADR-0208`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitController {
+    /// The container's name, from [`exit::container_name`].
+    pub name: String,
+    /// The published SOCKS port — the exit's identity, and the number a log line names.
+    pub host_port: u16,
+    /// The host loopback port the Clash API is published on.
+    pub controller_port: u16,
+}
+
+/// Which of `records` can be measured, in the order the runtime listed them.
+fn measurable_exits(records: Vec<exit::ExitRecord>) -> Vec<ExitController> {
+    records
+        .into_iter()
+        .filter_map(|record| {
+            if !record.is_running() || !record.is_transport() {
+                return None;
+            }
+            Some(ExitController {
+                name: record.name,
+                host_port: record.host_port?,
+                controller_port: record.controller_port?,
+            })
+        })
+        .collect()
 }
 
 /// The refusal [`ZapretService::arm`] raises when the container tier cannot serve.
@@ -4093,7 +4191,7 @@ mod tests {
     #[test]
     fn a_row_carries_the_runtime_state_and_its_own_running_flag() {
         let records = exit::parse_records(
-            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\ttransport\tnfqws\tExited (1) 3 \
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\ttransport\tnfqws\t49001\tExited (1) 3 \
              seconds ago\n",
         );
         let row = ZapretExitRow::from_record(&records[0]);
@@ -4115,9 +4213,9 @@ mod tests {
     #[test]
     fn a_probe_exit_is_not_a_connected_channel_and_a_transport_exit_is() {
         let records = exit::parse_records(
-            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tprobe\tnfqws\tUp 3 seconds\n\
-             nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\ttransport\tnfqws\tUp 4 minutes\n\
-             nekotui-zapret-exit-2083\t2083\tgeneral-alt12\t200\t0\ttransport\tnfqws\tExited (0)\n",
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tprobe\tnfqws\t49001\tUp 3 seconds\n\
+             nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\ttransport\tnfqws\t49002\tUp 4 minutes\n\
+             nekotui-zapret-exit-2083\t2083\tgeneral-alt12\t200\t0\ttransport\tnfqws\t49003\tExited (0)\n",
         );
         let probe = ZapretExitRow::from_record(&records[0]);
         assert!(probe.probe);
@@ -4331,6 +4429,7 @@ mod tests {
             strategy: Some("general ALT11 [flowseal]".to_owned()),
             engine,
             queue: Some(200),
+            controller_port: None,
             share_lan: false,
             state: "Up 1 minute".to_owned(),
             role: exit::ZapretExitRole::Transport,
@@ -4370,6 +4469,7 @@ mod tests {
             strategy: Some("general".to_owned()),
             engine: Some(EngineFamily::Nfqws1),
             queue: Some(200),
+            controller_port: None,
             share_lan: false,
             state: "Up 1 minute".to_owned(),
             role,
@@ -4400,6 +4500,54 @@ mod tests {
         );
     }
 
+    /// `ADR-0208`: the accounting reader takes only what it can actually read — a running channel
+    /// with a controller label. A probe is a measurement's instrument, not a user's channel; a
+    /// container started before the label existed has no API to ask; and a stopped container has no
+    /// bytes to count.
+    #[test]
+    fn only_running_channels_with_a_controller_are_measurable() {
+        let record = |port: u16,
+                      state: &str,
+                      role: exit::ZapretExitRole,
+                      controller: Option<u16>| exit::ExitRecord {
+            name: format!("nekotui-zapret-exit-{port}"),
+            host_port: Some(port),
+            strategy: Some("general".to_owned()),
+            engine: Some(EngineFamily::Nfqws1),
+            queue: Some(200),
+            controller_port: controller,
+            share_lan: false,
+            state: state.to_owned(),
+            role,
+        };
+        let records = vec![
+            record(
+                2081,
+                "Up 1 minute",
+                exit::ZapretExitRole::Transport,
+                Some(49152),
+            ),
+            record(
+                2082,
+                "Up 1 minute",
+                exit::ZapretExitRole::Probe,
+                Some(49153),
+            ),
+            record(2083, "Up 1 minute", exit::ZapretExitRole::Transport, None),
+            record(
+                2084,
+                "Exited (0) 1 second ago",
+                exit::ZapretExitRole::Transport,
+                Some(49154),
+            ),
+        ];
+        let measurable = measurable_exits(records);
+        assert_eq!(measurable.len(), 1);
+        assert_eq!(measurable[0].host_port, 2081);
+        assert_eq!(measurable[0].controller_port, 49152);
+        assert_eq!(measurable[0].name, "nekotui-zapret-exit-2081");
+    }
+
     /// An automatic start reuses a port only when the strategy, the engine **and** the role agree.
     /// Strategy alone was enough before the sweep collision: a `+` on a strategy being measured
     /// reused the probe's slot, removed the probe by the slot-derived name, and the sweep's
@@ -4412,6 +4560,7 @@ mod tests {
             strategy: Some("general ALT11 [flowseal]".to_owned()),
             engine: Some(EngineFamily::Nfqws1),
             queue: Some(200),
+            controller_port: None,
             share_lan: false,
             state: "Up 1 minute".to_owned(),
             role,
@@ -4458,6 +4607,7 @@ mod tests {
             strategy: Some("general".to_owned()),
             engine: Some(EngineFamily::Nfqws1),
             queue: Some(200),
+            controller_port: None,
             share_lan: false,
             state: state.to_owned(),
             role,

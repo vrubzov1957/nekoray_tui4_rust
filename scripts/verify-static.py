@@ -747,7 +747,7 @@ def check_architecture_constants() -> None:
         ),
         (
             "AUX process attribution reuses the 250 ms accounting snapshot",
-            "fetch_aux_controller_snapshot" in control
+            "fetch_controller_snapshot" in control
             and "aux_process_ready" in control
             and "fetch_aux_connection_counters" not in control
             and "250 ms" in process_adr,
@@ -782,11 +782,11 @@ def check_architecture_constants() -> None:
             "traffic graph uses committed one-second history, visible-window peaks and cached connection metadata",
             "GRAPH_FRAME_INTERVAL: Duration = Duration::from_millis(100)" in tui
             and "TRAFFIC_GRAPH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1)" in control
-            and "counter_rate(primary_base, current_primary)" in control
-            and "elapsed < TRAFFIC_GRAPH_SAMPLE_INTERVAL" in control
-            and "rates.primary_up.saturating_add(rates.aux_up)" in control
-            and "rates.primary_down.saturating_add(rates.aux_down)" in control
-            and "TRAFFIC_GRAPH_AUX_FRESHNESS" in control
+            and "counter_rate(base, latest)" in control
+            and "checked_duration_since(last_emit)? < TRAFFIC_GRAPH_SAMPLE_INTERVAL" in control
+            and "fn all_scope_rates" in control
+            and "all_scope_rates(rates, runtime.applied.chain.is_some())" in control
+            and "TRAFFIC_GRAPH_SOURCE_FRESHNESS" in control
             and "last.at_ms.div_euclid(1_000) >= second" in traffic
             and "TRAFFIC_HISTORY_LIMIT: usize = 600" in traffic
             and "let advanced = state.traffic.push(scope, sample);" in tui
@@ -799,12 +799,14 @@ def check_architecture_constants() -> None:
             and "*only primary" in traffic
             and "traffic_sample_visible" in tui
             and "replace_runtime" in tui
-            and "effective_connection_count() > 0 && state.graph != GraphMode::Off" in render
+            and "socks_channel_count() > 0 && state.graph != GraphMode::Off" in render
             and "inner.height >= 4" in render
             and "frame.render_widget(Clear, graph_rect)" in render
             and "Paragraph::new(lines), inner" in render
             and "GraphMode::Off => GraphMode::Primary" in reducer
-            and "GraphMode::Primary => GraphMode::All" in reducer
+            and "GraphMode::Primary => GraphMode::Aux" in reducer
+            and "GraphMode::Aux => GraphMode::Zapret" in reducer
+            and "GraphMode::Zapret => GraphMode::All" in reducer
             and "GraphMode::All => GraphMode::Off" in reducer,
         ),
         (
@@ -1610,6 +1612,68 @@ def check_dns_subsystem() -> None:
         (
             "the exit's own resolver is an address, so it never asks the system resolver",
             "an_exits_resolver_is_an_address_so_it_never_needs_the_system_resolver" in zapret_exit,
+        ),
+        (
+            "a zapret exit's own sing-box is its accounting source, and its API is loopback only",
+            # `ADR-0208`. The controller is rendered into the document the container runs, published
+            # on a second mapping that must never follow the exit onto the LAN, and found again by
+            # the label an exit that outlived the daemon carries. Each term is a different failure:
+            # no `clash_api` means no accounting at all, a wildcard publish puts the API on the
+            # network, and no reader means the label is decoration.
+            "CONTAINER_CONTROLLER_PORT" in zapret_exit
+            and '"clash_api"' in zapret_exit
+            and '"external_controller"' in zapret_exit
+            and "LABEL_CONTROLLER" in zapret_exit
+            and '"127.0.0.1:{}:{}"' in read("crates/neko-runtime/src/zapret/carrier.rs")
+            and "spec.controller_port" in read("crates/neko-runtime/src/zapret/carrier.rs")
+            and "exit::CONTAINER_CONTROLLER_PORT"
+            in read("crates/neko-runtime/src/zapret/carrier.rs")
+            and "running_exit_controllers" in read("crates/neko-control/src/zapret.rs")
+            and "measurable_exits" in read("crates/neko-control/src/zapret.rs"),
+        ),
+        (
+            "the accounting decision is recorded, not just implemented (ADR-0208)",
+            # The source, the boundary, the label and the union each have a reason that is not
+            # visible from the code: why the container's own sing-box and not `nft`, why the API is
+            # loopback-only and unauthenticated, why the port is a label rather than host state, and
+            # why `All` is not a sum. A document that drifts from the code is worse than none, so
+            # this check names the four decisions rather than only the file.
+            (
+                ROOT
+                / "docs/adr/ADR-0208-a-zapret-exits-own-sing-box-is-its-accounting-source.md"
+            ).exists()
+            and "experimental.clash_api.external_controller"
+            in (
+                ROOT
+                / "docs/adr/ADR-0208-a-zapret-exits-own-sing-box-is-its-accounting-source.md"
+            ).read_text(encoding="utf-8")
+            and "nekotui.zapret.controller"
+            in (
+                ROOT
+                / "docs/adr/ADR-0208-a-zapret-exits-own-sing-box-is-its-accounting-source.md"
+            ).read_text(encoding="utf-8")
+            and "all_scope_rates(rates, chain_applied)"
+            in (
+                ROOT
+                / "docs/adr/ADR-0208-a-zapret-exits-own-sing-box-is-its-accounting-source.md"
+            ).read_text(encoding="utf-8")
+            and "ADR-0208" in zapret_exit,
+        ),
+        (
+            "the graph names four scopes and All is the chain-aware union",
+            # `ADR-0208`. The scopes are views: `Primary` and `Aux` may name the same byte in a
+            # chain, which is why `All` is computed by one function that knows whether a chain is
+            # applied rather than by a second addition at the emitter.
+            "TrafficScope::Aux" in app_service
+            and "TrafficScope::Zapret" in app_service
+            and "fn all_scope_rates" in app_service
+            and "runtime.applied.chain.is_some()" in app_service
+            and "GraphMode::Aux" in read("crates/neko-tui/src/state.rs")
+            and "GraphMode::Zapret" in read("crates/neko-tui/src/state.rs")
+            and "GraphMode::Primary => GraphMode::Aux" in read("crates/neko-tui/src/reducer.rs")
+            and "GraphMode::Aux => GraphMode::Zapret" in read("crates/neko-tui/src/reducer.rs")
+            and "GraphMode::Zapret => GraphMode::All" in read("crates/neko-tui/src/reducer.rs")
+            and "graph off/primary/aux/zapret/all" in read("crates/neko-tui/src/action.rs"),
         ),
         (
             "restoring the system resolver happens before the engine is stopped",

@@ -87,6 +87,11 @@ pub const LIST_FORMAT: &str = concat!(
     // column is what keeps that container from being *matched* as one of ours by strategy name
     // alone (`ADR-0086`).
     r#"\t{{.Label "nekotui.zapret.engine"}}"#,
+    // The accounting API's host port (`ADR-0208`). A label rather than a field remembered by the
+    // starter, because an exit outlives the process that started it: after a daemon restart the
+    // reader has only the container to ask. `<no value>` means "started before the API existed",
+    // which reads as "not accounted" and not as a guessed port.
+    r#"\t{{.Label "nekotui.zapret.controller"}}"#,
     r#"\t{{.Status}}"#,
 );
 
@@ -621,6 +626,12 @@ pub struct ExitRun<'a> {
     pub host_port: u16,
     /// The port the container listens on inside its netns, from [`exit::CONTAINER_SOCKS_PORT`].
     pub container_port: u16,
+    /// The host **loopback** port the exit's Clash API is published on (`ADR-0208`).
+    ///
+    /// Chosen by the caller from the operating system's free range, not from the AUX block: it is
+    /// not a channel and nothing a user dials. Always published on `127.0.0.1`, even when the exit
+    /// itself is LAN-shared — the accounting API must not be reachable from the network.
+    pub controller_port: u16,
     /// The strategy the exit runs, from the catalog.
     ///
     /// Paired with [`Self::engine`] wherever a running exit is matched (`ADR-0086`): the two engines
@@ -686,6 +697,10 @@ impl ExitRun<'_> {
             format!("{}={}", exit::LABEL_ENGINE, self.engine.display_name()),
             format!("{}={}", exit::LABEL_PORT, self.host_port),
             format!("{}={}", exit::LABEL_QUEUE, self.queue),
+            // The accounting API's own mapping. Written on every exit, probe included, so the
+            // reader never has to infer it from the channel's port — it is a different number on a
+            // different interface (`ADR-0208`).
+            format!("{}={}", exit::LABEL_CONTROLLER, self.controller_port),
             // Written as `1`/`0` rather than only when on, so the fact is explicit on every exit and
             // a reader never has to infer "no label" as "loopback".
             format!("{}={}", exit::LABEL_LAN, u8::from(self.share_lan)),
@@ -1403,6 +1418,15 @@ impl Carrier {
                 spec.publish_host(),
                 spec.host_port,
                 spec.container_port
+            ),
+            // The accounting API. A second mapping, always on loopback: the controller is not a
+            // channel, and a LAN-shared exit must not expose it (`ADR-0208`). The container side is
+            // the fixed port the rendered `sing-box` document binds.
+            "-p".to_owned(),
+            format!(
+                "127.0.0.1:{}:{}",
+                spec.controller_port,
+                exit::CONTAINER_CONTROLLER_PORT
             ),
             // The bundle: the command line, the capture rule, the resolver document. The engine never
             // writes here, so it is read-only.
@@ -2439,6 +2463,7 @@ zapret-exit: a child exited; stopping the other
             name: "nekotui-zapret-exit-2081".to_owned(),
             host_port: 2081,
             container_port: exit::CONTAINER_SOCKS_PORT,
+            controller_port: 49152,
             strategy: "ALT11 [flowseal]",
             engine: EngineFamily::Nfqws2,
             queue: 200,
@@ -2476,6 +2501,8 @@ zapret-exit: a child exited; stopping the other
         );
         // Loopback by default, and the two capabilities `nft -f` and a raw socket need — nothing more.
         assert!(line.contains("-p 127.0.0.1:2081:1080"), "{line}");
+        // The accounting API, on its own loopback mapping (`ADR-0208`).
+        assert!(line.contains("-p 127.0.0.1:49152:9090"), "{line}");
         assert!(
             line.contains("--cap-add NET_ADMIN --cap-add NET_RAW"),
             "{line}"
@@ -2496,6 +2523,7 @@ zapret-exit: a child exited; stopping the other
             exit::LABEL_QUEUE,
             exit::LABEL_LAN,
             exit::LABEL_ROLE,
+            exit::LABEL_CONTROLLER,
         ] {
             assert!(
                 LIST_FORMAT.contains(label),
@@ -2504,9 +2532,9 @@ zapret-exit: a child exited; stopping the other
         }
         assert!(LIST_FORMAT.contains("{{.Names}}"));
         assert!(LIST_FORMAT.contains("{{.Status}}"));
-        // Seven tabs, so eight fields: the parser reads positionally and a missing separator would
+        // Eight tabs, so nine fields: the parser reads positionally and a missing separator would
         // silently shift every column.
-        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 7);
+        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 8);
     }
 
     #[test]
@@ -2524,6 +2552,7 @@ zapret-exit: a child exited; stopping the other
             name: exit::container_name(2081),
             host_port: 2081,
             container_port: exit::CONTAINER_SOCKS_PORT,
+            controller_port: 49152,
             strategy: "general-alt9",
             engine: EngineFamily::Nfqws1,
             queue: exit::QUEUE,
@@ -2541,6 +2570,38 @@ zapret-exit: a child exited; stopping the other
         assert!(labels.contains(&format!("{}={}", exit::LABEL_QUEUE, exit::QUEUE)));
         assert!(labels.contains(&format!("{}=0", exit::LABEL_LAN)));
         assert!(labels.contains(&format!("{}=transport", exit::LABEL_ROLE)));
+        assert!(labels.contains(&format!("{}=49152", exit::LABEL_CONTROLLER)));
+    }
+
+    #[test]
+    fn a_lan_shared_exit_still_publishes_its_controller_on_loopback_only() {
+        // The controller is accounting, not a channel: sharing the exit with the network must not
+        // share the API that can reconfigure it.
+        let carrier = Carrier {
+            cli: "docker".to_owned(),
+            program: "docker".to_owned(),
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            context: None,
+            wsl: None,
+        };
+        let spec = ExitRun {
+            name: exit::container_name(2081),
+            host_port: 2081,
+            container_port: exit::CONTAINER_SOCKS_PORT,
+            controller_port: 49152,
+            strategy: "general-alt9",
+            engine: EngineFamily::Nfqws1,
+            queue: exit::QUEUE,
+            bundle_dir: Path::new("/tmp/bundle"),
+            assets_dir: Path::new("/tmp/bundle/assets"),
+            resolver: "1.1.1.1",
+            share_lan: true,
+            role: exit::ZapretExitRole::Transport,
+        };
+        let line = carrier.exit_argv(&spec).join(" ");
+        assert!(line.contains("-p 0.0.0.0:2081:1080"), "{line}");
+        assert!(line.contains("-p 127.0.0.1:49152:9090"), "{line}");
+        assert!(!line.contains("-p 0.0.0.0:49152"), "{line}");
     }
 
     #[test]
@@ -2552,6 +2613,7 @@ zapret-exit: a child exited; stopping the other
             name: exit::container_name(2081),
             host_port: 2081,
             container_port: exit::CONTAINER_SOCKS_PORT,
+            controller_port: 49152,
             strategy: "general-alt9",
             engine: EngineFamily::Nfqws1,
             queue: exit::QUEUE,

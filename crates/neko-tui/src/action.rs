@@ -379,7 +379,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     bind!(
         "g",
-        "graph off/primary/all",
+        "graph off/primary/aux/zapret/all",
         Action::Graph,
         HotkeyContext::Servers,
         true

@@ -89,12 +89,14 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             }
         }
         Action::Graph => {
-            state.graph = if state.effective_connection_count() == 0 {
+            state.graph = if state.socks_channel_count() == 0 {
                 GraphMode::Off
             } else {
                 match state.graph {
                     GraphMode::Off => GraphMode::Primary,
-                    GraphMode::Primary => GraphMode::All,
+                    GraphMode::Primary => GraphMode::Aux,
+                    GraphMode::Aux => GraphMode::Zapret,
+                    GraphMode::Zapret => GraphMode::All,
                     GraphMode::All => GraphMode::Off,
                 }
             };
@@ -332,6 +334,47 @@ mod zapret_view_cursor_tests {
     }
 
     const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };
+
+    /// `g` walks five modes, and the cycle is available when the only live channel is a zapret
+    /// exit — the case the old two-mode cycle could not express at all.
+    #[test]
+    fn the_graph_cycles_through_all_four_scopes_and_an_exit_alone_can_open_it() {
+        use neko_control::{ZapretExitRow, ZapretExitStatus};
+        let mut state = test_state();
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("docker".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            image_present: true,
+            exits: vec![ZapretExitRow {
+                name: "nekotui-zapret-exit-2081".to_owned(),
+                host_port: Some(2081),
+                strategy: Some("general".to_owned()),
+                engine: None,
+                share_lan: false,
+                running: true,
+                probe: false,
+                state: "Up 1 minute".to_owned(),
+                lan_endpoint: None,
+                lan_error: None,
+            }],
+            guidance: None,
+        });
+        for expected in [
+            GraphMode::Primary,
+            GraphMode::Aux,
+            GraphMode::Zapret,
+            GraphMode::All,
+            GraphMode::Off,
+        ] {
+            reduce_local(&mut state, Action::Graph, ROWS);
+            assert_eq!(state.graph, expected);
+        }
+        // The same key on a session with nothing live stays off rather than naming an empty scope.
+        let mut idle = test_state();
+        reduce_local(&mut idle, Action::Graph, ROWS);
+        assert_eq!(idle.graph, GraphMode::Off);
+    }
 
     /// The two tables have two cursors: moving in the `Zapret` view must not move the server cursor
     /// that is parked underneath it, or leaving the view would silently change where the user was.

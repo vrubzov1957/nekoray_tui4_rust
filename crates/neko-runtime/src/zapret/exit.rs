@@ -151,6 +151,18 @@ pub const QUEUE: u16 = DEFAULT_QUEUE;
 /// module docs for why conflating the two ranges is the bug this contract exists to prevent.
 pub const CONTAINER_SOCKS_PORT: u16 = 1080;
 
+/// Where the container's own `sing-box` exposes its Clash API, **inside** its netns.
+///
+/// The exit's `sing-box` terminates the client's SOCKS connection and opens a new one, so it is the
+/// one process that sees every byte and every destination of the exit's traffic. Its controller is
+/// therefore the accounting source (`ADR-0208`), and the product reads exactly the endpoints it
+/// already reads for its own sing-box (`/connections`).
+///
+/// Fixed like [`CONTAINER_SOCKS_PORT`], and for the same reason: the image is a contract, the
+/// strategy is a later choice. The host publishes it on a loopback port of its own choosing; this is
+/// the container side.
+pub const CONTAINER_CONTROLLER_PORT: u16 = 9090;
+
 /// How far the first auxiliary port is searched before an exit is refused.
 ///
 /// Derived from [`neko_domain::ports::AUX_SPAN`] rather than written as a literal, because the span
@@ -177,6 +189,15 @@ pub const LABEL_PORT: &str = "nekotui.zapret.port";
 /// and `exit status` read it back from the runtime, so a restart preserves it without a store of its
 /// own, and the publish mapping and the reported fact cannot drift apart.
 pub const LABEL_LAN: &str = "nekotui.zapret.lan";
+
+/// The label carrying the **host** loopback port the exit's Clash API is published on.
+///
+/// Separate from [`LABEL_PORT`] (the SOCKS channel) because it is not a channel: nothing a user
+/// dials, nothing a LAN client can reach. It exists so the accounting reader can find the controller
+/// of an exit that outlived the process which started it, which is the same reason the other labels
+/// are on the container (`ADR-0208`). An exit started before this label existed has no value, and is
+/// simply not accounted.
+pub const LABEL_CONTROLLER: &str = "nekotui.zapret.controller";
 
 /// The label carrying why the exit exists — see [`ZapretExitRole`].
 ///
@@ -326,11 +347,21 @@ impl ExitNetwork {
     /// mapping, which arrives on the container's own address — not because the exit is reachable from
     /// the LAN. The mapping is what restricts it, and [`crate::zapret::carrier`] writes it as
     /// `127.0.0.1:<host>:<container>` rather than a bare `-p`.
+    ///
+    /// The Clash API is rendered here too. It is the accounting source (`ADR-0208`): the container's
+    /// `sing-box` is the only process that sees every byte and destination of the exit's traffic, and
+    /// `/connections` carries the exact shape this product already parses for its own sing-box. It
+    /// binds `0.0.0.0` for the same reason the SOCKS listener does — a loopback listener inside the
+    /// netns is unreachable through a published port — and the host publishes it **only** on
+    /// `127.0.0.1`.
     #[must_use]
     pub fn singbox_document(&self) -> String {
         format!(
             r#"{{
   "log": {{ "level": "warn" }},
+  "experimental": {{
+    "clash_api": {{ "external_controller": "0.0.0.0:{controller_port}" }}
+  }},
   "dns": {{
     "servers": [
       {{ "type": "tls", "tag": "resolver", "server": "{resolver}", "server_port": {resolver_port} }},
@@ -349,6 +380,7 @@ impl ExitNetwork {
             resolver = self.resolver,
             resolver_port = self.resolver_port,
             socks_port = self.socks_port,
+            controller_port = CONTAINER_CONTROLLER_PORT,
         )
     }
 }
@@ -382,6 +414,13 @@ pub struct ExitRecord {
     pub engine: Option<EngineFamily>,
     /// The queue the exit's rule feeds.
     pub queue: Option<u16>,
+    /// The host loopback port of the exit's Clash API, or `None` for a container started before the
+    /// label existed.
+    ///
+    /// The accounting reader's only way to find the API of an exit that outlived the process which
+    /// started it (`ADR-0208`). `None` is not an error: an exit without it is an exit this build
+    /// cannot account, and it keeps running.
+    pub controller_port: Option<u16>,
     /// Whether the exit is published to the LAN (`0.0.0.0`) rather than to loopback.
     ///
     /// Read from [`LABEL_LAN`], so it is the fact the container was started with rather than a
@@ -457,6 +496,10 @@ pub fn parse_records(output: &str) -> Vec<ExitRecord> {
             // is the trailing remainder.
             let engine =
                 label(fields.next()).and_then(|value| EngineFamily::from_display_name(&value));
+            // The accounting API's host port. Read after the engine and before the status, and
+            // treated like every other label: a container from a build without it answers
+            // `<no value>` and reads as "not accounted" rather than being matched by a default.
+            let controller_port = label(fields.next()).and_then(|value| value.parse::<u16>().ok());
             let state = fields.next().unwrap_or_default().trim().to_owned();
             Some(ExitRecord {
                 name: name.to_owned(),
@@ -464,6 +507,7 @@ pub fn parse_records(output: &str) -> Vec<ExitRecord> {
                 strategy,
                 engine,
                 queue,
+                controller_port,
                 share_lan,
                 state,
                 role,
@@ -1206,6 +1250,12 @@ mod tests {
         assert_eq!(parsed["inbounds"][0]["listen_port"], CONTAINER_SOCKS_PORT);
         assert_eq!(parsed["inbounds"][0]["type"], "socks");
         assert_eq!(parsed["outbounds"][0]["domain_resolver"], "resolver");
+        // The accounting source (`ADR-0208`): the container's own sing-box is the only process that
+        // sees every byte, and the product reads the same Clash endpoints it reads for its own.
+        assert_eq!(
+            parsed["experimental"]["clash_api"]["external_controller"],
+            format!("0.0.0.0:{CONTAINER_CONTROLLER_PORT}")
+        );
         // The capture window is the set Flowseal's scripts filter on — 80/443/2053 and their
         // neighbours. A resolver on one of those would have its own lookup desynchronised, and the
         // lookup has to succeed before there is anything to desynchronise.
@@ -1253,8 +1303,8 @@ mod tests {
     #[test]
     fn records_are_parsed_from_the_listing_and_unknown_rows_are_skipped() {
         let listing = "\
-nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\ttransport\tnfqws\tUp 2 minutes
-nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tnfqws2\tExited (1) 3 seconds ago
+nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\ttransport\tnfqws\t49152\tUp 2 minutes
+nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tnfqws2\t49153\tExited (1) 3 seconds ago
 ";
         let records = parse_records(listing);
         assert_eq!(records.len(), 2);
@@ -1266,6 +1316,10 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tnfqws2\tExited (1)
         assert_eq!(records[0].engine, Some(EngineFamily::Nfqws1));
         assert_eq!(records[1].engine, Some(EngineFamily::Nfqws2));
         assert_eq!(records[0].queue, Some(200));
+        // The accounting API's host port, read from its own label rather than inferred from the
+        // channel's — it is a different mapping and may be any free loopback port (`ADR-0208`).
+        assert_eq!(records[0].controller_port, Some(49152));
+        assert_eq!(records[1].controller_port, Some(49153));
         assert!(
             records[0].share_lan,
             "the `1` label means published on the LAN"
@@ -1292,7 +1346,7 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tnfqws2\tExited (1)
         // A container this product did not start must not acquire a port or a strategy by being
         // parsed: `None` is the honest answer, and it is what keeps `exit down --all` from claiming
         // it.
-        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\t\t\tUp 1 second\n");
+        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\t\t\t\tUp 1 second\n");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].host_port, None);
         assert_eq!(records[0].strategy, None);
@@ -1300,6 +1354,9 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tnfqws2\tExited (1)
         // label must not be *matched* as the one a caller had in mind.
         assert_eq!(records[0].engine, None);
         assert_eq!(records[0].queue, None);
+        // No controller label is "not accounted", not a guessed port: an exit started by a build
+        // before the API existed keeps running and is simply invisible to the graph.
+        assert_eq!(records[0].controller_port, None);
         assert!(!records[0].share_lan, "no label is loopback-only");
         // A missing role reads as the channel, which is the conservative direction: an older
         // container is one a user started, not one a measurement started.

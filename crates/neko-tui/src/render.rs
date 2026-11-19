@@ -941,7 +941,7 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
     // Ratatui clips long lines to the panel width instead of corrupting vertical scroll geometry.
     frame.render_widget(Paragraph::new(lines), inner);
 
-    let graph_visible = state.effective_connection_count() > 0 && state.graph != GraphMode::Off;
+    let graph_visible = state.socks_channel_count() > 0 && state.graph != GraphMode::Off;
     if graph_visible && inner.width >= 72 && inner.height >= 4 {
         // Match the reference chart density: up to 48 braille cells, two committed one-second
         // samples per cell. The extra cell is only the left divider, not part of the timeline.

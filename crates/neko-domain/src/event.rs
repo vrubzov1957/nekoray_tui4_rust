@@ -58,10 +58,25 @@ pub struct PublicLogEntry {
     pub message: String,
 }
 
+/// Which stream a [`TrafficPoint`] belongs to.
+///
+/// Four scopes rather than a partition: they are views, and two of them can name the same bytes.
+/// In **chain** mode every AUX payload is also carried by the Primary (each AUX process dials the
+/// Primary's `chain-in`, `CD-03`), so `Primary` and `Aux` overlap on purpose. `All` is the only
+/// scope that promises "each byte once".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrafficScope {
+    /// The Primary controller: everything that leaves through the Primary process, including the
+    /// AUX payload it carries when a chain is applied.
     Primary,
+    /// The AUX controller: everything through the auxiliary sing-box process, whether it dials its
+    /// server directly or through the Primary's chain hop.
+    Aux,
+    /// The running zapret container exits, summed. A probe exit is never included.
+    Zapret,
+    /// The union: each payload once. In chain mode the AUX bytes are already inside `Primary`, so
+    /// they are not added a second time.
     All,
 }
 

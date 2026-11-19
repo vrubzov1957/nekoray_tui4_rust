@@ -5568,14 +5568,32 @@ impl AppService {
         });
     }
 
+    /// Read every live traffic source and publish the graph's four scopes.
+    ///
+    /// # The scopes are views, not a partition
+    ///
+    /// A byte can be named by more than one scope. In chain mode every AUX payload is carried by the
+    /// Primary (`CD-03`), so `Primary` and `Aux` overlap on purpose; `All` is the union, and it is
+    /// the only scope that promises each byte once. A zapret exit is a SOCKS channel a client dials
+    /// directly, so its bytes are never inside the Primary or the AUX controller — they are the
+    /// third source, read from the exit's own `sing-box` Clash API (`ADR-0208`).
+    ///
+    /// # Why the poll cadences differ
+    ///
+    /// The three controllers are cheap loopback JSON and are polled at 250 ms so short-lived flows
+    /// stay visible to the semantic `conn:` lines. The exit **list** costs a carrier detection and a
+    /// `docker ps`, so it is refreshed every five seconds; a newly started exit appears in the graph
+    /// within that window. A controller that does not answer is retried after thirty seconds rather
+    /// than on every tick — an exit from a build without the API answers `ECONNREFUSED` forever, and
+    /// retrying four times a second would be a busy loop whose log nobody reads.
+    ///
+    /// # What is not a source
+    ///
+    /// TUN is chained through Primary or AUX, so it is not added a second time. Probe exits are a
+    /// measurement's instrument, not a channel, and are filtered out at the list.
     fn spawn_traffic_collector(&self) {
         let this = self.clone();
         tokio::spawn(async move {
-            // Controller counters are cumulative. Keep the 250 ms accounting poll so short-lived
-            // AUX flows are not lost, but emit the visual graph at the Go reference's one-second
-            // cadence. TUN is chained through Primary, so it is intentionally not added a second
-            // time. AUX is attributed by deterministic aux-socks-in-N/aux-proxy-N tags; the same
-            // snapshot also feeds bounded semantic process-attribution events.
             let mut previous_primary: Option<(u64, u64)> = None;
             let mut graph_sampler = TrafficGraphSampler::new();
             let mut pending: HashMap<ServerId, (u64, u64)> = HashMap::new();
@@ -5584,10 +5602,15 @@ impl AppService {
             let mut last_aux_error: Option<Instant> = None;
             let mut generation = 0u64;
             let mut last_flush = Instant::now();
+            let mut exit_controllers: Vec<crate::zapret::ExitController> = Vec::new();
+            let mut last_exit_refresh: Option<Instant> = None;
+            let mut exit_retry: HashMap<String, Instant> = HashMap::new();
+            let mut exit_seen: HashMap<String, HashSet<String>> = HashMap::new();
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
 
             loop {
                 interval.tick().await;
+                let now = Instant::now();
                 let runtime = this.inner.runtime.snapshot();
                 if runtime.applied.generation != generation {
                     if !pending.is_empty() {
@@ -5601,31 +5624,46 @@ impl AppService {
                     last_aux_error = None;
                 }
 
-                if runtime.applied.slots.primary != RuntimeStatus::Running {
-                    previous_primary = None;
-                    graph_sampler.reset();
-                    aux_previous.clear();
-                    aux_seen.clear();
-                    last_aux_error = None;
-                    if !pending.is_empty() {
-                        flush_traffic_accounting(&this, &mut pending).await;
+                let primary_running = runtime.applied.slots.primary == RuntimeStatus::Running;
+                let primary = if primary_running {
+                    fetch_controller_totals(
+                        &this.inner.http,
+                        this.inner.cfg.app_config.controller_port,
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+                if let Some((primary_up, primary_down)) = primary {
+                    if let Some((previous_up, previous_down)) =
+                        previous_primary.replace((primary_up, primary_down))
+                    {
+                        if let Some(connection) = runtime
+                            .applied
+                            .connections
+                            .iter()
+                            .find(|connection| connection.primary)
+                        {
+                            add_pending_traffic(
+                                &mut pending,
+                                connection.server_id,
+                                primary_up.saturating_sub(previous_up),
+                                primary_down.saturating_sub(previous_down),
+                            );
+                        }
                     }
-                    last_flush = Instant::now();
-                    continue;
+                } else {
+                    previous_primary = None;
                 }
 
-                let primary = fetch_controller_totals(
-                    &this.inner.http,
-                    this.inner.cfg.app_config.controller_port,
-                )
-                .await;
                 let aux_running = runtime.applied.slots.aux == RuntimeStatus::Running;
                 let aux_process_ready = runtime_slot_is_ready(&runtime, RuntimeSlot::Aux);
                 if !aux_process_ready {
                     aux_seen.clear();
                 }
                 let aux_snapshot = if aux_running {
-                    match fetch_aux_controller_snapshot(
+                    match fetch_controller_snapshot(
                         &this.inner.http,
                         this.inner.cfg.app_config.controller_port.saturating_add(2),
                     )
@@ -5658,62 +5696,9 @@ impl AppService {
                     last_aux_error = None;
                     None
                 };
-                let Ok((primary_up, primary_down)) = primary else {
-                    continue;
-                };
                 let aux_totals = aux_snapshot
                     .as_ref()
                     .map(|snapshot| (snapshot.upload_total, snapshot.download_total));
-                if let Some((primary_prev, primary_down_prev)) =
-                    previous_primary.replace((primary_up, primary_down))
-                {
-                    let primary_up_delta = primary_up.saturating_sub(primary_prev);
-                    let primary_down_delta = primary_down.saturating_sub(primary_down_prev);
-                    if let Some(primary_connection) = runtime
-                        .applied
-                        .connections
-                        .iter()
-                        .find(|connection| connection.primary)
-                    {
-                        add_pending_traffic(
-                            &mut pending,
-                            primary_connection.server_id,
-                            primary_up_delta,
-                            primary_down_delta,
-                        );
-                    }
-                }
-
-                if let Some(rates) = graph_sampler.observe(
-                    (primary_up, primary_down),
-                    aux_totals,
-                    aux_running,
-                    Instant::now(),
-                ) {
-                    let at_ms = now_ms();
-                    this.inner
-                        .events
-                        .emit(Event::TrafficSample {
-                            scope: TrafficScope::Primary,
-                            sample: TrafficPoint {
-                                at_ms,
-                                up_bps: rates.primary_up,
-                                down_bps: rates.primary_down,
-                            },
-                        })
-                        .await;
-                    this.inner
-                        .events
-                        .emit(Event::TrafficSample {
-                            scope: TrafficScope::All,
-                            sample: TrafficPoint {
-                                at_ms,
-                                up_bps: rates.primary_up.saturating_add(rates.aux_up),
-                                down_bps: rates.primary_down.saturating_add(rates.aux_down),
-                            },
-                        })
-                        .await;
-                }
 
                 if aux_running {
                     let aux_connections = runtime
@@ -5775,9 +5760,105 @@ impl AppService {
                     aux_seen.clear();
                 }
 
+                // The exit list moves at the speed of an exit appearing or going away. The
+                // controllers below are polled every tick.
+                if last_exit_refresh
+                    .is_none_or(|at| now.duration_since(at) >= ZAPRET_EXIT_LIST_INTERVAL)
+                {
+                    exit_controllers = match this.zapret_service() {
+                        Ok(service) => service.running_exit_controllers().await,
+                        Err(_) => Vec::new(),
+                    };
+                    last_exit_refresh = Some(now);
+                    let live: HashSet<&str> = exit_controllers
+                        .iter()
+                        .map(|controller| controller.name.as_str())
+                        .collect();
+                    exit_retry.retain(|name, _| live.contains(name.as_str()));
+                    exit_seen.retain(|name, _| live.contains(name.as_str()));
+                }
+
+                let mut exit_totals: HashMap<String, (u64, u64)> = HashMap::new();
+                let mut exit_lines: Vec<String> = Vec::new();
+                for controller in &exit_controllers {
+                    if exit_retry
+                        .get(&controller.name)
+                        .is_some_and(|until| *until > now)
+                    {
+                        continue;
+                    }
+                    match fetch_controller_snapshot(&this.inner.http, controller.controller_port)
+                        .await
+                    {
+                        Ok(snapshot) => {
+                            exit_retry.remove(&controller.name);
+                            exit_totals.insert(
+                                controller.name.clone(),
+                                (snapshot.upload_total, snapshot.download_total),
+                            );
+                            let seen = exit_seen.entry(controller.name.clone()).or_default();
+                            let mut current = HashSet::with_capacity(snapshot.connections.len());
+                            for sample in snapshot.connections {
+                                let connection_id = sample.flow.id.clone();
+                                if connection_id.is_empty() {
+                                    continue;
+                                }
+                                current.insert(connection_id.clone());
+                                if seen.insert(connection_id.clone())
+                                    && let Some(line) = zapret_connection_log_line(&sample.flow)
+                                {
+                                    exit_lines
+                                        .push(format!("[ZAPRET {}] {line}", controller.host_port));
+                                }
+                            }
+                            if seen.len() > 2048 {
+                                seen.retain(|id| current.contains(id));
+                            }
+                        }
+                        Err(_) => {
+                            // One failed poll is not an error the user can act on: the exit is still
+                            // running, its channel still works, and only the accounting is missing.
+                            exit_retry.insert(controller.name.clone(), now + ZAPRET_EXIT_RETRY);
+                        }
+                    }
+                }
+
+                let any_live = primary_running || aux_running || !exit_controllers.is_empty();
+                if !any_live {
+                    graph_sampler.reset();
+                } else if let Some(rates) =
+                    graph_sampler.observe(primary, aux_totals, &exit_totals, now)
+                {
+                    let at_ms = now_ms();
+                    let (all_up, all_down) =
+                        all_scope_rates(rates, runtime.applied.chain.is_some());
+                    for (scope, up_bps, down_bps) in [
+                        (TrafficScope::Primary, rates.primary_up, rates.primary_down),
+                        (TrafficScope::Aux, rates.aux_up, rates.aux_down),
+                        (TrafficScope::Zapret, rates.zapret_up, rates.zapret_down),
+                        (TrafficScope::All, all_up, all_down),
+                    ] {
+                        this.inner
+                            .events
+                            .emit(Event::TrafficSample {
+                                scope,
+                                sample: TrafficPoint {
+                                    at_ms,
+                                    up_bps,
+                                    down_bps,
+                                },
+                            })
+                            .await;
+                    }
+                }
+
+                for line in exit_lines {
+                    this.inner.events.log("event", line).await;
+                }
+
                 if last_flush.elapsed() >= std::time::Duration::from_secs(30) {
                     flush_traffic_accounting(&this, &mut pending).await;
-                    last_flush = Instant::now();
+                    last_flush = now;
                 }
             }
         });
@@ -6942,14 +7023,33 @@ struct AuxConnectionSample {
 }
 
 #[derive(Debug)]
-struct AuxControllerSnapshot {
+struct ControllerSnapshot {
     upload_total: u64,
     download_total: u64,
     connections: Vec<AuxConnectionSample>,
 }
 
 const TRAFFIC_GRAPH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const TRAFFIC_GRAPH_AUX_FRESHNESS: Duration = Duration::from_millis(1_500);
+/// How stale a source may be and still contribute to a bar.
+///
+/// The AUX and exit controllers are polled four times a second, but a failed poll is not a zero: the
+/// last reading stays usable for a moment so a single miss does not punch a hole in the graph. Once
+/// it is older than this, the source is dropped and its next reading seeds a fresh interval instead
+/// of dumping everything accumulated during the gap into one point.
+const TRAFFIC_GRAPH_SOURCE_FRESHNESS: Duration = Duration::from_millis(1_500);
+/// How often the **exit list** is refreshed.
+///
+/// The controllers themselves are cheap loopback JSON and are polled every 250 ms; the list costs a
+/// carrier detection and a `docker ps`, so it moves at the speed of "an exit appeared or went away",
+/// which a user notices in seconds, not in quarter-seconds.
+const ZAPRET_EXIT_LIST_INTERVAL: Duration = Duration::from_secs(5);
+/// How long an exit whose controller does not answer is skipped before it is tried again.
+///
+/// An exit started by a build before the API existed, or one whose published mapping was lost,
+/// answers `ECONNREFUSED` forever. Retrying it four times a second would be a busy loop with a
+/// message nobody reads; thirty seconds is soon enough for a recovered carrier and slow enough to be
+/// invisible.
+const ZAPRET_EXIT_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 struct TrafficCounterSnapshot {
@@ -6964,16 +7064,23 @@ struct TrafficGraphRates {
     primary_down: u64,
     aux_up: u64,
     aux_down: u64,
+    zapret_up: u64,
+    zapret_down: u64,
 }
 
 /// Converts fast cumulative controller polls into the one-second rate samples consumed by the
-/// graph. Primary and AUX have independent baselines so a temporary AUX controller failure cannot
-/// turn a reconnect into an artificial aggregate spike.
+/// graph. Every source has an independent baseline, so one failed controller cannot turn a
+/// reconnect into an artificial aggregate spike, and a counter that went backwards (an exit
+/// restarted) costs one empty interval rather than a negative or absurd rate.
 #[derive(Debug, Default)]
 struct TrafficGraphSampler {
     primary_base: Option<TrafficCounterSnapshot>,
+    primary_latest: Option<TrafficCounterSnapshot>,
     aux_base: Option<TrafficCounterSnapshot>,
-    latest_aux: Option<TrafficCounterSnapshot>,
+    aux_latest: Option<TrafficCounterSnapshot>,
+    exit_base: HashMap<String, TrafficCounterSnapshot>,
+    exit_latest: HashMap<String, TrafficCounterSnapshot>,
+    last_emit: Option<Instant>,
 }
 
 impl TrafficGraphSampler {
@@ -6985,86 +7092,151 @@ impl TrafficGraphSampler {
         *self = Self::default();
     }
 
+    /// Feed one poll. Returns rates only on the one-second boundary.
+    ///
+    /// `primary` and `aux` are `None` when their process is not running or the controller did not
+    /// answer; a source that disappears loses its baseline, so its return seeds a fresh interval
+    /// instead of counting the bytes of the gap.
     fn observe(
         &mut self,
-        primary: (u64, u64),
+        primary: Option<(u64, u64)>,
         aux: Option<(u64, u64)>,
-        aux_running: bool,
+        exits: &HashMap<String, (u64, u64)>,
         now: Instant,
     ) -> Option<TrafficGraphRates> {
-        let current_primary = TrafficCounterSnapshot {
-            up: primary.0,
-            down: primary.1,
-            at: now,
-        };
-
-        if let (true, Some((up, down))) = (aux_running, aux) {
-            let current_aux = TrafficCounterSnapshot { up, down, at: now };
-            self.latest_aux = Some(current_aux);
-            if self.aux_base.is_none() {
-                self.aux_base = Some(current_aux);
-            }
-        } else if !aux_running {
-            self.aux_base = None;
-            self.latest_aux = None;
-        }
-
-        let Some(primary_base) = self.primary_base else {
-            self.primary_base = Some(current_primary);
-            return None;
-        };
-        let elapsed = now.checked_duration_since(primary_base.at)?;
-        if elapsed < TRAFFIC_GRAPH_SAMPLE_INTERVAL {
-            return None;
-        }
-
-        let (primary_up, primary_down) =
-            counter_rate(primary_base, current_primary).unwrap_or((0, 0));
-        self.primary_base = Some(current_primary);
-
-        let (aux_up, aux_down) = if aux_running {
-            match self.latest_aux {
-                Some(latest)
-                    if now
-                        .checked_duration_since(latest.at)
-                        .unwrap_or(Duration::ZERO)
-                        <= TRAFFIC_GRAPH_AUX_FRESHNESS =>
-                {
-                    // Do not annualize a just-recovered 100-500 ms AUX fragment into a full
-                    // second. The Go reference consumes completed controller rate samples; here
-                    // cumulative counters must reach one complete graph interval before they are
-                    // allowed to affect the right-most bar or the visible peak/scale.
-                    let rates = self.aux_base.and_then(|base| {
-                        let elapsed = latest.at.checked_duration_since(base.at)?;
-                        if elapsed < TRAFFIC_GRAPH_SAMPLE_INTERVAL {
-                            return None;
-                        }
-                        counter_rate(base, latest)
-                    });
-                    if rates.is_some() {
-                        self.aux_base = Some(latest);
-                    }
-                    rates.unwrap_or((0, 0))
-                }
-                _ => {
-                    // Once AUX is stale, discard its old baseline. A later recovery seeds a fresh
-                    // interval instead of dumping all bytes accumulated during the gap into one
-                    // graph point.
-                    self.aux_base = None;
-                    (0, 0)
-                }
-            }
+        if let Some((up, down)) = primary {
+            self.primary_latest = Some(TrafficCounterSnapshot { up, down, at: now });
         } else {
-            (0, 0)
+            self.primary_base = None;
+            self.primary_latest = None;
+        }
+        if let Some((up, down)) = aux {
+            // A source that was gone for longer than the freshness window has no continuous
+            // interval to report: drop its baseline so the first bar after the return is a seeded
+            // zero rather than an average stretched over the gap.
+            if self.aux_latest.is_some_and(|latest| {
+                now.checked_duration_since(latest.at)
+                    .unwrap_or(Duration::ZERO)
+                    >= TRAFFIC_GRAPH_SOURCE_FRESHNESS
+            }) {
+                self.aux_base = None;
+            }
+            self.aux_latest = Some(TrafficCounterSnapshot { up, down, at: now });
+        }
+        for (name, (up, down)) in exits {
+            if self.exit_latest.get(name).is_some_and(|latest| {
+                now.checked_duration_since(latest.at)
+                    .unwrap_or(Duration::ZERO)
+                    >= TRAFFIC_GRAPH_SOURCE_FRESHNESS
+            }) {
+                self.exit_base.remove(name);
+            }
+            self.exit_latest.insert(
+                name.clone(),
+                TrafficCounterSnapshot {
+                    up: *up,
+                    down: *down,
+                    at: now,
+                },
+            );
+        }
+        self.exit_latest.retain(|name, _| exits.contains_key(name));
+
+        let Some(last_emit) = self.last_emit else {
+            // The first poll has nothing to subtract from. Seed every baseline and stay silent for
+            // one interval, so the first visible bar is a real rate rather than the process's
+            // lifetime total.
+            self.last_emit = Some(now);
+            self.primary_base = self.primary_latest;
+            self.aux_base = self.aux_latest;
+            self.exit_base = self.exit_latest.clone();
+            return None;
         };
+        if now.checked_duration_since(last_emit)? < TRAFFIC_GRAPH_SAMPLE_INTERVAL {
+            return None;
+        }
+
+        let (primary_up, primary_down) = match (self.primary_base, self.primary_latest) {
+            (Some(base), Some(latest)) => counter_rate(base, latest).unwrap_or((0, 0)),
+            _ => (0, 0),
+        };
+        self.primary_base = self.primary_latest;
+
+        let (aux_up, aux_down) = fresh_rates(self.aux_base, self.aux_latest, now);
+        self.aux_base = self.aux_latest.filter(|latest| is_fresh(*latest, now));
+
+        let mut zapret_up: u64 = 0;
+        let mut zapret_down: u64 = 0;
+        let mut next_exit_base = HashMap::with_capacity(self.exit_latest.len());
+        for (name, latest) in &self.exit_latest {
+            if !is_fresh(*latest, now) {
+                continue;
+            }
+            if let Some(base) = self.exit_base.get(name) {
+                let (up, down) = counter_rate(*base, *latest).unwrap_or((0, 0));
+                zapret_up = zapret_up.saturating_add(up);
+                zapret_down = zapret_down.saturating_add(down);
+            }
+            next_exit_base.insert(name.clone(), *latest);
+        }
+        self.exit_base = next_exit_base;
+        self.last_emit = Some(now);
 
         Some(TrafficGraphRates {
             primary_up,
             primary_down,
             aux_up,
             aux_down,
+            zapret_up,
+            zapret_down,
         })
     }
+}
+
+/// The rate between a stored baseline and the latest reading, or zero when either is missing or the
+/// reading is too old to be a rate for the current interval.
+fn fresh_rates(
+    base: Option<TrafficCounterSnapshot>,
+    latest: Option<TrafficCounterSnapshot>,
+    now: Instant,
+) -> (u64, u64) {
+    match (base, latest) {
+        (Some(base), Some(latest)) if is_fresh(latest, now) => {
+            counter_rate(base, latest).unwrap_or((0, 0))
+        }
+        _ => (0, 0),
+    }
+}
+
+/// The union of the three sources, with the chain's overlap removed.
+///
+/// `Primary` and `Aux` are views and may name the same bytes: in chain mode every AUX connection is
+/// dialled through the Primary's `chain-in` (`CD-03`), so its payload is counted by both controllers.
+/// They are allowed to overlap — that is what each scope means — but `All` is the union, so the AUX
+/// part is added only when it is not already inside `Primary`. A zapret exit is dialled directly and
+/// is never inside either controller, so it is always added.
+fn all_scope_rates(rates: TrafficGraphRates, chain_applied: bool) -> (u64, u64) {
+    let (aux_up, aux_down) = if chain_applied {
+        (0, 0)
+    } else {
+        (rates.aux_up, rates.aux_down)
+    };
+    (
+        rates
+            .primary_up
+            .saturating_add(aux_up)
+            .saturating_add(rates.zapret_up),
+        rates
+            .primary_down
+            .saturating_add(aux_down)
+            .saturating_add(rates.zapret_down),
+    )
+}
+
+fn is_fresh(snapshot: TrafficCounterSnapshot, now: Instant) -> bool {
+    now.checked_duration_since(snapshot.at)
+        .unwrap_or(Duration::ZERO)
+        <= TRAFFIC_GRAPH_SOURCE_FRESHNESS
 }
 
 fn counter_rate(
@@ -7162,10 +7334,10 @@ async fn flush_traffic_accounting(app: &AppService, pending: &mut HashMap<Server
     }
 }
 
-async fn fetch_aux_controller_snapshot(
+async fn fetch_controller_snapshot(
     client: &reqwest::Client,
     port: u16,
-) -> Result<AuxControllerSnapshot, PublicError> {
+) -> Result<ControllerSnapshot, PublicError> {
     let url = format!("http://127.0.0.1:{port}/connections");
     let response = client
         .get(url)
@@ -7175,20 +7347,20 @@ async fn fetch_aux_controller_snapshot(
         .map_err(|error| {
             PublicError::new(
                 ErrorCode::ExternalProcessFailed,
-                "sing-box AUX connection accounting query failed",
+                "sing-box connection accounting query failed",
             )
             .detail(error.to_string())
         })?;
     if !response.status().is_success() {
         return Err(PublicError::new(
             ErrorCode::ExternalProcessFailed,
-            "sing-box AUX controller returned an accounting error",
+            "sing-box controller returned an accounting error",
         ));
     }
     let payload: serde_json::Value = response.json().await.map_err(|error| {
         PublicError::new(
             ErrorCode::ExternalProcessFailed,
-            "invalid sing-box AUX accounting response",
+            "invalid sing-box accounting response",
         )
         .detail(error.to_string())
     })?;
@@ -7204,7 +7376,7 @@ async fn fetch_aux_controller_snapshot(
         .get("connections")
         .and_then(serde_json::Value::as_array)
     else {
-        return Ok(AuxControllerSnapshot {
+        return Ok(ControllerSnapshot {
             upload_total,
             download_total,
             connections: Vec::new(),
@@ -7225,7 +7397,7 @@ async fn fetch_aux_controller_snapshot(
             });
         connections.push(AuxConnectionSample { flow, aux_index });
     }
-    Ok(AuxControllerSnapshot {
+    Ok(ControllerSnapshot {
         upload_total,
         download_total,
         connections,
@@ -7480,6 +7652,19 @@ fn connection_log_line(flow: &RuntimeFlowSummary) -> Option<String> {
         parts.push(format!("rule={rule}"));
     }
     Some(parts.join(" "))
+}
+
+fn zapret_connection_log_line(flow: &RuntimeFlowSummary) -> Option<String> {
+    let target = connection_target(flow)?;
+    // The exit's own DNS-over-TLS resolver is internal plumbing it needs before it can reach
+    // anything; one line per lookup would bury the traffic those lookups resolve. 853 is outside
+    // the capture window and is the only port the exit's `sing-box` dials on its own behalf.
+    if target.ends_with(":853") {
+        return None;
+    }
+    // No process: the container sees the Docker gateway as its client, not the application. Naming
+    // the gateway would be noise that looks like an attribution.
+    Some(format!("conn: -> {target}"))
 }
 
 fn connection_target(flow: &RuntimeFlowSummary) -> Option<String> {
@@ -8488,30 +8673,33 @@ mod tests {
     }
 
     #[test]
-    fn traffic_graph_sampler_emits_one_second_primary_and_all_rates() {
+    fn traffic_graph_sampler_emits_one_second_rates_for_every_source() {
         let t0 = Instant::now();
         let mut sampler = TrafficGraphSampler::new();
+        let none = HashMap::new();
         assert!(
             sampler
-                .observe((1_000, 2_000), Some((500, 700)), true, t0)
-                .is_none()
+                .observe(Some((1_000, 2_000)), Some((500, 700)), &none, t0)
+                .is_none(),
+            "the first poll only seeds baselines"
         );
         assert!(
             sampler
                 .observe(
-                    (1_250, 2_500),
+                    Some((1_250, 2_500)),
                     Some((625, 875)),
-                    true,
+                    &none,
                     t0 + Duration::from_millis(250),
                 )
-                .is_none()
+                .is_none(),
+            "no bar before a full second"
         );
 
         let rates = sampler
             .observe(
-                (2_000, 4_000),
+                Some((2_000, 4_000)),
                 Some((1_000, 1_400)),
-                true,
+                &none,
                 t0 + Duration::from_secs(1),
             )
             .expect("one-second sample");
@@ -8519,132 +8707,160 @@ mod tests {
         assert_eq!(rates.primary_down, 2_000);
         assert_eq!(rates.aux_up, 500);
         assert_eq!(rates.aux_down, 700);
-        assert_eq!(rates.primary_up + rates.aux_up, 1_500);
-        assert_eq!(rates.primary_down + rates.aux_down, 2_700);
+        assert_eq!(rates.zapret_up, 0);
+        assert_eq!(rates.zapret_down, 0);
     }
 
     #[test]
-    fn traffic_graph_sampler_uses_actual_elapsed_time_for_primary_rate() {
+    fn traffic_graph_sampler_uses_actual_elapsed_time_for_the_primary_rate() {
         let t0 = Instant::now();
         let mut sampler = TrafficGraphSampler::new();
-        assert!(sampler.observe((0, 0), None, false, t0).is_none());
+        assert!(
+            sampler
+                .observe(Some((0, 0)), None, &HashMap::new(), t0)
+                .is_none()
+        );
         let rates = sampler
             .observe(
-                (1_250, 2_500),
+                Some((1_250, 2_500)),
                 None,
-                false,
+                &HashMap::new(),
                 t0 + Duration::from_millis(1_250),
             )
-            .expect("closed primary interval");
+            .expect("a closed interval");
         assert_eq!(rates.primary_up, 1_000);
         assert_eq!(rates.primary_down, 2_000);
     }
 
     #[test]
-    fn traffic_graph_sampler_does_not_extrapolate_partial_aux_recovery() {
+    fn traffic_graph_sampler_sums_exits_and_survives_one_restarting() {
         let t0 = Instant::now();
         let mut sampler = TrafficGraphSampler::new();
-        sampler.observe((0, 0), Some((0, 0)), true, t0);
-        let first = sampler
+        let first = HashMap::from([("2081".to_owned(), (1_000, 2_000))]);
+        assert!(sampler.observe(Some((0, 0)), None, &first, t0).is_none());
+        let rates = sampler
             .observe(
-                (1_000, 1_000),
-                Some((1_000, 1_000)),
-                true,
+                Some((0, 0)),
+                None,
+                &HashMap::from([("2081".to_owned(), (3_000, 6_000))]),
                 t0 + Duration::from_secs(1),
             )
-            .expect("first graph sample");
-        assert_eq!(first.aux_up, 1_000);
+            .expect("one exit interval");
+        assert_eq!(rates.zapret_up, 2_000);
+        assert_eq!(rates.zapret_down, 4_000);
 
-        let stale = sampler
+        // The container restarted on the same port: the counter is back to nearly zero. One empty
+        // interval, then the new baseline is the truth — not a negative delta.
+        let restarted = sampler
             .observe(
-                (2_600, 2_600),
+                Some((0, 0)),
                 None,
-                true,
-                t0 + Duration::from_millis(2_600),
+                &HashMap::from([("2081".to_owned(), (10, 20))]),
+                t0 + Duration::from_secs(2),
             )
-            .expect("primary continues while AUX is stale");
-        assert_eq!(stale.aux_up, 0);
-
-        // AUX comes back only 100 ms before the next Primary graph boundary. Treat that as a
-        // baseline, not as a 10x annualized one-second rate.
-        assert!(
-            sampler
-                .observe(
-                    (3_400, 3_400),
-                    Some((5_000, 5_000)),
-                    true,
-                    t0 + Duration::from_millis(3_400),
-                )
-                .is_none()
-        );
-        let partial = sampler
+            .expect("a boundary still happens");
+        assert_eq!(restarted.zapret_up, 0);
+        assert_eq!(restarted.zapret_down, 0);
+        let resumed = sampler
             .observe(
-                (3_600, 3_600),
-                Some((5_200, 5_200)),
-                true,
-                t0 + Duration::from_millis(3_600),
+                Some((0, 0)),
+                None,
+                &HashMap::from([("2081".to_owned(), (1_010, 2_020))]),
+                t0 + Duration::from_secs(3),
             )
-            .expect("primary graph boundary");
-        assert_eq!(partial.aux_up, 0);
-        assert_eq!(partial.aux_down, 0);
-
-        let recovered = sampler
-            .observe(
-                (4_600, 4_600),
-                Some((6_200, 6_200)),
-                true,
-                t0 + Duration::from_millis(4_600),
-            )
-            .expect("full AUX interval");
-        assert_eq!(recovered.aux_up, 1_000);
-        assert_eq!(recovered.aux_down, 1_000);
+            .expect("the restarted interval");
+        assert_eq!(resumed.zapret_up, 1_000);
+        assert_eq!(resumed.zapret_down, 2_000);
     }
 
     #[test]
-    fn traffic_graph_sampler_drops_stale_aux_baseline_without_recovery_spike() {
+    fn traffic_graph_sampler_drops_a_source_that_stops_answering() {
         let t0 = Instant::now();
         let mut sampler = TrafficGraphSampler::new();
-        sampler.observe((0, 0), Some((0, 0)), true, t0);
+        assert!(
+            sampler
+                .observe(Some((0, 0)), Some((0, 0)), &HashMap::new(), t0)
+                .is_none()
+        );
         let first = sampler
             .observe(
-                (1_000, 1_000),
                 Some((1_000, 1_000)),
-                true,
+                Some((1_000, 1_000)),
+                &HashMap::new(),
                 t0 + Duration::from_secs(1),
             )
             .expect("first graph sample");
         assert_eq!(first.aux_up, 1_000);
 
-        let stale = sampler
+        // A missed tick is not a repeat: the elapsed bytes were already reported, so the next
+        // boundary has nothing new to add.
+        let missed = sampler
             .observe(
-                (2_600, 2_600),
+                Some((2_000, 2_000)),
                 None,
-                true,
-                t0 + Duration::from_millis(2_600),
+                &HashMap::new(),
+                t0 + Duration::from_secs(2),
             )
-            .expect("primary continues while AUX is stale");
-        assert_eq!(stale.aux_up, 0);
+            .expect("primary boundary");
+        assert_eq!(missed.aux_up, 0);
 
-        assert!(
-            sampler
-                .observe(
-                    (2_750, 2_750),
-                    Some((5_000, 5_000)),
-                    true,
-                    t0 + Duration::from_millis(2_750),
-                )
-                .is_none()
-        );
+        // Gone for longer than the freshness window. The return seeds a baseline and reports
+        // nothing for that interval, rather than averaging the bytes of the gap.
+        let returned = sampler
+            .observe(
+                Some((4_000, 4_000)),
+                Some((9_000, 9_000)),
+                &HashMap::new(),
+                t0 + Duration::from_secs(4),
+            )
+            .expect("primary continues");
+        assert_eq!(returned.aux_up, 0);
+
         let recovered = sampler
             .observe(
-                (3_600, 3_600),
-                Some((6_000, 6_000)),
-                true,
-                t0 + Duration::from_millis(3_600),
+                Some((5_000, 5_000)),
+                Some((10_000, 10_000)),
+                &HashMap::new(),
+                t0 + Duration::from_secs(5),
             )
-            .expect("recovered graph sample");
-        assert!(recovered.aux_up < 2_000);
-        assert!(recovered.aux_down < 2_000);
+            .expect("a full recovered interval");
+        assert_eq!(recovered.aux_up, 1_000);
+    }
+
+    #[test]
+    fn the_all_scope_is_a_union_and_a_chain_does_not_count_aux_twice() {
+        let rates = TrafficGraphRates {
+            primary_up: 100,
+            primary_down: 200,
+            aux_up: 40,
+            aux_down: 80,
+            zapret_up: 10,
+            zapret_down: 20,
+        };
+        assert_eq!(all_scope_rates(rates, false), (150, 300));
+        // In a chain every AUX byte is carried by the Primary (`CD-03`): the two scopes still show
+        // it (overlap is the point), but `All` must not add it a second time.
+        assert_eq!(all_scope_rates(rates, true), (110, 220));
+    }
+
+    #[test]
+    fn a_zapret_connection_line_names_the_destination_and_skips_the_exits_own_resolver() {
+        let mut item = flow(RuntimeSlot::Aux);
+        item.source = Some("172.17.0.1:50000".to_owned());
+        item.destination = Some("93.184.216.34:443".to_owned());
+        item.host = Some("example.com".to_owned());
+        item.chains = vec!["direct".to_owned()];
+        item.rule = Some("final".to_owned());
+        assert_eq!(
+            zapret_connection_log_line(&item).as_deref(),
+            Some("conn: -> example.com:443")
+        );
+
+        // The exit's DoT lookup happens before anything can be desynchronised; it is plumbing, not
+        // traffic a user asked about.
+        item.destination = Some("1.1.1.1:853".to_owned());
+        item.host = None;
+        assert!(zapret_connection_log_line(&item).is_none());
     }
 
     #[test]

@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased — iteration 77
+
+### A zapret exit reports its traffic, and the graph names its scopes
+
+- **The exit's own `sing-box` is the accounting source.** A zapret exit terminates the client's SOCKS
+  connection and opens a new one inside its netns, so it is the one process that sees every byte and
+  destination. Its Clash API is now rendered (`experimental.clash_api`, a fixed container port
+  `9090`), published on a second mapping that is **always** `127.0.0.1`, and found again through a new
+  container label `nekotui.zapret.controller` (`ADR-0208`). No image rebuild: the pinned `sing-box`
+  already carries `with_clash_api`.
+- **The graph has four scopes, and only `All` promises each byte once.** `g` cycles
+  `Off → Primary → Aux → Zapret → All`. `Primary` and `Aux` are views and overlap on purpose: in chain
+  mode every AUX payload is carried by the Primary, so `All` adds AUX only when no chain is applied;
+  a zapret exit is dialled directly and is always added. The arithmetic lives in one function
+  (`all_scope_rates`).
+- **The log panel shows exit connections.** One `[ZAPRET 2081] conn: -> example.com:443` line per new
+  flow, deduped by the flow id, with the exit's own `:853` lookups suppressed (plumbing, not traffic)
+  and no process named (inside the container the client is the Docker gateway).
+- **An exit-only session can open the graph.** Visibility and the `g` cycle key off
+  `socks_channel_count()`, and a fresh session starts on the most specific live source: Primary, else
+  Aux, else Zapret. Before this, a machine whose only channel was an exit had an empty graph that
+  could not be turned on.
+- **Reading is bounded.** The exit list is refreshed every 5 s, the controllers at the existing 250 ms
+  accounting cadence, and an exit whose controller does not answer is retried after 30 s — a container
+  from a build without the API answers `ECONNREFUSED` forever. Probe exits are never sources.
+- **An exit started by `0.1.76` or earlier is not accounted** until it is restarted: it carries no
+  controller label. It keeps working; the reader skips it rather than guessing a port.
+- `scripts/verify-static.py` asserts the rendered API, the loopback-only publish, the label, the
+  reader and the four graph modes, and that `ADR-0208` records the four decisions.
+
 ## Unreleased — iteration 76
 
 ### `usque` leaves the product: Xray is the only WARP engine

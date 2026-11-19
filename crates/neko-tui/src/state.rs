@@ -61,7 +61,13 @@ pub enum GroupRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphMode {
     Off,
+    /// The Primary controller's traffic, including the AUX payload it carries when a chain is on.
     Primary,
+    /// The AUX controller's traffic — the auxiliary sing-box process, without the Primary.
+    Aux,
+    /// The running zapret container exits, summed.
+    Zapret,
+    /// The union: each payload once.
     All,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +354,8 @@ pub struct TrafficConnectionMeta {
 #[derive(Debug, Clone)]
 pub struct TrafficHistory {
     pub primary: VecDeque<TrafficPoint>,
+    pub aux: VecDeque<TrafficPoint>,
+    pub zapret: VecDeque<TrafficPoint>,
     pub all: VecDeque<TrafficPoint>,
 }
 impl TrafficHistory {
@@ -355,6 +363,8 @@ impl TrafficHistory {
     pub fn new() -> Self {
         Self {
             primary: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
+            aux: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
+            zapret: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
             all: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
         }
     }
@@ -368,6 +378,8 @@ impl TrafficHistory {
     pub fn push(&mut self, scope: neko_domain::TrafficScope, mut point: TrafficPoint) -> bool {
         let ring = match scope {
             neko_domain::TrafficScope::Primary => &mut self.primary,
+            neko_domain::TrafficScope::Aux => &mut self.aux,
+            neko_domain::TrafficScope::Zapret => &mut self.zapret,
             neko_domain::TrafficScope::All => &mut self.all,
         };
         let second = point.at_ms.div_euclid(1_000);
@@ -388,6 +400,8 @@ impl TrafficHistory {
     pub fn active(&self, mode: GraphMode) -> &VecDeque<TrafficPoint> {
         match mode {
             GraphMode::Primary => &self.primary,
+            GraphMode::Aux => &self.aux,
+            GraphMode::Zapret => &self.zapret,
             GraphMode::All | GraphMode::Off => &self.all,
         }
     }
@@ -1416,8 +1430,8 @@ impl UiState {
             exit_requested: false,
             backend_transition: None,
         };
-        if state.effective_connection_count() > 0 {
-            state.graph = GraphMode::Primary;
+        if state.socks_channel_count() > 0 {
+            state.graph = state.initial_graph_mode();
         }
         state.set_groups(b.groups);
         state.sync_traffic_connection_from_catalog();
@@ -2754,15 +2768,33 @@ impl UiState {
     /// connections. User-selected Off is preserved while a runtime stays active; a fresh
     /// inactive -> active transition defaults to the Primary graph, matching the reference UI.
     pub fn replace_runtime(&mut self, runtime: RuntimeSnapshot) {
-        let was_active = self.effective_connection_count() > 0;
+        let was_active = self.socks_channel_count() > 0;
         self.runtime = runtime;
-        let now_active = self.effective_connection_count() > 0;
+        let now_active = self.socks_channel_count() > 0;
         if !now_active {
             self.graph = GraphMode::Off;
         } else if !was_active {
-            self.graph = GraphMode::Primary;
+            self.graph = self.initial_graph_mode();
         }
         self.sync_traffic_connection_from_catalog();
+    }
+
+    /// The graph a freshly active session should open on.
+    ///
+    /// The most specific live source, in the order the `g` cycle names them: a Primary if one is
+    /// running, otherwise AUX, otherwise the zapret exits. This is what makes an exit-only session
+    /// show zapret traffic instead of an empty Primary line.
+    #[must_use]
+    fn initial_graph_mode(&self) -> GraphMode {
+        if runtime_slot_ready(&self.runtime, RuntimeSlot::Primary) {
+            GraphMode::Primary
+        } else if runtime_slot_ready(&self.runtime, RuntimeSlot::Aux) {
+            GraphMode::Aux
+        } else if self.zapret_channel_count() > 0 {
+            GraphMode::Zapret
+        } else {
+            GraphMode::Off
+        }
     }
 
     pub fn clear_traffic_connection(&mut self) {
@@ -2838,12 +2870,14 @@ impl UiState {
 
     #[must_use]
     pub fn traffic_sample_visible(&self, scope: neko_domain::TrafficScope) -> bool {
-        if self.effective_connection_count() == 0 {
+        if self.socks_channel_count() == 0 {
             return false;
         }
         matches!(
             (self.graph, scope),
             (GraphMode::Primary, neko_domain::TrafficScope::Primary)
+                | (GraphMode::Aux, neko_domain::TrafficScope::Aux)
+                | (GraphMode::Zapret, neko_domain::TrafficScope::Zapret)
                 | (GraphMode::All, neko_domain::TrafficScope::All)
         )
     }

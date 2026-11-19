@@ -81,10 +81,11 @@ pub fn render_lines(
         .unwrap_or_default();
 
     let down_label = format!("↓ {}", format_rate(window.down_peak));
-    let scope_note = if mode == GraphMode::Primary && has_aux {
-        "*only primary"
-    } else {
-        ""
+    let scope_note = match mode {
+        GraphMode::Primary if has_aux => "*only primary",
+        GraphMode::Aux => "*only aux",
+        GraphMode::Zapret => "*only zapret",
+        _ => "",
     };
 
     vec![
@@ -619,6 +620,56 @@ mod tests {
         );
         assert!(format!("{:?}", lines[0]).contains("300 KB/s"));
         assert!(!format!("{:?}", lines[0]).contains("10.0 MB/s"));
+    }
+
+    #[test]
+    fn every_scope_has_its_own_series_and_its_own_graph_mode() {
+        // The four modes are views, and two of them can name the same byte: a sample pushed to one
+        // scope must not appear in another. This is what makes `g` a selector rather than a rename.
+        let mut history = TrafficHistory::new();
+        for (scope, up) in [
+            (neko_domain::TrafficScope::Primary, 1_000u64),
+            (neko_domain::TrafficScope::Aux, 2_000),
+            (neko_domain::TrafficScope::Zapret, 3_000),
+            (neko_domain::TrafficScope::All, 6_000),
+        ] {
+            assert!(history.push(
+                scope,
+                TrafficPoint {
+                    at_ms: 1_000,
+                    up_bps: up,
+                    down_bps: up,
+                }
+            ));
+        }
+        for (mode, expected) in [
+            (GraphMode::Primary, 1_000),
+            (GraphMode::Aux, 2_000),
+            (GraphMode::Zapret, 3_000),
+            (GraphMode::All, 6_000),
+        ] {
+            assert_eq!(history.active(mode).back().unwrap().up_bps, expected);
+        }
+        // The braille renderer takes the same series the mode names, so the Aux and Zapret notes
+        // are attached to the graphs they describe.
+        for (mode, note) in [
+            (GraphMode::Aux, "*only aux"),
+            (GraphMode::Zapret, "*only zapret"),
+        ] {
+            let lines = render_lines(
+                &history,
+                mode,
+                32,
+                false,
+                None,
+                Style::default(),
+                Style::default(),
+            );
+            assert!(
+                format!("{:?}", lines[3]).contains(note),
+                "{mode:?} lost its scope note"
+            );
+        }
     }
 
     #[test]
