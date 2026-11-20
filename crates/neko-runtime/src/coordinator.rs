@@ -1164,12 +1164,21 @@ async fn apply(
             .is_some_and(|spec| spec.required_backend() == RequiredBackend::Xray)
     });
     if aux_needs_xray {
+        // Since `ADR-0210` an Xray-required AUX **is** chainable and is carried by its own sidecar,
+        // so this arm can only be reached by a caller that skipped the bridge
+        // (`AppService::load_runtime_specs`). Refusing loudly is the right answer: the alternative is
+        // a sing-box config that names a transport stock sing-box does not implement, which fails at
+        // start with a message about `xhttp` rather than about the missing sidecar.
         return Err(apply_failure(
             current,
             desired,
             PublicError::new(
-                ErrorCode::UnsupportedProtocol,
-                "Xray-backed AUX connections are not enabled yet; use this node as Primary",
+                ErrorCode::Internal,
+                "an Xray-backed AUX reached the plan without its sidecar",
+            )
+            .detail(
+                "the AUX is bridged to a loopback SOCKS listener by `ensure_sidecar_for` before the \
+                 plan is compiled; this is a defect in the caller, not a node the product cannot run",
             ),
             primary,
             tun,
@@ -1187,7 +1196,7 @@ async fn apply(
     if let (Some(server_id), Some(source_spec)) = (primary_id, xray_source_spec.as_ref()) {
         let port = if let Some(running) = primary_xray
             .as_ref()
-            .filter(|running| running.matches(source_spec))
+            .filter(|running| running.matches(source_spec, None))
         {
             running.socks_port()
         } else {
@@ -1210,6 +1219,7 @@ async fn apply(
                 &paths.runtime_dir.join("xray-primary"),
                 source_spec,
                 CancellationToken::new(),
+                None,
             )
             .await
             {

@@ -41,7 +41,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "xtask package failed with exit code $LASTEXITCODE" }
 
     $bundle = Join-Path $root "dist\$platform"
-    foreach ($file in @("nekotui.exe", "nekotuid.exe", "nekotuid-background.exe", "nekotui-win-helper.exe", "bin\sing-box.exe", "bin\xray.exe")) {
+    foreach ($file in @("nekotui.exe", "nekotuid.exe", "nekotuid-background.exe", "nekotui-win-helper.exe", "bin\sing-box.exe", "bin\xray.exe", "bin\sing-box-lx.exe")) {
         if (-not (Test-Path (Join-Path $bundle $file))) {
             throw "Staging is incomplete: missing $file in $bundle"
         }

@@ -28,6 +28,14 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Fetch the `sing-box-lx` build (`ADR-0209`).
+    ///
+    /// A separate binary from `sing-box`, not a replacement: it is the only engine that speaks
+    /// AmneziaWG, and the product uses it for exactly those nodes.
+    SingBoxLx {
+        #[arg(long)]
+        target: Option<String>,
+    },
     /// Fetch the raw-tier zapret engine for a target (handbook §18.1, §22.1).
     ///
     /// Nothing is compiled: every platform's engine is taken from a pinned upstream release. See
@@ -259,6 +267,10 @@ async fn main() -> Result<()> {
             let path = fetch_xray(target.as_deref()).await?;
             println!("{}", path.display());
         }
+        Command::SingBoxLx { target } => {
+            let path = fetch_sing_box_lx(target.as_deref()).await?;
+            println!("{}", path.display());
+        }
         Command::ZapretEngine { target, family } => match family {
             1 => {
                 for path in fetch_zapret_engine(target.as_deref()).await? {
@@ -483,6 +495,20 @@ async fn fetch_sing_box(target: Option<&str>) -> Result<PathBuf> {
 
 async fn fetch_xray(target: Option<&str>) -> Result<PathBuf> {
     fetch_upstream("xray", "upstream/xray.toml", "xray", target).await
+}
+
+/// The AmneziaWG engine (`ADR-0209`).
+///
+/// The file name is `sing-box-lx`, not `sing-box`: the two binaries live side by side in `bin/`, and
+/// the resolver picks by engine kind. A shared name would make one overwrite the other.
+async fn fetch_sing_box_lx(target: Option<&str>) -> Result<PathBuf> {
+    fetch_upstream(
+        "sing-box-lx",
+        "upstream/sing-box-lx.toml",
+        "sing-box-lx",
+        target,
+    )
+    .await
 }
 
 /// Fetch the raw-tier zapret engine for `target`.
@@ -1185,6 +1211,10 @@ async fn package(target: Option<&str>) -> Result<()> {
     let platform = platform_for_target(target)?;
     let sing_box = fetch_sing_box(Some(target)).await?;
     let xray = fetch_xray(Some(target)).await?;
+    // The AmneziaWG engine ships beside the other two (`ADR-0209`): a node that needs it is an
+    // ordinary server row, and an AmneziaWG import that cannot start is a refusal at connect time
+    // for a binary the bundle could have carried.
+    let sing_box_lx = fetch_sing_box_lx(Some(target)).await?;
     // Xray is the WARP engine for both transports (`ADR-0203`), so the emergency channel ships through
     // it: an emergency channel that has to be downloaded when the network is already gone is not an
     // emergency channel. Iteration 76 removed the second WARP binary (`ADR-0207`).
@@ -1261,6 +1291,14 @@ async fn package(target: Option<&str>) -> Result<()> {
             "xray"
         }),
     )?;
+    std::fs::copy(
+        sing_box_lx,
+        root.join("bin").join(if target.contains("windows") {
+            "sing-box-lx.exe"
+        } else {
+            "sing-box-lx"
+        }),
+    )?;
     for name in ["THIRD_PARTY_NOTICES", "README.md"] {
         if Path::new(name).exists() {
             std::fs::copy(name, root.join(name))?;
@@ -1331,6 +1369,7 @@ async fn latest_release(repository: &str) -> Result<String> {
 async fn upstream_check() -> Result<()> {
     for (name, path) in [
         ("sing-box", "upstream/sing-box.toml"),
+        ("sing-box-lx", "upstream/sing-box-lx.toml"),
         ("xray", "upstream/xray.toml"),
         ("zapret", "upstream/zapret.toml"),
         ("zapret-for-mac", "upstream/zapret-for-mac.toml"),

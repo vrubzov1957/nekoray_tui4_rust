@@ -764,7 +764,15 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             x
         }
         ServerSpec::Shadowsocks(v) => {
-            let mut x = json!({"type":"shadowsocks","server":v.endpoint.host,"server_port":v.endpoint.port,"method":v.method,"password":v.password.expose()});
+            // The stored method keeps whatever spelling the link used; sing-box accepts only the
+            // `-ietf-` names, and this is the one place the two vocabularies meet (`ADR-0210`).
+            let method = neko_domain::sing_box_shadowsocks_method(&v.method).ok_or_else(|| {
+                format!(
+                    "unsupported Shadowsocks cipher for sing-box: {}",
+                    v.method.trim().to_ascii_lowercase()
+                )
+            })?;
+            let mut x = json!({"type":"shadowsocks","server":v.endpoint.host,"server_port":v.endpoint.port,"method":method,"password":v.password.expose()});
             if let Some(raw_plugin) = v
                 .plugin
                 .as_deref()
@@ -876,13 +884,14 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             x["tls"] = naive_tls(&v.tls)?;
             x
         }
-        // A WARP node is a **SOCKS dial to its own sidecar** from the plan's point of view
-        // (`ADR-0117`, as `ADR-0113` decided) — but the dial address is a *start-time* decision
-        // over the ordinary AUX pool, and this module is a pure function over the spec: the spec no
-        // longer carries a sidecar endpoint, so it cannot be read here. The caller bridges the node
-        // first — `synthetic_socks_spec(&spec, sidecar_port)` — and compiles **that**; reaching
-        // this arm unbridged is a caller bug, refused rather than silently dialled somewhere.
-        ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
+        // A sidecar node is a **SOCKS dial to its own sidecar** from the plan's point of view
+        // (`ADR-0117`, as `ADR-0113` decided; `ADR-0209` adds AmneziaWG to the same shape) — but
+        // the dial address is a *start-time* decision over the ordinary AUX pool, and this module
+        // is a pure function over the spec: the spec does not carry a sidecar endpoint, so it
+        // cannot be read here. The caller bridges the node first —
+        // `synthetic_socks_spec(&spec, sidecar_port)` — and compiles **that**; reaching this arm
+        // unbridged is a caller bug, refused rather than silently dialled somewhere.
+        ServerSpec::Wgx(_) | ServerSpec::Awg(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
             return Err(
                 "a WARP node must be bridged to its sidecar's SOCKS listener before compilation"
                     .to_owned(),

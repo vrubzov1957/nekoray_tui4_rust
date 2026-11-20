@@ -3,20 +3,23 @@
 //! The smart importer's `wg-quick`/AmneziaWG branch.
 //!
 //! A `.conf` is a file like any other the importer accepts: the detector names it by its structure,
-//! this module turns it into a `Wgx` draft and the ordinary preview/apply pipeline inserts it into
-//! the selected group. The grammar itself is [`neko_domain::wgconf`] — the same one the WARP
+//! this module turns it into a draft and the ordinary preview/apply pipeline inserts it into the
+//! selected group. The grammar itself is [`neko_domain::wgconf`] — the same one the WARP
 //! acquisition path reads — so a profile and a re-import of its export cannot disagree.
 //!
-//! # What is refused, and where
+//! # Two node kinds, one file format
 //!
-//! [`neko_domain::wgconf::parse_wireguard`] accepts any peer — a plain WireGuard file is the same
-//! node as a `wireguard://` link — but refuses `S`/`H` parameters only an AmneziaWG server would
-//! use. Rendering such a file through Xray's WireGuard outbound would drop the obfuscation it needs,
-//! so the refusal is the earlier and honest answer.
+//! `parse_wireguard` answers which kind the file is (`ADR-0209`):
+//!
+//! * Vanilla WireGuard — a `wireguard://`-shaped profile, WARP or any plain server — becomes a
+//!   `Wgx` node, rendered by Xray's WireGuard outbound plus its `finalmask` decoy.
+//! * AmneziaWG — any `S`/`H`/3.x parameter — becomes an `Awg` node, rendered by the
+//!   `sing-box-lx` sidecar. Refusing it was correct until that engine existed; now the file is the
+//!   one thing this product can carry without loss.
 //!
 //! The destination rule is the backend's (`neko-control::apply_import`): a preview that carries a
-//! `Wgx` draft is refused when the selected group is the WARP group or a zapret group, so this path
-//! never feeds the acquisition catalogue or the raw tier.
+//! sidecar draft is refused when the selected group is the WARP group or a zapret group, so this
+//! path never feeds the acquisition catalogue or the raw tier.
 
 use crate::protocols::ParsedDraft;
 use neko_domain::{
@@ -32,46 +35,57 @@ use neko_domain::{
 /// (this path does not invent a WARP pool address the way the acquisition flow may) and a tunnel
 /// address. The message keeps the parser's words; the caller adds it to the preview's invalid list.
 pub fn parse_amnezia_wg(text: &str, source: &SourceMeta) -> Result<ParsedDraft, String> {
-    let import = wgconf::parse_wireguard(text).map_err(format_error)?;
-    let (host, port) = split_endpoint(import.endpoint.as_deref()).ok_or_else(|| {
-        "the profile has no `Endpoint = host:port` line; add one, or acquire a profile from the WARP \
-         group where the endpoint pool is available"
-            .to_owned()
-    })?;
     let name = name_from_source(source);
-
-    let mut warnings = import
-        .notes
-        .into_iter()
-        .map(|message| ImportWarning {
-            code: "amnezia_wg_note".into(),
-            message,
-        })
-        .collect::<Vec<_>>();
-    // A decoy-less **WARP** profile gets the measured recipe for the same reason acquisition
-    // attaches one: Xray's WireGuard outbound without `finalmask` does not reach Cloudflare on a
-    // blocked network. A plain WireGuard server named by its own peer key is left as the file says
-    // — adding a recipe that server never asked for would be a different tunnel.
-    let mut decoy = import.decoy;
-    let is_warp = import.account.peer_public_key == WARP_PEER_PUBLIC_KEY;
-    if is_warp && decoy.is_effectively_empty() {
-        decoy = WarpDecoy::default_quic();
-        warnings.push(ImportWarning {
-            code: "amnezia_wg_default_decoy".into(),
-            message:
-                "the WARP profile carried no decoy chain or junk packets; the built-in QUIC recipe \
-                 was attached so the tunnel has the masking its engine needs"
-                    .into(),
-        });
-    }
-
-    let spec = ServerSpec::Wgx(WgWarpSpec {
-        tunnel: Endpoint { host, port },
-        account: import.account,
-        decoy,
-        source: source.clone(),
-    });
+    let (spec, warnings) = match wgconf::parse_wireguard(text).map_err(format_error)? {
+        wgconf::WgConf::Wireguard(import) => {
+            let (host, port) = split_endpoint(import.endpoint.as_deref()).ok_or_else(|| {
+                "the profile has no `Endpoint = host:port` line; add one, or acquire a profile from \
+                 the WARP group where the endpoint pool is available"
+                    .to_owned()
+            })?;
+            let mut warnings = import
+                .notes
+                .into_iter()
+                .map(|message| ImportWarning {
+                    code: "amnezia_wg_note".into(),
+                    message,
+                })
+                .collect::<Vec<_>>();
+            // A decoy-less **WARP** profile gets the measured recipe for the same reason acquisition
+            // attaches one: Xray's WireGuard outbound without `finalmask` does not reach Cloudflare
+            // on a blocked network. A plain WireGuard server named by its own peer key is left as the
+            // file says — adding a recipe that server never asked for would be a different tunnel.
+            let mut decoy = import.decoy;
+            let is_warp = import.account.peer_public_key == WARP_PEER_PUBLIC_KEY;
+            if is_warp && decoy.is_effectively_empty() {
+                decoy = WarpDecoy::default_quic();
+                warnings.push(ImportWarning {
+                    code: "amnezia_wg_default_decoy".into(),
+                    message: "the WARP profile carried no decoy chain or junk packets; the \
+                              built-in QUIC recipe was attached so the tunnel has the masking its \
+                              engine needs"
+                        .into(),
+                });
+            }
+            (
+                ServerSpec::Wgx(WgWarpSpec {
+                    tunnel: Endpoint { host, port },
+                    account: import.account,
+                    decoy,
+                    source: source.clone(),
+                }),
+                warnings,
+            )
+        }
+        // An AmneziaWG file needs no repair and no default recipe: the parser has already read every
+        // field the engine takes, and the node is complete as the file wrote it (`ADR-0209`).
+        wgconf::WgConf::Amnezia(import) => (
+            ServerSpec::Awg(Box::new(import.into_spec(source.clone()))),
+            Vec::new(),
+        ),
+    };
     let (draft, mut normalizer_warnings) = crate::normalize::finish_draft(&name, spec)?;
+    let mut warnings = warnings;
     warnings.append(&mut normalizer_warnings);
     Ok(ParsedDraft { draft, warnings })
 }
@@ -92,15 +106,11 @@ fn format_error(error: neko_domain::PublicError) -> String {
 /// The host may be a name or an address; an IPv6 literal may be bracketed the way `wg-quick` writes
 /// it. A missing port is not guessed: the node needs a dialable endpoint, and `0` would only turn the
 /// mistake into a timeout.
+///
+/// Delegates to [`wgconf::split_endpoint`], which the AWG branch uses too: a second splitter is how
+/// the two paths would come to disagree about `[2606:4700::1]:2408` (`ADR-0209`).
 fn split_endpoint(raw: Option<&str>) -> Option<(String, u16)> {
-    let raw = raw?.trim();
-    let (host, port) = raw.rsplit_once(':')?;
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() {
-        return None;
-    }
-    let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0)?;
-    Some((host.to_owned(), port))
+    wgconf::split_endpoint(raw?)
 }
 
 /// The node's name: the file stem when the source names a file, otherwise the format's name.
@@ -297,13 +307,106 @@ Endpoint = 198.51.100.7:51820
         );
     }
 
-    /// A profile for a real AmneziaWG server is refused by name: its `S`/`H` cannot ride Xray's
-    /// WireGuard outbound, and importing it would look like a working tunnel.
+    /// The shape AmneziaWG 3.x exports: `S ≠ 0`, a header key, padding and timing ranges. It is one
+    /// node — an `Awg` — and every value survives into the spec, because the engine (not the parser)
+    /// is what acts on them (`ADR-0209`). Values are placeholders; no live key enters the repository.
+    const AWG_CONF: &str = "\
+[Interface]
+Address = 10.8.1.7/32
+DNS = 8.8.8.8, 9.9.9.9
+PrivateKey = <placeholder-not-a-real-key>
+Jc = 6
+Jmin = 10
+Jmax = 50
+S1 = 105
+S2 = 23
+S3 = 40
+S4 = 12
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+HeaderProtectionKey = <placeholder-header-key>
+ContentPaddingAddition = 10-100
+RekeyAfterTime = 100-120
+RekeyTimeout = 3-7
+RejectAfterTime = 150-180
+KeepaliveTimeout = 5-15
+MaxHandshakeAttempts = 15-20
+RandomTrailers = on
+DisableCookies = on
+
+[Peer]
+PublicKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+PresharedKey = <placeholder-preshared-key>
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.9:37330
+PersistentKeepalive = 25-35
+";
+
+    /// A profile for a real AmneziaWG server becomes an `Awg` node rather than a refusal: the engine
+    /// that speaks it is the `sing-box-lx` sidecar (`ADR-0209`).
     #[test]
-    fn an_awg_server_profile_is_refused_by_name() {
-        let text = CONF.replace("S1 = 0", "S1 = 32");
-        let error = parse_amnezia_wg(&text, &source(None)).expect_err("not a WARP profile");
-        assert!(error.contains("S1 = 32"), "{error}");
+    fn an_awg_server_profile_becomes_an_awg_node() {
+        let parsed =
+            parse_amnezia_wg(AWG_CONF, &source(Some("amnezia.conf"))).expect("an AWG conf");
+        let ServerSpec::Awg(node) = &parsed.draft.spec else {
+            panic!("an AWG profile is an Awg node");
+        };
+        assert_eq!(node.tunnel.host, "198.51.100.9");
+        assert_eq!(node.tunnel.port, 37330);
+        assert_eq!(node.account.address_v4, "10.8.1.7");
+        assert_eq!(node.account.mtu, neko_domain::DEFAULT_WG_MTU);
+        assert_eq!(node.obfuscation.jc, Some(6));
+        assert_eq!(node.obfuscation.s4, Some(12));
+        assert_eq!(
+            node.obfuscation
+                .h1
+                .as_ref()
+                .map(neko_domain::WgRange::as_str),
+            Some("1")
+        );
+        assert!(node.obfuscation.header_protection_key.is_some());
+        assert_eq!(
+            node.obfuscation
+                .content_padding_addition
+                .as_ref()
+                .map(neko_domain::WgRange::as_str),
+            Some("10-100")
+        );
+        assert_eq!(node.obfuscation.random_trailers, Some(true));
+        assert_eq!(node.obfuscation.disable_cookies, Some(true));
+        assert_eq!(
+            node.keepalive.as_ref().map(neko_domain::WgRange::as_str),
+            Some("25-35")
+        );
+        assert_eq!(node.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
+        assert_eq!(node.source.original_format, ImportFormat::AmneziaWg);
+        assert_eq!(parsed.draft.name, "amnezia");
+    }
+
+    /// A name is not dialable before the tunnel exists, so an AWG endpoint must be an address. The
+    /// refusal names the reason rather than letting every connect time out (`ADR-0209`).
+    #[test]
+    fn an_awg_endpoint_that_is_a_name_is_refused_by_name() {
+        let text = AWG_CONF.replace(
+            "Endpoint = 198.51.100.9:37330",
+            "Endpoint = awg.example.com:37330",
+        );
+        let error = parse_amnezia_wg(&text, &source(None)).expect_err("not an address");
+        assert!(error.contains("literal address"), "{error}");
+    }
+
+    /// A 3.x field alone is enough to classify the file, even with `S = 0`: the engine that renders
+    /// padding and header protection is the same one that renders `S` (`ADR-0209`).
+    #[test]
+    fn a_three_x_field_alone_makes_the_file_an_awg_node() {
+        let text = CONF.replace(
+            "I1 = <b 0xc0ffee00a1b2c3d4e5f60718293a4b5c>",
+            "RandomTrailers = on",
+        );
+        let parsed = parse_amnezia_wg(&text, &source(None)).expect("a 3.x profile");
+        assert!(matches!(parsed.draft.spec, ServerSpec::Awg(_)));
     }
 
     #[test]

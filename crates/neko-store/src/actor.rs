@@ -1839,6 +1839,8 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         // The pre-iteration-74 badge. Read only; a row that carries it is never rewritten
         // (`ADR-0203`).
         "mu" => Ok(ProtocolKind::Mu),
+        // AmneziaWG, built by the `sing-box-lx` sidecar (`ADR-0209`).
+        "awg" => Ok(ProtocolKind::Awg),
         other => Err(invalid_db(format!("unknown protocol {other}"))),
     }
 }
@@ -1847,6 +1849,7 @@ pub(crate) fn backend_to_db(value: RequiredBackend) -> &'static str {
     match value {
         RequiredBackend::SingBox => "sing_box",
         RequiredBackend::Xray => "xray",
+        RequiredBackend::SingBoxLx => "sing_box_lx",
     }
 }
 
@@ -1854,6 +1857,9 @@ fn backend_from_db(value: &str) -> rusqlite::Result<RequiredBackend> {
     match value {
         "sing_box" => Ok(RequiredBackend::SingBox),
         "xray" => Ok(RequiredBackend::Xray),
+        // The `sing-box-lx` build (`ADR-0209`). `0003`'s CHECK is widened by `0025`; a database that
+        // predates it cannot hold this value, which is the point of the migration.
+        "sing_box_lx" => Ok(RequiredBackend::SingBoxLx),
         _ => Err(invalid_db("invalid runtime backend")),
     }
 }
@@ -1876,6 +1882,7 @@ pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
         ProtocolKind::Wgx => "wgx",
         ProtocolKind::Mx => "mx",
         ProtocolKind::Mu => "mu",
+        ProtocolKind::Awg => "awg",
     }
 }
 

@@ -17,6 +17,7 @@ pub mod plan;
 pub mod ports;
 pub mod recovery;
 pub mod runtime_log;
+pub mod sidecar;
 pub mod singbox;
 pub mod supervisor;
 pub mod tester;
@@ -45,6 +46,7 @@ pub mod zapret;
 
 pub use coordinator::{RuntimeHandle, RuntimeManager};
 pub use runtime_log::{RuntimeLogLine, RuntimeLogStream};
+pub use sidecar::SidecarResolver;
 pub use singbox::{SingBoxInfo, SingBoxResolver};
 pub use tester::{ServerTestMode, ServerTestResult};
 pub use xray::{XrayInfo, XrayResolver, synthetic_socks_spec};

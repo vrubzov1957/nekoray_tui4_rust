@@ -25,12 +25,12 @@
 //! `private_key` is passed through byte for byte: Xray accepts SEC1 as well as PKCS#8 and normalises
 //! it itself, and re-encoding here would be a second place for the key to be wrong.
 
-use neko_domain::warp::WarpEngineKind;
+use neko_domain::SidecarEngineKind;
 use neko_domain::{ChainHop, ErrorCode, MasqueAccount, PublicError};
 use serde_json::{Value, json};
 
 use super::profile::MASQUE_DIAL_PORT;
-use super::spec::WarpLaunch;
+use super::spec::SidecarLaunch;
 use super::variants::{WarpTransport, WarpVariant};
 use crate::chain::{CHAIN_HOP_TAG, chain_hop_xray, ensure_dialer_proxy};
 
@@ -61,7 +61,7 @@ pub fn render(
     sni: &str,
     config_path: &std::path::Path,
     hop: Option<&ChainHop>,
-) -> Result<WarpLaunch, PublicError> {
+) -> Result<SidecarLaunch, PublicError> {
     if let Some(reason) = account.unusable_because() {
         return Err(PublicError::new(
             ErrorCode::WarpNotRegistered,
@@ -136,7 +136,7 @@ pub fn render(
     })?;
     text.push('\n');
 
-    Ok(WarpLaunch {
+    Ok(SidecarLaunch {
         config_json: text,
         // Xray's own command line, the same form every measurement used: `run` with a config file.
         argv: vec![
@@ -147,7 +147,7 @@ pub fn render(
         // The variant id — `h2`/`h3` — exactly as the previous engine wrote it, so a remembered
         // `last_ok_variant` keeps meaning what it meant.
         label: variant.id.to_owned(),
-        engine: WarpEngineKind::Xray,
+        engine: SidecarEngineKind::Xray,
     })
 }
 
@@ -270,7 +270,7 @@ mod tests {
         .expect("render");
         assert_eq!(launch.argv, vec!["run", "-c", "/run/warp/config.json"]);
         assert_eq!(launch.label, "h2", "the warm-up label is still the variant");
-        assert_eq!(launch.engine, WarpEngineKind::Xray);
+        assert_eq!(launch.engine, SidecarEngineKind::Xray);
     }
 
     #[test]

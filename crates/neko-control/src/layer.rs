@@ -1122,7 +1122,7 @@ impl AppService {
             }
         }
         // T5½ — the sidecar prerequisite (`ADR-0112`). `connect_primary` and the AUX toggle run
-        // `ensure_warp_sidecar` before their apply; the restore's apply reaches the same config
+        // `ensure_node_sidecar` before their apply; the restore's apply reaches the same config
         // through `apply_runtime`, which knows nothing about the sidecar. Without this, a snapshot
         // of a WARP row restores onto a sidecar the user has since stopped — the plan says
         // "connected", and the row dials a port nothing listens on. The Primary's own sidecar is
@@ -1141,7 +1141,7 @@ impl AppService {
                     hop.clone()
                 };
                 if let Err(error) = self
-                    .ensure_warp_sidecar(connection.server_id, member_hop)
+                    .ensure_node_sidecar(connection.server_id, member_hop, connection.primary)
                     .await
                 {
                     failed.insert(connection.server_id);

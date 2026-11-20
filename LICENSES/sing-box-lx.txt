@@ -1,0 +1,19 @@
+sing-box-lx — the AmneziaWG engine (`ADR-0209`)
+===============================================
+
+Upstream: https://github.com/Leadaxe/sing-box-lx
+Pinned version: 1.14.4-lx.35
+License: GPL-3.0-or-later
+
+`sing-box-lx` is a downstream build of `sing-box` (SagerNet), redistributed by its own authors under
+the same licence as upstream. The full licence text is `LICENSES/GPL-3.0.txt`, which also covers the
+stock `sing-box` binary this product ships.
+
+It is an external executable, fetched by `xtask sing-box-lx` from the upstream GitHub release and
+verified against the SHA-256 pins in `upstream/sing-box-lx.toml`; it is not linked into the Rust
+application. It is used for exactly one runtime path: the `wireguard` endpoint that carries
+AmneziaWG's obfuscation parameters. Nothing else in the product starts it.
+
+Source availability: https://github.com/Leadaxe/sing-box-lx (the pinned tag is
+`v1.14.4-lx.35`). The corresponding source for the pinned binary is that tag's tree, as offered by
+upstream.

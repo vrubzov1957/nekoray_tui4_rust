@@ -25,12 +25,12 @@
 //! address pool is that a *literal* address is what gets dialled — a name that resolves to a blocked
 //! address is exactly the failure this subsystem exists to avoid. The refusal names the pool instead.
 
-use neko_domain::warp::WarpEngineKind;
+use neko_domain::SidecarEngineKind;
 use neko_domain::{ChainHop, ErrorCode, PublicError};
 use serde_json::{Value, json};
 
 use super::decoy::{WarpDecoy, noise_entries};
-use super::spec::WarpLaunch;
+use super::spec::SidecarLaunch;
 use super::wgconf::WgAccount;
 use crate::chain::{CHAIN_HOP_TAG, chain_hop_xray, ensure_dialer_proxy};
 
@@ -81,7 +81,7 @@ pub fn render(
     port: u16,
     config_path: &std::path::Path,
     hop: Option<&ChainHop>,
-) -> Result<WarpLaunch, PublicError> {
+) -> Result<SidecarLaunch, PublicError> {
     if let Some(reason) = account.unusable_because() {
         return Err(PublicError::new(
             ErrorCode::WarpNotRegistered,
@@ -151,7 +151,7 @@ pub fn render(
     })?;
     text.push('\n');
 
-    Ok(WarpLaunch {
+    Ok(SidecarLaunch {
         config_json: text,
         // Xray's own command line: `run` with a config file. `-c` rather than `-config` because that
         // is the form every measurement in this iteration used.
@@ -164,7 +164,7 @@ pub fn render(
         // the sidecar — one is what this process listens on, the other is what it dials — and a label
         // that named the listener would make a sweep report four endpoints it never tried.
         label: format!("wg:{host}:{peer_port}"),
-        engine: WarpEngineKind::Xray,
+        engine: SidecarEngineKind::Xray,
     })
 }
 
@@ -307,7 +307,7 @@ mod tests {
         WarpDecoy::from_parts(parts, 4, 40, 70)
     }
 
-    fn render_default(account: &WgAccount, decoy: &WarpDecoy) -> WarpLaunch {
+    fn render_default(account: &WgAccount, decoy: &WarpDecoy) -> SidecarLaunch {
         render(
             account,
             decoy,
@@ -325,7 +325,7 @@ mod tests {
     fn the_launch_label_names_the_peer_port_and_not_the_socks_port() {
         let launch = render_default(&account(), &decoy()); // peer 162.159.195.1:500, SOCKS 2096
         assert_eq!(launch.label, "wg:162.159.195.1:500");
-        assert_eq!(launch.engine, WarpEngineKind::Xray);
+        assert_eq!(launch.engine, SidecarEngineKind::Xray);
         assert!(!launch.label.contains("2096"));
     }
 

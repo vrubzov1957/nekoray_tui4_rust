@@ -22,6 +22,19 @@ pub enum ErrorCode {
     UnsupportedProtocol,
     SingBoxIncompatible,
     SingBoxCheckFailed,
+    /// A sidecar engine binary is not installed, or is installed but unusable (`ADR-0209`).
+    ///
+    /// Its own code rather than [`Self::NotFound`]: the remedy is a binary the release bundle
+    /// carries, and the refusal names it. Deliberately **not** `WarpEngineUnavailable` — an
+    /// `AmneziaWG` node, or an Xray-required AUX in a chain, is not the WARP subsystem, and the notice
+    /// a user needs says which binary and where to get it.
+    SidecarEngineUnavailable,
+    /// A sidecar process started but the tunnel did not carry traffic (`ADR-0209`).
+    ///
+    /// The generic sibling of [`Self::WarpUnreachable`]: "it ran and nothing came out" is the same
+    /// state for an `AmneziaWG` tunnel as for WARP, and the WARP code's name would be a claim about a
+    /// subsystem this node is not in.
+    SidecarUnreachable,
     ExternalProcessFailed,
     SubscriptionFetchFailed,
     ParseFailed,

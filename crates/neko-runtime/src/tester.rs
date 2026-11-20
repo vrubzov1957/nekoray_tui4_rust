@@ -247,8 +247,18 @@ impl ServerTester {
                 "this server requires Xray, but the Xray executable is unavailable",
             )
         })?;
-        let sidecar =
-            RunningXray::start(xray, &self.root.join("xray"), spec, cancellation.clone()).await?;
+        // A chained measurement must go through the chain, or `measured_via_chain` would be a claim
+        // about a route the probe never used (`CD-13`). The hop carries no epoch here: a measurement
+        // is not a sidecar the actor tracks, and a renderer reads only the port and the password.
+        let hop = chain.map(|route| neko_domain::ChainHop::from_route(route, 0));
+        let sidecar = RunningXray::start(
+            xray,
+            &self.root.join("xray"),
+            spec,
+            cancellation.clone(),
+            hop.as_ref(),
+        )
+        .await?;
         let bridged = synthetic_socks_spec(spec, sidecar.socks_port());
         let result = self.run_sing_box(&bridged, mode, cancellation, None).await;
         let stop_result = sidecar.stop().await;

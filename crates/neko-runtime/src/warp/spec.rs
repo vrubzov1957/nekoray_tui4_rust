@@ -21,10 +21,10 @@
 //! # The engine's config outlives nothing
 //!
 //! [`write_config`] writes whatever a renderer produced — which may hold a private key — at mode
-//! `0600`, atomically, and [`super::engine::RunningWarp`] removes it on every exit including the
+//! `0600`, atomically, and [`super::engine::RunningSidecar`] removes it on every exit including the
 //! error paths (handbook §13.4).
 
-use neko_domain::warp::WarpEngineKind;
+use neko_domain::SidecarEngineKind;
 use neko_domain::{ChainHop, ErrorCode, PublicError};
 
 use super::profile::{WarpAttempt, WarpSecrets};
@@ -49,10 +49,10 @@ pub const DEFAULT_CONFIG_NAME: &str = "config.json";
 ///
 /// `engine` is here for the same reason: it names the binary this argv belongs to, and deriving it
 /// from `argv[0]` would be a stringly-typed guess about a binary's subcommand. Since `ADR-0203` the
-/// answer is always [`WarpEngineKind::Xray`]; the field stays because the snapshot and the incident
+/// answer is always [`SidecarEngineKind::Xray`]; the field stays because the snapshot and the incident
 /// record store it, and a stored value is a fact rather than a rendering detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WarpLaunch {
+pub struct SidecarLaunch {
     /// The bytes to write to the sidecar config path.
     pub config_json: String,
     /// The full argument vector **after** the binary name: `argv[0]` is the engine's subcommand
@@ -62,7 +62,7 @@ pub struct WarpLaunch {
     /// What the snapshot calls this run — see the type docs.
     pub label: String,
     /// Which engine's binary this argv belongs to.
-    pub engine: WarpEngineKind,
+    pub engine: SidecarEngineKind,
 }
 
 /// Render `attempt` for `secrets` — the one place that decides which renderer runs.
@@ -88,7 +88,7 @@ pub fn render_for(
     config_path: &std::path::Path,
     hop: Option<&ChainHop>,
     sni: &str,
-) -> Result<WarpLaunch, PublicError> {
+) -> Result<SidecarLaunch, PublicError> {
     match (secrets, attempt) {
         (WarpSecrets::Masque(account), WarpAttempt::Transport(variant)) => {
             super::xray_masque::render(account, variant, port, sni, config_path, hop)
@@ -140,7 +140,7 @@ pub fn render_for(
 ///
 /// [`ErrorCode::IoError`] when the file cannot be written. The temporary file is removed on the
 /// error path, so a failed start leaves no half-written config holding a secret behind it.
-pub fn write_config(path: &std::path::Path, launch: &WarpLaunch) -> Result<(), PublicError> {
+pub fn write_config(path: &std::path::Path, launch: &SidecarLaunch) -> Result<(), PublicError> {
     use std::io::Write as _;
 
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -272,7 +272,7 @@ mod tests {
         )
         .expect("render");
         assert_eq!(masque.label, "h3");
-        assert_eq!(masque.engine, WarpEngineKind::Xray);
+        assert_eq!(masque.engine, SidecarEngineKind::Xray);
         assert_eq!(masque.argv[0], "run");
 
         let wg = render_for(
@@ -288,7 +288,7 @@ mod tests {
         )
         .expect("render");
         assert_eq!(wg.label, "wg:162.159.195.1:2408");
-        assert_eq!(wg.engine, WarpEngineKind::Xray);
+        assert_eq!(wg.engine, SidecarEngineKind::Xray);
         assert_eq!(wg.argv[0], "run");
         assert_ne!(wg.config_json, masque.config_json);
     }
@@ -357,11 +357,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         // A directory where the temporary file goes: opening it for writing is what fails.
         std::fs::create_dir(dir.join("config.json.tmp")).expect("block the temp name");
-        let launch = WarpLaunch {
+        let launch = SidecarLaunch {
             config_json: "{}".to_owned(),
             argv: vec!["run".to_owned()],
             label: "h3".to_owned(),
-            engine: WarpEngineKind::Xray,
+            engine: SidecarEngineKind::Xray,
         };
         assert!(write_config(&dir.join("config.json"), &launch).is_err());
         assert!(!dir.join("config.json").exists());

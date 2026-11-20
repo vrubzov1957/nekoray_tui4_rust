@@ -27,8 +27,8 @@
 //! answered 0 of 1 while the same profile with the address form answered 6 of 6. So
 //! [`attempts_for`] refuses a name instead of resolving it, and names the pool.
 
+use neko_domain::SidecarEngineKind;
 use neko_domain::WarpTunnelKind;
-use neko_domain::warp::WarpEngineKind;
 use neko_domain::{ChainHop, Endpoint, ErrorCode, MasqueAccount, PublicError, WgAccount};
 
 use super::decoy::WarpDecoy;
@@ -76,8 +76,8 @@ impl WarpSecrets {
     /// alternative. Written as a constant rather than a match: the transport distinction lives in
     /// the renderer the caller chooses, not in this answer.
     #[must_use]
-    pub const fn engine(&self) -> WarpEngineKind {
-        WarpEngineKind::Xray
+    pub const fn engine(&self) -> SidecarEngineKind {
+        SidecarEngineKind::Xray
     }
 
     /// The transport these secrets speak.
@@ -202,8 +202,8 @@ impl WarpAttempt {
     /// Xray for both: a MASQUE attempt is an Xray `masque` outbound since `ADR-0203`, and there is no
     /// other engine in the product since `ADR-0207`.
     #[must_use]
-    pub const fn engine(&self) -> WarpEngineKind {
-        WarpEngineKind::Xray
+    pub const fn engine(&self) -> SidecarEngineKind {
+        SidecarEngineKind::Xray
     }
 
     /// The transport this attempt uses, when it is a MASQUE one.
@@ -579,13 +579,13 @@ mod tests {
         assert_eq!(masque.tunnel(), WarpTunnelKind::Masque);
         assert_eq!(
             masque.engine(),
-            WarpEngineKind::Xray,
+            SidecarEngineKind::Xray,
             "a MASQUE node is an Xray outbound since ADR-0203"
         );
 
         let wireguard = wg(vec![2408], "162.159.195.1");
         assert_eq!(wireguard.tunnel(), WarpTunnelKind::WireGuard);
-        assert_eq!(wireguard.engine(), WarpEngineKind::Xray);
+        assert_eq!(wireguard.engine(), SidecarEngineKind::Xray);
         assert!(wireguard.wireguard().is_some());
         assert!(
             masque.wireguard().is_none(),
@@ -620,7 +620,9 @@ mod tests {
         let labels: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
         assert_eq!(labels, vec!["h3", "h2"]);
         assert!(
-            attempts.iter().all(|a| a.engine() == WarpEngineKind::Xray),
+            attempts
+                .iter()
+                .all(|a| a.engine() == SidecarEngineKind::Xray),
             "both transports are rendered by Xray since ADR-0203"
         );
         assert!(attempts.iter().all(|a| a.endpoint_text().is_none()));
@@ -672,7 +674,11 @@ mod tests {
             attempts[0].endpoint_text().as_deref(),
             Some("162.159.195.1:2408")
         );
-        assert!(attempts.iter().all(|a| a.engine() == WarpEngineKind::Xray));
+        assert!(
+            attempts
+                .iter()
+                .all(|a| a.engine() == SidecarEngineKind::Xray)
+        );
 
         let mut seen: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
         let drawn = seen.len();

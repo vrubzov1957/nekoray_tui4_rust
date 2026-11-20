@@ -366,7 +366,9 @@ async fn a_node_whose_engine_is_missing_is_refused_by_name() {
     let error = actor
         .up_spec(
             "node-1",
-            neko_runtime::warp::WarpSecrets::Masque(fixture_account()),
+            neko_runtime::sidecar::SidecarJob::Warp(Box::new(
+                neko_runtime::warp::WarpSecrets::Masque(fixture_account()),
+            )),
             None,
             None,
         )
@@ -394,4 +396,32 @@ async fn retaining_nothing_is_a_success() {
         .retain(vec!["node-1".to_owned()])
         .await
         .expect("a sweep that names a node nothing is running for");
+}
+
+/// A sweep larger than the actor's queue **queues**, and is never refused `RuntimeBusy`.
+///
+/// The defect this pins (iteration 78): a latency sweep over a group asked for one sidecar per row
+/// at once, the actor's queue held eight, and every surplus row was answered `RuntimeBusy` — a red
+/// `error` on a node whose process was never even attempted. The row is evidence about the node, so
+/// contention must be a wait, not a verdict.
+///
+/// `retain` stands in for `up_spec` here because the property under test is the *door into the
+/// actor*, not a renderer: sixty-four callers, one queue, every one answered `Ok`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_larger_than_the_actor_queue_is_queued_not_refused() {
+    let root = TempRoot::new("actor-queue");
+    let actor = root.actor();
+    let mut handles = Vec::new();
+    for _ in 0..64 {
+        let actor = actor.clone();
+        handles.push(tokio::spawn(async move { actor.retain(Vec::new()).await }));
+    }
+    for handle in handles {
+        let answer = handle.await.expect("the task runs");
+        assert!(
+            answer.is_ok(),
+            "a full queue is a wait: {:?}",
+            answer.err().map(|error| error.code)
+        );
+    }
 }

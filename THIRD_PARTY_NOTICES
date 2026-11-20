@@ -11,6 +11,23 @@ Public release packaging must retain upstream notices/source-compliance informat
 The bootstrap repository intentionally does not bundle a sing-box binary. `just sing-box`/`xtask sing-box`
 downloads the exact version and verifies the target-specific literal SHA-256 pin before extraction.
 
+sing-box-lx
+-----------
+Upstream: https://github.com/Leadaxe/sing-box-lx
+Pinned bootstrap version: 1.14.4-lx.35
+License: GPL-3.0-or-later (see LICENSES/GPL-3.0.txt; the pin and source offer are recorded in
+         LICENSES/sing-box-lx.txt)
+Runtime model: external executable; not linked into the Rust application.
+This is a downstream build of sing-box, carried **in addition to** the stock binary. It is used for
+one thing only: the `wireguard` endpoint that carries AmneziaWG's obfuscation parameters (header
+types, header encryption, packet padding and the 3.x fields). Stock sing-box 1.14.4 has no such
+endpoint and Xray's `wireguard` outbound has no field for it. See
+`docs/adr/ADR-0209-amneziawg-runs-on-a-second-sidecar-engine-and-the-engine-is-a-name.md`.
+
+`just sing-box-lx`/`xtask sing-box-lx` downloads the exact version and verifies the target-specific
+SHA-256 pin before extraction. The digests in `upstream/sing-box-lx.toml` are the GitHub release
+API's own asset digests, not values copied from a build log.
+
 Xray-core
 ---------
 Upstream: https://github.com/XTLS/Xray-core

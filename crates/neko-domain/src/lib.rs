@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod awg;
 pub mod build_meta;
 pub mod chain;
 pub mod dns;
@@ -18,6 +19,7 @@ pub mod profile;
 pub mod restore_on_start;
 pub mod runtime;
 pub mod server;
+pub mod sidecar;
 #[cfg(feature = "warp")]
 pub mod warp;
 pub mod warp_node;
@@ -27,6 +29,7 @@ pub mod warp_node;
 pub mod wgconf;
 pub mod zapret;
 
+pub use awg::*;
 pub use build_meta::*;
 pub use chain::*;
 pub use dns::*;
@@ -43,6 +46,7 @@ pub use profile::*;
 pub use restore_on_start::*;
 pub use runtime::*;
 pub use server::*;
+pub use sidecar::*;
 #[cfg(feature = "warp")]
 pub use warp::*;
 pub use warp_node::*;

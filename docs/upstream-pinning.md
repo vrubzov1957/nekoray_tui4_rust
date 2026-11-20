@@ -33,6 +33,7 @@ you are bumping.
 | Input | Pin lives in | Licence | Shipped in our archive? |
 |---|---|---|---|
 | sing-box | `upstream/sing-box.toml` | GPL-3.0-or-later | yes — `bin/sing-box` |
+| sing-box-lx | `upstream/sing-box-lx.toml` | GPL-3.0-or-later | yes — `bin/sing-box-lx` (AmneziaWG only, `ADR-0209`) |
 | Xray-core | `upstream/xray.toml` | MPL-2.0 | yes — `bin/xray` |
 | zapret (bol-van) | `upstream/zapret.toml` | MIT (asserted by upstream's notices; the repository has **no** LICENSE file) | **no** — fetched at install time |
 | zapret2 (bol-van) | `upstream/zapret2.toml` | MIT (`docs/LICENSE.txt` inside the pinned release) | **no** — fetched at **image build** time, together with its `lua/` directory |
@@ -59,7 +60,7 @@ two scripts repeat the engine pins (see *The one deliberate duplication* below).
 just upstream-check
 ```
 
-It asks the GitHub releases API for each of the six manifests' `releases/latest` and prints
+It asks the GitHub releases API for each fetched engine manifest's `releases/latest` and prints
 `pinned=` against `latest=`, then the AdGuard Home image line. It covers the fetched inputs only —
 the Flowseal corpus is committed test data, so nothing fetches it and nothing reports on it.
 
@@ -67,6 +68,7 @@ At the time of writing it reports:
 
 ```
 sing-box: pinned=1.14.4 latest=v1.14.4      <- 1.15.0-alpha.13 is a pre-release; the pin stays on 1.14 stable
+sing-box-lx: pinned=1.14.4-lx.35 latest=v1.14.4-lx.35   <- AmneziaWG only (ADR-0209)
 xray: pinned=26.10.31 latest=v26.10.31     <- the 2026-10-31 security release (ADR-0179)
 zapret: pinned=72.13 latest=v72.13
 zapret-for-mac: pinned=0.2.0 latest=v0.2.0
@@ -215,6 +217,29 @@ Out of scope for the zapret track, but recorded here so this document is the who
    `cargo test -p xtask`.
 6. `just sing-box`, then `just verify`.
 
+### sing-box-lx
+
+The AmneziaWG engine (`ADR-0209`). It is a downstream build of sing-box, so its version is a
+composite (`1.14.4-lx.35`) and it moves on its own schedule: a lx release that follows a newer
+sing-box is **not** a reason to move the stock pin, and a stock bump is not a reason to move this one.
+The only requirement is that the AWG endpoint it renders is still accepted by the pinned bytes.
+
+1. `just upstream-check`.
+2. Read the release's asset digests from the GitHub API (`digest` per asset), not from a build log.
+   The archive wraps the binary in `sing-box-<version>-<os>-<arch>/sing-box`, hence the `/sing-box`
+   member suffix and `/sing-box.exe` on Windows.
+3. Edit `upstream/sing-box-lx.toml`: `version`, and every target's `url` and `sha256`.
+4. Edit `THIRD_PARTY_NOTICES`: the pinned version.
+5. `just sing-box-lx`, then the live AWG check in the iteration working document (render the real
+   `.conf` parameters, curl through the sidecar's SOCKS listener) — the header fields are the part a
+   refactor can silently break, and no static check sees the wire.
+6. `just verify`.
+
+The notifications and screenshots are not needed here: `scripts/verify-static.py` asserts that the
+manifest covers the five targets, that `bin/sing-box-lx` appears in the archive, the bundle verifier,
+both installers and both `run-package` scripts, and that no build treats it as a replacement for
+`bin/sing-box`.
+
 ### Xray-core
 
 1. `just upstream-check`.
@@ -255,8 +280,8 @@ digest. A digest in the wrong script also fails, because the split is by platfor
 | Guard | Protects |
 |---|---|
 | `cargo test -p xtask` | manifest schema and pin shape; every member pinned; install scripts agree with the manifests |
-| `scripts/verify-static.py` | sing-box/Xray manifest schema and target coverage; the literal legacy-macOS and Xray pins; the `bin/xray` member list agreeing across `xtask`, the archivist, the bundle checker and both installers; that no second WARP engine is fetched or required (`ADR-0207`) |
-| `sh scripts/test-release-packaging.sh` | the five archives really carry every required member (`bin/sing-box` and `bin/xray` among them), `checksums.txt` covers exactly the published assets, and the generated installer unpacks a complete bundle |
+| `scripts/verify-static.py` | sing-box/Xray/sing-box-lx manifest schema and target coverage; the literal legacy-macOS and Xray pins; the binary member list agreeing across `xtask`, the archivist, the bundle checker and both installers; that `bin/sing-box-lx` is required in addition to, never instead of, `bin/sing-box`; that no second WARP engine is fetched or required (`ADR-0207`) |
+| `sh scripts/test-release-packaging.sh` | the five archives really carry every required member (`bin/sing-box`, `bin/sing-box-lx` and `bin/xray` among them), `checksums.txt` covers exactly the published assets, and the generated installer unpacks a complete bundle |
 | `cargo test -p neko-runtime -p neko-import` | the corpus digests, the parity comparison, the fixture count assertions |
 | `just upstream-check` | pinned vs latest, for the five fetched inputs (needs network) |
 
@@ -274,5 +299,5 @@ The engine cache stamp is `{manifest.version}\n{target}\n{asset_target}`, so bum
 enough to force a re-fetch — a stale binary cannot survive a bump by being cached.
 
 `THIRD_PARTY_NOTICES` is copied into every release bundle (`dist/<platform>/THIRD_PARTY_NOTICES`), so a
-version bump that skips it ships a notice naming the wrong version. It records sing-box, Xray and the
-WARP engine; the two zapret engines are recorded there too, which is what ADR-0028 refers to.
+version bump that skips it ships a notice naming the wrong version. It records sing-box, sing-box-lx,
+Xray and the WARP engine; the two zapret engines are recorded there too, which is what ADR-0028 refers to.

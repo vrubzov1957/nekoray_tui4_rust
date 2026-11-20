@@ -92,6 +92,22 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
                     .map_or_else(String::new, |key| digest(key.expose())),
             );
         }
+        // AmneziaWG is one more device behind the same `WireGuard` keys (`ADR-0209`). The
+        // obfuscation parameters are deliberately **not** part of the identity: they describe how
+        // the same device reaches the same peer, and a profile re-imported after the server changed
+        // its `Jc` is still that node, not a second one.
+        ServerSpec::Awg(v) => {
+            w.field("device", &v.account.device_id);
+            w.field("key_digest", &digest(v.account.private_key.expose()));
+            w.field("peer_digest", &digest(&v.account.peer_public_key));
+            w.field(
+                "pre_shared_key_digest",
+                &v.account
+                    .pre_shared_key
+                    .as_ref()
+                    .map_or_else(String::new, |key| digest(key.expose())),
+            );
+        }
         // `Mx` and `Mu` are the same kind of node (`ADR-0203`): the badge only records which engine
         // renders the tunnel, and the tunnel is still one device's key. The transport is part of
         // the identity because a re-registration may hand back the other one, so it is written

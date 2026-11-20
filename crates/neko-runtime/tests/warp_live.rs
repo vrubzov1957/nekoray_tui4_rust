@@ -33,8 +33,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use neko_domain::warp::WarpVerdict;
+use neko_runtime::sidecar::process::{RunningSidecar, SidecarRuntimePaths};
 use neko_runtime::warp::account::AccountStore;
-use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths};
 use neko_runtime::warp::probe::probe;
 use neko_runtime::warp::profile::{WarpAttempt, WarpSecrets};
 use neko_runtime::warp::register::{RegisterOptions, register};
@@ -167,7 +167,7 @@ async fn register_a_device_and_measure_every_transport() {
         // One port per attempt, away from the product's `base + 16`: this test must not collide with
         // a real sidecar a user has running.
         let port = 20_996 + u16::try_from(index).unwrap_or(0);
-        let paths = WarpRuntimePaths::under(dir.join(id));
+        let paths = SidecarRuntimePaths::under(dir.join(id));
         let cancellation = CancellationToken::new();
         let launch = match render_for(
             &WarpSecrets::Masque(account.clone()),
@@ -189,20 +189,27 @@ async fn register_a_device_and_measure_every_transport() {
                 continue;
             }
         };
-        let running =
-            match RunningWarp::start(&binary, &launch, port, paths, cancellation.clone()).await {
-                Ok(running) => running,
-                Err(error) => {
-                    println!("{id}: sidecar did not start: {}", error.message);
-                    measurements.push((
-                        id,
-                        Attempt::DidNotStart {
-                            message: error.message,
-                        },
-                    ));
-                    continue;
-                }
-            };
+        let running = match RunningSidecar::start(
+            &binary,
+            &launch,
+            port,
+            paths,
+            cancellation.clone(),
+        )
+        .await
+        {
+            Ok(running) => running,
+            Err(error) => {
+                println!("{id}: sidecar did not start: {}", error.message);
+                measurements.push((
+                    id,
+                    Attempt::DidNotStart {
+                        message: error.message,
+                    },
+                ));
+                continue;
+            }
+        };
         let socks = format!("127.0.0.1:{port}")
             .parse()
             .expect("a socket address");

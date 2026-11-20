@@ -557,6 +557,24 @@ mod tests {
             original_format: ImportFormat::Mixed,
         }
     }
+
+    /// The wire form Amnezia writes for a `vpn://` export: base64url(4-byte length + zlib JSON).
+    fn vpn_payload(value: &Value) -> String {
+        use base64::{Engine as _, engine::general_purpose};
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write as _;
+
+        let text = serde_json::to_vec(value).expect("JSON");
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&text).expect("zlib");
+        let compressed = encoder.finish().expect("zlib finish");
+        let mut raw = u32::try_from(text.len())
+            .expect("a small fixture")
+            .to_be_bytes()
+            .to_vec();
+        raw.extend(compressed);
+        format!("vpn://{}", general_purpose::URL_SAFE_NO_PAD.encode(raw))
+    }
     #[test]
     fn mixed_text_extracts_embedded_uri() {
         let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
@@ -599,10 +617,47 @@ Endpoint = 198.51.100.7:51820
         );
     }
 
-    /// A `.conf` for a real `AmneziaWG` server is an invalid entry with the field named, not a panic
-    /// and not a silently de-obfuscated tunnel.
+    /// A `.conf` whose `S` is non-zero is `AmneziaWG`, not a `WireGuard` node with junk. It imports as
+    /// an `Awg` draft with the field preserved — refusing it, or silently de-obfuscating it into a
+    /// `Wgx`, would be a tunnel that looks configured and never completes a handshake (`ADR-0209`).
     #[test]
-    fn an_awg_server_conf_is_an_invalid_entry_with_the_reason() {
+    fn an_awg_server_conf_previews_as_an_awg_node_with_its_obfuscation() {
+        let conf = "\
+[Interface]
+PrivateKey = <placeholder>
+Address = 10.99.0.2
+S1 = 32
+H1 = 7
+I1 = <b 0x00ff>
+
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Endpoint = 192.0.2.1:51820
+";
+        let preview = preview_text(conf, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
+        assert!(preview.invalid.is_empty(), "{:?}", preview.invalid);
+        let draft = &preview.servers[0];
+        match &draft.spec {
+            neko_domain::ServerSpec::Awg(node) => {
+                assert_eq!(node.obfuscation.s1, Some(32));
+                assert_eq!(
+                    node.obfuscation
+                        .h1
+                        .as_ref()
+                        .map(neko_domain::WgRange::as_str),
+                    Some("7")
+                );
+                assert_eq!(node.obfuscation.i1.as_deref(), Some("<b 0x00ff>"));
+            }
+            other => panic!("expected an AmneziaWG spec, got {other:?}"),
+        }
+    }
+
+    /// The WARP acquisition path stays stricter than the importer: a node it writes into the WARP
+    /// group must be a Cloudflare device, so an AWG profile is refused **there** by name.
+    #[test]
+    fn the_warp_acquisition_path_still_refuses_awg_parameters() {
         let conf = "\
 [Interface]
 PrivateKey = <placeholder>
@@ -610,17 +665,156 @@ Address = 10.99.0.2
 S1 = 32
 
 [Peer]
-PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-Endpoint = 192.0.2.1:51820
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+Endpoint = 198.51.100.7:2408
 ";
-        let preview = preview_text(conf, source(), SourceLimits::default()).expect("preview");
-        assert!(preview.servers.is_empty());
-        assert_eq!(preview.invalid.len(), 1);
+        let error = neko_domain::wgconf::parse(conf).expect_err("WARP acquisition refuses AWG");
         assert!(
-            preview.invalid[0].message.contains("peer")
-                || preview.invalid[0].message.contains("S1"),
-            "{:?}",
-            preview.invalid
+            error.message.contains("AmneziaWG") || error.message.contains("S1"),
+            "{error:?}"
+        );
+    }
+
+    /// A 3.1 `vpn://` export writes its AWG client config as a JSON object under `last_config`,
+    /// whose `config` member is the `wg-quick` text. The buffer path must reach the same parser and
+    /// the same backend the `.conf` path does (`ADR-0209`).
+    #[test]
+    fn a_vpn_export_with_a_json_awg_last_config_previews_as_awg_on_lx() {
+        let conf = "\
+[Interface]
+PrivateKey = <placeholder-not-a-real-key>
+Address = 10.8.1.7/32
+S1 = 105
+S2 = 23
+S3 = 40
+S4 = 12
+H1 = 7
+HeaderProtectionKey = <placeholder-header-protection-key>
+
+[Peer]
+PublicKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.9:37330
+";
+        let text = vpn_payload(&serde_json::json!({
+            "format_version": 2,
+            "description": "awg-3.1",
+            "defaultContainer": "amnezia-awg2",
+            "containers": [{
+                "container": "amnezia-awg2",
+                "awg": {
+                    "port": "37330",
+                    "last_config": serde_json::json!({
+                        "config": conf,
+                        "client_ip": "10.8.1.7"
+                    })
+                    .to_string()
+                }
+            }]
+        }));
+        let preview = preview_text(&text, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(preview.detected_format, ImportFormat::Amnezia);
+        assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
+        let draft = &preview.servers[0];
+        assert_eq!(
+            draft.spec.required_backend(),
+            neko_domain::RequiredBackend::SingBoxLx
+        );
+        let neko_domain::ServerSpec::Awg(node) = &draft.spec else {
+            panic!("expected AWG");
+        };
+        assert_eq!(node.obfuscation.s1, Some(105));
+        assert_eq!(
+            node.obfuscation
+                .h1
+                .as_ref()
+                .map(neko_domain::WgRange::as_str),
+            Some("7")
+        );
+    }
+
+    /// The same container shape with **vanilla** `WireGuard` (`S = 0`, `H = 1..4`) is a `Wgx` on
+    /// Xray, not an AWG node on lx: the two exports differ by their fields, not by their extension.
+    #[test]
+    fn a_vpn_export_with_a_vanilla_wireguard_last_config_previews_as_wgx() {
+        let conf = "\
+[Interface]
+PrivateKey = <placeholder-not-a-real-key>
+Address = 172.16.0.2/32
+S1 = 0
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+Jc = 4
+
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.7:51820
+";
+        let text = vpn_payload(&serde_json::json!({
+            "format_version": 1,
+            "defaultContainer": "amnezia-awg2",
+            "containers": [{
+                "container": "amnezia-awg2",
+                "awg": { "port": "51820", "last_config": conf }
+            }]
+        }));
+        let preview = preview_text(&text, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
+        let draft = &preview.servers[0];
+        assert!(matches!(draft.spec, neko_domain::ServerSpec::Wgx(_)));
+        assert_ne!(
+            draft.spec.required_backend(),
+            neko_domain::RequiredBackend::SingBoxLx
+        );
+    }
+
+    /// A `vpn://` export may carry an **Xray** connection instead of a `WireGuard` one. The container
+    /// is selected by which side has a `last_config`, not by the file's extension: a VLESS/REALITY
+    /// outbound must preview as a `Vless` node (the backend then follows its own fields).
+    #[test]
+    fn a_vpn_export_with_an_xray_last_config_previews_as_its_outbound() {
+        let xray = serde_json::json!({
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": { "vnext": [{
+                    "address": "example.com",
+                    "port": 443,
+                    "users": [{ "id": "00000000-0000-4000-8000-000000000001" }]
+                }]},
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "fingerprint": "chrome",
+                        "publicKey": "cHVibGljLWtleS1wbGFjZWhvbGRlcg",
+                        "serverName": "www.example.com",
+                        "shortId": "5e8d7042c78a8a41"
+                    }
+                }
+            }]
+        });
+        let text = vpn_payload(&serde_json::json!({
+            "format_version": 1,
+            "description": "xray-export",
+            "defaultContainer": "amnezia-xray",
+            "containers": [{
+                "container": "amnezia-xray",
+                "xray": { "port": "443", "last_config": xray.to_string() }
+            }]
+        }));
+        let preview = preview_text(&text, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(preview.detected_format, ImportFormat::Amnezia);
+        assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
+        assert!(matches!(
+            preview.servers[0].spec,
+            neko_domain::ServerSpec::Vless(_)
+        ));
+        assert_ne!(
+            preview.servers[0].spec.required_backend(),
+            neko_domain::RequiredBackend::SingBoxLx
         );
     }
 

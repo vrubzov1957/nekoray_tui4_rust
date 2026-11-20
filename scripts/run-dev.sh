@@ -16,6 +16,7 @@ if [ "${1:-}" = "--daemon" ]; then
 fi
 
 sing_box="$root/target/nekotui-tools/bin/sing-box"
+sing_box_lx="$root/target/nekotui-tools/bin/sing-box-lx"
 xray="$root/target/nekotui-tools/bin/xray"
 daemon_bin="$root/target/debug/nekotuid"
 launcher="$root/target/nekotui-dev/bin/nekotuid"
@@ -23,6 +24,7 @@ launcher="$root/target/nekotui-dev/bin/nekotuid"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         sing_box="$root/target/nekotui-tools/bin/sing-box.exe"
+        sing_box_lx="$root/target/nekotui-tools/bin/sing-box-lx.exe"
         xray="$root/target/nekotui-tools/bin/xray.exe"
         daemon_bin="$root/target/debug/nekotuid.exe"
         launcher="$daemon_bin"
@@ -31,6 +33,11 @@ esac
 
 if [ ! -f "$sing_box" ]; then
     echo "pinned sing-box is missing: $sing_box" >&2
+    echo "run: just upstreams" >&2
+    exit 1
+fi
+if [ ! -f "$sing_box_lx" ]; then
+    echo "pinned sing-box-lx is missing: $sing_box_lx" >&2
     echo "run: just upstreams" >&2
     exit 1
 fi
@@ -56,6 +63,7 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 : "${NEKOTUI_HOME:=$root/target/dev-home}"
 export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$root/target/nekotui-tools/bin/sing-box"
+export NEKOTUI_SING_BOX_LX="$root/target/nekotui-tools/bin/sing-box-lx"
 export NEKOTUI_XRAY="$root/target/nekotui-tools/bin/xray"
 # The first-run seed (`ADR-0203`): a `NEKOTUI_HOME` without a `config-v1.json` yet is seeded from the
 # repository's packaged defaults, so `just dev` starts with the same name a package would. This is a
@@ -83,6 +91,7 @@ esac
 : "${NEKOTUI_HOME:=$root/target/dev-home}"
 export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$sing_box"
+export NEKOTUI_SING_BOX_LX="$sing_box_lx"
 export NEKOTUI_XRAY="$xray"
 # The first-run seed (`ADR-0203`), the same file the bundle stages beside its binaries. Only a
 # configuration that does not exist yet is seeded; a daemon attached to an existing home keeps it.

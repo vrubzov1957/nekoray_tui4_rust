@@ -35,6 +35,10 @@ sing-box:
 xray:
     cargo run -p xtask --locked -- xray
 
+# The AmneziaWG engine: a downstream sing-box build carried **beside** the stock one (`ADR-0209`).
+sing-box-lx:
+    cargo run -p xtask --locked -- sing-box-lx
+
 # zapret2's `nfqws2` **and** the `lua/` directory it loads, from one pinned release.
 #
 # Both, not just the binary: the engine resolves every `--lua-desync` name against those modules when
@@ -110,10 +114,11 @@ zapret-pack-check:
     cargo run -p xtask --locked -- zapret-pack-check
     cargo run -p xtask --locked -- zapret-pack-check --curated packaging/zapret-pack/bobr/curated.toml --presets-dir fixtures/zapret2/presets --assets-dir fixtures/zapret2/assets --source upstream/bobr.toml --lua-index packaging/zapret-pack/lua-index.txt --zapret2-manifest upstream/zapret2.toml --ir-dir fixtures/zapret2/ir-bobr --out packaging/zapret-pack/bobr/bobr-v1.jsonl.deflate
 
-# The two engines the product runs: sing-box for the plan, Xray for the auxiliary backend and for
-# both WARP transports (`ADR-0203`). Xray is also what makes WARP the emergency channel that needs no
-# download when the network is already gone, so there is no third WARP binary (`ADR-0207`).
-upstreams: sing-box xray
+# The three engines the product runs: sing-box for the plan, Xray for the auxiliary backend and for
+# both WARP transports (`ADR-0203`), and sing-box-lx for AmneziaWG only (`ADR-0209`). Xray is what
+# makes WARP the emergency channel that needs no download when the network is already gone, so there
+# is still no third *WARP* binary (`ADR-0207`) — the lx build is not a WARP engine.
+upstreams: sing-box xray sing-box-lx
 
 # ── The container exit's raw tier (`zapret-ctr-*`) ──────────────────────────────────────────────
 #
@@ -661,6 +666,8 @@ sing-box-check: upstream-check
 
 xray-check: upstream-check
 
+sing-box-lx-check: upstream-check
+
 zapret-check: upstream-check
 
 # Ask a known-good reference what the network is doing *right now* — the one check that separates
@@ -688,7 +695,7 @@ generate-perf:
     cargo run -p xtask --locked -- generate-perf --count 100000
 
 doctor-dev: upstreams
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box NEKOTUI_XRAY=target/nekotui-tools/bin/xray cargo run -p nekotui --locked -- doctor
+    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box NEKOTUI_XRAY=target/nekotui-tools/bin/xray NEKOTUI_SING_BOX_LX=target/nekotui-tools/bin/sing-box-lx cargo run -p nekotui --locked -- doctor
 
 # Stage a complete release bundle for this host into dist/<platform>/
 package:

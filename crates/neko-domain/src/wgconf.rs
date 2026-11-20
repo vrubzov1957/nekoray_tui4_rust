@@ -6,23 +6,35 @@
 //!
 //! The files this was built against are AmneziaWG: a `wg-quick` file plus obfuscation parameters —
 //! `S1…S4` (header protection), `H1…H4` (header types), `Jc/Jmin/Jmax` (junk) and `I1…I5` (the decoy
-//! chain). The acquisition path and the smart importer both read them, and they must read them the
-//! same way: this module is the one grammar.
+//! chain), with AmneziaWG 3.x adding `HeaderProtectionKey`, `ContentPaddingAddition` and a set of
+//! timing ranges. The acquisition path and the smart importer both read them, and they must read
+//! them the same way: this module is the one grammar.
 //!
-//! # The classification, and why it refuses rather than adapts
+//! # Two answers, one grammar
 //!
-//! Cloudflare's WARP peer is a **vanilla** WireGuard server: `S`/`H` must agree between the two
-//! sides, so a profile with `S ≠ 0` or `H` off `1..4` cannot be a WARP profile — it is an AmneziaWG
-//! *server* profile, which the Xray WireGuard outbound + `finalmask` cannot render. Importing it and
-//! "fixing" the parameters would produce a file that connects to nothing while looking correct, so
-//! [`parse`] refuses it and names the field.
+//! A `.conf` is one of two node kinds, and [`parse_wireguard`] says which ([`WgConf`]):
 //!
-//! The peer key test is the same idea: a `.conf` whose peer is not [`WARP_PEER_PUBLIC_KEY`] is not a
-//! WARP profile, whatever else it looks like.
+//! * A profile that is **vanilla WireGuard** to the wire — Cloudflare's WARP peer, or any server
+//!   whose `S` is zero and whose `H` is `1..4`. Its `Jc/Jmin/Jmax`/`I1…I5` are the `finalmask`
+//!   *decoy* Xray's WireGuard outbound renders, and it becomes a [`WgImport`].
+//! * A profile that needs AmneziaWG's packet reshaping — any `S ≠ 0`, an `H` off `1..4`, or any 3.x
+//!   field. Xray's outbound has no field for that, so it becomes an [`AwgImport`] and runs on the
+//!   `sing-box-lx` sidecar (`ADR-0209`).
+//!
+//! The WARP **acquisition** path is stricter on purpose ([`parse`]): a node it writes into the WARP
+//! group must be a Cloudflare device, so an AWG profile is refused there by name rather than
+//! imported into a group whose engine cannot run it.
+//!
+//! # Why the split is by field and not by `Jc`
+//!
+//! `Jc/Jmin/Jmax` are present in *both* kinds: WARP itself answers `Jc = 4`-shaped junk packets, and
+//! that is exactly the decoy a WARP node needs. Treating junk as proof of AmneziaWG would migrate
+//! the working WARP path onto a different engine; treating `S`/`H`/3.x as the proof is what the two
+//! engines actually disagree about.
 
 use crate::{
-    DEFAULT_WG_MTU, DecoyPart, ErrorCode, PublicError, SecretString, WARP_PEER_PUBLIC_KEY,
-    WarpDecoy, WgAccount,
+    AwgObfuscation, DEFAULT_WG_MTU, DecoyPart, Endpoint, ErrorCode, PublicError, SecretString,
+    SourceMeta, WARP_PEER_PUBLIC_KEY, WarpDecoy, WgAccount, WgRange,
 };
 
 /// The WireGuard endpoint host names that are **not** dialable and must be replaced by an address.
@@ -49,36 +61,99 @@ pub struct WgImport {
     pub notes: Vec<String>,
 }
 
-/// Parse a `wg-quick`/AmneziaWG file.
+/// What a `.conf` turned out to be, once its obfuscation has been read.
+///
+/// The two arms are the two engines, and the difference is a fact about the file — not a choice a
+/// caller makes (`ADR-0209`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+// A two-variant parser result: exactly one of these exists per call and it is consumed
+// immediately, so boxing the larger one would add an allocation and a deref to every ordinary
+// `.conf` import for no benefit. The enum is a return type, not a stored field (`ADR-0209`).
+#[allow(clippy::large_enum_variant)]
+pub enum WgConf {
+    /// Vanilla WireGuard: a WARP profile or a plain server. Rendered by Xray's `wireguard`
+    /// outbound plus its `finalmask` decoy.
+    Wireguard(WgImport),
+    /// AmneziaWG: the packet format itself is reshaped. Rendered by the `sing-box-lx` sidecar.
+    Amnezia(AwgImport),
+}
+
+/// An imported AmneziaWG profile, before the importer attaches its [`SourceMeta`].
+///
+/// A separate type from [`AwgSpec`] for one reason: the parser reads a file and does not know where
+/// the file came from. [`AwgImport::into_spec`] is the one step that adds the provenance, and it is
+/// the importer's call site, so a spec can never be built with an invented source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwgImport {
+    /// The peer endpoint, already required to be a literal address (`ADR-0209`): a name would be
+    /// resolved outside the tunnel, before the handshake exists.
+    pub tunnel: Endpoint,
+    /// The device facts WireGuard and AmneziaWG share.
+    pub account: WgAccount,
+    /// `PersistentKeepalive` as written — a number or, under 3.x, a `min-max` range.
+    pub keepalive: Option<WgRange>,
+    /// `AllowedIPs`, as written. Empty means the usual client route.
+    pub allowed_ips: Vec<String>,
+    /// The obfuscation parameters, every one of them.
+    pub obfuscation: AwgObfuscation,
+}
+
+impl AwgImport {
+    /// Attach where the profile came from, producing the node the runtime renders.
+    #[must_use]
+    pub fn into_spec(self, source: SourceMeta) -> crate::AwgSpec {
+        crate::AwgSpec {
+            tunnel: self.tunnel,
+            account: self.account,
+            keepalive: self.keepalive,
+            allowed_ips: self.allowed_ips,
+            obfuscation: self.obfuscation,
+            source,
+        }
+    }
+}
+
+/// Parse a `wg-quick`/AmneziaWG file for the **WARP acquisition** path.
 ///
 /// # Errors
 ///
 /// [`ErrorCode::ParseFailed`] when the file is not a `wg-quick` file at all (no `PrivateKey`, no
-/// `[Peer]`), and [`ErrorCode::WarpProfileImportRejected`] when it *is* one but is not a WARP
-/// profile — a different peer key, or obfuscation parameters only an AmneziaWG server would use.
-/// The two are different answers to the user: "this is not a config file" and "this is a config for
-/// something this product cannot run".
+/// `[Peer]`), and [`ErrorCode::WarpProfileImportRejected`] when it *is* one but cannot become a
+/// WARP node — a different peer key, or AmneziaWG parameters the WARP group's engine does not
+/// render. The two are different answers to the user: "this is not a config file" and "this is a
+/// config for something this product runs elsewhere".
 pub fn parse(text: &str) -> Result<WgImport, PublicError> {
-    parse_with(text, true)
+    match parse_conf(text, true)? {
+        WgConf::Wireguard(import) => Ok(import),
+        // `warp_only` refuses before this point; reaching it means the classification and the
+        // refusal disagree, which is a bug worth naming rather than a node to guess about.
+        WgConf::Amnezia(_) => Err(PublicError::new(
+            ErrorCode::WarpProfileImportRejected,
+            "this is an AWG server profile and cannot join the WARP group",
+        )
+        .detail(
+            "the profile carries AmneziaWG parameters; import it as an ordinary server instead, \
+             where the `sing-box-lx` engine renders it",
+        )),
+    }
 }
 
-/// Parse a `wg-quick`/WireGuard file that may talk to any peer, not only Cloudflare.
+/// Parse a `wg-quick`/AmneziaWG file that may talk to any peer, not only Cloudflare.
 ///
-/// The smart importer uses this: Xray's `wireguard://` nodes already accept an arbitrary peer key,
-/// and a plain `.conf` is the same node in a file. The **obfuscation** rule still applies — a profile
-/// with `S ≠ 0` or `H` off `1..4` needs an AmneziaWG engine this product does not render, and
-/// importing it without those parameters would be a tunnel that never comes up. The WARP acquisition
-/// path keeps the stricter [`parse`], because a node it writes into the WARP group must be a
-/// Cloudflare device.
+/// The smart importer uses this: a plain `.conf` is the same node as a `wireguard://` link, and an
+/// AmneziaWG file becomes the `Awg` node the lx sidecar renders. The answer says which of the two
+/// the file is; the caller does not have to re-read the parameters to find out.
 ///
 /// # Errors
 ///
-/// The same two shapes as [`parse`], minus the WARP peer-key refusal.
-pub fn parse_wireguard(text: &str) -> Result<WgImport, PublicError> {
-    parse_with(text, false)
+/// The same two shapes as [`parse`], minus the WARP peer-key refusal, plus the AWG-specific ones: a
+/// malformed obfuscation value, a missing `Endpoint` (an AWG node has no pool address to fall back
+/// to), and an endpoint that is not a literal address.
+pub fn parse_wireguard(text: &str) -> Result<WgConf, PublicError> {
+    parse_conf(text, false)
 }
 
-fn parse_with(text: &str, warp_only: bool) -> Result<WgImport, PublicError> {
+fn parse_conf(text: &str, warp_only: bool) -> Result<WgConf, PublicError> {
     let fields = parse_fields(text);
     let private_key = fields.get("PrivateKey").cloned().unwrap_or_default();
     if private_key.trim().is_empty() {
@@ -98,8 +173,8 @@ fn parse_with(text: &str, warp_only: bool) -> Result<WgImport, PublicError> {
     }
     if warp_only {
         classify_warp_peer(&peer_public_key)?;
+        classify_obfuscation(&fields)?;
     }
-    classify_obfuscation(&fields)?;
 
     let mut notes = Vec::new();
     let (address_v4, address_v6) = split_addresses(fields.get("Address").map(String::as_str));
@@ -121,6 +196,62 @@ fn parse_with(text: &str, warp_only: bool) -> Result<WgImport, PublicError> {
         })?,
         None => DEFAULT_WG_MTU,
     };
+
+    let endpoint = fields.get("Endpoint").map(|value| value.trim().to_owned());
+    let mut endpoint = endpoint.filter(|value| !value.is_empty());
+
+    let account = WgAccount {
+        private_key: SecretString::new(private_key.trim()),
+        address_v4,
+        address_v6,
+        peer_public_key: peer_public_key.trim().to_owned(),
+        mtu,
+        reserved: parse_reserved(&fields),
+        pre_shared_key: fields
+            .get("PresharedKey")
+            .map(|value| SecretString::new(value.trim()))
+            .filter(|value| !value.expose().is_empty()),
+        keepalive: fields
+            .get("PersistentKeepalive")
+            .and_then(|value| value.trim().parse::<u16>().ok()),
+        device_id: String::new(),
+        access_token: SecretString::new(""),
+        endpoint_ports: Vec::new(),
+        created_at_ms: now_ms(),
+    };
+
+    // The one branch this module exists to make. A file with any AWG-only field is the lx engine's
+    // node; everything else is the WireGuard node the product already had.
+    if !warp_only && awg_specific_field(&fields).is_some() {
+        let obfuscation = awg_obfuscation(&fields)?;
+        let Some(tunnel) = endpoint
+            .as_deref()
+            .and_then(split_endpoint)
+            .and_then(|(host, port)| {
+                host.parse::<std::net::IpAddr>().ok().map(|ip| Endpoint {
+                    host: ip.to_string(),
+                    port,
+                })
+            })
+        else {
+            return Err(PublicError::new(
+                ErrorCode::WarpProfileImportRejected,
+                "the AmneziaWG profile's `Endpoint` is missing or is not a literal address",
+            )
+            .detail(
+                "the sidecar dials the peer before any tunnel exists, so a host name would be \
+                 resolved outside the tunnel — write the peer's IP address, as Amnezia's own \
+                 export does",
+            ));
+        };
+        return Ok(WgConf::Amnezia(AwgImport {
+            tunnel,
+            account,
+            keepalive: parse_keepalive_range(&fields)?,
+            allowed_ips: parse_allowed_ips(&fields),
+            obfuscation,
+        }));
+    }
 
     let mut chain: Vec<DecoyPart> = Vec::new();
     for index in 1..=5u8 {
@@ -146,8 +277,6 @@ fn parse_with(text: &str, warp_only: bool) -> Result<WgImport, PublicError> {
         );
     }
 
-    let endpoint = fields.get("Endpoint").map(|value| value.trim().to_owned());
-    let mut endpoint = endpoint.filter(|value| !value.is_empty());
     if let Some(named) = &endpoint
         && let Some(host) = named.rsplit_once(':').map(|(host, _)| host)
         && UNDIALLABLE_ENDPOINT_HOSTS
@@ -168,30 +297,12 @@ fn parse_with(text: &str, warp_only: bool) -> Result<WgImport, PublicError> {
         );
     }
 
-    Ok(WgImport {
-        account: WgAccount {
-            private_key: SecretString::new(private_key.trim()),
-            address_v4,
-            address_v6,
-            peer_public_key: peer_public_key.trim().to_owned(),
-            mtu,
-            reserved: parse_reserved(&fields),
-            pre_shared_key: fields
-                .get("PresharedKey")
-                .map(|value| SecretString::new(value.trim()))
-                .filter(|value| !value.expose().is_empty()),
-            keepalive: fields
-                .get("PersistentKeepalive")
-                .and_then(|value| value.trim().parse::<u16>().ok()),
-            device_id: String::new(),
-            access_token: SecretString::new(""),
-            endpoint_ports: Vec::new(),
-            created_at_ms: now_ms(),
-        },
+    Ok(WgConf::Wireguard(WgImport {
+        account,
         decoy,
         endpoint,
         notes,
-    })
+    }))
 }
 
 /// Refuse a profile whose peer is not Cloudflare's: the acquisition path's rule.
@@ -218,42 +329,216 @@ fn classify_warp_peer(peer_public_key: &str) -> Result<(), PublicError> {
     )))
 }
 
-/// Refuse the parameters Xray's WireGuard outbound cannot render, whatever the peer is.
-fn classify_obfuscation(
+/// The first field that only an AmneziaWG profile carries, with its value.
+///
+/// `S1…S4`, an `H` off the `1..4` order, and every 3.x field. This is the classification the module
+/// docs describe, and the one place it is written: the WARP refusal and the AWG branch read the same
+/// function, so a profile cannot be "refused as AWG" by one and "imported as WireGuard" by the other.
+fn awg_specific_field(
     fields: &std::collections::BTreeMap<String, String>,
-) -> Result<(), PublicError> {
-    for index in 1..=4u8 {
-        let key = format!("S{index}");
-        let value = parse_optional_u16(fields, &key)?;
-        if value != 0 {
-            return Err(PublicError::new(
-                ErrorCode::WarpProfileImportRejected,
-                format!("this is an AWG server profile: `{key} = {value}`"),
-            )
-            .detail(
-                "Cloudflare's WARP peer is vanilla WireGuard, so header protection (S1…S4) must be \
-                 zero; a profile that sets it can only talk to an AmneziaWG server, and running it \
-                 here would produce a tunnel that never comes up",
-            ));
+) -> Option<(&'static str, String)> {
+    for key in ["S1", "S2", "S3", "S4"] {
+        if let Some(text) = fields.get(key) {
+            let value = text.trim().trim_start_matches('0');
+            if !value.is_empty() {
+                return Some((key, text.trim().to_owned()));
+            }
         }
     }
     for (key, expected) in [("H1", 1u16), ("H2", 2), ("H3", 3), ("H4", 4)] {
-        let value = match parse_optional_u16(fields, key)? {
-            0 => expected,
-            value => value,
-        };
-        if value != expected {
-            return Err(PublicError::new(
-                ErrorCode::WarpProfileImportRejected,
-                format!("this is an AWG server profile: `{key} = {value}`, while WARP requires {expected}"),
-            )
-            .detail(
-                "the header types must be Cloudflare's own (1, 2, 3, 4); a profile that changes \
-                 them is an AmneziaWG server profile",
-            ));
+        if let Some(text) = fields.get(key) {
+            let value = text.trim().parse::<u16>().unwrap_or(0);
+            if value != 0 && value != expected {
+                return Some((key, text.trim().to_owned()));
+            }
         }
     }
-    Ok(())
+    for key in [
+        "HeaderProtectionKey",
+        "ContentPaddingAddition",
+        "RekeyAfterTime",
+        "RekeyTimeout",
+        "RejectAfterTime",
+        "KeepaliveTimeout",
+        "MaxHandshakeAttempts",
+        "RandomTrailers",
+        "DisableCookies",
+    ] {
+        if let Some(text) = fields.get(key)
+            && !text.trim().is_empty()
+        {
+            return Some((key, text.trim().to_owned()));
+        }
+    }
+    None
+}
+
+/// Refuse the WARP acquisition path's non-WARP parameters, naming the field.
+fn classify_obfuscation(
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<(), PublicError> {
+    let Some((key, value)) = awg_specific_field(fields) else {
+        return Ok(());
+    };
+    Err(PublicError::new(
+        ErrorCode::WarpProfileImportRejected,
+        format!("this is an AWG server profile: `{key} = {value}`"),
+    )
+    .detail(
+        "Cloudflare's WARP peer is vanilla WireGuard, so header protection, non-default header \
+         types and the 3.x fields must be absent or zero; a profile that sets them can only talk to \
+         an AmneziaWG server, which is imported as an ordinary server and runs on the `sing-box-lx` \
+         engine",
+    ))
+}
+
+/// Read every obfuscation field into the engine-facing shape.
+///
+/// Zero is "unset" for the numeric and range fields, because that is what both the `.conf` grammar
+/// and the engine mean by it; an explicit zero is therefore dropped rather than written back, so a
+/// node never asks the engine for `h1: 0` when it meant "default".
+fn awg_obfuscation(
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<AwgObfuscation, PublicError> {
+    let numeric = |key: &str| -> Result<Option<u16>, PublicError> {
+        match parse_optional_u16(fields, key)? {
+            0 => Ok(None),
+            value => Ok(Some(value)),
+        }
+    };
+    let range = |key: &str| -> Result<Option<WgRange>, PublicError> {
+        let Some(text) = fields.get(key).map(|value| value.trim()) else {
+            return Ok(None);
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let value = WgRange::parse(text).map_err(|reason| {
+            PublicError::new(
+                ErrorCode::WarpProfileImportRejected,
+                format!("the profile's `{key}` is not a number or a `min-max` range"),
+            )
+            .detail(format!("{key} = {text}: {reason}"))
+        })?;
+        Ok((!value.is_zero()).then_some(value))
+    };
+    let raw = |key: &str| -> Option<String> {
+        fields
+            .get(key)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let flag = |key: &str| -> Result<Option<bool>, PublicError> {
+        let Some(text) = fields.get(key).map(|value| value.trim()) else {
+            return Ok(None);
+        };
+        parse_flag(text).map(Some).ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::WarpProfileImportRejected,
+                format!("the profile's `{key}` is not a boolean"),
+            )
+            .detail(format!("{key} = {text}: expected `on`/`off`"))
+        })
+    };
+
+    let obfuscation = AwgObfuscation {
+        jc: numeric("Jc")?,
+        jmin: numeric("Jmin")?,
+        jmax: numeric("Jmax")?,
+        s1: numeric("S1")?,
+        s2: numeric("S2")?,
+        s3: numeric("S3")?,
+        s4: numeric("S4")?,
+        h1: range("H1")?,
+        h2: range("H2")?,
+        h3: range("H3")?,
+        h4: range("H4")?,
+        i1: raw("I1"),
+        i2: raw("I2"),
+        i3: raw("I3"),
+        i4: raw("I4"),
+        i5: raw("I5"),
+        header_protection_key: fields
+            .get("HeaderProtectionKey")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(SecretString::new),
+        content_padding_addition: range("ContentPaddingAddition")?,
+        rekey_after_time: range("RekeyAfterTime")?,
+        rekey_timeout: range("RekeyTimeout")?,
+        reject_after_time: range("RejectAfterTime")?,
+        keepalive_timeout: range("KeepaliveTimeout")?,
+        max_handshake_attempts: range("MaxHandshakeAttempts")?,
+        random_trailers: flag("RandomTrailers")?,
+        disable_cookies: flag("DisableCookies")?,
+    };
+    obfuscation.validate().map_err(|reason| {
+        PublicError::new(
+            ErrorCode::WarpProfileImportRejected,
+            "the profile's AmneziaWG parameters cannot be used",
+        )
+        .detail(reason)
+    })?;
+    Ok(obfuscation)
+}
+
+/// `PersistentKeepalive`, kept verbatim: 3.x writes a range there, and a `u16` field would truncate
+/// it silently (which is why [`WgAccount::keepalive`] stays numeric-only).
+fn parse_keepalive_range(
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<WgRange>, PublicError> {
+    let Some(text) = fields.get("PersistentKeepalive").map(|value| value.trim()) else {
+        return Ok(None);
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let value = WgRange::parse(text).map_err(|reason| {
+        PublicError::new(
+            ErrorCode::WarpProfileImportRejected,
+            "the profile's `PersistentKeepalive` is not a number or a `min-max` range",
+        )
+        .detail(format!("PersistentKeepalive = {text}: {reason}"))
+    })?;
+    Ok((!value.is_zero()).then_some(value))
+}
+
+/// `AllowedIPs`, split the way the `.conf` writes it. Empty means the usual client route, which the
+/// renderer supplies.
+fn parse_allowed_ips(fields: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    fields.get("AllowedIPs").map_or_default(|text| {
+        text.split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// A `.conf` boolean: Amnezia writes `on`/`off`, the WireGuard manual accepts the same words, and a
+/// hand-edited file may write `true`/`1`.
+fn parse_flag(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// `host:port` from an `Endpoint` line, keeping an IPv6 literal's brackets out of the host.
+///
+/// One function for both callers: the importer's `Wgx` draft and this module's AWG branch ask the
+/// same question, and a second splitter is how the two would come to disagree about `[::1]:51820`.
+#[must_use]
+pub fn split_endpoint(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    let (host, port) = raw.rsplit_once(':')?;
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some((host.to_owned(), port))
 }
 
 /// Split a `wg-quick` `Address` line into its IPv4 and IPv6 halves, without prefix lengths.
@@ -535,6 +820,112 @@ Endpoint = 162.159.192.5:891
                 .any(|note| note.contains("unlikely to come up")),
             "{:?}",
             import.notes
+        );
+    }
+
+    /// The 3.x shape, read through the smart importer's entry point: `WgConf` says which engine, and
+    /// every obfuscation field is carried rather than dropped (`ADR-0209`).
+    #[test]
+    fn an_awg_profile_is_read_as_an_awg_import_with_every_field() {
+        let awg = "\
+[Interface]
+PrivateKey = <placeholder>
+Address = 10.8.1.7/32
+MTU = 1420
+Jc = 6
+Jmin = 10
+Jmax = 50
+S1 = 105
+S2 = 23
+S3 = 40
+S4 = 12
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+HeaderProtectionKey = <placeholder-header-key>
+ContentPaddingAddition = 10-100
+RekeyTimeout = 3-7
+RandomTrailers = on
+DisableCookies = on
+
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.9:37330
+PersistentKeepalive = 25-35
+";
+        let WgConf::Amnezia(import) = parse_wireguard(awg).expect("an AWG profile") else {
+            panic!("the file carries AWG parameters");
+        };
+        assert_eq!(import.tunnel.host, "198.51.100.9");
+        assert_eq!(import.tunnel.port, 37330);
+        assert_eq!(import.account.mtu, 1420);
+        assert_eq!(import.obfuscation.s1, Some(105));
+        assert!(import.obfuscation.header_protection_key.is_some());
+        assert_eq!(
+            import
+                .obfuscation
+                .rekey_timeout
+                .as_ref()
+                .map(WgRange::as_str),
+            Some("3-7")
+        );
+        assert!(import.obfuscation.validate().is_ok());
+        let spec = import.into_spec(SourceMeta {
+            source_kind: crate::SourceKind::File,
+            source_name: Some("awg.conf".into()),
+            imported_at_ms: 0,
+            original_format: crate::ImportFormat::AmneziaWg,
+        });
+        assert_eq!(spec.source.source_name.as_deref(), Some("awg.conf"));
+        // The export writes the obfuscation back, so a `.conf` survives a round trip.
+        let exported = spec.to_awg_conf();
+        assert!(exported.contains("S1 = 105"), "{exported}");
+        assert!(exported.contains("HeaderProtectionKey = <placeholder-header-key>"));
+        assert!(exported.contains("PersistentKeepalive = 25-35"));
+    }
+
+    /// The 3.x rule is enforced at import, where the reason is readable: with a header key, every `S`
+    /// field carries the cipher's nonce and must be at least 12.
+    #[test]
+    fn a_header_key_with_a_short_nonce_carrier_is_refused() {
+        let awg = "\
+[Interface]
+PrivateKey = <placeholder>
+Address = 10.8.1.7/32
+S1 = 11
+S2 = 23
+S3 = 40
+S4 = 12
+HeaderProtectionKey = <placeholder-header-key>
+
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Endpoint = 198.51.100.9:37330
+";
+        let error = parse_wireguard(awg).expect_err("S1 is too short");
+        assert!(error.detail.unwrap_or_default().contains("S1 = 11"));
+    }
+
+    /// A missing endpoint is a **plain WireGuard** fact the acquisition path may fill from the WARP
+    /// pool, but an AWG node has no pool: the peer address is the tunnel itself.
+    #[test]
+    fn an_awg_profile_without_an_endpoint_is_refused() {
+        let awg = "\
+[Interface]
+PrivateKey = <placeholder>
+Address = 10.8.1.7/32
+S1 = 105
+
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+";
+        let error = parse_wireguard(awg).expect_err("no endpoint");
+        assert!(
+            error.message.contains("literal address"),
+            "{}",
+            error.message
         );
     }
 

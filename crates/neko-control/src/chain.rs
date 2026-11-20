@@ -26,8 +26,12 @@ pub fn refusal_text(block: ChainBlock) -> &'static str {
         ChainBlock::Mu => {
             "this node cannot run through a chain; for WARP, use a WireGuard node instead"
         }
+        // Never produced since `ADR-0210`: an Xray-required node runs as an Xray sidecar with its own
+        // chain hop. The sentence is kept because the enum arm is, and a stored message that names the
+        // block has to stay readable.
         ChainBlock::XrayRequired => {
-            "this node needs a backend the chain does not carry; use it as the primary instead"
+            "this node needed a backend the chain did not carry in an earlier version; it now runs \
+             through its own sidecar"
         }
         ChainBlock::WgDisabled => "WireGuard through the chain is disabled on this build",
     }
@@ -233,21 +237,13 @@ mod tests {
         assert_eq!(strongest_warning(&members, None), None);
     }
 
-    /// A node that needs the Xray backend is refused by name, and the refusal carries the block's
-    /// sentence rather than an internal term.
+    /// A node that needs the Xray backend **passes** the pre-flight (`ADR-0210`): it runs as an Xray
+    /// sidecar with its own `chain-hop`, so the backend stopped being a reason to refuse.
     #[test]
-    fn an_xray_only_member_refuses_the_enable() {
+    fn an_xray_only_member_passes_the_preflight() {
         let members = [vless(Some("xtls-rprx-vision-udp443"))];
-        let error = check_members(&members, None).expect_err("an Xray-only member is refused");
-        assert_eq!(error.code, ErrorCode::ChainUnsupportedProtocol);
-        assert!(
-            error
-                .detail
-                .as_deref()
-                .is_some_and(|detail| { detail == refusal_text(ChainBlock::XrayRequired) }),
-            "the detail names the reason a user can act on: {:?}",
-            error.detail
-        );
+        assert!(check_members(&members, None).is_ok());
+        assert_eq!(strongest_warning(&members, None), None);
     }
 
     fn hysteria2() -> ServerSpec {
@@ -362,28 +358,20 @@ mod tests {
         assert_eq!(route.password.expose(), "session-secret");
     }
 
-    /// A node that cannot go through a chain is **refused**, not measured direct (`R2`). The refusal
-    /// carries the block's own sentence, so this site says what the enable pre-flight and the AUX
-    /// connect say about the same node.
+    /// Measured **through** the chain, not direct (`R2`, `CD-13`): since `ADR-0210` the Xray-required
+    /// node has a sidecar that carries the hop, so refusing it would deny a measurement the product
+    /// can produce.
     #[test]
-    fn a_node_that_cannot_chain_is_refused_rather_than_measured_directly() {
+    fn an_xray_only_node_is_measured_through_the_chain() {
         let primary = ServerId::new();
         let node = ServerId::new();
         let snapshot = applied_snapshot(primary);
         let xray_only = vless(Some("xtls-rprx-vision-udp443"));
-        let error = measurement_route(&snapshot, node, &xray_only, Some(&vless(None)))
-            .expect_err("an Xray-only node cannot be measured through a chain");
-        assert_eq!(error.code, ErrorCode::ChainUnsupportedProtocol);
-        assert_eq!(
-            error.detail.as_deref(),
-            Some(refusal_text(ChainBlock::XrayRequired)),
-            "the refusal names the reason a user can act on"
-        );
-        assert!(
-            error.message.contains("VLESS"),
-            "the message names the protocol: {}",
-            error.message
-        );
+        let route = measurement_route(&snapshot, node, &xray_only, Some(&vless(None)))
+            .expect("an Xray-only node may be measured through a chain");
+        let route = route.expect("a route through the applied chain");
+        assert_eq!(route.port, 20_417);
+        assert_eq!(route.password.expose(), "session-secret");
     }
 
     /// The refusal is about the **role**, not about the node: the same Xray-only spec is measured

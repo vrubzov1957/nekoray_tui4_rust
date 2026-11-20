@@ -218,23 +218,11 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                     // name is the original, because a message about a plugin has to quote the spelling
                     // the link used or the user cannot find it in their own subscription.
                     if let Some(canonical) = neko_domain::canonical_sip003_plugin(&plugin) {
+                        // Iteration 78 removed the one conflict this arm used to report: a
+                        // `chacha20-poly1305`/`xchacha20-poly1305` cipher is the `-ietf-` AEAD under
+                        // another name, so it no longer sends the node to Xray and no longer collides
+                        // with a plugin sing-box can run (`ADR-0210`).
                         v.plugin = Some(canonical.to_owned());
-                        if matches!(
-                            v.method.as_str(),
-                            "chacha20-poly1305" | "xchacha20-poly1305"
-                        ) {
-                            compatibility = RuntimeCompatibility::Unsupported {
-                                reason_code: "shadowsocks_sip003_backend_conflict".into(),
-                                message: format!(
-                                    "SIP003 plugin '{plugin}' is supported by sing-box, but cipher '{}' currently requires the Xray sidecar and Xray cannot represent SIP003 plugin options losslessly",
-                                    v.method
-                                ),
-                            };
-                            warnings.push(warn(
-                                "shadowsocks_plugin_backend_conflict",
-                                "Shadowsocks plugin and cipher require different runtime backends; server was preserved but marked runtime-incompatible",
-                            ));
-                        }
                     } else {
                         v.plugin = Some(plugin.clone());
                         compatibility = RuntimeCompatibility::Unsupported {
@@ -441,6 +429,23 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 return Err("WireGuard reserved must be empty or exactly three bytes".into());
             }
         }
+        // AmneziaWG arrives from a `.conf` (or a `vpn://` payload), so it is validated here the way
+        // WireGuard is: the engine refuses the same config, and refusing at import is what makes the
+        // reason readable before a connect.
+        ServerSpec::Awg(v) => {
+            if let Some(reason) = v.account.unusable_because() {
+                return Err(format!("AmneziaWG profile cannot be used: {reason}"));
+            }
+            if let Some(reserved) = &v.account.reserved
+                && !reserved.is_empty()
+                && reserved.len() != 3
+            {
+                return Err("AmneziaWG reserved must be empty or exactly three bytes".into());
+            }
+            v.obfuscation
+                .validate()
+                .map_err(|reason| format!("AmneziaWG profile cannot be used: {reason}"))?;
+        }
         // A MASQUE node is not built from a share link; it arrives through the acquire flow or the
         // one-shot fold, and both already validate the account. `Mx` is the same node as `Mu`
         // (`ADR-0203`) and is validated by the renderer, not here.
@@ -490,6 +495,7 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         // `ADR-0117`). There is no stored sidecar address to normalize: it is loopback by
         // construction, with a port chosen at start time.
         ServerSpec::Wgx(v) => &mut v.tunnel,
+        ServerSpec::Awg(v) => &mut v.tunnel,
         ServerSpec::Mx(v) | ServerSpec::Mu(v) => &mut v.tunnel,
     };
     endpoint.host = endpoint
@@ -770,30 +776,14 @@ fn percent_decode(value: &str) -> String {
         .into_owned()
 }
 
+/// Whether this build's sing-box can run `method` — asked of the one table that answers it.
+///
+/// The list lives in `neko-domain` (`sing_box_shadowsocks_method`) because the compiler needs the
+/// same answer, including the `chacha20-poly1305` → `chacha20-ietf-poly1305` projection. A second
+/// copy here would be the "importer accepts, compiler refuses" drift that function's own docs warn
+/// about (`ADR-0210`).
 fn known_shadowsocks_method(method: &str) -> bool {
-    matches!(
-        method,
-        "2022-blake3-aes-128-gcm"
-            | "2022-blake3-aes-256-gcm"
-            | "2022-blake3-chacha20-poly1305"
-            | "none"
-            | "aes-128-gcm"
-            | "aes-192-gcm"
-            | "aes-256-gcm"
-            | "chacha20-ietf-poly1305"
-            | "xchacha20-ietf-poly1305"
-            | "aes-128-ctr"
-            | "aes-192-ctr"
-            | "aes-256-ctr"
-            | "aes-128-cfb"
-            | "aes-192-cfb"
-            | "aes-256-cfb"
-            | "rc4-md5"
-            | "chacha20-ietf"
-            | "xchacha20"
-            | "chacha20-poly1305"
-            | "xchacha20-poly1305"
-    )
+    neko_domain::sing_box_shadowsocks_method(method).is_some()
 }
 
 fn warn(code: &str, message: &str) -> ImportWarning {
@@ -1077,18 +1067,25 @@ mod tests {
         assert_eq!(opts.as_deref(), Some("obfs=http;obfs-host=a%2Fb"));
     }
 
+    /// Iteration 78 retired the one backend conflict this normalizer could report (`ADR-0210`): a
+    /// `chacha20-poly1305` node is the `-ietf-` AEAD under another name, so both it and its SIP003
+    /// plugin run on stock sing-box — and the two no longer need different engines.
     #[test]
-    fn sip003_plugin_with_xray_only_cipher_fails_closed_at_compatibility_layer() {
+    fn a_chacha_alias_with_a_sip003_plugin_is_supported() {
         let mapped = normalize_for_sing_box(
             "ss",
             ss_spec("chacha20-poly1305", Some("obfs-local"), Some("obfs=http")),
         )
-        .expect("preserve backend-conflicting server");
+        .expect("chacha alias with a plugin is an ordinary node");
         assert!(matches!(
             mapped.compatibility,
-            RuntimeCompatibility::Unsupported { ref reason_code, .. }
-                if reason_code == "shadowsocks_sip003_backend_conflict"
+            RuntimeCompatibility::Supported
         ));
+        let ServerSpec::Shadowsocks(spec) = mapped.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.method, "chacha20-poly1305");
+        assert_eq!(spec.plugin.as_deref(), Some("obfs-local"));
     }
 
     #[test]

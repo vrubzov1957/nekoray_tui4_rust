@@ -11,8 +11,8 @@
 # and a generic verb anywhere else. `start_nekotui` cannot be shadowed by a shell and cannot shadow
 # somebody else's tool.
 #
-# **No engine path is set here, on purpose.** The product resolves `<exe dir>/bin/sing-box` and
-# `bin/xray` beside itself and prefers them over anything the environment says —
+# **No engine path is set here, on purpose.** The product resolves `<exe dir>/bin/sing-box`,
+# `bin/sing-box-lx` and `bin/xray` beside itself and prefers them over anything the environment says —
 # `NEKOTUI_SING_BOX` and its siblings are only the fallback for a build that has no bundle around it
 # (`ADR-0018`) — so a launcher that exported paths could only disagree with the directory it was
 # shipped in. What *is* cleared is the pair a development shell leaves behind: `NEKOTUI_HOME` (which

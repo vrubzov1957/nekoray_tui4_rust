@@ -53,6 +53,12 @@ pub struct AppConfig {
     pub update_channel: UpdateChannel,
     pub sing_box_path: Option<String>,
     pub xray_path: Option<String>,
+    /// Where the `sing-box-lx` build is, for nodes that need it (`ADR-0209`).
+    ///
+    /// The same shape as [`Self::xray_path`]: normally unset, because the release bundle carries
+    /// `bin/sing-box-lx`; a development build can point at a binary `just sing-box-lx` fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sing_box_lx_path: Option<String>,
     /// The TLS server name a MASQUE node presents, when the node itself does not name one.
     ///
     /// One of the four levels `neko_runtime::warp::sni` documents; `auto` means "walk
@@ -126,6 +132,7 @@ impl Default for AppConfig {
             update_channel: UpdateChannel::Stable,
             sing_box_path: None,
             xray_path: None,
+            sing_box_lx_path: None,
             warp_masque_sni: None,
             warp_masque_sni_candidates: Vec::new(),
             applied_defaults_format: None,

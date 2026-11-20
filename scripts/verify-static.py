@@ -192,7 +192,7 @@ def check_upstream_manifest_schema() -> None:
         "aarch64-apple-darwin",
         "x86_64-pc-windows-msvc",
     }
-    for name in ("sing-box", "xray"):
+    for name in ("sing-box", "xray", "sing-box-lx"):
         path = ROOT / "upstream" / f"{name}.toml"
         try:
             with path.open("rb") as fh:
@@ -821,7 +821,11 @@ def check_architecture_constants() -> None:
             and "neko_domain::canonical_sip003_plugin" in normalize
             and "neko_domain::canonical_sip003_plugin" in compiler
             and 'reason_code: "shadowsocks_sip003_plugin"' in normalize
-            and 'reason_code: "shadowsocks_sip003_backend_conflict"' in normalize
+            # Iteration 78 retired the one conflict this arm used to report: chacha aliases are the
+            # `-ietf-` AEAD under another name, so the cipher no longer sends the node to Xray and
+            # cannot conflict with a sing-box plugin (`ADR-0210`).
+            and "shadowsocks_sip003_backend_conflict" not in normalize
+            and "sing_box_shadowsocks_method" in read("crates/neko-import/src/normalize.rs")
             and "clash_shadowsocks_plugin_opts" in read("crates/neko-import/src/structured.rs")
             and 'x["plugin"] = json!(plugin)' in compiler
             and 'x["plugin_opts"] = json!(opts)' in compiler
@@ -1164,9 +1168,13 @@ def check_architecture_constants() -> None:
         ),
         (
             "packaging refuses incomplete bundles and the smoke cannot destroy a real dist",
-            'REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")'
-            in archive_release
+            "REQUIRED_MEMBERS" in archive_release
+            and '"bin/xray",' in archive_release
+            # `ADR-0209`: the AmneziaWG engine is a *third* required binary, not a replacement for
+            # either of the two. A bundle without it installs an import that cannot connect.
+            and '"bin/sing-box-lx",' in archive_release
             and '"bin/xray"' in read("scripts/verify-release-bundle.py")
+            and '"bin/sing-box-lx",' in read("scripts/verify-release-bundle.py")
             and "verify_staging" in archive_release
             and "nekotui-win-helper.exe" in archive_release
             and 'work="$tmp/dist"' in packaging_smoke
@@ -1376,7 +1384,9 @@ def check_dns_subsystem() -> None:
     # that must stay empty, a member list three scripts have to agree on).
     warp_variants = read("crates/neko-runtime/src/warp/variants.rs")
     warp_spec = read("crates/neko-runtime/src/warp/spec.rs")
-    warp_engine = read("crates/neko-runtime/src/warp/engine.rs")
+    # Iteration 78 moved the process owner out of `warp/` into the generic sidecar layer
+    # (`ADR-0209`); the assertions below are about that owner, not about WARP.
+    warp_engine = read("crates/neko-runtime/src/sidecar/process.rs")
     warp_probe = read("crates/neko-runtime/src/warp/probe.rs")
     # W-3 (handbook §18.2): the control layer, the row's single writer, and the one line the
     # coordinator is allowed to carry. Read for the same reason as the W-2 set: every claim below is a
@@ -2266,7 +2276,7 @@ def check_dns_subsystem() -> None:
             and "WARP_SLOTS" not in read("crates/neko-domain/src/ports.rs")
             and "pub const fn aux_port(" in read("crates/neko-domain/src/ports.rs")
             and "MAX_BASE_PORT" in read("crates/neko-domain/src/ports.rs")
-            and "pub fn ephemeral_loopback_port(" in read("crates/neko-runtime/src/warp/engine.rs"),
+            and "pub fn ephemeral_loopback_port(" in read("crates/neko-runtime/src/sidecar/process.rs"),
         ),
         (
             "a zapret2 strategy's blobs and per-profile filters reach the exported bundle",
@@ -2771,10 +2781,10 @@ def check_dns_subsystem() -> None:
             and "Action::WarpWindow" not in read("crates/neko-tui/src/action.rs")
             and "ModalState::WarpRemoveConfirm" not in read("crates/neko-tui/src/state.rs")
             and "WarpAdd" in read("crates/neko-tui/src/state.rs")
-            and "ProcessIdentity::inspect(child_pid)" in read("crates/neko-runtime/src/warp/engine.rs")
+            and "ProcessIdentity::inspect(child_pid)" in read("crates/neko-runtime/src/sidecar/process.rs")
             and "a_busy_port_does_not_sweep_the_existing_sidecar_files"
-            in read("crates/neko-runtime/src/warp/engine.rs")
-            and "recorded.pid, child_pid" in read("crates/neko-runtime/src/warp/engine.rs"),
+            in read("crates/neko-runtime/src/sidecar/process.rs")
+            and "recorded.pid, child_pid" in read("crates/neko-runtime/src/sidecar/process.rs"),
         ),
         (
             "shifted AUX digits are accepted across terminals and replace runtime-owned listeners",
@@ -3204,7 +3214,9 @@ def check_layer_invariants() -> None:
     # restored onto a stopped sidecar taught the hard way.
     require(
         "layer: the restore ensures the sidecar its plan needs (ADR-0112)",
-        "ensure_warp_sidecar(" in control_layer
+        # Renamed by `ADR-0209`: the actor now serves WARP, AmneziaWG and an Xray-required AUX, so
+        # the method names the node rather than one subsystem. The fact asserted is unchanged.
+        "ensure_node_sidecar(" in control_layer
         and "plan_without_unserved(" in control_layer,
         "the transaction no longer ensures the sidecar before it applies",
     )
@@ -3226,16 +3238,16 @@ def check_layer_invariants() -> None:
         "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
-    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 24 by iteration 76,
-    #    which narrowed the retired `warp_profiles` CHECK to one engine (`0024`, `ADR-0207`); the
+    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 25 by iteration 78,
+    #    which widened `servers.runtime_backend` to a third engine name (`0025`, `ADR-0209`); the
     #    assertion's meaning is unchanged — the number the store migrates to must be the number this
     #    file pins, so a migration that is written and never wired into `CURRENT_SCHEMA_VERSION` fails
     #    here.
     migrations = sources["crates/neko-store/src/migrations.rs"]
     require(
-        "layer: CURRENT_SCHEMA_VERSION is 24 (§6.1, ADR-0166)",
-        "CURRENT_SCHEMA_VERSION: i64 = 24;" in migrations,
-        "the schema version is not 24",
+        "layer: CURRENT_SCHEMA_VERSION is 25 (§6.1, ADR-0169)",
+        "CURRENT_SCHEMA_VERSION: i64 = 25;" in migrations,
+        "the schema version is not 25",
     )
 
     # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.
@@ -3945,6 +3957,125 @@ def check_packaged_defaults() -> None:
     )
 
 
+def check_sidecar_engines() -> None:
+    """Iteration 78: a third engine, AmneziaWG, and a chain that carries Xray-required nodes.
+
+    Each assertion stands for a mechanism measured in the iteration-78 working document: the lx
+    renderer reproduces the `.conf` fields, the hop reaches both engines' dialers, and the two
+    failures are named rather than silently downgraded (`ADR-0209`, `ADR-0210`).
+    """
+    engines = read("crates/neko-domain/src/sidecar.rs")
+    server = read("crates/neko-domain/src/server.rs")
+    chain = read("crates/neko-domain/src/chain.rs")
+    errors = read("crates/neko-domain/src/error.rs")
+    manifest = read("upstream/sing-box-lx.toml")
+    awg = read("crates/neko-runtime/src/sidecar/awg.rs")
+    xray = read("crates/neko-runtime/src/xray/mod.rs")
+    badge = read("crates/neko-tui/src/table.rs")
+    install_ps1 = read("scripts/install.ps1")
+    run_package = read("scripts/run-package.sh")
+    run_package_ps1 = read("scripts/run-package.ps1")
+    justfile = read("justfile")
+
+    require(
+        "engines: the kind names its stored spelling and its file name in one place (ADR-0209)",
+        'Self::Xray => "xray"' in engines
+        and 'Self::SingBoxLx => "sing-box-lx"' in engines
+        and "pub const ALL: &'static [Self] = &[Self::Xray, Self::SingBoxLx];" in engines
+        and '"sing_box_lx"' in engines,
+        "crates/neko-domain/src/sidecar.rs does not carry the three engine facts",
+    )
+    require(
+        "engines: AmneziaWG is a node kind that requires lx, and its badge ends in `l`",
+        "Awg(Box<AwgSpec>)," in server
+        and 'Self::Awg => "AWG"' in server
+        and "return RequiredBackend::SingBoxLx;" in server
+        and "neko_domain::RequiredBackend::SingBoxLx => label.push('l')" in badge,
+        "AWG is not a ServerSpec/RequiredBackend that renders as `AWGl`",
+    )
+    require(
+        "engines: the lx pin is the measured build and covers every release target",
+        'version = "1.14.4-lx.35"' in manifest
+        and all(
+            f"[target.{target}]" in manifest
+            for target in (
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "aarch64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+            )
+        ),
+        "upstream/sing-box-lx.toml is not pinned for all five release targets",
+    )
+    require(
+        "engines: the lx renderer starts a userspace endpoint and carries every AWG field (ADR-0209)",
+        'endpoint.insert("type".into(), json!("wireguard"));' in awg
+        and 'endpoint.insert("system".into(), json!(false));' in awg
+        and 'insert_range(&mut endpoint, "h1", o.h1.as_ref());' in awg
+        and 'insert_range(&mut endpoint, "h2", o.h2.as_ref());' in awg
+        and 'insert_range(&mut endpoint, "h3", o.h3.as_ref());' in awg
+        and 'insert_range(&mut endpoint, "h4", o.h4.as_ref());' in awg
+        and 'endpoint.insert("header_protection_key".into(), json!(key.expose()));' in awg
+        and 'insert_text(&mut endpoint, "i1", o.i1.as_deref());' in awg
+        and 'endpoint.insert("detour".into(), json!(HOP_TAG));' in awg,
+        "crates/neko-runtime/src/sidecar/awg.rs does not render the measured AWG shape",
+    )
+    require(
+        "engines: Xray's chain hop is the same tag for an AUX, and the hash covers it (ADR-0210)",
+        # One spelling, not two: the sidecar imports the plan's constant rather than restating it.
+        "use crate::chain::CHAIN_HOP_TAG;" in xray
+        and 'outbound["streamSettings"]["sockopt"]["dialerProxy"] = json!(CHAIN_HOP_TAG);' in xray
+        and "hop.map(|hop| (hop.port, hop.password.expose()))" in xray
+        and "_ => ChainSupport::Supported," in chain
+        and "ChainSupport::Unsupported(ChainBlock::XrayRequired)" not in chain.split("#[cfg(test)]")[0]
+        # The job names the engine, and the Primary is excluded on purpose: it keeps the
+        # coordinator-managed Xray (`ADR-0210`). The test is named because a deleted test and a
+        # passing one are otherwise indistinguishable.
+        and "Some(SidecarJob::Xray(Box::new(spec.clone())))" in read("crates/neko-control/src/warp.rs")
+        and "_ if !is_primary && spec.required_backend() == neko_domain::RequiredBackend::Xray"
+        in read("crates/neko-control/src/warp.rs")
+        and "a_sidecar_job_names_the_engine_and_the_primary_keeps_its_xray"
+        in read("crates/neko-control/src/warp.rs")
+        # The details window's `.conf` copy is the lossless export for AWG as well as WARP.
+        and "neko_domain::ServerSpec::Awg(node) => Some(node.to_awg_conf())"
+        in read("crates/neko-tui/src/app.rs"),
+        "the Xray sidecar lost its hop, or the chain table produces the retired XrayRequired block",
+    )
+    require(
+        "engines: a missing or silent sidecar has its own name, never a WARP one",
+        "SidecarEngineUnavailable," in errors
+        and "SidecarUnreachable," in errors,
+        "crates/neko-domain/src/error.rs does not name the two sidecar failures",
+    )
+    import_structured = read("crates/neko-import/src/structured.rs")
+    import_uri = read("crates/neko-import/src/protocols/uri.rs")
+    require(
+        "engines: a `vpn://` last_config is classified by its fields, not its shape (ADR-0209)",
+        # Three live shapes: wg-quick text, a JSON object, and a JSON string holding that object.
+        "fn embedded_wg_quick(" in import_structured
+        and "object.get(\"config\").and_then(Value::as_str)" in import_structured
+        and "fn awg_last_config(" in import_structured
+        # A link cannot carry the fields: refuse and name the import that can.
+        and "AmneziaWG parameter `{key}` cannot be represented" in import_uri
+        and "import the `.conf` file or the Amnezia `vpn://` export" in import_uri,
+        "the import path lost the vpn:// shape handling or the wireguard:// refusal",
+    )
+    require(
+        "engines: every install/run surface carries the third binary (ADR-0209)",
+        "upstreams: sing-box xray sing-box-lx" in justfile
+        and "bin/sing-box-lx" in read("scripts/install.sh")
+        and "NEKOTUI_SING_BOX_LX" in read("scripts/install.sh")
+        and "bin\\sing-box-lx.exe" in install_ps1
+        and "NEKOTUI_SING_BOX_LX" in install_ps1
+        and "sing-box-lx" in run_package
+        and "NEKOTUI_SING_BOX_LX" in run_package
+        and "sing-box-lx.exe" in run_package_ps1
+        and "NEKOTUI_SING_BOX_LX" in run_package_ps1,
+        "sing-box-lx is fetched but a launch/install path does not carry it",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -3963,6 +4094,7 @@ def main() -> int:
     check_sqlite_100k()
     check_archive_hygiene()
     check_packaged_defaults()
+    check_sidecar_engines()
     summary = f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed"
     if WARNINGS:
         summary += f", {len(WARNINGS)} warned"

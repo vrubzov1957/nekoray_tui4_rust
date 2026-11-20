@@ -963,18 +963,50 @@ pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredI
 }
 
 /// The `last_config` of an `AmneziaWG` container, when the export carries a client configuration.
+///
+/// Amnezia has written this field in three shapes, and all are live:
+///
+/// * a `wg-quick` **text**, the form `amnezia_for_awg2.conf` also has;
+/// * a **JSON object** whose `config` member is that same text, beside structured duplicates of
+///   every field;
+/// * a **JSON string** holding that same object (3.1 client exports), which is the shape
+///   `amnezia_config2.vpn` has.
+///
+/// The `config` text is authoritative in every JSON shape: it is what the client itself writes into
+/// `wg-quick`, so parsing it keeps one grammar for `.conf`, `vpn://` and the structured import.
+///
+/// A JSON object without `config` answers `None` rather than being reconstructed from the sibling
+/// fields. Those fields are a presentation of the same data with no documented precedence, and a
+/// partially-read obfuscation block is a tunnel that starts and never handshakes (`ADR-0209`).
 fn awg_last_config(v: &Value) -> Option<String> {
     ["awg", "wireguard"]
         .iter()
         .filter_map(|key| v.get(key))
         .find_map(|inner| {
-            inner
+            let value = inner
                 .get("last_config")
-                .or_else(|| inner.get("lastConfig"))
-                .and_then(Value::as_str)
+                .or_else(|| inner.get("lastConfig"))?;
+            let text = match value {
+                Value::String(text) => embedded_wg_quick(text),
+                Value::Object(object) => object.get("config").and_then(Value::as_str)?.to_owned(),
+                _ => return None,
+            };
+            Some(text)
         })
-        .map(str::to_owned)
         .filter(|text| !text.trim().is_empty())
+}
+
+/// The `wg-quick` text inside a `last_config` **string**: the string itself, or — when it is a
+/// JSON document — that document's `config` member. A JSON document without one returns the string
+/// unchanged, which then fails the `wg-quick` parser with its own reason rather than being guessed.
+fn embedded_wg_quick(text: &str) -> String {
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(text) else {
+        return text.to_owned();
+    };
+    object
+        .get("config")
+        .and_then(Value::as_str)
+        .map_or_else(|| text.to_owned(), str::to_owned)
 }
 
 /// Whether a container is the AWG side, by its name or by carrying an `awg` object.
@@ -1893,9 +1925,10 @@ AllowedIPs = 0.0.0.0/0, ::/0
 Endpoint = 198.51.100.7:51820
 ";
 
-    /// An AWG container with a client `last_config` is the same node a `.conf` import produces.
+    /// A container whose `last_config` is **vanilla** `WireGuard` is the node a `.conf` import
+    /// produces: `S = 0` and `H = 1..4`, so it is a `Wgx` on Xray, not an `Awg` on lx.
     #[test]
-    fn an_awg_container_carries_its_client_config_into_the_same_parser() {
+    fn a_vanilla_wireguard_container_carries_its_client_config_into_the_same_parser() {
         let text = payload(&serde_json::json!({
             "format_version": 1,
             "description": "host-knz",
@@ -1917,6 +1950,122 @@ Endpoint = 198.51.100.7:51820
         assert_eq!(node.tunnel.host, "198.51.100.7");
         assert_eq!(node.tunnel.port, 51820);
         assert!(!node.decoy.is_effectively_empty());
+    }
+
+    const AWG_CONF: &str = "\
+[Interface]
+PrivateKey = <placeholder-not-a-real-key>
+Address = 10.8.1.7/32
+MTU = 1376
+Jc = 6
+Jmin = 10
+Jmax = 50
+S1 = 105
+S2 = 23
+S3 = 40
+S4 = 12
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+HeaderProtectionKey = <placeholder-header-protection-key>
+ContentPaddingAddition = 10-100
+RekeyAfterTime = 100-120
+RekeyTimeout = 3-7
+RejectAfterTime = 150-180
+KeepaliveTimeout = 5-15
+MaxHandshakeAttempts = 15-20
+RandomTrailers = on
+DisableCookies = on
+
+[Peer]
+PublicKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.9:37330
+PersistentKeepalive = 25-35
+";
+
+    /// The 3.1 client export writes `last_config` as a **JSON string** holding an object whose
+    /// `config` member is the `wg-quick` text beside structured duplicates. It must import as `Awg`
+    /// on lx, not fail as "not a `WireGuard` configuration" (`ADR-0209`).
+    #[test]
+    fn a_json_string_last_config_reads_its_config_text_and_imports_as_awg() {
+        let text = payload(&serde_json::json!({
+            "format_version": 2,
+            "description": "awg-3.1",
+            "defaultContainer": "amnezia-awg2",
+            "containers": [{
+                "container": "amnezia-awg2",
+                "awg": {
+                    "port": "37330",
+                    "S1": "105",
+                    "last_config": serde_json::json!({
+                        "client_ip": "10.8.1.7",
+                        "hostName": "198.51.100.9",
+                        "port": 37330,
+                        "config": AWG_CONF
+                    })
+                    .to_string()
+                }
+            }]
+        }));
+        let items = decode_amnezia(&text, &source()).expect("an AWG client config");
+        assert_eq!(items.len(), 1);
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("one server");
+        };
+        assert_eq!(parsed.draft.name, "awg-3.1");
+        let ServerSpec::Awg(node) = &parsed.draft.spec else {
+            panic!("AWG, not a de-obfuscated WGx");
+        };
+        assert_eq!(node.tunnel.host, "198.51.100.9");
+        assert_eq!(node.tunnel.port, 37330);
+        assert_eq!(node.obfuscation.s1, Some(105));
+        assert_eq!(
+            node.obfuscation
+                .h1
+                .as_ref()
+                .map(neko_domain::WgRange::as_str),
+            Some("1")
+        );
+    }
+
+    /// The older shape — `last_config` already a `wg-quick` string — reaches the same parser.
+    #[test]
+    fn an_awg_container_with_a_wireguard_text_last_config_imports_as_awg() {
+        let text = payload(&serde_json::json!({
+            "format_version": 1,
+            "defaultContainer": "amnezia-awg2",
+            "containers": [{
+                "container": "amnezia-awg2",
+                "awg": { "port": "37330", "last_config": AWG_CONF }
+            }]
+        }));
+        let items = decode_amnezia(&text, &source()).expect("an AWG client config");
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("one server");
+        };
+        assert!(matches!(parsed.draft.spec, ServerSpec::Awg(_)));
+    }
+
+    /// A JSON `last_config` with no `config` text is not silently de-obfuscated from its sibling
+    /// fields: a partially-read obfuscation block would be a tunnel that never handshakes.
+    #[test]
+    fn a_json_last_config_without_config_is_refused_rather_than_partly_read() {
+        let text = payload(&serde_json::json!({
+            "format_version": 2,
+            "defaultContainer": "amnezia-awg2",
+            "containers": [{
+                "container": "amnezia-awg2",
+                "awg": {
+                    "port": "37330",
+                    "S1": "105",
+                    "last_config": serde_json::json!({ "client_ip": "10.8.1.7" })
+                }
+            }]
+        }));
+        let error = decode_amnezia(&text, &source()).expect_err("no wg-quick text");
+        assert!(error.contains("no client configuration"), "{error}");
     }
 
     /// The Xray path is unchanged: a container with an Xray `last_config` still becomes its

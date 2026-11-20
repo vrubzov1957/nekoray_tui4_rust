@@ -1,3 +1,4 @@
+use crate::awg::AwgSpec;
 use crate::event::ServerPatch;
 use crate::warp_node::{MasqueWarpSpec, WgWarpSpec};
 use crate::{GroupId, ServerId};
@@ -33,6 +34,11 @@ pub enum ProtocolKind {
     /// sidecar — and it is spelled here rather than composed from a transport and a backend, because
     /// it is a name a user reads in the `proto` column.
     Wgx,
+    /// `AmneziaWG` 2.0/3.x, built by the `sing-box-lx` sidecar (`ADR-0209`).
+    ///
+    /// `WireGuard` plus packet reshaping; a plain `wireguard` outbound cannot carry it. The badge is
+    /// `AWGl` — the protocol name plus the engine suffix the product uses for the lx binary.
+    Awg,
     /// Cloudflare WARP over MASQUE, rendered by the `xray` sidecar since `ADR-0203`.
     ///
     /// New nodes are written as `Mx`. The label means "this build's MASQUE path"; the engine is not
@@ -59,6 +65,7 @@ impl fmt::Display for ProtocolKind {
             Self::Naive => "NAIVE",
             Self::AnyTls => "ANYTLS",
             Self::Wgx => "WGx",
+            Self::Awg => "AWG",
             Self::Mx => "Mx",
             Self::Mu => "Mu",
         };
@@ -72,6 +79,13 @@ pub enum RequiredBackend {
     #[default]
     SingBox,
     Xray,
+    /// The `sing-box-lx` build (`ADR-0209`): stock sing-box plus the downstream features this
+    /// product needs where stock sing-box and Xray both cannot go (`AmneziaWG` today).
+    ///
+    /// A backend of its own rather than a flag on [`Self::SingBox`] because the badge and the binary
+    /// resolution both ask "which engine", and a node that needs the fork must say so in the stored
+    /// summary — the TUI never sees the spec.
+    SingBoxLx,
 }
 
 impl fmt::Display for RequiredBackend {
@@ -79,6 +93,7 @@ impl fmt::Display for RequiredBackend {
         f.write_str(match self {
             Self::SingBox => "sing-box",
             Self::Xray => "xray",
+            Self::SingBoxLx => "sing-box-lx",
         })
     }
 }
@@ -358,10 +373,10 @@ pub enum ImportFormat {
     XrayJson,
     Happ,
     Amnezia,
-    /// An AmneziaWG/`wg-quick` `.conf` file: a `[Interface]`/`[Peer]` file, recognised by its
+    /// An `AmneziaWG`/`wg-quick` `.conf` file: a `[Interface]`/`[Peer]` file, recognised by its
     /// structure rather than by a scheme. The smart importer turns it into a `Wgx` node; any peer
-    /// key is accepted, and the `S`/`H` parameters are refused because the Xray WireGuard outbound
-    /// cannot render AmneziaWG's obfuscation.
+    /// key is accepted, and the `S`/`H` parameters are refused because the Xray `WireGuard` outbound
+    /// cannot render `AmneziaWG`'s obfuscation.
     AmneziaWg,
     NekoJson,
     /// A zapret-style DPI-bypass strategy (`zapret://` link or a winws `.bat` file) rather than a
@@ -485,6 +500,52 @@ pub fn canonical_sip003_plugin(plugin: &str) -> Option<&'static str> {
         // One plugin, three spellings in the wild.
         "obfs-local" | "simple-obfs" | "obfs" => Some("obfs-local"),
         "v2ray-plugin" => Some("v2ray-plugin"),
+        _ => None,
+    }
+}
+
+/// The Shadowsocks cipher name stock `sing-box` accepts for `method`, if it accepts one.
+///
+/// # Why an alias table exists at all
+///
+/// `chacha20-poly1305` is IETF ChaCha20-Poly1305 in every implementation that ships it — that is the
+/// name shadowsocks-libev used before the `-ietf-` spelling existed, and Xray still aliases it. Stock
+/// sing-box accepts only `chacha20-ietf-poly1305`. Treating the alias as "a cipher sing-box cannot
+/// run" sent ~10 live rows to the Xray sidecar for no reason: Xray renders the identical AEAD, so the
+/// two spellings are one cipher and one backend (`ADR-0210`).
+///
+/// The *stored* method is never rewritten — a node's canonical URI, its dedupe key and its share link
+/// keep the spelling they were imported with — so this is a rendering-time projection, and it is the
+/// only place the two vocabularies meet.
+///
+/// Returns `None` for a method this build's sing-box does not support, so a caller can refuse instead
+/// of writing a config that fails to start.
+#[must_use]
+pub fn sing_box_shadowsocks_method(method: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let method = method.trim().to_ascii_lowercase();
+    match method.as_str() {
+        // The aliases, before the pass-through list: both name the same AEAD the `-ietf-` spellings do.
+        "chacha20-poly1305" => Some(Cow::Borrowed("chacha20-ietf-poly1305")),
+        "xchacha20-poly1305" => Some(Cow::Borrowed("xchacha20-ietf-poly1305")),
+        "2022-blake3-aes-128-gcm"
+        | "2022-blake3-aes-256-gcm"
+        | "2022-blake3-chacha20-poly1305"
+        | "none"
+        | "aes-128-gcm"
+        | "aes-192-gcm"
+        | "aes-256-gcm"
+        | "chacha20-ietf-poly1305"
+        | "xchacha20-ietf-poly1305"
+        | "aes-128-ctr"
+        | "aes-192-ctr"
+        | "aes-256-ctr"
+        | "aes-128-cfb"
+        | "aes-192-cfb"
+        | "aes-256-cfb"
+        | "rc4-md5"
+        | "chacha20-ietf"
+        | "xchacha20" => Some(Cow::Owned(method)),
         _ => None,
     }
 }
@@ -688,6 +749,12 @@ pub enum ServerSpec {
     /// spec is **self-contained** — keys in `spec_json` like every ordinary protocol, no profile
     /// catalogue, no secrets file, no stored sidecar port (`ADR-0117`).
     Wgx(WgWarpSpec),
+    /// An `AmneziaWG` 2.0/3.x tunnel, built by the `sing-box-lx` sidecar (`ADR-0209`).
+    ///
+    /// Boxed because the obfuscation block makes this the largest variant by a wide margin (the
+    /// parser's own `WgConf` is boxed for the same reason): a `ServerSpec` is cloned on every plan
+    /// rebuild, and paying the largest node's size for every VLESS row is the cost the lint names.
+    Awg(Box<AwgSpec>),
     /// A Cloudflare WARP tunnel over MASQUE rendered by Xray (`ADR-0203`).
     Mx(MasqueWarpSpec),
     /// A Cloudflare WARP tunnel over MASQUE written before `ADR-0203` (legacy `Mu`).
@@ -710,6 +777,7 @@ impl fmt::Debug for ServerSpec {
             Self::Naive(v) => v.fmt(f),
             Self::AnyTls(v) => v.fmt(f),
             Self::Wgx(v) => v.fmt(f),
+            Self::Awg(v) => v.fmt(f),
             Self::Mx(v) | Self::Mu(v) => v.fmt(f),
         }
     }
@@ -736,6 +804,7 @@ impl ServerSpec {
             Self::Naive(_) => ProtocolKind::Naive,
             Self::AnyTls(_) => ProtocolKind::AnyTls,
             Self::Wgx(_) => ProtocolKind::Wgx,
+            Self::Awg(_) => ProtocolKind::Awg,
             Self::Mx(_) => ProtocolKind::Mx,
             Self::Mu(_) => ProtocolKind::Mu,
         }
@@ -760,6 +829,13 @@ impl ServerSpec {
             matches!(transport, Transport::Xhttp { .. })
         }
 
+        // `AmneziaWG` is the one construct neither stock sing-box nor Xray can render (`ADR-0209`).
+        // Asked before the table below because it is not a "needs an auxiliary Xray" fact: it needs a
+        // different sing-box build, which is a third answer.
+        if matches!(self, Self::Awg(_)) {
+            return RequiredBackend::SingBoxLx;
+        }
+
         if match self {
             Self::Vless(v) => {
                 v.flow
@@ -769,10 +845,6 @@ impl ServerSpec {
                     || transport_requires_xray(&v.transport)
             }
             Self::Vmess(v) => tls_requires_xray(&v.tls) || transport_requires_xray(&v.transport),
-            Self::Shadowsocks(v) => matches!(
-                v.method.trim().to_ascii_lowercase().as_str(),
-                "chacha20-poly1305" | "xchacha20-poly1305"
-            ),
             Self::Trojan(v) => tls_requires_xray(&v.tls) || transport_requires_xray(&v.transport),
             // Keep ordinary Hysteria2 on sing-box, matching the Go reference. Xray becomes
             // necessary for HY2 only when backend-specific canonical semantics (notably a valid
@@ -792,15 +864,20 @@ impl ServerSpec {
             // This is also what keeps `protocol_badge` honest without a special case: it appends
             // `x` for the `Xray` backend only, and `WGx`/`Mu` are already complete names.
             //
-            // One arm, because the answer is one answer: five different reasons above, all
+            // One arm, because the answer is one answer: six different reasons above, all
             // `sing-box`. Splitting them by reason would need a comment per arm saying "and this
-            // one is also false", which is what clippy is pointing at.
-            Self::Hysteria2(_)
+            // one is also false", which is what clippy is pointing at. Shadowsocks is here for a
+            // different reason worth naming: the `chacha20-poly1305`/`xchacha20-poly1305` spellings
+            // used to select Xray because sing-box only accepts the `-ietf-` names; they are the
+            // same AEADs, so the compiler projects the spelling instead (`ADR-0210`).
+            Self::Shadowsocks(_)
+            | Self::Hysteria2(_)
             | Self::Tuic(_)
             | Self::Socks(_)
             | Self::Naive(_)
             | Self::AnyTls(_)
             | Self::Wgx(_)
+            | Self::Awg(_)
             | Self::Mx(_)
             | Self::Mu(_) => false,
         } {
@@ -823,6 +900,7 @@ impl ServerSpec {
             Self::Naive(v) => &v.source,
             Self::AnyTls(v) => &v.source,
             Self::Wgx(v) => &v.source,
+            Self::Awg(v) => &v.source,
             Self::Mx(v) | Self::Mu(v) => &v.source,
         }
     }
@@ -846,6 +924,7 @@ impl ServerSpec {
             Self::Naive(v) => &v.endpoint,
             Self::AnyTls(v) => &v.endpoint,
             Self::Wgx(v) => &v.tunnel,
+            Self::Awg(v) => &v.tunnel,
             Self::Mx(v) | Self::Mu(v) => &v.tunnel,
         }
     }
@@ -866,6 +945,7 @@ impl ServerSpec {
     pub fn warp_tunnel(&self) -> Option<&Endpoint> {
         match self {
             Self::Wgx(v) => Some(&v.tunnel),
+            Self::Awg(v) => Some(&v.tunnel),
             Self::Mx(v) | Self::Mu(v) => Some(&v.tunnel),
             _ => None,
         }
@@ -966,7 +1046,9 @@ mod test_status_tests {
         });
         assert_eq!(vmess_xhttp.required_backend(), RequiredBackend::Xray);
 
-        let xray_ss = ServerSpec::Shadowsocks(ShadowsocksSpec {
+        // The `chacha20-poly1305` spelling is the `-ietf-` AEAD under Xray's name for it, so a
+        // Shadowsocks node never needs the Xray sidecar (`ADR-0210`).
+        let chacha_ss = ServerSpec::Shadowsocks(ShadowsocksSpec {
             endpoint: Endpoint {
                 host: "example.com".into(),
                 port: 8388,
@@ -977,7 +1059,11 @@ mod test_status_tests {
             plugin_opts: None,
             source: source(),
         });
-        assert_eq!(xray_ss.required_backend(), RequiredBackend::Xray);
+        assert_eq!(chacha_ss.required_backend(), RequiredBackend::SingBox);
+        assert_eq!(
+            crate::sing_box_shadowsocks_method("chacha20-poly1305").as_deref(),
+            Some("chacha20-ietf-poly1305")
+        );
 
         let plain_hy2 = ServerSpec::Hysteria2(Hysteria2Spec {
             endpoint: Endpoint {

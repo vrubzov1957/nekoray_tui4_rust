@@ -46,8 +46,10 @@ use std::sync::Arc;
 
 use neko_domain::{ChainHop, ErrorCode, GroupId, PublicError, ServerId, WarpDecoy, WarpTunnelKind};
 use neko_platform::{AppConfig, AppPaths};
+use neko_runtime::XrayResolver;
+use neko_runtime::sidecar::process::{RunningSidecar, SidecarRuntimePaths, sweep_all};
+use neko_runtime::sidecar::{SidecarJob, SidecarResolver, render as render_sidecar};
 use neko_runtime::warp::account::AccountStore;
-use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths, sweep_all};
 use neko_runtime::warp::profile::{
     WarpSecrets, WireGuardMaterial, attempts_for, without_quic_over_hop,
 };
@@ -55,7 +57,6 @@ use neko_runtime::warp::profile_store::ProfileStore;
 use neko_runtime::warp::sni::{SniInputs, SniSource, auto_candidates, resolve as resolve_sni};
 use neko_runtime::warp::spec::render_for;
 use neko_runtime::warp::{RegisterOptions, WgRegistration, probe, register, register_wg};
-use neko_runtime::{XrayInfo, XrayResolver};
 use neko_store::DbHandle;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -65,6 +66,13 @@ use tokio_util::sync::CancellationToken;
 /// "a second fast `Enter` does not queue up" rule — the interface sends a command and returns, so
 /// this queue is the only place a double press could pile up.
 const COMMAND_QUEUE: usize = 8;
+
+/// How long a **set-wide** command waits for room in that queue before giving up.
+///
+/// Long enough for a full latency sweep to drain behind one 40-second start budget, short enough
+/// that a wedged actor is still reported rather than hung on. Only [`WarpEngineHandle::send_waiting`]
+/// uses it; the interactive `try_send` path never waits.
+const COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Handbook §7.2: the whole budget for trying variants, across every one of them.
 const UP_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
@@ -87,9 +95,24 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 /// the caller.
 pub struct WarpEngineContext {
     pub paths: AppPaths,
-    /// How `xray` is found — the one engine both transports run on since `ADR-0203`.
+    /// How `xray` is found — the engine WARP's transports and Xray-required nodes run on
+    /// (`ADR-0203`, `ADR-0210`).
     pub xray: XrayResolver,
     pub cfg: AppConfig,
+}
+
+impl WarpEngineContext {
+    /// The resolver for **every** sidecar engine, not only `xray` (`ADR-0209`).
+    ///
+    /// Derived from [`Self::xray`] because the two share the installation root and the release flag,
+    /// and because every test that builds this context already names that field. The engines it can
+    /// answer for are the domain's list, so a new one is a resolver arm and nothing here.
+    fn sidecar_resolver(&self) -> SidecarResolver {
+        SidecarResolver {
+            install_root: self.xray.install_root.clone(),
+            release_mode: self.xray.release_mode,
+        }
+    }
 }
 
 impl std::fmt::Debug for WarpEngineContext {
@@ -123,7 +146,7 @@ enum Command {
     /// needs it to compile the plan that dials it.
     UpSpec {
         key: String,
-        secrets: WarpSecrets,
+        job: SidecarJob,
         /// The chain hop the sidecar must carry, when a chain is applied (`CD-04`). `None` is the
         /// ordinary mode, and the sidecar's config is then byte-for-byte what it is without chain
         /// mode (`R3`).
@@ -210,13 +233,13 @@ impl WarpEngineHandle {
                 match command {
                     Command::UpSpec {
                         key,
-                        secrets,
+                        job,
                         hop,
                         profile_sni,
                         reply,
                     } => {
                         let result = actor
-                            .up_spec(&key, secrets, hop.as_ref(), profile_sni.as_deref())
+                            .up_spec(&key, job, hop.as_ref(), profile_sni.as_deref())
                             .await;
                         let _ = reply.send(result);
                     }
@@ -238,7 +261,7 @@ impl WarpEngineHandle {
                     }
                 }
             }
-            // §12.3: the config outlives nothing. `RunningWarp`'s `Drop` cannot kill a child — it is
+            // §12.3: the config outlives nothing. `RunningSidecar`'s `Drop` cannot kill a child — it is
             // not async — so the actor's own end is where the child is actually stopped.
             actor.shutdown().await;
         });
@@ -260,19 +283,20 @@ impl WarpEngineHandle {
     pub fn up_spec<'a>(
         &'a self,
         key: &'a str,
-        secrets: WarpSecrets,
+        job: SidecarJob,
         hop: Option<ChainHop>,
         profile_sni: Option<String>,
     ) -> BoxFuture<'a, Result<u16, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::UpSpec {
+            self.send_waiting(Command::UpSpec {
                 key: key.to_owned(),
-                secrets,
+                job,
                 hop,
                 profile_sni,
                 reply,
-            })?;
+            })
+            .await?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -321,7 +345,7 @@ impl WarpEngineHandle {
     pub fn retain<'a>(&'a self, keep: Vec<String>) -> BoxFuture<'a, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::Retain { keep, reply })?;
+            self.send_waiting(Command::Retain { keep, reply }).await?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -340,7 +364,7 @@ impl WarpEngineHandle {
     pub fn stop_keys(&self, keys: Vec<String>) -> BoxFuture<'_, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::Stop { keys, reply })?;
+            self.send_waiting(Command::Stop { keys, reply }).await?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -357,6 +381,37 @@ impl WarpEngineHandle {
             .detail("wait for the current operation to finish and try again"),
             mpsc::error::TrySendError::Closed(_) => actor_gone(),
         })
+    }
+
+    /// Queue a command that **must not be dropped** because the queue happened to be full.
+    ///
+    /// The `try_send` above is right for a second `Enter`: the interface has one thing to say and
+    /// should not stack it behind a 40-second start. It is wrong for the callers that speak for a
+    /// **set**, which is why this second door exists:
+    ///
+    /// * a latency sweep asks for one sidecar per row at once (`buffer_unordered(32)`), so a
+    ///   fourteen-node group issues fourteen `UpSpec`s in the same millisecond. With the queue at
+    ///   eight, the surplus was refused with `RuntimeBusy` — a row that never started a process and
+    ///   was painted `error`, which is a verdict about the queue, not about the node;
+    /// * the sweep's closing `Retain` arrives while the last starts are still finishing, and a
+    ///   refused `Retain` leaves sidecars alive for the life of the application.
+    ///
+    /// Waiting for a permit turns that contention into a queue, which is what it is, instead of into
+    /// per-row failures. The wait is bounded: a wedged actor answers `RuntimeBusy` after
+    /// [`COMMAND_WAIT`] rather than hanging the caller forever.
+    async fn send_waiting(&self, command: Command) -> Result<(), PublicError> {
+        match tokio::time::timeout(COMMAND_WAIT, self.tx.reserve()).await {
+            Ok(Ok(permit)) => {
+                permit.send(command);
+                Ok(())
+            }
+            Ok(Err(_)) => Err(actor_gone()),
+            Err(_) => Err(PublicError::new(
+                ErrorCode::RuntimeBusy,
+                "the WARP sidecar engine did not accept a command in time",
+            )
+            .detail("the engine is still working on earlier commands; try again once it is free")),
+        }
     }
 }
 
@@ -376,7 +431,7 @@ fn actor_gone() -> PublicError {
 /// the plan must dial. Neither can be re-derived — the port is OS-chosen and the variant is a
 /// measurement — so they are recorded at the moment the probe admits the process.
 struct Live {
-    process: RunningWarp,
+    process: RunningSidecar,
     variant: String,
     port: u16,
     /// The digest of the spec the process was started from (P0.3). A changed spec restarts it.
@@ -427,6 +482,17 @@ fn startup_reconcile(paths: &AppPaths) -> StartupReconcile {
     }
 }
 
+/// The answer [`Actor::prepare_slot`] gives a start path.
+///
+/// Two states, not `Option<u16>`: "reuse the live process's port" and "start one on this port" are
+/// both successes, and the difference is what the caller must do next.
+enum SlotStart {
+    /// A live process already carries this exact job at this port.
+    Reuse(u16),
+    /// Nothing may be reused; start the sidecar on this port.
+    Start(u16),
+}
+
 /// The actor's own state.
 struct Actor {
     ctx: Arc<WarpEngineContext>,
@@ -440,15 +506,21 @@ struct Actor {
     /// tunnelled is absent, which is what keeps "the map says a node is up" and "traffic goes
     /// through" the same statement (rule §22.18).
     running: std::collections::HashMap<String, Live>,
-    /// Resolved once at start-up: the version probe is a process spawn, and no connect may pay for
-    /// one. An entry that is absent is re-resolved on demand, because a binary that appeared after
-    /// start-up is a real state and refusing to look again would make an installation the user just
-    /// completed require a restart.
+    /// Resolved once at start-up, **per engine**: the version probe is a process spawn, and no
+    /// connect may pay for one. An entry that is absent is re-resolved on demand, because a binary
+    /// that appeared after start-up is a real state and refusing to look again would make an
+    /// installation the user just completed require a restart.
     ///
-    /// Cached because the probe is a `canonicalize` and a blocking `xray version` spawn: re-running
-    /// it on *every* `up_spec` would put a process spawn on the keystroke and a blocking call on a
-    /// worker thread that is supposed to be running the async runtime.
-    xray: Option<XrayInfo>,
+    /// Cached because the probe is a `canonicalize` and a blocking `<engine> version` spawn:
+    /// re-running it on *every* `up_spec` would put a process spawn on the keystroke and a blocking
+    /// call on a worker thread that is supposed to be running the async runtime.
+    ///
+    /// A map rather than one field since iteration 78: `xray` and `sing-box-lx` are resolved by the
+    /// same code, and each job asks for the one it names (`ADR-0209`).
+    engines: std::collections::HashMap<
+        neko_domain::SidecarEngineKind,
+        neko_runtime::sidecar::resolver::SidecarInfo,
+    >,
     /// The variant that last tunnelled, per node — `warp_state.last_ok_variant`, brought back as one
     /// in-memory map instead of the table iteration 39 deleted.
     ///
@@ -495,20 +567,28 @@ impl Actor {
         }
         // Resolved here, not lazily on the first connect: the whole point of the cache is that no
         // connect pays for a process spawn, and a lazy first fill would move that cost onto exactly
-        // the keystroke this exists to keep free.
-        let xray = ctx.xray.resolve_optional(&ctx.cfg).ok().flatten();
+        // the keystroke this exists to keep free. Every engine is probed, because one plan may carry
+        // a WARP node and an AmneziaWG one at once; a binary that is not installed is simply absent
+        // from the map and re-resolved on demand.
+        let resolver = ctx.sidecar_resolver();
+        let mut engines = std::collections::HashMap::new();
+        for engine in neko_domain::SidecarEngineKind::ALL {
+            if let Ok(Some(info)) = resolver.resolve_optional(*engine, &ctx.cfg) {
+                engines.insert(*engine, info);
+            }
+        }
         Self {
             ctx,
             running: std::collections::HashMap::new(),
-            xray,
+            engines,
             last_ok: std::collections::HashMap::new(),
             last_ok_sni: std::collections::HashMap::new(),
         }
     }
 
     /// The paths one node's sidecar owns while it runs.
-    fn paths_for(&self, key: &str) -> WarpRuntimePaths {
-        WarpRuntimePaths::sidecar(self.ctx.paths.warp_runtime_dir(), key)
+    fn paths_for(&self, key: &str) -> SidecarRuntimePaths {
+        SidecarRuntimePaths::sidecar(self.ctx.paths.warp_runtime_dir(), key)
     }
 
     /// The loopback address one node's sidecar is probed on.
@@ -520,52 +600,81 @@ impl Actor {
         std::net::SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    /// The engine binary, re-resolving once so a binary installed after start-up is found.
+    /// The binary for `engine`, re-resolving once so a binary installed after start-up is found.
     ///
-    /// Both transports are Xray's since `ADR-0203`, so there is one binary to resolve.
-    fn engine(&mut self) -> Result<XrayInfo, PublicError> {
-        if self.xray.is_none() {
-            self.xray = self.ctx.xray.resolve_optional(&self.ctx.cfg).ok().flatten();
+    /// The resolver owns the refusal, so the message names the binary and the setting that points at
+    /// it — including the explicit "there is no fallback" sentence a missing `sing-box-lx` needs
+    /// (`ADR-0209`).
+    fn engine_for(
+        &mut self,
+        engine: neko_domain::SidecarEngineKind,
+    ) -> Result<neko_runtime::sidecar::resolver::SidecarInfo, PublicError> {
+        if !self.engines.contains_key(&engine) {
+            let resolver = self.ctx.sidecar_resolver();
+            if let Ok(Some(info)) = resolver.resolve_optional(engine, &self.ctx.cfg) {
+                self.engines.insert(engine, info);
+            }
         }
-        self.xray.clone().ok_or_else(|| {
-            PublicError::new(
-                ErrorCode::WarpEngineUnavailable,
-                "the WARP engine (xray) is not installed",
-            )
-            .detail(
-                "a WARP node of either transport runs through bin/xray; install the release \
-                 bundle, or point `xray_path` at the binary in the configuration",
-            )
-        })
+        if let Some(info) = self.engines.get(&engine) {
+            return Ok(info.clone());
+        }
+        // Absent from the cache: ask the resolver for its refusal rather than composing a second
+        // message here. A resolver that succeeds on this second look may have found a binary the
+        // user installed a moment ago.
+        let resolver = self.ctx.sidecar_resolver();
+        match resolver.resolve_optional(engine, &self.ctx.cfg) {
+            Ok(Some(info)) => {
+                self.engines.insert(engine, info.clone());
+                Ok(info)
+            }
+            Ok(None) => Err(resolver
+                .resolve(engine, &self.ctx.cfg)
+                .err()
+                .unwrap_or_else(|| {
+                    PublicError::new(
+                        ErrorCode::SidecarEngineUnavailable,
+                        format!("the {} engine is not installed", engine.binary_name()),
+                    )
+                })),
+            Err(error) => Err(error),
+        }
     }
 
-    /// Bring one node's sidecar up, trying variants in the order §7.2 prescribes.
+    /// Bring one node's sidecar up, dispatching on what the node is (`ADR-0209`).
     ///
-    /// # Already up is a no-op
-    ///
-    /// When the node already has an admitted sidecar this returns its port without touching the
-    /// process. That is what makes the call usable as a **prerequisite** (`AppService::connect_primary`
-    /// runs it before every connect): restarting a working tunnel on each `Enter` would drop the
-    /// connection the user is holding.
-    ///
-    /// A recorded process that has since died is replaced rather than reported: the entry exists to
-    /// answer "where do I dial", and a port nobody listens on is the one answer that must never be
-    /// given. The check on this path is one `try_wait`. The periodic check for a sidecar that the
-    /// applied plan still uses is the application's supervisor (ADR-0134), which asks through
-    /// [`WarpEngineHandle::exited`].
-    ///
-    /// A recorded process started from a **different** spec is stopped, not merely forgotten. The
-    /// record is the only handle on that child, and [`RunningWarp`]'s `Drop` deliberately does not
-    /// kill it, so dropping the record would leave a live sidecar holding its port with no way to
-    /// find it again (`ADR-0118`).
+    /// `job` is the node, not a secret type: a WARP node tries variants and answers Cloudflare's
+    /// probe, an `AmneziaWG` or Xray-required node has exactly one rendering and is asked whether
+    /// traffic passes. Both share everything else — the per-key registry, the port, the digest, the
+    /// chain hop and the sweep — which is the point of the shared [`SidecarJob`].
     async fn up_spec(
         &mut self,
         key: &str,
-        secrets: WarpSecrets,
+        job: SidecarJob,
         hop: Option<&ChainHop>,
         profile_sni: Option<&str>,
     ) -> Result<u16, PublicError> {
-        /// What to do with the record `up_spec` found for this node.
+        match &job {
+            SidecarJob::Warp(_) => self.up_warp(key, &job, hop, profile_sni).await,
+            // A sidecar that is not WARP has no variant table and no SNI: one rendering, one probe.
+            // `profile_sni` is ignored rather than refused — the caller does not know which kind it
+            // is holding, and a name no renderer reads is not an error.
+            _ => self.up_single(key, &job, hop).await,
+        }
+    }
+
+    /// What to do with the record a start found for this node, and where it may bind.
+    ///
+    /// Shared by both start paths so a reuse, a restart and a held-port decision are one decision:
+    /// a WARP restart and an AWG restart differ in what they render, not in when they may keep a
+    /// port (`ADR-0118`, `CD-10`).
+    async fn prepare_slot(
+        &mut self,
+        key: &str,
+        wanted: &str,
+        hop: Option<&ChainHop>,
+        what: &str,
+    ) -> Result<SlotStart, PublicError> {
+        /// What to do with the record the start found for this node.
         enum Disposition {
             /// Alive, and started from the spec in hand: the port is the answer.
             Reuse(u16),
@@ -579,33 +688,28 @@ impl Actor {
         // started for. A restart tries the held port first (`CD-10`): the sidecar is stopped before
         // the new one binds, so the port it held is normally free, and the AUX plan that dials it
         // does not have to be rebuilt.
-        // The TLS server name is resolved **before** the digest, because a node started with another
-        // name is another config: reusing the live process would keep presenting the old SNI and read
-        // as "the new name does not pass this network" (`ADR-0203`).
-        let snis = self.snis_for(key, profile_sni)?;
         let held = self.running.get(key).map(|live| live.port);
         let previous_epoch = self.running.get(key).and_then(|live| live.epoch);
-        let wanted = spec_digest(&secrets, hop, &snis.join(","));
         let disposition = match self.running.get_mut(key) {
             None => Disposition::Gone,
-            Some(live) if !reusable(&live.spec, &wanted) => {
-                tracing::info!(target: "warp", node = %key, "the WARP sidecar's spec changed; it will be restarted");
+            Some(live) if !reusable(&live.spec, wanted) => {
+                tracing::info!(target: "warp", node = %key, kind = what, "the sidecar's spec changed; it will be restarted");
                 Disposition::Stop
             }
             Some(live) => match live.process.poll_exit() {
                 Ok(None) => Disposition::Reuse(live.port),
                 Ok(Some(how)) => {
-                    tracing::warn!(target: "warp", node = %key, message = %how, "the WARP sidecar exited; it will be restarted");
+                    tracing::warn!(target: "warp", node = %key, kind = what, message = %how, "the sidecar exited; it will be restarted");
                     Disposition::Gone
                 }
                 Err(error) => {
-                    tracing::warn!(target: "warp", node = %key, message = %error.message, "the WARP sidecar cannot be polled; it will be restarted");
+                    tracing::warn!(target: "warp", node = %key, kind = what, message = %error.message, "the sidecar cannot be polled; it will be restarted");
                     Disposition::Gone
                 }
             },
         };
         match disposition {
-            Disposition::Reuse(port) => return Ok(port),
+            Disposition::Reuse(port) => return Ok(SlotStart::Reuse(port)),
             // Nothing is left to stop: the child is already reaped, and `stop()` on it would only
             // report the same exit through a second path.
             Disposition::Gone => {
@@ -615,7 +719,7 @@ impl Actor {
         }
         let port = match held {
             Some(port) if neko_runtime::ports::is_free(port) => port,
-            _ => neko_runtime::warp::ephemeral_loopback_port()?,
+            _ => neko_runtime::sidecar::process::ephemeral_loopback_port()?,
         };
         // Handbook §9's event. Only a **restart** is reported: a first start (`held` is `None`) is
         // not a sidecar that was moved. The reason is `epoch` when the chain `epoch` moved and
@@ -638,11 +742,143 @@ impl Actor {
                 port,
                 port_changed = held != Some(port),
                 reason,
-                "the WireGuard sidecar was restarted"
+                "the chained sidecar was restarted"
             );
         }
-        self.up_inner(key, port, &secrets, hop, &snis).await?;
+        Ok(SlotStart::Start(port))
+    }
+
+    /// The WARP start: variant table, SNI candidates, Cloudflare's probe.
+    ///
+    /// # Already up is a no-op
+    ///
+    /// When the node already has an admitted sidecar this returns its port without touching the
+    /// process. That is what makes the call usable as a **prerequisite** (`AppService::connect_primary`
+    /// runs it before every connect): restarting a working tunnel on each `Enter` would drop the
+    /// connection the user is holding.
+    ///
+    /// A recorded process that has since died is replaced rather than reported: the entry exists to
+    /// answer "where do I dial", and a port nobody listens on is the one answer that must never be
+    /// given. The check on this path is one `try_wait`. The periodic check for a sidecar that the
+    /// applied plan still uses is the application's supervisor (ADR-0134), which asks through
+    /// [`WarpEngineHandle::exited`].
+    ///
+    /// A recorded process started from a **different** spec is stopped, not merely forgotten. The
+    /// record is the only handle on that child, and [`RunningSidecar`]'s `Drop` deliberately does not
+    /// kill it, so dropping the record would leave a live sidecar holding its port with no way to
+    /// find it again (`ADR-0118`).
+    async fn up_warp(
+        &mut self,
+        key: &str,
+        job: &SidecarJob,
+        hop: Option<&ChainHop>,
+        profile_sni: Option<&str>,
+    ) -> Result<u16, PublicError> {
+        // The TLS server name is resolved **before** the digest, because a node started with another
+        // name is another config: reusing the live process would keep presenting the old SNI and read
+        // as "the new name does not pass this network" (`ADR-0203`).
+        let snis = self.snis_for(key, profile_sni)?;
+        let wanted = spec_digest(job, hop, &snis.join(","));
+        let port = match self.prepare_slot(key, &wanted, hop, "warp").await? {
+            SlotStart::Reuse(port) => return Ok(port),
+            SlotStart::Start(port) => port,
+        };
+        self.up_inner(key, port, job, &wanted, hop, &snis).await?;
         Ok(port)
+    }
+
+    /// The single-rendering start: `AmneziaWG` and Xray-required nodes (`ADR-0209`, `ADR-0210`).
+    ///
+    /// The same registry, port and digest as the WARP path; the differences are that there is one
+    /// rendering and that the probe asks whether **traffic passes**, not whether Cloudflare says
+    /// `warp=on`. Asking a plain tunnel the WARP question would condemn a working one forever
+    /// (`ADR-0154`).
+    async fn up_single(
+        &mut self,
+        key: &str,
+        job: &SidecarJob,
+        hop: Option<&ChainHop>,
+    ) -> Result<u16, PublicError> {
+        let wanted = spec_digest(job, hop, "");
+        let kind = job.label();
+        let port = match self.prepare_slot(key, &wanted, hop, &kind).await? {
+            SlotStart::Reuse(port) => return Ok(port),
+            SlotStart::Start(port) => port,
+        };
+        let engine = self.engine_for(job.engine())?;
+        let paths = self.paths_for(key);
+        let launch = render_sidecar(job, None, port, &paths.config, hop, "")?;
+        tracing::debug!(
+            target: "warp",
+            node = %key,
+            engine = %format!("{} {}", engine.engine.binary_name(), engine.version),
+            port,
+            "starting the sidecar"
+        );
+        let running = RunningSidecar::start(
+            &engine.path,
+            &launch,
+            port,
+            paths.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+        // An ordinary node's sidecar is a **proxy process this product owns**, not a tunnel whose
+        // reachability is the product's to claim. `RunningSidecar::start` has already proved the
+        // engine accepted the config and bound its listener; whether the node itself answers is
+        // exactly what the measurement — or the traffic the user is about to send — is there to
+        // find out.
+        //
+        // Probing here asked that question twice and, worse, turned an unreachable node into a red
+        // `error` before any test had been run (iteration 78): a row could not be reported
+        // `unavailable` because the sidecar never admitted the process. One measurement, one verdict
+        // — so the Xray sidecar is admitted on `start` and the tester owns the answer.
+        //
+        // `AmneziaWG` is different and keeps the probe: there the sidecar **is** the tunnel, the
+        // process hands us its endpoint, and "started but carries nothing" is a fact about this
+        // machine's rendering rather than about a remote node.
+        if matches!(job, SidecarJob::Xray(_)) {
+            self.running.insert(
+                key.to_owned(),
+                Live {
+                    process: running,
+                    variant: launch.label.clone(),
+                    port,
+                    spec: wanted,
+                    epoch: hop.map(|hop| hop.epoch),
+                    requires_warp_probe: false,
+                },
+            );
+            tracing::info!(target: "warp", node = %key, variant = %launch.label, port, "the sidecar is up");
+            return Ok(port);
+        }
+        let socks = Self::probe_address(port);
+        let report = neko_runtime::upstream::probe(socks).await;
+        if report.is_reachable() {
+            self.running.insert(
+                key.to_owned(),
+                Live {
+                    process: running,
+                    variant: launch.label.clone(),
+                    port,
+                    spec: wanted,
+                    epoch: hop.map(|hop| hop.epoch),
+                    requires_warp_probe: false,
+                },
+            );
+            tracing::info!(target: "warp", node = %key, variant = %launch.label, port, "the sidecar is up");
+            return Ok(port);
+        }
+        let detail = report
+            .detail
+            .unwrap_or_else(|| "the upstream did not answer".to_owned());
+        let _ = running.stop().await;
+        tracing::warn!(target: "warp", node = %key, message = %detail, "the sidecar did not carry traffic");
+        Err(PublicError::new(
+            ErrorCode::SidecarUnreachable,
+            format!("the sidecar for node {key} did not reach the tunnel"),
+        )
+        .detail(detail))
     }
 
     /// The TLS server names to try for `key`, best first (`ADR-0203`).
@@ -715,24 +951,34 @@ impl Actor {
         }
     }
 
-    /// The shared start loop: secrets in, one sidecar out, every attempt measured.
+    /// The shared start loop: a WARP job in, one sidecar out, every attempt measured.
+    ///
+    /// `wanted` is the job's digest, computed by the caller from the same job and the same SNI list:
+    /// computing it twice is how a sidecar would be restarted on every connect.
     async fn up_inner(
         &mut self,
         key: &str,
         port: u16,
-        secrets: &WarpSecrets,
+        job: &SidecarJob,
+        wanted: &str,
         hop: Option<&ChainHop>,
         snis: &[String],
     ) -> Result<(), PublicError> {
+        let SidecarJob::Warp(secrets) = job else {
+            return Err(PublicError::new(
+                ErrorCode::Internal,
+                "a non-WARP job reached the WARP start loop",
+            ));
+        };
         // Both transports are rendered by Xray (`ADR-0203`); a legacy `Mu` row takes the same path.
-        let engine = self.engine()?;
+        let engine = self.engine_for(job.engine())?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
         // them: a log that says "could not parse config" without saying which engine produced it is
         // half a diagnostic (the same class as `ADR-0094`'s dropped stderr, one layer up).
         tracing::debug!(
             target: "warp",
             node = %key,
-            engine = %format!("xray {}", engine.version),
+            engine = %format!("{} {}", engine.engine.binary_name(), engine.version),
             port,
             "starting the WARP sidecar"
         );
@@ -785,8 +1031,14 @@ impl Actor {
                     }
                 };
                 let cancellation = CancellationToken::new();
-                match RunningWarp::start(&engine.path, &launch, port, paths.clone(), cancellation)
-                    .await
+                match RunningSidecar::start(
+                    &engine.path,
+                    &launch,
+                    port,
+                    paths.clone(),
+                    cancellation,
+                )
+                .await
                 {
                     Ok(running) => {
                         let socks = Self::probe_address(port);
@@ -812,7 +1064,7 @@ impl Actor {
                         };
                         if carrying {
                             self.last_ok.insert(key.to_owned(), label.clone());
-                            if matches!(secrets, WarpSecrets::Masque(_)) {
+                            if matches!(&**secrets, WarpSecrets::Masque(_)) {
                                 // Remembered for the next start, so `auto` begins with the name that
                                 // worked instead of the first candidate every time.
                                 self.last_ok_sni.insert(key.to_owned(), sni.clone());
@@ -823,7 +1075,7 @@ impl Actor {
                                     process: running,
                                     variant: label,
                                     port,
-                                    spec: spec_digest(secrets, hop, &snis.join(",")),
+                                    spec: wanted.to_owned(),
                                     epoch: hop.map(|hop| hop.epoch),
                                     requires_warp_probe,
                                 },
@@ -938,10 +1190,10 @@ impl Actor {
         if let Err(error) = self.stop_running(None).await {
             tracing::warn!(target: "warp", message = %error.message, "a sidecar would not stop at shutdown");
         }
-        // §12.3: the config outlives nothing. `RunningWarp::stop` sweeps the directory of every
+        // §12.3: the config outlives nothing. `RunningSidecar::stop` sweeps the directory of every
         // sidecar it owned; the walk below is for the ones a crash left behind, and the legacy root
         // is swept because a machine upgraded from the old model can still hold files there.
-        WarpRuntimePaths::under(self.ctx.paths.warp_runtime_dir()).sweep();
+        SidecarRuntimePaths::under(self.ctx.paths.warp_runtime_dir()).sweep();
         if let Ok(entries) = std::fs::read_dir(self.ctx.paths.warp_runtime_dir().join("sidecars")) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
@@ -1083,7 +1335,7 @@ impl WarpAcquire {
             nodes: labelled.map_or(0, |group| group.server_count as usize),
             wireguard_engine: xray,
             masque_engine: xray,
-            masque_engine_kind: neko_domain::warp::WarpEngineKind::Xray.as_str().to_owned(),
+            masque_engine_kind: neko_domain::SidecarEngineKind::Xray.as_str().to_owned(),
             masque_sni_warning: neko_runtime::warp::sni::is_cloudflare_name(&sni.name).then(|| {
                 format!(
                     "the MASQUE SNI {} is a Cloudflare name; many providers cut it. Set \
@@ -1567,6 +1819,37 @@ fn endpoint_address(raw: &str) -> Option<String> {
 /// node whose registration advertised no ports leaves `endpoint_ports` empty, and
 /// [`neko_runtime::warp::profile::attempts_for`] falls back to `REGISTERED_ENDPOINT_PORTS`, which is
 /// where that default lives now instead of being written into the account on the way past.
+/// The sidecar job a node needs, if any (`ADR-0209`, `ADR-0210`).
+///
+/// This is the **one** place a spec is classified into a sidecar:
+///
+/// * a WARP transport (`WGx`/`Mx`/`Mu`) — the plan dials a loopback SOCKS listener, never the peer;
+/// * an `AmneziaWG` node — stock sing-box and Xray both cannot render it, so the lx sidecar carries it;
+/// * an ordinary node that needs Xray **and is not the Primary** — the Primary's Xray is started by
+///   the coordinator, and a second process for it would be a second tunnel.
+///
+/// `None` means the node is compiled straight into the plan's own sing-box config, which is every
+/// ordinary protocol and remains the default.
+#[must_use]
+pub fn sidecar_job_for(
+    spec: &neko_domain::ServerSpec,
+    is_primary: bool,
+) -> Option<neko_runtime::sidecar::SidecarJob> {
+    use neko_runtime::sidecar::SidecarJob;
+    match spec {
+        neko_domain::ServerSpec::Wgx(_)
+        | neko_domain::ServerSpec::Mx(_)
+        | neko_domain::ServerSpec::Mu(_) => {
+            secrets_from_spec(spec).map(|secrets| SidecarJob::Warp(Box::new(secrets)))
+        }
+        neko_domain::ServerSpec::Awg(node) => Some(SidecarJob::Awg(node.clone())),
+        _ if !is_primary && spec.required_backend() == neko_domain::RequiredBackend::Xray => {
+            Some(SidecarJob::Xray(Box::new(spec.clone())))
+        }
+        _ => None,
+    }
+}
+
 #[must_use]
 pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> {
     match spec {
@@ -1883,6 +2166,78 @@ mod spec_key_tests {
                 .code,
             ErrorCode::InvalidArgument,
             "the acquire refuses a name the sidecar could only fail on"
+        );
+    }
+
+    fn source() -> neko_domain::SourceMeta {
+        neko_domain::SourceMeta {
+            source_kind: neko_domain::SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: neko_domain::ImportFormat::Mixed,
+        }
+    }
+
+    fn vless_with(transport: neko_domain::Transport) -> neko_domain::ServerSpec {
+        neko_domain::ServerSpec::Vless(neko_domain::VlessSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: neko_domain::SecretString::new("00000000-0000-4000-8000-000000000001"),
+            flow: None,
+            transport,
+            tls: neko_domain::TlsOptions::default(),
+            packet_encoding: None,
+            source: source(),
+        })
+    }
+
+    /// The job names the engine; the caller does not. AWG needs lx even as a Primary, an Xray-only
+    /// node is a sidecar only as an AUX (the Primary keeps its coordinator-managed Xray), and a
+    /// stock node is compiled into the plan instead of starting a process (`ADR-0209`, `ADR-0210`).
+    #[test]
+    fn a_sidecar_job_names_the_engine_and_the_primary_keeps_its_xray() {
+        let conf = "\
+[Interface]
+PrivateKey = <placeholder>
+Address = 10.8.1.7/32
+S1 = 105
+S2 = 23
+S3 = 40
+S4 = 12
+
+[Peer]
+PublicKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+Endpoint = 198.51.100.9:37330
+";
+        let neko_domain::wgconf::WgConf::Amnezia(import) =
+            neko_domain::wgconf::parse_wireguard(conf).expect("an AWG profile")
+        else {
+            panic!("S1 is set, so this is not vanilla WireGuard");
+        };
+        let awg = neko_domain::ServerSpec::Awg(Box::new(import.into_spec(source())));
+        let job = sidecar_job_for(&awg, true).expect("AWG needs a sidecar");
+        assert!(matches!(job, neko_runtime::sidecar::SidecarJob::Awg(_)));
+        assert_eq!(job.engine(), neko_domain::SidecarEngineKind::SingBoxLx);
+
+        let xhttp = vless_with(neko_domain::Transport::Xhttp {
+            path: "/".into(),
+            host: None,
+            mode: neko_domain::XhttpMode::Auto,
+        });
+        let job = sidecar_job_for(&xhttp, false).expect("an Xray AUX is a sidecar");
+        assert!(matches!(job, neko_runtime::sidecar::SidecarJob::Xray(_)));
+        assert_eq!(job.engine(), neko_domain::SidecarEngineKind::Xray);
+        assert!(
+            sidecar_job_for(&xhttp, true).is_none(),
+            "the Primary keeps the coordinator-managed Xray"
+        );
+
+        let stock = vless_with(neko_domain::Transport::Tcp);
+        assert!(
+            sidecar_job_for(&stock, false).is_none(),
+            "a stock node is compiled into the plan"
         );
     }
 }

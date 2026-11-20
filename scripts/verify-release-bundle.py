@@ -87,7 +87,16 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
         raise RuntimeError(
             f"{archive.name}: expected one top-level directory {bundle}, found {sorted(roots)}"
         )
-    required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray"]
+    required = [
+        "nekotui",
+        "nekotuid",
+        "bin/sing-box",
+        "bin/xray",
+        # The AmneziaWG engine (`ADR-0209`): without it an imported AWG node refuses at connect
+        # time, which is exactly the "install is complete but the node cannot run" state this
+        # checker exists to catch.
+        "bin/sing-box-lx",
+    ]
     # The launch pair (iteration 64). Its members carry their own extension, so they are checked
     # without the executable suffix the three binaries get.
     launch = ["start_nekotui.cmd", "start_nekotui_sticky.cmd"] if suffix else ["start_nekotui.sh", "start_nekotui_sticky.sh"]

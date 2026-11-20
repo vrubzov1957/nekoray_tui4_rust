@@ -30,7 +30,13 @@ PLATFORMS = {
 # incomplete staging directory is rejected here instead of by end users. Xray is the WARP engine for
 # both transports (`ADR-0203`) and ships in the archive (rule §22.20): a bundle without it installs an
 # emergency channel that cannot start. There is no third WARP binary since `ADR-0207`.
-REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")
+REQUIRED_MEMBERS = (
+    "nekotui",
+    "nekotuid",
+    "bin/sing-box",
+    "bin/xray",
+    "bin/sing-box-lx",
+)
 # The launch pair every bundle carries (iteration 64): `start_nekotui` runs the bundle beside itself and
 # `start_nekotui_sticky` runs `start_nekotui` with `NEKOTUI_RESTORE=full` (`ADR-0166`). They are named per platform
 # because the file a person runs is a shell script on Unix and a batch file on Windows — and they are

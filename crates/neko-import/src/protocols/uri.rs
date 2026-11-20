@@ -554,6 +554,43 @@ fn parse_wireguard(url: &Url, source: SourceMeta) -> Result<WgWarpSpec, String> 
                 .into(),
         );
     }
+    // The current AmneziaWG field names, not only the legacy `wnoise*` ones. A `wireguard://` link
+    // has no place for header types, header padding/encryption or the 3.x fields (`ADR-0209`), and
+    // the sidecar that renders this link is Xray, whose outbound has no field for them either. If a
+    // link carries one, it is an AmneziaWG profile in a shape that cannot preserve it: refusing and
+    // naming the import that can (`.conf` or `vpn://`) is the honest answer. `Jc`/`Jmin`/`Jmax`
+    // are deliberately absent from this list — they are the WARP decoy the `WGx` renderer knows.
+    if let Some(key) = [
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "i1",
+        "i2",
+        "i3",
+        "i4",
+        "i5",
+        "headerprotectionkey",
+        "contentpaddingaddition",
+        "rekeyaftertime",
+        "rekeytimeout",
+        "rejectaftertime",
+        "keepalivetimeout",
+        "maxhandshakeattempts",
+        "randomtrailers",
+        "disablecookies",
+    ]
+    .iter()
+    .find(|key| q.contains_key(**key))
+    {
+        return Err(format!(
+            "AmneziaWG parameter `{key}` cannot be represented by a `wireguard://` link, which this product renders as plain WireGuard on Xray; import the `.conf` file or the Amnezia `vpn://` export instead, so the profile runs on the `sing-box-lx` engine with its obfuscation intact"
+        ));
+    }
     let private_key = {
         let from_userinfo = percent_decode(url.username());
         if from_userinfo.is_empty() {
@@ -1962,6 +1999,24 @@ mod tests {
         )
         .expect_err("noise is not representable");
         assert!(error.contains("AmneziaWG"), "{error}");
+    }
+
+    /// The current AWG field names are refused too, and the message names the import that can carry
+    /// them. Silently dropping `S1`/`H1` would connect as plain `WireGuard` and never handshake
+    /// (`ADR-0209`).
+    #[test]
+    fn amneziawg_header_parameters_are_refused_in_a_wireguard_link() {
+        for key in ["s1=105", "h1=7", "i1=dc", "headerprotectionkey=AAAA"] {
+            let uri = format!(
+                "wireguard://cHJpdmF0ZQ==@162.159.195.6:908?address=172.16.0.2%2F32&publickey=cHVibGlj&{key}#wg"
+            );
+            let error = parse_uri_with_warnings(&uri, source()).expect_err("not representable");
+            assert!(error.contains("AmneziaWG"), "{key}: {error}");
+            assert!(
+                error.contains("vpn://") || error.contains(".conf"),
+                "{key}: the refusal must name an import that works: {error}"
+            );
+        }
     }
 
     #[test]

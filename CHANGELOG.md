@@ -1,5 +1,76 @@
 # Changelog
 
+## Unreleased — iteration 78
+
+### AmneziaWG has an engine, and an Xray AUX has a chain
+
+- **AmneziaWG nodes import and connect.** A `.conf` whose `S`/`H`/`Jc` parameters are set is no longer
+  refused: it parses as `ServerSpec::Awg`, keeps the obfuscation verbatim (`WgRange` for a number or
+  a `min-max` range, the `I1…I5` tag strings untouched), and reaches the same import path from both
+  the `.conf` grammar and an AmneziaVPN `vpn://` export, and the details window's `C` copy writes
+  it back as a `.conf` (the only lossless export form; a share link cannot carry the fields). The
+  badge is **`AWGl`**: `protocol_badge`
+  appends `l` for the new engine, because the suffix names the engine, not the protocol.
+- **The two kinds are told apart by fields, not by file name.** `S = 0` with `H = 1..4` is vanilla
+  WireGuard (`Wgx` on Xray, including the `Jc`/`I` decoy); anything else is AWG on lx. A `vpn://`
+  export is a container list: the side that carries a `last_config` wins, so the same link may hold
+  a VLESS/REALITY outbound or an AWG profile. The 3.1 client writes that `last_config` as a JSON
+  string whose `config` member is the `wg-quick` text; it is now unwrapped instead of failing as
+  "not a WireGuard configuration". A `wireguard://` link naming AWG fields (`s1`, `h1`, `i1`,
+  `headerprotectionkey`, the 3.x timers) is refused and points at the `.conf`/`vpn://` import,
+  rather than connecting without its obfuscation.
+- **A second engine beside the two the bundle already carries.** Stock `sing-box` has no
+  `wireguard` endpoint with AmneziaWG's fields and Xray's outbound has no field for them either, so
+  the product now ships `bin/sing-box-lx` (`Leadaxe/sing-box-lx` 1.14.4-lx.35, GPL-3.0-or-later) and
+  starts it only on the AWG path (`ADR-0209`). The plan's own `sing-box` still owns the listeners,
+  routing, TUN and accounting; the AWG sidecar is dialled through a loopback SOCKS port like a `WGx`
+  node. `xtask sing-box-lx`, `just sing-box-lx` and both installers fetch/install/export it; the
+  bundle verifier fails when it is missing.
+- **The WARP engine type became a general one.** `WarpEngineKind` is now `SidecarEngineKind`
+  (`Xray`, `SingBoxLx`) in `neko-domain`, the process owner and resolver moved from `warp` to
+  `neko_runtime::sidecar`, and a sidecar launch names its engine instead of being WARP by
+  construction. A fourth engine is one variant, one renderer and one resolver entry — the actor,
+  ports, digests, readiness and sweep do not change.
+- **Schema version 25** (`0025_sing_box_lx_backend.sql`) widens `servers.runtime_backend` to
+  `('sing_box','xray','sing_box_lx')`. No row is converted: the step only widens what is legal, so an
+  older build still understands every value it meets. The rebuild toggles foreign-key enforcement
+  around its transaction (the `0004` pattern) so `profiles.selected_server_id` survives the upgrade.
+- **Missing or broken is named, never silently downgraded.** A missing `sing-box-lx` answers
+  `SidecarEngineUnavailable` and names the binary; a sidecar that starts but carries nothing answers
+  `SidecarUnreachable`. Neither falls back to Xray or to plain WireGuard — a fallback would be a
+  tunnel that looks configured and never comes up.
+- **Chain mode no longer refuses a node that needs Xray.** The support table reads only the two
+  protocols; `ChainBlock::XrayRequired` is kept as vocabulary and is never produced. An AUX whose
+  `required_backend()` is `Xray` runs as an Xray sidecar whose outbound carries
+  `sockopt.dialerProxy = "chain-hop"` and whose own config holds the `socks` hop to the Primary's
+  `chain-in` (`ADR-0210`). The Primary's coordinator-managed Xray is unchanged; the renderer is the
+  same `generate_config`, so the two cannot diverge.
+- **Measured, not assumed.** A local Xray XHTTP server and the real VLESS/REALITY/Vision config both
+  answer `200` through a stock sing-box `chain-in`, so the 1 026 `xhttp` rows, 114 `unsafe` uTLS rows
+  and 7 vision-udp443 rows can be chain members. Xray remains their engine in this iteration;
+  `ADR-0212` moves XHTTP to `sing-box-lx` in iteration 79, because the live sweep showed Xray 26
+  refuses the 284 no-TLS XHTTP rows outright.
+- **The chained Xray hop names its credentials the way Xray does.** The generated hop was
+  `settings.auth.{user,pass}`, a shape Xray ignores, so every chained `*x` probe hit the Primary's
+  `chain-in` unauthenticated and failed in 0–1 ms. It is now `chain::chain_hop_xray`
+  (`settings.servers[].users[]`), pinned by a regression test. Live after the fix: a local XHTTP node
+  measured **157 ms direct, 255 ms through the chain with `measured_via_chain=1`**; a real WARP
+  Primary's `chain-in` answered `204`.
+- **A parallel sweep queues; an ordinary sidecar is admitted on its listener.** The sidecar actor's
+  eight-slot queue answered `RuntimeBusy` to the surplus rows of a fourteen-node sweep — five red
+  `error` rows whose process was never attempted. Set-wide commands (`UpSpec`, `Retain`, `Stop`) now
+  wait for a slot (`ADR-0211`), `RuntimeBusy` produces **no row verdict**, and the Xray sidecar
+  returns its port as soon as the engine has bound it: reachability is the **test's** verdict, not
+  the admission step's. A 17-row chained sweep went from ~90 s with five `error` rows to **12.5 s
+  with zero**; a 195-row sweep finished in 82 s with zero queue errors. Its 46 remaining red rows
+  were Xray's own `vless without TLS` refusal, which is the `ADR-0212` population.
+- **`chacha20-poly1305` returns to stock sing-box.** Xray aliases it (and `xchacha20-poly1305`) to
+  the same AEAD stock sing-box spells `chacha20-ietf-poly1305`; `required_backend()` no longer sends
+  those rows to Xray, and the compiler projects the spelling at render time. The stored method and
+  the exported URI are unchanged — only the engine and the rendered `method` change.
+- `scripts/verify-static.py` asserts the new manifest, the three-engine member list, the lx pin, the
+  chain-hop tag/alias and the two named errors; both packaging smokes stage the third binary.
+
 ## Unreleased — iteration 77
 
 ### A zapret exit reports its traffic, and the graph names its scopes

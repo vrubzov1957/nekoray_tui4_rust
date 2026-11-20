@@ -1744,7 +1744,7 @@ impl AppService {
         // running before the runtime can dial the row. One call, one place — which is why the TUI's
         // key paths contain no mention of WARP at all.
         #[cfg(feature = "warp")]
-        self.ensure_warp_sidecar(server_id, None).await?;
+        self.ensure_node_sidecar(server_id, None, true).await?;
         let current = self.inner.runtime.snapshot();
         let conns = current
             .desired
@@ -1851,7 +1851,7 @@ impl AppService {
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
         // row, and a WARP row's peer is a local process this product owns.
         #[cfg(feature = "warp")]
-        self.ensure_warp_sidecar(server_id, self.current_chain_hop())
+        self.ensure_node_sidecar(server_id, self.current_chain_hop(), false)
             .await?;
         let current = self.inner.runtime.snapshot();
         let mut conns = current
@@ -3173,24 +3173,36 @@ impl AppService {
                 Some(row.id),
                 &stored.spec,
                 self.sidecar_hop_for_node(row.id),
+                false,
             )
             .await
         {
             Ok(port) => port,
             Err(error) => {
+                let verdict = verdict_after_a_sidecar_failure(&error);
                 self.inner
                     .events
                     .log(
                         "debug",
                         format!(
-                            "the WARP sidecar for {} did not start: {}",
+                            "the sidecar for {} did not start: {}",
                             row.id, error.message
                         ),
                     )
                     .await;
-                self.patch_latency_result(row.id, TestStatus::Error, None, None)
-                    .await;
-                return Some(TestStatus::Error);
+                match verdict {
+                    Some(status) => {
+                        self.patch_latency_result(row.id, status, None, None).await;
+                        return Some(status);
+                    }
+                    // The engine was busy: no probe ran, so the row keeps the verdict it last
+                    // earned (the same contract a refused chained measurement has).
+                    None => {
+                        self.patch_latency_result(row.id, previous_status, previous_latency, None)
+                            .await;
+                        return None;
+                    }
+                }
             }
         };
         #[cfg(not(feature = "warp"))]
@@ -3831,35 +3843,58 @@ impl AppService {
                 Some(server_id),
                 &stored.spec,
                 self.sidecar_hop_for_node(server_id),
+                false,
             )
             .await
         {
             Ok(port) => port,
             Err(error) => {
+                let verdict = verdict_after_a_sidecar_failure(&error);
                 self.inner
                     .events
                     .log(
                         "debug",
                         format!(
-                            "the WARP sidecar for {server_id} did not start: {}",
+                            "the sidecar for {server_id} did not start: {}",
                             error.message
                         ),
                     )
                     .await;
-                self.patch_speed_result(
-                    server_id,
-                    SpeedSample {
-                        status: TestStatus::Error,
-                        latency_ms: None,
-                        down_mbps: None,
-                        up_mbps: None,
-                        geo_country_code: None,
-                        geo_city: None,
-                        measured_via_chain: None,
-                    },
-                )
-                .await?;
-                return Ok(Some(TestStatus::Error));
+                match verdict {
+                    Some(status) => {
+                        self.patch_speed_result(
+                            server_id,
+                            SpeedSample {
+                                status,
+                                latency_ms: None,
+                                down_mbps: None,
+                                up_mbps: None,
+                                geo_country_code: None,
+                                geo_city: None,
+                                measured_via_chain: None,
+                            },
+                        )
+                        .await?;
+                        return Ok(Some(status));
+                    }
+                    // No probe ran, so the row keeps what it last earned.
+                    None => {
+                        self.patch_speed_result(
+                            server_id,
+                            SpeedSample {
+                                status: previous_status,
+                                latency_ms: None,
+                                down_mbps: previous_down,
+                                up_mbps: previous_up,
+                                geo_country_code: None,
+                                geo_city: None,
+                                measured_via_chain: None,
+                            },
+                        )
+                        .await?;
+                        return Ok(None);
+                    }
+                }
             }
         };
         #[cfg(not(feature = "warp"))]
@@ -4535,6 +4570,7 @@ impl AppService {
                     } else {
                         aux_hop.clone()
                     },
+                    connection.primary,
                 )
                 .await?
             {
@@ -6034,8 +6070,12 @@ impl AppService {
         server_id: Option<ServerId>,
         spec: &ServerSpec,
         hop: Option<ChainHop>,
+        is_primary: bool,
     ) -> Result<Option<u16>, PublicError> {
-        let Some(secrets) = crate::warp::secrets_from_spec(spec) else {
+        // One answer for every kind of node: a WARP transport, an AmneziaWG tunnel, or an ordinary
+        // node that needs Xray (`ADR-0209`, `ADR-0210`). The question is asked of the spec, because
+        // the spec is what the caller always has in hand.
+        let Some(job) = crate::warp::sidecar_job_for(spec, is_primary) else {
             return Ok(None);
         };
         // The node's own TLS name, when it has one; the actor resolves the other three levels
@@ -6052,11 +6092,11 @@ impl AppService {
         let port = self
             .inner
             .warp
-            .up_spec(&key, secrets, hop, profile_sni)
+            .up_spec(&key, job, hop, profile_sni)
             .await
             .map_err(|error| {
                 error.detail(format!(
-                    "the WARP node {} could not be started; the node was not reached",
+                    "the sidecar for node {} could not be started; the node was not reached",
                     key
                 ))
             })?;
@@ -6070,10 +6110,11 @@ impl AppService {
     /// As [`Self::ensure_sidecar_for`], plus [`ErrorCode::NotFound`] when the row has vanished between
     /// the caller's compatibility check and this read.
     #[cfg(feature = "warp")]
-    pub(crate) async fn ensure_warp_sidecar(
+    pub(crate) async fn ensure_node_sidecar(
         &self,
         server_id: ServerId,
         hop: Option<ChainHop>,
+        is_primary: bool,
     ) -> Result<(), PublicError> {
         let spec = self
             .inner
@@ -6082,7 +6123,7 @@ impl AppService {
             .await?
             .map(|stored| stored.spec)
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
-        self.ensure_sidecar_for(Some(server_id), &spec, hop)
+        self.ensure_sidecar_for(Some(server_id), &spec, hop, is_primary)
             .await
             .map(|_| ())
     }
@@ -6168,7 +6209,7 @@ impl AppService {
         };
         for connection in desired.aux() {
             if let Err(error) = self
-                .ensure_warp_sidecar(connection.server_id, Some(hop.clone()))
+                .ensure_node_sidecar(connection.server_id, Some(hop.clone()), false)
                 .await
             {
                 self.inner
@@ -8214,6 +8255,33 @@ fn chain_reserved_ports(desired: &DesiredRuntime, base: u16) -> Vec<u16> {
 /// pre-flight, and the log line each arm writes), never the row's.
 ///
 /// `#[must_use]` so a caller cannot drop the answer and fall through to a probe that must not run.
+/// What a measurement writes to its row when the **sidecar** the node needs could not be brought up.
+///
+/// Three outcomes, and the split is the one the column means (`ADR-0209`):
+///
+/// * [`ErrorCode::SidecarUnreachable`] — the process ran and the tunnel carried nothing, so the node
+///   itself could not be reached. That is exactly what `unavailable` means, and the row would lie if
+///   it said `error`: no configuration was rejected, the remote end simply did not answer.
+/// * [`ErrorCode::RuntimeBusy`] — the actor was still working on another command, so **no probe
+///   ran**. `None` leaves the row's mark alone, the same contract a refused chained measurement
+///   has: the failure is the queue's, not the node's.
+/// * every other code — the engine binary is missing ([`ErrorCode::SidecarEngineUnavailable`]), the
+///   node cannot be rendered (an `allowInsecure` refusal, an AWG endpoint that is not a literal IP),
+///   the config failed validation, or the start timed out before a listener appeared. All of those are
+///   properties of this installation or of the node's configuration, and `error` is the honest word.
+///
+/// The distinction is the whole reason `ensure_sidecar_for` keeps the actor's [`ErrorCode`] instead
+/// of flattening to one status: the row is evidence about the node, and "unreachable", "the engine
+/// was busy" and "misconfigured" are three different pieces of evidence.
+#[must_use]
+fn verdict_after_a_sidecar_failure(error: &PublicError) -> Option<TestStatus> {
+    match error.code {
+        ErrorCode::SidecarUnreachable => Some(TestStatus::Unavailable),
+        ErrorCode::RuntimeBusy => None,
+        _ => Some(TestStatus::Error),
+    }
+}
+
 #[must_use]
 fn status_after_a_refused_measurement() -> Option<TestStatus> {
     None
@@ -8436,6 +8504,52 @@ mod tests {
             status, None,
             "`None` is `leave the mark alone`, and it is the only honest answer here"
         );
+    }
+
+    /// A sidecar that ran but did not reach the tunnel is **`unavailable`**, not `error`.
+    ///
+    /// The row is evidence about the node. A remote that did not answer is a node that is out of
+    /// reach — the same verdict a direct probe of it would write — while `error` is reserved for a
+    /// configuration or installation this build refused before any packet could be sent. Conflating
+    /// the two makes the user debug a config that is fine.
+    #[test]
+    fn a_sidecar_that_never_reached_the_tunnel_is_unavailable_not_error() {
+        let unreachable = PublicError::new(
+            ErrorCode::SidecarUnreachable,
+            "the sidecar for node x did not reach the tunnel",
+        );
+        assert_eq!(
+            verdict_after_a_sidecar_failure(&unreachable),
+            Some(TestStatus::Unavailable),
+            "the tunnel carried nothing: the node is out of reach, not misconfigured"
+        );
+
+        // A busy actor means no probe ran at all, so the row keeps the verdict it last earned.
+        let busy = PublicError::new(
+            ErrorCode::RuntimeBusy,
+            "the WARP sidecar engine is already working on a command",
+        );
+        assert_eq!(
+            verdict_after_a_sidecar_failure(&busy),
+            None,
+            "queue contention must not paint a node that was never dialled"
+        );
+
+        // Every refusal that names a configuration or an installation stays `error`.
+        for code in [
+            ErrorCode::SidecarEngineUnavailable,
+            ErrorCode::UnsupportedProtocol,
+            ErrorCode::SingBoxCheckFailed,
+            ErrorCode::ExternalProcessFailed,
+            ErrorCode::Timeout,
+        ] {
+            let error = PublicError::new(code, "refused");
+            assert_eq!(
+                verdict_after_a_sidecar_failure(&error),
+                Some(TestStatus::Error),
+                "{code:?} is a property of the configuration or the install, not of the remote end"
+            );
+        }
     }
 
     fn test_summary(

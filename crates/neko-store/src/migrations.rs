@@ -28,10 +28,11 @@ const MIGRATION_21: &str = include_str!("../migrations/0021_runtime_layer_auto.s
 const MIGRATION_22: &str = include_str!("../migrations/0022_zapret_test_reason.sql");
 const MIGRATION_23: &str = include_str!("../migrations/0023_warp_masque_on_xray.sql");
 const MIGRATION_24: &str = include_str!("../migrations/0024_warp_one_engine.sql");
+const MIGRATION_25: &str = include_str!("../migrations/0025_sing_box_lx_backend.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 24;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 25;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -503,6 +504,21 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 25 {
+        // `0025` — a third engine name, `sing_box_lx` (`ADR-0209`, iteration 78). The rebuild only
+        // widens `servers.runtime_backend`'s CHECK; no row changes value.
+        //
+        // `profiles.selected_server_id` references `servers(id) ON DELETE SET NULL`, so the rebuild's
+        // `DROP TABLE servers` would blank the user's selection with enforcement on. The pragma is
+        // silently ignored inside a transaction, hence the toggle around it — the same shape `0004`
+        // uses for `groups`, and `foreign_key_check` afterwards for the same reason: with enforcement
+        // off nothing would report a copy that broke a reference.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let outcome = apply_servers_backend_migration(conn);
+        let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        outcome?;
+        restored?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
 }
@@ -548,6 +564,22 @@ fn apply_zapret_migration(conn: &Connection) -> rusqlite::Result<()> {
     // With enforcement off, the rebuild could not have reported a broken reference. Fail loudly
     // rather than leave a catalog whose rows point at groups that no longer exist.
     verify_foreign_keys(conn, "0004")
+}
+
+/// `0025`: rebuild `servers` so `runtime_backend` admits the `sing_box_lx` engine (`ADR-0209`).
+///
+/// Split out for the reason [`apply_zapret_migration`] is: the caller toggles `PRAGMA foreign_keys`
+/// **around** the transaction, and `profiles.selected_server_id`'s `ON DELETE SET NULL` is why — the
+/// rebuild drops the table the profile row points into.
+fn apply_servers_backend_migration(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(MIGRATION_25)?;
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(25, ?1)",
+        [now_ms()],
+    )?;
+    tx.commit()?;
+    verify_foreign_keys(conn, "0025")
 }
 
 /// `0014`: rebuild `zapret_strategies` so its `test_outcome` `CHECK` admits `harmful` and `unusable`.

@@ -15,7 +15,6 @@
 //!   tunnel", which is the one honest question a sidecar cannot answer by listening (`ADR-0037`/
 //!   `0052`: an interface may not claim a state the subsystem is not in).
 //! * [`WarpIncident`] — the evidence that narrows a failure to *which* transport did not tunnel.
-//! * [`WarpEngineKind`] — which program renders a node's tunnel.
 //!
 //! `WarpTunnelKind` and `WARP_GROUP_NAME` live in [`crate::warp_node`], beside the specs they
 //! describe.
@@ -83,36 +82,6 @@ impl WarpVerdict {
     }
 }
 
-/// Which program carries a node's tunnel.
-///
-/// An engine is a **property of a node's transport**, not a global switch. Since `ADR-0203` both
-/// transports are the `xray` sidecar: `WireGuard` is an outbound with the release's own `finalmask`
-/// noise, MASQUE is a `masqueSettings.warp` outbound. Iteration 76 removed the one-release `usque`
-/// rollback (`ADR-0207`), so the enum has one variant that exists to keep the stored spelling stable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WarpEngineKind {
-    /// The `xray` sidecar: `WireGuard` outbound plus `streamSettings.finalmask.udp[noise]`, and the
-    /// `masque` outbound since `ADR-0203`.
-    Xray,
-}
-
-impl WarpEngineKind {
-    /// The stable string this engine is stored, logged and rendered as.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Xray => "xray",
-        }
-    }
-
-    /// Every engine this build can actually run.
-    ///
-    /// One entry, kept as a slice so a future engine is added in one place and every iteration over
-    /// the engines picks it up.
-    pub const ALL: &'static [Self] = &[Self::Xray];
-}
-
 /// One variant's probe, as the start loop and the incident record see it.
 ///
 /// The `detail` is **already redacted** at the point it is constructed (handbook §15.2, `ADR-0078`
@@ -170,14 +139,12 @@ mod tests {
     }
 
     #[test]
-    fn the_verdict_and_engine_strings_are_the_stored_ones() {
+    fn the_verdict_strings_are_the_stored_ones() {
         assert_eq!(WarpVerdict::On.as_str(), "on");
         assert_eq!(WarpVerdict::Plus.as_str(), "plus");
         assert_eq!(WarpVerdict::Off.as_str(), "off");
         assert_eq!(WarpVerdict::Unreachable.as_str(), "unreachable");
         assert_eq!(WarpVerdict::Error.as_str(), "error");
-        assert_eq!(WarpEngineKind::Xray.as_str(), "xray");
-        assert_eq!(WarpEngineKind::ALL, [WarpEngineKind::Xray]);
     }
 
     #[test]

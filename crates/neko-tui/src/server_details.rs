@@ -268,6 +268,91 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 ));
             }
         }
+        // AmneziaWG is a `WGx` device with a reshaped packet format (`ADR-0209`). The tunnel rows
+        // are the same ones, so they are the same helpers; what is added is the obfuscation, shown as
+        // groups rather than one row per field — twenty rows would bury the endpoint a reader is
+        // looking for, and the `.conf` copy (`c`) still carries every value.
+        ServerSpec::Awg(node) => {
+            rows.push(("Network", "WireGuard/UDP (AmneziaWG)".to_owned()));
+            rows.push(("Engine", "sing-box-lx (sidecar)".to_owned()));
+            append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
+            rows.push((
+                "Interface",
+                joined_interfaces(&node.account.address_v4, &node.account.address_v6),
+            ));
+            rows.push(("MTU", node.account.mtu.to_string()));
+            rows.push(("Peer", short_key(&node.account.peer_public_key)));
+            if node
+                .account
+                .pre_shared_key
+                .as_ref()
+                .is_some_and(|key| !key.expose().is_empty())
+            {
+                rows.push(("Pre-shared key", "configured".to_owned()));
+            }
+            if let Some(keepalive) = &node.keepalive {
+                rows.push(("Keepalive", keepalive.to_string()));
+            }
+            let o = &node.obfuscation;
+            let joined = |values: &[Option<String>]| {
+                let present = values.iter().flatten().count();
+                if present == 0 {
+                    "default".to_owned()
+                } else {
+                    format!("{present} set")
+                }
+            };
+            rows.push((
+                "Junk",
+                match (o.jc, o.jmin, o.jmax) {
+                    (None, None, None) => "default".to_owned(),
+                    (jc, jmin, jmax) => format!(
+                        "Jc {} · Jmin {} · Jmax {}",
+                        jc.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        jmin.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        jmax.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                    ),
+                },
+            ));
+            rows.push((
+                "Magics",
+                joined(&[
+                    o.s1.map(|v| v.to_string()),
+                    o.s2.map(|v| v.to_string()),
+                    o.s3.map(|v| v.to_string()),
+                    o.s4.map(|v| v.to_string()),
+                ]),
+            ));
+            rows.push((
+                "Headers",
+                joined(&[
+                    o.h1.as_ref().map(ToString::to_string),
+                    o.h2.as_ref().map(ToString::to_string),
+                    o.h3.as_ref().map(ToString::to_string),
+                    o.h4.as_ref().map(ToString::to_string),
+                ]),
+            ));
+            let special = [&o.i1, &o.i2, &o.i3, &o.i4, &o.i5]
+                .iter()
+                .filter(|value| value.is_some())
+                .count();
+            rows.push((
+                "Special packets",
+                if special == 0 {
+                    "none".to_owned()
+                } else {
+                    format!("I1…I5 · {special} set")
+                },
+            ));
+            rows.push((
+                "Header protection",
+                if o.header_protection_key.is_some() {
+                    "configured".to_owned()
+                } else {
+                    "none".to_owned()
+                },
+            ));
+        }
         ServerSpec::Mx(node) | ServerSpec::Mu(node) => {
             rows.push(("Network", "MASQUE/HTTP2+HTTP3".to_owned()));
             rows.push((

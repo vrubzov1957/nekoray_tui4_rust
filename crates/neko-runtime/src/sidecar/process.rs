@@ -2,7 +2,7 @@
 //!
 //! # This is a process owner, not an actor
 //!
-//! [`RunningWarp`] owns one child process and answers three questions about it: is it alive, did it
+//! [`RunningSidecar`] owns one child process and answers three questions about it: is it alive, did it
 //! bind the port, and how do I stop it. Handbook §12.1 describes a `tokio` actor with an `mpsc` and a
 //! `watch`, and that actor is **W-3** — its only sender would be `WarpService`, which does not exist
 //! yet. An actor with no sender is dead code, so this iteration builds the thing the actor will drive
@@ -23,7 +23,7 @@
 //!
 //! # Readiness is not Up
 //!
-//! [`RunningWarp::wait_ready`] answers "the process is alive and the port accepts a connection".
+//! [`RunningSidecar::wait_ready`] answers "the process is alive and the port accepts a connection".
 //! It does **not** answer "traffic is tunnelled" — that is [`super::probe`], and the phase that means
 //! it is `Up` requires both (rule §22.18). Keeping the two apart is the same discipline the DNS
 //! snapshot follows: an interface may not claim a state the subsystem is not in.
@@ -47,7 +47,7 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a polite stop waits before the process is killed. Handbook §12.3.
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// The sidecar's log file name. Engine-neutral — see [`WarpRuntimePaths::under`].
+/// The sidecar's log file name. Engine-neutral — see [`SidecarRuntimePaths::under`].
 pub const LOG_NAME: &str = "engine.log";
 
 /// A free loopback TCP port, chosen by the operating system (`ADR-0118`).
@@ -94,7 +94,7 @@ pub fn ephemeral_loopback_port() -> Result<u16, PublicError> {
 /// created together and all removed together, and a function that takes "the runtime directory" and
 /// derives them cannot be given a directory belonging to another subsystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WarpRuntimePaths {
+pub struct SidecarRuntimePaths {
     pub dir: PathBuf,
     /// The engine's own `config.json`. Contains the private key. Mode `0600`.
     pub config: PathBuf,
@@ -104,7 +104,7 @@ pub struct WarpRuntimePaths {
     pub log: PathBuf,
 }
 
-impl WarpRuntimePaths {
+impl SidecarRuntimePaths {
     /// The three paths under `dir`, which is [`neko_platform::AppPaths::warp_runtime_dir`].
     ///
     /// The log is named for the **sidecar**, not for the binary: it holds whatever the engine wrote,
@@ -152,31 +152,31 @@ impl WarpRuntimePaths {
         for path in [&self.config, &self.run_pid] {
             let _ = std::fs::remove_file(path);
         }
-        let _ = std::fs::remove_file(&self.log.with_extension("log.tmp"));
+        let _ = std::fs::remove_file(self.log.with_extension("log.tmp"));
     }
 }
 
 /// A running WARP sidecar.
 ///
 /// `Drop` removes the config and the pid file. It cannot kill the child — `Drop` is not async and
-/// must not block — so an abandoned `RunningWarp` leaves a process holding a port and a config file
+/// must not block — so an abandoned `RunningSidecar` leaves a process holding a port and a config file
 /// on disk. That is the gap the actor's `Drop` (W-3) closes by calling [`Self::stop`]; the sweep at
 /// the next start-up closes it for the crash case. Both are named in [`SweepOutcome`].
 #[derive(Debug)]
-pub struct RunningWarp {
+pub struct RunningSidecar {
     child: Child,
-    paths: WarpRuntimePaths,
+    paths: SidecarRuntimePaths,
     port: u16,
     variant: String,
     log_task: Option<JoinHandle<()>>,
 }
 
-impl RunningWarp {
+impl RunningSidecar {
     /// Start the sidecar and wait until it is listening.
     ///
     /// The engine does **not** render: `launch` arrives ready (supplement D7). That is the whole
     /// reason this type can run two different binaries — it never learns whether the config it wrote
-    /// is a MASQUE account or an Xray `wireguard` outbound, and `WarpLaunch::engine` is the only
+    /// is a MASQUE account or an Xray `wireguard` outbound, and `SidecarLaunch::engine` is the only
     /// thing it knows about the choice, for the log line.
     ///
     /// Order of operations is load-bearing: reserve the port **before** touching the profile's
@@ -197,9 +197,9 @@ impl RunningWarp {
     /// failure sweeps only this attempted start's files.
     pub async fn start(
         binary: &Path,
-        launch: &super::spec::WarpLaunch,
+        launch: &crate::warp::spec::SidecarLaunch,
         port: u16,
-        paths: WarpRuntimePaths,
+        paths: SidecarRuntimePaths,
         cancellation: CancellationToken,
     ) -> Result<Self, PublicError> {
         // Reserve **before** writing to this profile's directory. A second actor can hit an already
@@ -227,7 +227,7 @@ impl RunningWarp {
                         .detail(error.to_string())
                     }
                 })?;
-        super::spec::write_config(&paths.config, launch)?;
+        crate::warp::spec::write_config(&paths.config, launch)?;
         // Keeping the reservation through config and log creation avoids taking a sidecar's port
         // while setup still has a failure path. Release immediately before spawn so the engine can
         // take it; the remaining bind race is handled by the child-start failure path.
@@ -260,7 +260,7 @@ impl RunningWarp {
         // (iteration 52, `ADR-0143`).
         crate::engine_env::without_proxy_environment(&mut command);
         command
-            // The **whole** argv, not `argv[1..]`: `WarpLaunch::argv` is `["run", …]`, where
+            // The **whole** argv, not `argv[1..]`: `SidecarLaunch::argv` is `["run", …]`, where
             // `argv[0]` is the engine's subcommand rather than the binary's own name (a renderer
             // never names the binary — the caller already chose it). Stripping the first token
             // therefore runs the renderer's flags at the root command, which has no `run`, and every
@@ -344,7 +344,7 @@ impl RunningWarp {
                     tracing::debug!(
                         target: "warp",
                         stream = "stderr",
-                        message = %super::redact::redact(&line)
+                        message = %crate::warp::redact::redact(&line)
                     );
                 }
             })
@@ -380,7 +380,7 @@ impl RunningWarp {
 
     /// The paths this sidecar owns, for the snapshot and for `doctor`.
     #[must_use]
-    pub const fn paths(&self) -> &WarpRuntimePaths {
+    pub const fn paths(&self) -> &SidecarRuntimePaths {
         &self.paths
     }
 
@@ -484,7 +484,7 @@ impl RunningWarp {
                     ErrorCode::ExternalProcessFailed,
                     format!("the WARP sidecar exited during startup: {status}"),
                 )
-                .detail(super::redact::redact(&tail)));
+                .detail(crate::warp::redact::redact(&tail)));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(PublicError::new(
@@ -493,8 +493,7 @@ impl RunningWarp {
                 )
                 .detail(format!(
                     "the process is running but nothing is listening; `nekotui warp doctor` shows \
-                     the last lines of {}",
-                    LOG_NAME
+                     the last lines of {LOG_NAME}"
                 )));
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -502,7 +501,7 @@ impl RunningWarp {
     }
 }
 
-impl Drop for RunningWarp {
+impl Drop for RunningSidecar {
     /// Remove the files. Deliberately **not** the child.
     ///
     /// An async `Drop` is impossible and a blocking one would stall the runtime on a keystroke, so
@@ -540,7 +539,7 @@ pub struct SweepOutcome {
 /// [`ErrorCode::IoError`] when the pid file exists but cannot be read as a pid, or when the identity
 /// query itself fails. A malformed pid file is an error rather than a silent sweep, because it means
 /// something wrote a file this subsystem owns and the user should know before it is overwritten.
-pub fn sweep_orphans(paths: &WarpRuntimePaths) -> Result<SweepOutcome, PublicError> {
+pub fn sweep_orphans(paths: &SidecarRuntimePaths) -> Result<SweepOutcome, PublicError> {
     let mut outcome = SweepOutcome::default();
     let removed_config = paths.config.exists();
     let _ = std::fs::remove_file(&paths.config);
@@ -559,8 +558,9 @@ pub fn sweep_orphans(paths: &WarpRuntimePaths) -> Result<SweepOutcome, PublicErr
         );
     };
     match neko_platform::ProcessIdentity::inspect(recorded.pid) {
-        // Gone: the record is stale, and the file goes with it.
-        Ok(None) => {}
+        // Gone, or the OS refused to tell us (e.g. `/bin/ps` is blocked): nothing to kill, and the
+        // file is swept. The port reservation on the next start is the real guard.
+        Ok(None) | Err(_) => {}
         // Present and identical: this is our own orphan from a crashed run.
         Ok(Some(live)) if live == recorded => {
             terminate(recorded.pid);
@@ -568,10 +568,6 @@ pub fn sweep_orphans(paths: &WarpRuntimePaths) -> Result<SweepOutcome, PublicErr
         }
         // Present but different: the pid was recycled. Not ours, so not touched.
         Ok(Some(_)) => outcome.left_foreign = true,
-        // The OS refused to tell us (e.g. `/bin/ps` is blocked). We cannot determine if this is
-        // our orphan, so we do not kill anything — the file is swept, and the port reservation
-        // on the next start is the real guard.
-        Err(_) => {}
     }
     paths.sweep();
     Ok(outcome)
@@ -582,7 +578,7 @@ pub fn sweep_orphans(paths: &WarpRuntimePaths) -> Result<SweepOutcome, PublicErr
 /// The start-up sweep of a per-profile installation (`ADR-0112`): the actor owns one sidecar per
 /// profile, so it cannot name the directories before it has read the catalogue — and a private key
 /// left behind by a crash must be removed before anything else happens, not after the first read. So
-/// the sweep walks the tree the writers use ([`WarpRuntimePaths::sidecar_dir`]) rather than a list
+/// the sweep walks the tree the writers use ([`SidecarRuntimePaths::sidecar_dir`]) rather than a list
 /// the caller has to keep in step with it.
 ///
 /// Three shapes are swept, because three have existed: the legacy root itself (one sidecar per
@@ -600,7 +596,7 @@ pub fn sweep_orphans(paths: &WarpRuntimePaths) -> Result<SweepOutcome, PublicErr
 /// error rather than a silent sweep, because something wrote a file this subsystem owns.
 pub fn sweep_all(root: impl AsRef<Path>) -> Result<SweepOutcome, PublicError> {
     let root = root.as_ref();
-    let mut outcome = sweep_orphans(&WarpRuntimePaths::under(root.to_path_buf()))?;
+    let mut outcome = sweep_orphans(&SidecarRuntimePaths::under(root.to_path_buf()))?;
     let sidecars = root.join("sidecars");
     let Ok(entries) = std::fs::read_dir(&sidecars) else {
         return Ok(outcome);
@@ -609,7 +605,7 @@ pub fn sweep_all(root: impl AsRef<Path>) -> Result<SweepOutcome, PublicError> {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let swept = sweep_orphans(&WarpRuntimePaths::under(entry.path()))?;
+        let swept = sweep_orphans(&SidecarRuntimePaths::under(entry.path()))?;
         outcome.killed_own |= swept.killed_own;
         outcome.left_foreign |= swept.left_foreign;
         outcome.removed_config |= swept.removed_config;
@@ -736,11 +732,13 @@ mod tests {
     use crate::warp::fake_engine;
     use crate::warp::profile::{WarpAttempt, WarpSecrets, WireGuardMaterial};
     use crate::warp::secret;
-    use crate::warp::spec::{WarpLaunch, render_for};
+    use crate::warp::spec::{SidecarLaunch, render_for};
     use crate::warp::variants::{WarpTransport, WarpVariant};
     use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount};
     use neko_domain::MasqueAccount;
-    use neko_domain::warp::WarpEngineKind;
+    use neko_domain::SidecarEngineKind;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     #[cfg(unix)]
     use std::time::Instant as StdInstant;
 
@@ -782,11 +780,11 @@ mod tests {
 
     /// A launch for `variant`, rendered the way the caller renders it.
     ///
-    /// `RunningWarp` no longer renders (supplement D7), so a test that wants a sidecar has to build
+    /// `RunningSidecar` no longer renders (supplement D7), so a test that wants a sidecar has to build
     /// its launch first — through `render_for`, with the secrets and the attempt, exactly as
-    /// `WarpService` does. A test that constructed a `WarpLaunch` by hand would be testing a launch
+    /// `WarpService` does. A test that constructed a `SidecarLaunch` by hand would be testing a launch
     /// no renderer ever produces.
-    fn launch(config: &Path, port: u16, variant: &WarpVariant) -> WarpLaunch {
+    fn launch(config: &Path, port: u16, variant: &WarpVariant) -> SidecarLaunch {
         let secrets = WarpSecrets::Masque(account());
         render_for(
             &secrets,
@@ -800,7 +798,7 @@ mod tests {
     }
 
     /// A free loopback port, released before use. The engine binds it in between, which is the same
-    /// race `RunningWarp::start` handles; a collision shows up as a clear `PortBusy` failure.
+    /// race `RunningSidecar::start` handles; a collision shows up as a clear `PortBusy` failure.
     #[cfg(unix)]
     fn free_port() -> u16 {
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -818,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn a_busy_port_does_not_sweep_the_existing_sidecar_files() {
         let dir = scratch("busy-preserves-owner");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         std::fs::create_dir_all(&paths.dir).expect("sidecar directory");
         std::fs::write(&paths.config, "live config sentinel").expect("seed config");
         std::fs::write(&paths.run_pid, "live pid sentinel").expect("seed pid record");
@@ -827,7 +825,7 @@ mod tests {
         let port = listener.local_addr().expect("listener address").port();
         let launch = launch(&paths.config, port, &h3());
 
-        let error = RunningWarp::start(
+        let error = RunningSidecar::start(
             Path::new("unused-engine"),
             &launch,
             port,
@@ -835,8 +833,7 @@ mod tests {
             CancellationToken::new(),
         )
         .await
-        .err()
-        .expect("a second owner must be refused before files are touched");
+        .expect_err("a second owner must be refused before files are touched");
 
         assert_eq!(error.code, ErrorCode::PortBusy);
         assert_eq!(
@@ -863,7 +860,7 @@ mod tests {
     /// without an inbound port, or no `-c` at all) fails the fake the way it would fail the real
     /// thing.
     ///
-    /// `exec` is load-bearing. Without it the shell is the process `RunningWarp` owns and `nc` is its
+    /// `exec` is load-bearing. Without it the shell is the process `RunningSidecar` owns and `nc` is its
     /// child, so stopping the sidecar kills the shell and **orphans the listener** — measured on this
     /// machine: after `/bin/kill -TERM` on the script, `lsof` still showed `nc` holding the port. A
     /// fake that leaks a port would make every later test in the file fail for a reason that has
@@ -892,9 +889,9 @@ mod tests {
         let dir = scratch("ready");
         let port = free_port();
         let binary = fake_engine(&dir, listener_script());
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
-        let running = RunningWarp::start(
+        let running = RunningSidecar::start(
             &binary,
             &launch,
             port,
@@ -920,7 +917,6 @@ mod tests {
             recorded.pid, child_pid,
             "the pid file names xray, not nekotui"
         );
-        use std::os::unix::fs::PermissionsExt as _;
         for path in [&paths.config, &paths.run_pid, &paths.log] {
             let mode = std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
             assert_eq!(
@@ -946,9 +942,9 @@ mod tests {
         let dir = scratch("exits");
         let port = free_port();
         let binary = fake_engine(&dir, "echo 'boom: no such key' >&2\nexit 1");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
-        let error = RunningWarp::start(
+        let error = RunningSidecar::start(
             &binary,
             &launch,
             port,
@@ -973,9 +969,9 @@ mod tests {
         let dir = scratch("dies");
         let port = free_port();
         let binary = fake_engine(&dir, listener_script());
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
-        let mut running = RunningWarp::start(
+        let mut running = RunningSidecar::start(
             &binary,
             &launch,
             port,
@@ -1008,7 +1004,7 @@ mod tests {
     #[test]
     fn a_pid_file_whose_identity_does_not_match_is_left_alone() {
         let dir = scratch("foreign");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         std::fs::create_dir_all(&paths.dir).expect("dir");
         std::fs::write(&paths.config, "{\"private_key\":\"secret\"}").expect("config");
 
@@ -1051,7 +1047,7 @@ mod tests {
     #[test]
     fn an_orphan_with_our_own_identity_is_terminated() {
         let dir = scratch("orphan");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         std::fs::create_dir_all(&paths.dir).expect("dir");
         std::fs::write(&paths.config, "{\"private_key\":\"secret\"}").expect("config");
 
@@ -1096,7 +1092,7 @@ mod tests {
     #[test]
     fn a_stale_pid_file_for_a_dead_process_is_swept_without_killing_anything() {
         let dir = scratch("stale");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         std::fs::create_dir_all(&paths.dir).expect("dir");
         std::fs::write(&paths.run_pid, "4294967295\tpid:4294967295").expect("pid file");
         let outcome = sweep_orphans(&paths).expect("sweep");
@@ -1109,7 +1105,7 @@ mod tests {
     #[test]
     fn a_malformed_pid_file_is_an_error_rather_than_a_silent_overwrite() {
         let dir = scratch("malformed");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         std::fs::create_dir_all(&paths.dir).expect("dir");
         std::fs::write(&paths.run_pid, "not a pid file at all").expect("pid file");
         let error = sweep_orphans(&paths).expect_err("malformed");
@@ -1124,9 +1120,9 @@ mod tests {
         let holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let port = holder.local_addr().expect("addr").port();
         let binary = fake_engine(&dir, listener_script());
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         let launch = launch(&paths.config, port, &h3());
-        let error = RunningWarp::start(
+        let error = RunningSidecar::start(
             &binary,
             &launch,
             port,
@@ -1176,11 +1172,11 @@ mod tests {
         let dir = scratch("cancelled");
         let port = free_port();
         let binary = fake_engine(&dir, listener_script());
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         let launch = launch(&paths.config, port, &h3());
-        let error = RunningWarp::start(&binary, &launch, port, paths.clone(), cancellation)
+        let error = RunningSidecar::start(&binary, &launch, port, paths.clone(), cancellation)
             .await
             .expect_err("cancelled");
         assert_eq!(error.code, ErrorCode::Cancelled);
@@ -1229,7 +1225,7 @@ mod tests {
             "the sidecar's log must not name one of the two engines: {LOG_NAME}"
         );
         let dir = scratch("log-name");
-        let paths = WarpRuntimePaths::under(dir.join("run"));
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
         assert_eq!(
             paths.log.file_name().and_then(|v| v.to_str()),
             Some(LOG_NAME)
@@ -1270,7 +1266,7 @@ mod tests {
         )
         .expect("render");
         assert_eq!(masque.label, "h3");
-        assert_eq!(masque.engine, WarpEngineKind::Xray);
+        assert_eq!(masque.engine, SidecarEngineKind::Xray);
 
         let wg = render_for(
             &wireguard,
@@ -1285,7 +1281,7 @@ mod tests {
         )
         .expect("render");
         assert_eq!(wg.label, "wg:162.159.195.1:2408");
-        assert_eq!(wg.engine, WarpEngineKind::Xray);
+        assert_eq!(wg.engine, SidecarEngineKind::Xray);
         // Both transports ride the same binary since `ADR-0203`; the configs are what differ.
         assert_eq!(wg.argv[0], "run");
         assert_eq!(masque.argv[0], "run");

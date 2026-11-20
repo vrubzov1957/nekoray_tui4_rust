@@ -20,10 +20,10 @@
 //! review comments is not.
 //!
 //! **The engine's config outlives nothing.** [`spec::write_config`] writes the private key to disk
-//! before the spawn, and [`engine::RunningWarp`] removes it on every exit including the error paths
+//! before the spawn, and [`engine::RunningSidecar`] removes it on every exit including the error paths
 //! (handbook §13.4).
 //!
-//! **`Up` is never claimed from a listening port.** [`engine::RunningWarp::wait_ready`] answers
+//! **`Up` is never claimed from a listening port.** [`engine::RunningSidecar::wait_ready`] answers
 //! "alive and bound"; [`probe::probe`] answers "tunnelled"; the phase that means `Up` requires both
 //! (rule §22.18, and the same discipline as `ADR-0037`/`0052`).
 //!
@@ -38,7 +38,6 @@
 
 pub mod account;
 pub mod decoy;
-pub mod engine;
 pub mod probe;
 pub mod profile;
 pub mod profile_store;
@@ -53,9 +52,6 @@ pub mod xray_wg;
 
 pub use account::AccountStore;
 pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy, noise_entries};
-pub use engine::{
-    LOG_NAME, RunningWarp, WarpRuntimePaths, ephemeral_loopback_port, sweep_all, sweep_orphans,
-};
 pub use probe::{parse_trace, probe};
 pub use profile::{
     MASQUE_DIAL_PORT, WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for, dial_endpoint,
@@ -65,7 +61,7 @@ pub use profile_store::ProfileStore;
 pub use redact::redact;
 pub use register::{RegisterOptions, register, register_wg};
 pub use sni::{DEFAULT_MASQUE_SNI, SniChoice, SniInputs, SniSource};
-pub use spec::{WarpLaunch, render_for};
+pub use spec::{SidecarLaunch, render_for};
 pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};
 pub use wgconf::{WgImport, WgRegistration};
 
@@ -75,7 +71,7 @@ pub use wgconf::{WgImport, WgRegistration};
 /// three test modules each needing a two-line wrapper is a wrapper that eventually gets inlined into
 /// a field assignment and bypasses whatever check it stood for.
 #[cfg(test)]
-fn secret(text: &str) -> neko_domain::SecretString {
+pub(crate) fn secret(text: &str) -> neko_domain::SecretString {
     neko_domain::SecretString::new(text)
 }
 
@@ -85,7 +81,7 @@ fn secret(text: &str) -> neko_domain::SecretString {
 /// lifecycle tests and by anything added later that has to start a process. It writes a shell (or
 /// batch) script, so it is portable to whatever shell the host has and needs no build step.
 #[cfg(test)]
-fn fake_engine(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+pub(crate) fn fake_engine(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(dir).expect("the fake engine's directory");
     let path = dir.join(if cfg!(windows) { "xray.cmd" } else { "xray" });
     let script = if cfg!(windows) {

@@ -15,7 +15,7 @@
 //! broken after release moves to `Unsupported` in a patch release, and nothing else changes.
 
 use crate::ids::ServerId;
-use crate::server::{ProtocolKind, RequiredBackend, SecretString, ServerSpec};
+use crate::server::{ProtocolKind, SecretString, ServerSpec};
 use serde::{Deserialize, Serialize};
 
 /// The user name every chain-related SOCKS credential carries (`CD-05`).
@@ -199,7 +199,11 @@ pub enum ChainBlock {
     /// `Mu` was refused because `usque` had no upstream dialler (`CD-25`, `S6`). The MASQUE node now
     /// runs through Xray's `sockopt.dialerProxy`, so the block has no state left to describe.
     Mu,
-    /// The node needs the Xray backend, which the chain's sing-box hop does not carry.
+    /// Kept for the vocabulary of a stored message; **never produced** since `ADR-0210`.
+    ///
+    /// An AUX that needs Xray used to be refused because the chain's sing-box hop did not carry it.
+    /// The node now runs as an Xray sidecar with its own `chain-hop` outbound (`sockopt.dialerProxy`),
+    /// so the block has no state left to describe — the same retirement `Mu` went through.
     XrayRequired,
     /// `WireGuard` through the Xray sidecar, when the `S3` spike shows `finalmask` and
     /// `sockopt.dialerProxy` do not work together on the pinned binary. Not produced yet: `S3`
@@ -230,23 +234,18 @@ impl ChainSupport {
 /// be made before its Primary is connected (`S-A`, `Q-09`).
 #[must_use]
 pub fn chain_support(aux: &ServerSpec, primary: Option<&ServerSpec>) -> ChainSupport {
-    chain_support_for(
-        aux.protocol(),
-        aux.required_backend(),
-        primary.map(ServerSpec::protocol),
-    )
+    chain_support_for(aux.protocol(), primary.map(ServerSpec::protocol))
 }
 
-/// The table itself, over the three facts it reads. Kept separate so each row is testable without
+/// The table itself, over the two facts it reads. Kept separate so each row is testable without
 /// building a full server specification.
-fn chain_support_for(
-    aux: ProtocolKind,
-    backend: RequiredBackend,
-    primary: Option<ProtocolKind>,
-) -> ChainSupport {
-    if backend == RequiredBackend::Xray {
-        return ChainSupport::Unsupported(ChainBlock::XrayRequired);
-    }
+///
+/// The backend is deliberately **not** one of the facts: an auxiliary that needs Xray runs as an
+/// Xray sidecar with its own chain hop (`ADR-0210`), and one that needs `sing-box-lx` runs as an lx
+/// sidecar (`ADR-0209`). Both reach the chain through their own `chain-hop` outbound, so the engine
+/// a node needs stopped being a reason to refuse it. Passing it here would only invite a table row
+/// that refuses a working engine.
+fn chain_support_for(aux: ProtocolKind, primary: Option<ProtocolKind>) -> ChainSupport {
     match aux {
         ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {
             if primary.is_some_and(is_quic_protocol) {
@@ -255,9 +254,10 @@ fn chain_support_for(
                 ChainSupport::Warned(ChainWarning::QuicInChain)
             }
         }
-        // `Wgx`, `Mu` and `Mx` are `Supported` here (`ADR-0203` §5): both WARP kinds dial their
-        // own hop through Xray's `sockopt.dialerProxy`. Whether `Wgx` stays so depended on `S3`,
-        // which the `WgDisabled` block describes if it fails; that block is not produced today.
+        // `Wgx`, `Mu`, `Mx` and `Awg` are `Supported` here (`ADR-0203`, `ADR-0209`): every sidecar
+        // kind dials its own hop through its engine's dialer — Xray's `sockopt.dialerProxy` for the
+        // WARP pair, an lx `detour` for AmneziaWG. Whether `Wgx` stays so depended on `S3`, which
+        // the `WgDisabled` block describes if it fails; that block is not produced today.
         _ => ChainSupport::Supported,
     }
 }
@@ -277,7 +277,8 @@ pub const fn is_quic_protocol(protocol: ProtocolKind) -> bool {
 mod tests {
     use super::*;
     use crate::server::{
-        Endpoint, ImportFormat, SourceKind, SourceMeta, TlsMode, TlsOptions, Transport, VlessSpec,
+        Endpoint, ImportFormat, RequiredBackend, SourceKind, SourceMeta, TlsMode, TlsOptions,
+        Transport, VlessSpec,
     };
 
     fn source() -> SourceMeta {
@@ -319,25 +320,26 @@ mod tests {
         );
     }
 
-    /// The Xray-only classification from `ServerSpec::required_backend` is the refusal, and the
-    /// table does not keep a second copy of it. Here it is driven by the real vision-udp443 flow.
+    /// An Xray-requiring node is **no longer** refused (`ADR-0210`): it runs as an Xray sidecar with
+    /// its own `chain-hop` outbound. The `XrayRequired` block is kept as vocabulary only.
+    ///
+    /// Here it is driven by the real vision-udp443 flow, which is still Xray-only (§H8).
     #[test]
-    fn a_node_that_needs_xray_is_refused_with_the_xray_reason() {
+    fn a_node_that_needs_xray_is_supported_through_a_chain() {
         let aux = vless(Some("xtls-rprx-vision-udp443"));
         assert_eq!(aux.required_backend(), RequiredBackend::Xray);
+        assert_eq!(chain_support(&aux, None), ChainSupport::Supported);
+        assert!(chain_support(&aux, None).is_usable());
         assert_eq!(
-            chain_support(&aux, None),
-            ChainSupport::Unsupported(ChainBlock::XrayRequired)
+            chain_support(&aux, Some(&vless(None))),
+            ChainSupport::Supported
         );
-        assert!(!chain_support(&aux, None).is_usable());
     }
 
     /// Row by row, over the facts the table reads. The rows below are the table in §4.5.
     #[test]
     fn each_row_of_the_table_gives_its_answer() {
         use ProtocolKind as P;
-        let sing = RequiredBackend::SingBox;
-        let xray = RequiredBackend::Xray;
 
         // Supported rows.
         for kind in [
@@ -347,9 +349,12 @@ mod tests {
             P::Shadowsocks,
             P::Socks,
             P::Wgx,
+            P::Awg,
+            P::Mu,
+            P::Mx,
         ] {
             assert_eq!(
-                chain_support_for(kind, sing, None),
+                chain_support_for(kind, None),
                 ChainSupport::Supported,
                 "{kind}"
             );
@@ -358,32 +363,16 @@ mod tests {
         // QUIC: a warning, and a stronger one over a QUIC Primary.
         for kind in [P::Hysteria2, P::Tuic] {
             assert_eq!(
-                chain_support_for(kind, sing, Some(P::Vless)),
+                chain_support_for(kind, Some(P::Vless)),
                 ChainSupport::Warned(ChainWarning::QuicInChain),
                 "{kind} over TCP primary"
             );
             assert_eq!(
-                chain_support_for(kind, sing, Some(P::Hysteria2)),
+                chain_support_for(kind, Some(P::Hysteria2)),
                 ChainSupport::Warned(ChainWarning::QuicOverQuic),
                 "{kind} over QUIC primary"
             );
         }
-
-        // MASQUE is chainable since ADR-0203: both the legacy `Mu` badge and `Mx` run through
-        // Xray's dialerProxy, so neither produces a block.
-        for kind in [P::Mu, P::Mx] {
-            assert_eq!(
-                chain_support_for(kind, sing, None),
-                ChainSupport::Supported,
-                "{kind}"
-            );
-        }
-
-        // Any node that needs Xray is refused, whatever its protocol.
-        assert_eq!(
-            chain_support_for(P::Vless, xray, None),
-            ChainSupport::Unsupported(ChainBlock::XrayRequired)
-        );
     }
 
     /// A QUIC primary warns only QUIC auxiliaries. A TCP auxiliary over a QUIC primary is not the
@@ -391,11 +380,7 @@ mod tests {
     #[test]
     fn a_quic_primary_does_not_warn_a_tcp_auxiliary() {
         assert_eq!(
-            chain_support_for(
-                ProtocolKind::Vless,
-                RequiredBackend::SingBox,
-                Some(ProtocolKind::Hysteria2)
-            ),
+            chain_support_for(ProtocolKind::Vless, Some(ProtocolKind::Hysteria2)),
             ChainSupport::Supported
         );
     }
@@ -460,6 +445,7 @@ mod tests {
             ProtocolKind::Shadowsocks,
             ProtocolKind::Socks,
             ProtocolKind::Wgx,
+            ProtocolKind::Awg,
             ProtocolKind::Mx,
             ProtocolKind::Mu,
         ] {
@@ -471,19 +457,11 @@ mod tests {
         // The escalation and the predicate agree: a QUIC AUX under a QUIC Primary is the over-QUIC
         // warning, and it is exactly the predicate that decides it.
         assert_eq!(
-            chain_support_for(
-                ProtocolKind::Tuic,
-                RequiredBackend::SingBox,
-                Some(ProtocolKind::Tuic)
-            ),
+            chain_support_for(ProtocolKind::Tuic, Some(ProtocolKind::Tuic)),
             ChainSupport::Warned(ChainWarning::QuicOverQuic)
         );
         assert_eq!(
-            chain_support_for(
-                ProtocolKind::Tuic,
-                RequiredBackend::SingBox,
-                Some(ProtocolKind::Vless)
-            ),
+            chain_support_for(ProtocolKind::Tuic, Some(ProtocolKind::Vless)),
             ChainSupport::Warned(ChainWarning::QuicInChain)
         );
     }

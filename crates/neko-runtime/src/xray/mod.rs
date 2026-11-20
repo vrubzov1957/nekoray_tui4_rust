@@ -1,6 +1,7 @@
+use crate::warp::SidecarLaunch;
 use neko_domain::{
-    Endpoint, ErrorCode, PublicError, ServerSpec, SocksSpec, SocksVersion, TlsMode, TlsOptions,
-    Transport,
+    ChainHop, Endpoint, ErrorCode, PublicError, ServerSpec, SidecarEngineKind, SocksSpec,
+    SocksVersion, TlsMode, TlsOptions, Transport,
 };
 use neko_platform::AppConfig;
 use serde_json::{Value, json};
@@ -117,11 +118,16 @@ pub(crate) struct RunningXray {
 }
 
 impl RunningXray {
+    /// Start Xray for `spec`, optionally with a chain hop on its own dial.
+    ///
+    /// `hop` is `Some` only where a node is measured **through** a chain (`CD-04`): the Primary's
+    /// path passes `None`, because a Primary that is itself chained would dial its own `chain-in`.
     pub(crate) async fn start(
         info: &XrayInfo,
         runtime_dir: &Path,
         spec: &ServerSpec,
         cancellation: CancellationToken,
+        hop: Option<&ChainHop>,
     ) -> Result<Self, PublicError> {
         if cancellation.is_cancelled() {
             return Err(PublicError::new(
@@ -134,8 +140,8 @@ impl RunningXray {
         let reservation = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .map_err(io_error)?;
         let socks_port = reservation.local_addr().map_err(io_error)?.port();
-        let semantic_hash = semantic_hash(spec)?;
-        let config = generate_config(spec, socks_port)?;
+        let semantic_hash = semantic_hash(spec, hop)?;
+        let config = generate_config(spec, socks_port, hop)?;
         let config_path =
             runtime_dir.join(format!("xray-{}-{socks_port}.json", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&config).map_err(|error| {
@@ -216,8 +222,8 @@ impl RunningXray {
         self.socks_port
     }
 
-    pub(crate) fn matches(&self, spec: &ServerSpec) -> bool {
-        semantic_hash(spec).is_ok_and(|value| value == self.semantic_hash)
+    pub(crate) fn matches(&self, spec: &ServerSpec, hop: Option<&ChainHop>) -> bool {
+        semantic_hash(spec, hop).is_ok_and(|value| value == self.semantic_hash)
     }
 
     pub(crate) fn poll_exit(&mut self) -> Result<Option<String>, PublicError> {
@@ -302,6 +308,7 @@ impl RunningXray {
     }
 }
 
+#[must_use]
 pub fn synthetic_socks_spec(spec: &ServerSpec, port: u16) -> ServerSpec {
     ServerSpec::Socks(SocksSpec {
         endpoint: Endpoint {
@@ -356,8 +363,33 @@ async fn validate_config(binary: &Path, config_path: &Path) -> Result<(), Public
     .detail(redact(detail.trim())))
 }
 
-fn generate_config(spec: &ServerSpec, socks_port: u16) -> Result<Value, PublicError> {
-    let outbound = outbound(spec)?;
+// The sidecar's hop tag is the plan's (`ADR-0210`): one spelling for the Primary's `dialerProxy` and
+// the AUX sidecar's, so the two cannot drift into different names for the same outbound.
+use crate::chain::CHAIN_HOP_TAG;
+
+fn generate_config(
+    spec: &ServerSpec,
+    socks_port: u16,
+    hop: Option<&ChainHop>,
+) -> Result<Value, PublicError> {
+    let mut outbound = outbound(spec)?;
+    let mut outbounds = vec![outbound.clone()];
+    if let Some(hop) = hop {
+        // Xray's own chaining: the outbound dials its **transport** through another outbound. It is
+        // the same mechanism the Primary's WARP rows already use (`ADR-0203`), and it is measured for
+        // XHTTP as well as for VLESS/REALITY (`ADR-0210` H1).
+        //
+        // The hop is `chain_hop_xray`, not a hand-written object: Xray names SOCKS credentials
+        // `servers[].users[]`, and a second spelling here is how the Primary's `chain-in` came to
+        // reject every chained Xray AUX with an unauthenticated handshake. One builder for both
+        // engines means the two cannot disagree about the shape `chain-in` expects.
+        outbound["streamSettings"]["sockopt"]["dialerProxy"] = json!(CHAIN_HOP_TAG);
+        outbounds[0] = outbound;
+        outbounds.push(crate::chain::chain_hop_xray(
+            hop.port,
+            hop.password.expose(),
+        ));
+    }
     Ok(json!({
         "log": {"loglevel": "warning"},
         "inbounds": [{
@@ -367,8 +399,49 @@ fn generate_config(spec: &ServerSpec, socks_port: u16) -> Result<Value, PublicEr
             "tag": "nekotui-in",
             "settings": {"auth": "noauth", "udp": true, "ip": "127.0.0.1"}
         }],
-        "outbounds": [outbound]
+        "outbounds": outbounds,
+        "routing": {"rules": [{"type": "field", "inboundTag": ["nekotui-in"], "outboundTag": "proxy"}]}
     }))
+}
+
+/// Render an ordinary node as a **sidecar** the plan dials on loopback (`ADR-0210`).
+///
+/// This is the same config the Primary path builds — [`generate_config`] — plus exactly one thing: a
+/// chain hop. Keeping it one function is what makes an AUX Xray node and a Primary Xray node
+/// impossible to render differently by accident; the only difference chain mode asks for is where the
+/// server connection is dialled.
+///
+/// `config_path` is written into the argv rather than into the JSON: the engine takes `-config`, and
+/// the caller owns the path because it owns the per-node directory.
+///
+/// # Errors
+///
+/// [`crate::xray::outbound`]'s refusal for a node Xray cannot represent losslessly.
+pub(crate) fn sidecar_config(
+    spec: &ServerSpec,
+    port: u16,
+    config_path: &std::path::Path,
+    hop: Option<&ChainHop>,
+) -> Result<SidecarLaunch, PublicError> {
+    let config = generate_config(spec, port, hop)?;
+    let config_json = serde_json::to_string_pretty(&config).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "cannot serialise the Xray sidecar config",
+        )
+        .detail(error.to_string())
+    })?;
+    let endpoint = spec.endpoint();
+    Ok(SidecarLaunch {
+        config_json,
+        argv: vec![
+            "run".to_owned(),
+            "-config".to_owned(),
+            config_path.display().to_string(),
+        ],
+        label: format!("xray:{}:{}", endpoint.host, endpoint.port),
+        engine: SidecarEngineKind::Xray,
+    })
 }
 
 fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
@@ -460,12 +533,13 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
                 spec.protocol()
             )));
         }
-        // A WARP node is never rendered by this *plan* builder: `required_backend()` answers
-        // `SingBox`, because the plan's outbound is an ordinary SOCKS dial to the sidecar and the
-        // sidecar — `xray` itself for both transports since `ADR-0203` — is launched by the WARP
-        // subsystem, not by the plan (`ADR-0113`). The arm exists because the match is total, and it
-        // refuses rather than emits a config that would dial Cloudflare from this process.
-        ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
+        // A sidecar node is never rendered by this *plan* builder: the plan's outbound is an
+        // ordinary SOCKS dial to the sidecar and the sidecar — `xray` itself for both WARP
+        // transports since `ADR-0203`, `sing-box-lx` for AmneziaWG since `ADR-0209` — is launched by
+        // the sidecar subsystem, not by the plan (`ADR-0113`). The arm exists because the match is
+        // total, and it refuses rather than emits a config that would dial Cloudflare from this
+        // process.
+        ServerSpec::Wgx(_) | ServerSpec::Awg(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
             return Err(unsupported(format!(
                 "protocol {} is built by its own sidecar, not by the Xray plan",
                 spec.protocol()
@@ -613,14 +687,20 @@ fn append_tls_fields(options: &mut Value, tls: &TlsOptions) {
     }
 }
 
-fn semantic_hash(spec: &ServerSpec) -> Result<String, PublicError> {
-    let bytes = serde_json::to_vec(spec).map_err(|error| {
-        PublicError::new(
-            ErrorCode::Internal,
-            "failed to hash Xray server specification",
-        )
-        .detail(error.to_string())
-    })?;
+/// The identity of a generated config: the spec **and** the hop.
+///
+/// The hop is part of it because two configs that differ only in which `chain-in` they dial are two
+/// different processes; reusing one for the other would leave an AUX measuring through a listener the
+/// Primary no longer holds (`CD-24`).
+fn semantic_hash(spec: &ServerSpec, hop: Option<&ChainHop>) -> Result<String, PublicError> {
+    let bytes = serde_json::to_vec(&(spec, hop.map(|hop| (hop.port, hop.password.expose()))))
+        .map_err(|error| {
+            PublicError::new(
+                ErrorCode::Internal,
+                "failed to hash Xray server specification",
+            )
+            .detail(error.to_string())
+        })?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
@@ -676,7 +756,7 @@ mod tests {
             packet_encoding: None,
             source: source(),
         });
-        let config = generate_config(&spec, 10809).unwrap();
+        let config = generate_config(&spec, 10809, None).unwrap();
         assert_eq!(config["inbounds"][0]["listen"], "127.0.0.1");
         assert_eq!(config["inbounds"][0]["port"], 10809);
         assert_eq!(config["outbounds"][0]["protocol"], "vless");
@@ -715,7 +795,8 @@ mod tests {
     /// and the engine is the authority on which spellings it will take.
     #[test]
     fn an_xray_tls_block_never_carries_the_removed_allow_insecure_key() {
-        let config = generate_config(&tls_vless(false), 10809).expect("a verifiable node renders");
+        let config =
+            generate_config(&tls_vless(false), 10809, None).expect("a verifiable node renders");
         let settings = &config["outbounds"][0]["streamSettings"];
         assert_eq!(settings["security"], "tls");
         let tls = &settings["tlsSettings"];
@@ -728,13 +809,48 @@ mod tests {
         assert_eq!(tls["alpn"], json!(["h2", "http/1.1"]));
     }
 
+    /// A chained Xray sidecar must name its hop credentials the way Xray does — `servers[].users[]`.
+    ///
+    /// This is the regression that made every `vlessx`/`trojanx` chain test fail in 0–1 ms: the hop
+    /// was written as `settings.auth.{user,pass}`, which Xray ignores, so its SOCKS client reached
+    /// the Primary's `chain-in` unauthenticated and the handshake was rejected before `test_server`
+    /// ran. The assertion is on the shape rather than on a rendered string, so a second spelling
+    /// cannot creep back in unnoticed.
+    #[test]
+    fn a_chained_xray_sidecar_names_its_hop_credentials_as_servers_users() {
+        let hop = ChainHop {
+            port: 7799,
+            password: SecretString::new("session-secret"),
+            epoch: 1,
+        };
+        let config = generate_config(&tls_vless(false), 10809, Some(&hop))
+            .expect("a chained TLS node renders");
+        // The proxy outbound dials through the hop tag, and the hop is the second outbound.
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"],
+            json!(CHAIN_HOP_TAG)
+        );
+        let hop_outbound = &config["outbounds"][1];
+        assert_eq!(hop_outbound["protocol"], "socks");
+        let server = &hop_outbound["settings"]["servers"][0];
+        assert_eq!(server["address"], "127.0.0.1");
+        assert_eq!(server["port"], 7799);
+        assert_eq!(server["users"][0]["user"], neko_domain::CHAIN_USER);
+        assert_eq!(server["users"][0]["pass"], "session-secret");
+        // The ignored spelling must be absent: an `auth` object here is an unauthenticated hop.
+        assert!(
+            hop_outbound["settings"].get("auth").is_none(),
+            "Xray does not read `settings.auth`: {hop_outbound}"
+        );
+    }
+
     /// `allowInsecure` has no Xray equivalent, so the node is refused **by name** rather than handed
     /// to the engine as a config it will reject at start. The message must carry both the removed
     /// key and the replacement the engine itself names (`ADR-0094`: a refusal whose reason is not in
     /// the text is the defect).
     #[test]
     fn an_insecure_xray_node_is_refused_with_the_removed_key_and_the_replacement() {
-        let error = generate_config(&tls_vless(true), 10809)
+        let error = generate_config(&tls_vless(true), 10809, None)
             .expect_err("Xray 26 cannot disable certificate verification");
         assert_eq!(error.code, ErrorCode::UnsupportedProtocol);
         let text = format!("{} {}", error.message, error.detail.unwrap_or_default());

@@ -8,8 +8,8 @@
 #
 # The staged directory carries everything the application needs at runtime: `nekotui`,
 # `nekotuid`, the Windows TUN helper and the windowless service daemon (`nekotuid-background`)
-# on Windows, and the digest-verified sing-box + Xray pair in `bin/` (Xray is also the WARP engine for
-# both transports, `ADR-0203`). Cross-compiling to another OS needs a real toolchain, so that stays on
+# on Windows, and the digest-verified sing-box + Xray + sing-box-lx trio in `bin/` (Xray is also the
+# WARP engine for both transports, `ADR-0203`; lx is the AmneziaWG engine only, `ADR-0209`). Cross-compiling to another OS needs a real toolchain, so that stays on
 # `just package-target <rust-triple>`.
 set -eu
 

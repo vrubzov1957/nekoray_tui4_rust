@@ -28,6 +28,7 @@ esac
 ui="$dir/nekotui$exe"
 daemon="$dir/nekotuid$exe"
 sing_box="$dir/bin/sing-box$exe"
+sing_box_lx="$dir/bin/sing-box-lx$exe"
 xray="$dir/bin/xray$exe"
 
 if [ ! -d "$dir" ]; then
@@ -35,7 +36,7 @@ if [ ! -d "$dir" ]; then
     echo "run: just package" >&2
     exit 1
 fi
-for required in "$ui" "$daemon" "$sing_box" "$xray"; do
+for required in "$ui" "$daemon" "$sing_box" "$sing_box_lx" "$xray"; do
     if [ ! -f "$required" ]; then
         echo "staged bundle is incomplete: missing $required" >&2
         echo "run: just package" >&2
@@ -77,6 +78,7 @@ fi
 # for the child.
 unset NEKOTUI_HOME || true
 export NEKOTUI_SING_BOX="$sing_box"
+export NEKOTUI_SING_BOX_LX="$sing_box_lx"
 export NEKOTUI_XRAY="$xray"
 
 # The packaged daemon needs no launcher wrapper: it is a sibling of `nekotui`, it discovers the

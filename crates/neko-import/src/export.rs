@@ -228,7 +228,11 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         // profile's key, and the key is deliberately not in the spec (§22.11). `y`/`Y` therefore
         // copy nothing for such a row, which is exactly what `ADR-0037` requires — a capability is
         // not drawn when it is not there (`ADR-0113`).
-        ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => None,
+        // An AmneziaWG node has no share-link grammar that carries its obfuscation: the
+        // `wireguard://` form would keep the keys and silently drop `Jc`/`S*`/`H*`, producing a link
+        // that imports as a tunnel which never comes up. The projection that *is* lossless is the
+        // `.conf` ([`neko_domain::AwgSpec::to_awg_conf`]), which is what the details window copies.
+        ServerSpec::Awg(_) | ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => None,
     }
 }
 

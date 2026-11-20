@@ -1,0 +1,44 @@
+version = "1.14.4-lx.35"
+source_repository = "https://github.com/Leadaxe/sing-box-lx"
+github_repository = "Leadaxe/sing-box-lx"
+license = "GPL-3.0-or-later"
+
+# The downstream `sing-box` build this product carries **in addition to** stock sing-box (`ADR-0209`).
+#
+# It is used for exactly one thing: a `wireguard` **endpoint** that carries AmneziaWG's obfuscation
+# (`Jc/Jmin/Jmax`, `S1…S4`, `H1…H4`, the 3.x fields). Stock sing-box 1.14.4 has no such endpoint and
+# Xray's `wireguard` outbound has no field for it, so neither can run an AWG node; the fork can.
+#
+# Each `sha256` is the GitHub release API's own `digest` for that asset, so a pin does not depend on
+# the API answering. The release archive wraps the binary in a versioned directory
+# (`sing-box-1.14.4-lx.35-<os>-<arch>/sing-box`), hence the `/<binary>` member suffix.
+
+[target.x86_64-unknown-linux-gnu]
+url = "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.4-lx.35/sing-box-1.14.4-lx.35-linux-amd64.tar.gz"
+sha256 = "dfdc958f96c7dba32a43dc3e32dc5a093334c4802e3a4fefa09e4c9fde4f2d53"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.aarch64-unknown-linux-gnu]
+url = "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.4-lx.35/sing-box-1.14.4-lx.35-linux-arm64.tar.gz"
+sha256 = "f9343bb181f1a66e1678595329bd98a4de2c50a6968d7b7cb04b10031d776c3e"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.x86_64-apple-darwin]
+url = "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.4-lx.35/sing-box-1.14.4-lx.35-darwin-amd64.tar.gz"
+sha256 = "83d1f9ccb10016d7497083391283c66ca558e226111382440dd6f7e2e0c3dfae"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.aarch64-apple-darwin]
+url = "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.4-lx.35/sing-box-1.14.4-lx.35-darwin-arm64.tar.gz"
+sha256 = "a4d6f4827015acb3a4e7bb3408066b895bdccc47000d0603e3ea8d19da5768a5"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.x86_64-pc-windows-msvc]
+url = "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.4-lx.35/sing-box-1.14.4-lx.35-windows-amd64.zip"
+sha256 = "3645e69677f69a69358860bb971dacece75758258f53ad8bdff659e0413f92d7"
+archive = "zip"
+member = "/sing-box.exe"

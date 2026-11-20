@@ -55,6 +55,7 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             // the distinction, and the column reads this straight off `ProtocolKind` — the same match
             // that paints a VLESS row, with no branch anywhere about where the node came from.
             neko_domain::ProtocolKind::Wgx
+            | neko_domain::ProtocolKind::Awg
             | neko_domain::ProtocolKind::Mx
             | neko_domain::ProtocolKind::Mu => Style::default().fg(theme::BROWN),
             _ => Style::default().fg(theme::YELLOW),
@@ -399,8 +400,12 @@ fn test_outcome_display(outcome: Option<neko_domain::TestOutcome>) -> (String, S
 
 fn protocol_badge(server: &neko_domain::ServerSummary) -> String {
     let mut label = server.protocol.to_string();
-    if server.required_backend == neko_domain::RequiredBackend::Xray {
-        label.push('x');
+    // The suffix names the **engine**, not the protocol (`ADR-0209`): `x` for the Xray sidecar,
+    // `l` for the `sing-box-lx` build. `AWG` + `l` is the badge the maintainer asked for.
+    match server.required_backend {
+        neko_domain::RequiredBackend::SingBox => {}
+        neko_domain::RequiredBackend::Xray => label.push('x'),
+        neko_domain::RequiredBackend::SingBoxLx => label.push('l'),
     }
     label
 }

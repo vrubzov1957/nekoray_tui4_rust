@@ -3298,6 +3298,9 @@ fn perform_action(
                 let body = server_details::format(&details);
                 let amnezia_conf = match &details.spec {
                     neko_domain::ServerSpec::Wgx(node) => Some(node.to_amnezia_wg_conf()),
+                    // An AWG node's lossless export is its `.conf` too (`ADR-0209`); the action's
+                    // hint and the clipboard secret handling are the same ones (`ADR-0206`).
+                    neko_domain::ServerSpec::Awg(node) => Some(node.to_awg_conf()),
                     _ => None,
                 };
                 state.modal = Some(ModalState::ServerDetails {

@@ -381,11 +381,11 @@ impl AppPaths {
         self.data_dir.join("warp")
     }
 
-    /// The sidecar's log file name, shared with `neko-runtime::warp::engine::LOG_NAME`.
+    /// The sidecar's log file name, shared with `neko-runtime::sidecar::process::LOG_NAME`.
     ///
     /// Engine-neutral, and duplicated in the runtime crate rather than imported because
     /// `neko-platform` does not depend on it. The two are pinned to each other by a test in
-    /// `neko-runtime::warp::engine`; see [`AppPaths::warp_sidecar_log_file`] for why the name is not
+    /// `neko-runtime::sidecar::process`; see [`AppPaths::warp_sidecar_log_file`] for why the name is not
     /// the engine's own.
     pub const WARP_SIDECAR_LOG_NAME: &str = "engine.log";
 
@@ -448,7 +448,7 @@ impl AppPaths {
     ///
     /// A pid *and* a start identity, not a pid alone — an operating system recycles pids, and a
     /// file that carried only the number would let a start-up sweep kill whatever now holds it.
-    /// Written by `neko-runtime::warp::engine` and read only by the same module's reconciliation.
+    /// Written by `neko-runtime::sidecar::process` and read only by the same module's reconciliation.
     #[must_use]
     pub fn warp_run_pid_file(&self) -> PathBuf {
         self.warp_runtime_dir().join("run.pid")
@@ -458,11 +458,11 @@ impl AppPaths {
     ///
     /// Deliberately **not** the main journal: the engine can echo a token from a failed handshake,
     /// and the main journal is copied around by diagnostics and support bundles in a way this file is
-    /// not. `neko-runtime::warp::engine` redacts every line on the way in (handbook §15.1).
+    /// not. `neko-runtime::sidecar::process` redacts every line on the way in (handbook §15.1).
     ///
     /// Named for the **sidecar**, not for the binary: the engine is `xray` for both transports since
     /// `ADR-0203`, and a name tied to one engine would outlive it. The name is a const here and in
-    /// `neko-runtime::warp::engine::LOG_NAME` rather than a string literal in both, because the two
+    /// `neko-runtime::sidecar::process::LOG_NAME` rather than a string literal in both, because the two
     /// paths must agree and a disagreement is a diagnostic that cannot find its log.
     ///
     /// Handbook §8.4 named the file after the engine of that time; the rename is a deliberate,
