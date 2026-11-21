@@ -73,6 +73,43 @@ pub struct CatalogSnapshot {
     pub revision: u64,
     pub total: usize,
     pub rows: Vec<ServerSummary>,
+    /// What the admitted WARP sessions are, as opposed to what the rows last measured (`ADR-0219`).
+    ///
+    /// A separate list rather than fields on [`ServerSummary`]: these facts describe a running
+    /// process, not a stored row — they cannot be patched with an `update_rev`, must not be written by
+    /// a test, and must disappear when the session does. `serde(default)` keeps an older peer's
+    /// payload readable as "nothing is connected".
+    #[serde(default)]
+    pub live: Vec<ServerLive>,
+}
+
+/// One admitted WARP session's own facts (`ADR-0219`).
+///
+/// `via` is the attempt that admitted the sidecar — `wg:<address>:<port>` for `WireGuard`, `h2`/`h3`
+/// for MASQUE — and `colo` is the edge that answered the admission trace. Both are in-memory only:
+/// the row's persisted `colo` remains "the last measurement on the configured endpoint", and a
+/// reader that showed only that value could describe an endpoint the session never dialled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerLive {
+    pub server_id: ServerId,
+    /// The attempt label of the admitted sidecar (`WarpAttempt::label`).
+    pub via: String,
+    /// `colo=` from the admission (or latest supervisor) trace, when the body carried one.
+    pub colo: Option<String>,
+}
+
+impl ServerLive {
+    /// The concrete `(host, port)` a `WireGuard` session dialled, parsed out of [`Self::via`].
+    ///
+    /// `None` for MASQUE (`h2`/`h3`), whose pinned endpoint is already the row's address, and for any
+    /// label this build does not recognise. The split is on the **last** colon, so an `IPv6` literal
+    /// (`wg:[2606:…]:2408`) keeps its brackets and every colon before the port.
+    #[must_use]
+    pub fn wireguard_endpoint(&self) -> Option<(&str, u16)> {
+        let rest = self.via.strip_prefix("wg:")?;
+        let (host, port) = rest.rsplit_once(':')?;
+        Some((host, port.parse().ok()?))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

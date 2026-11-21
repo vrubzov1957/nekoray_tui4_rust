@@ -135,14 +135,26 @@ impl std::fmt::Debug for WarpEngineContext {
 /// A command sent to the actor. Private: the handle's methods are the vocabulary.
 ///
 /// A live sidecar, as the supervisor needs to see it: its node id, the loopback port it listens on,
-/// and whether the liveness question must demand Cloudflare's `warp=on|plus` answer (`ADR-0154`).
+/// whether the liveness question must demand Cloudflare's `warp=on|plus` answer (`ADR-0154`), and
+/// the session facts the interface shows (`ADR-0219`).
 ///
-/// A named alias rather than a bare triple, because the same three fields are spelled in the
-/// actor's reply, in the handle's future and in the supervisor's destructuring — and a tuple written
-/// out three times is a tuple three places have to agree about. The third field is on the record
+/// A named struct rather than a bare tuple, because the same fields are spelled in the actor's
+/// reply, in the handle's future and in the supervisor's destructuring — and a tuple written out
+/// three times is a tuple three places have to agree about. `requires_warp_probe` is on the record
 /// rather than re-derived by the caller for the same reason: the question that **admitted** this
 /// sidecar and the question that later **judges** it have to be one question.
-pub type LiveSidecarPorts = Vec<(String, u16, bool)>;
+#[derive(Debug, Clone)]
+pub struct LiveSidecar {
+    pub key: String,
+    pub port: u16,
+    pub requires_warp_probe: bool,
+    /// The attempt that admitted this sidecar — `wg:<address>:<port>`, `h2` or `h3`.
+    pub via: String,
+    /// `colo=` from the admission trace, when Cloudflare answered one.
+    pub colo: Option<String>,
+}
+
+pub type LiveSidecarPorts = Vec<LiveSidecar>;
 
 /// Every command **names a node** (`key` is its id), because the actor owns one sidecar per node
 /// rather than one per installation. The port does **not** travel with the command: since `ADR-0118`
@@ -452,6 +464,13 @@ struct Live {
     /// Whether this sidecar must answer Cloudflare's `warp=on|plus` question. A plain `WireGuard`
     /// link is only asked whether traffic still passes (`ADR-0154`).
     requires_warp_probe: bool,
+    /// The attempt that admitted this sidecar, kept for the live overlay (`ADR-0219`).
+    ///
+    /// It is the answer to "through which endpoint is this session working", which the saved row
+    /// cannot give: the start loop may have fallen back past the saved endpoint.
+    via: String,
+    /// `colo=` from the admission trace, when the body carried one. The supervisor refreshes it.
+    colo: Option<String>,
 }
 
 /// What [`Actor::new`] does about the WARP runtime directory before it takes its first command.
@@ -891,6 +910,8 @@ impl Actor {
                     spec: wanted,
                     epoch: hop.map(|hop| hop.epoch),
                     requires_warp_probe: false,
+                    via: label.clone(),
+                    colo: None,
                 },
             );
             tracing::info!(target: "warp", node = %key, variant = %label, port, "the sidecar is up");
@@ -908,6 +929,8 @@ impl Actor {
                     spec: wanted,
                     epoch: hop.map(|hop| hop.epoch),
                     requires_warp_probe: false,
+                    via: label.clone(),
+                    colo: None,
                 },
             );
             tracing::info!(target: "warp", node = %key, variant = %label, port, "the sidecar is up");
@@ -1114,9 +1137,13 @@ impl Actor {
                         // For MASQUE this probe is also the key-pin check (`ADR-0203`): the handshake
                         // only completes against the pinned endpoint key, so `warp=on` is a statement
                         // that both the name and the pin held.
-                        let (carrying, verdict) = if requires_warp_probe {
+                        let (carrying, verdict, colo) = if requires_warp_probe {
                             let report = probe(&label, socks, now_ms()).await;
-                            (report.is_success(), report.verdict.as_str().to_owned())
+                            (
+                                report.is_success(),
+                                report.verdict.as_str().to_owned(),
+                                report.colo,
+                            )
                         } else {
                             let report = neko_runtime::upstream::probe(socks).await;
                             (
@@ -1124,6 +1151,7 @@ impl Actor {
                                 report
                                     .detail
                                     .unwrap_or_else(|| "the upstream did not answer".to_owned()),
+                                None,
                             )
                         };
                         if carrying {
@@ -1137,11 +1165,13 @@ impl Actor {
                                 key.to_owned(),
                                 Live {
                                     process: running,
-                                    variant: label,
+                                    variant: label.clone(),
                                     port,
                                     spec: wanted.to_owned(),
                                     epoch: hop.map(|hop| hop.epoch),
                                     requires_warp_probe,
+                                    via: label,
+                                    colo,
                                 },
                             );
                             tracing::info!(target: "warp", node = %key, variant = %self.running[key].variant, port, sni = %sni, "the sidecar is up");
@@ -1210,7 +1240,13 @@ impl Actor {
             if let Some(running) = self.running.get_mut(key)
                 && matches!(running.process.poll_exit(), Ok(None))
             {
-                live.push((key.clone(), running.port, running.requires_warp_probe));
+                live.push(LiveSidecar {
+                    key: key.clone(),
+                    port: running.port,
+                    requires_warp_probe: running.requires_warp_probe,
+                    via: running.via.clone(),
+                    colo: running.colo.clone(),
+                });
             }
         }
         live

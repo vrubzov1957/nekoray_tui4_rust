@@ -89,7 +89,7 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             Cell::from(marker),
             Cell::from(format!("{:>4}", projected + 1)),
             Cell::from(Line::from(Span::styled(protocol_badge(s), proto_style))),
-            Cell::from(format!("{}:{}", s.address, s.port)),
+            Cell::from(address_cell(s, state.live.get(&s.id))),
             Cell::from(stable_table_display_name(
                 s.name.as_ref(),
                 s.geo_country_code.as_deref(),
@@ -100,11 +100,17 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             cells.push(Cell::from(Line::from(Span::styled(badge, badge_style))));
         }
         if show_badge {
-            let unwanted = s
-                .colo
-                .as_deref()
-                .is_some_and(|code| state.colo_is_unwanted(code));
-            let (colo, colo_style) = colo_cell(s.colo.as_deref(), unwanted);
+            // A connected session outranks the row's last measurement: the cell is about **this**
+            // tunnel, and the saved code can name a different edge (`ADR-0219`). Bold is the whole
+            // "live" marker — the column is four cells wide and a second glyph would cost a code.
+            let (shown, is_live) = session_colo(s.colo.as_deref(), state.live.get(&s.id));
+            let unwanted = shown.is_some_and(|code| state.colo_is_unwanted(code));
+            let (colo, colo_style) = colo_cell(shown, unwanted);
+            let colo_style = if is_live {
+                colo_style.add_modifier(Modifier::BOLD)
+            } else {
+                colo_style
+            };
             cells.push(Cell::from(Line::from(Span::styled(colo, colo_style))));
         }
         cells.push(Cell::from(Line::from(Span::styled(result, result_style))));
@@ -715,6 +721,41 @@ fn colo_cell(colo: Option<&str>, unwanted: bool) -> (String, Style) {
     };
     (code, style)
 }
+/// Which colo the cell shows, and whether it came from the live session.
+///
+/// The live answer wins whenever the admission trace gave one; a session whose trace omitted `colo`
+/// does not erase the persisted measurement, because "not answered now" is not "never measured"
+/// (`ADR-0219`).
+fn session_colo<'a>(
+    measured: Option<&'a str>,
+    live: Option<&'a neko_domain::ServerLive>,
+) -> (Option<&'a str>, bool) {
+    match live.and_then(|entry| entry.colo.as_deref()) {
+        Some(code) => (Some(code), true),
+        None => (measured, false),
+    }
+}
+
+/// The address cell: the saved endpoint, or the one the live session actually dialled.
+///
+/// A WireGuard sidecar can fall back past the saved endpoint (`attempts_for`), and a row that kept
+/// showing only the saved value made the user compare a table against a tunnel that was on another
+/// address. The live value wins while the session exists, with a trailing `~` only when it **differs**
+/// from the saved one: an unchanged address stays byte-for-byte what it was, and the marker never
+/// appears on a row without a session. MASQUE (`h2`/`h3`) has no address in its label because it is
+/// pinned to the row's own endpoint, so the saved value is already the answer.
+fn address_cell(
+    summary: &neko_domain::ServerSummary,
+    live: Option<&neko_domain::ServerLive>,
+) -> String {
+    if let Some((host, port)) = live.and_then(neko_domain::ServerLive::wireguard_endpoint)
+        && (host != summary.address.as_ref() || port != summary.port)
+    {
+        return format!("{host}:{port}~");
+    }
+    format!("{}:{}", summary.address, summary.port)
+}
+
 fn human_bytes(v: u64) -> String {
     if v >= 1_073_741_824 {
         format!("{:.1}G", v as f64 / 1_073_741_824.0)
@@ -730,13 +771,13 @@ fn human_bytes(v: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        chain_marker, colo_cell, protocol_badge, responsive_widths, service_badge_display,
-        stable_table_display_name, stable_table_name, test_result_display,
-        visible_projection_range,
+        address_cell, chain_marker, colo_cell, protocol_badge, responsive_widths,
+        service_badge_display, session_colo, stable_table_display_name, stable_table_name,
+        test_result_display, visible_projection_range,
     };
     use crate::theme;
     use neko_domain::{
-        GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
+        GroupId, ProtocolKind, RequiredBackend, ServerId, ServerLive, ServerSummary, TestStatus,
         ZapretTestDegree,
     };
     use std::sync::Arc;
@@ -809,6 +850,68 @@ mod tests {
             code, "—",
             "measured without an answer is an em dash, not a blank"
         );
+    }
+
+    /// The live overlay outranks the persisted measurement, and a trace with no `colo` does not
+    /// erase what the last measurement knew (`ADR-0219`).
+    #[test]
+    fn a_live_colo_outranks_the_measured_one_and_an_empty_trace_does_not_erase_it() {
+        let id = ServerId::new();
+        let live = ServerLive {
+            server_id: id,
+            via: "wg:162.159.195.200:5956".into(),
+            colo: Some("DME".into()),
+        };
+        assert_eq!(session_colo(Some("ARN"), Some(&live)), (Some("DME"), true));
+
+        let no_colo = ServerLive {
+            server_id: id,
+            via: "h2".into(),
+            colo: None,
+        };
+        assert_eq!(
+            session_colo(Some("ARN"), Some(&no_colo)),
+            (Some("ARN"), false),
+            "an admission trace without a colo is not a measurement"
+        );
+        assert_eq!(session_colo(Some("ARN"), None), (Some("ARN"), false));
+    }
+
+    /// The address cell names the endpoint the session actually dialled, and marks it only when it
+    /// differs from the saved one. MASQUE has no endpoint in its label, so it keeps the saved value.
+    #[test]
+    fn a_live_wireguard_endpoint_replaces_the_saved_address_with_a_marker() {
+        let mut summary = badge_row(ProtocolKind::Wgx, RequiredBackend::Xray);
+        summary.address = Arc::from("162.159.192.10");
+        summary.port = 2408;
+        let moved = ServerLive {
+            server_id: summary.id,
+            via: "wg:162.159.195.200:5956".into(),
+            colo: Some("DME".into()),
+        };
+        assert_eq!(
+            address_cell(&summary, Some(&moved)),
+            "162.159.195.200:5956~"
+        );
+
+        let same = ServerLive {
+            server_id: summary.id,
+            via: "wg:162.159.192.10:2408".into(),
+            colo: Some("ARN".into()),
+        };
+        assert_eq!(
+            address_cell(&summary, Some(&same)),
+            "162.159.192.10:2408",
+            "an unchanged endpoint is byte-for-byte what it was"
+        );
+
+        let masque = ServerLive {
+            server_id: summary.id,
+            via: "h2".into(),
+            colo: Some("DME".into()),
+        };
+        assert_eq!(address_cell(&summary, Some(&masque)), "162.159.192.10:2408");
+        assert_eq!(address_cell(&summary, None), "162.159.192.10:2408");
     }
 
     #[test]

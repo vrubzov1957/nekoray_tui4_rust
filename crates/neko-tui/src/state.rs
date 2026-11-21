@@ -2,10 +2,10 @@ use crate::chain_view::{ChainIntercept, ChainPrompt};
 use neko_domain::{
     AppliedConnection, AppliedRuntime, BackendMode, GroupId, GroupSummary, Profile, ProfileId,
     ProfileMode, PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot,
-    RuntimeSnapshot, RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind,
-    SplitRule, StatusSnapshot, Subscription, SystemProxyStatus, TestOutcome, TrafficPoint,
-    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId, ZapretStrategySummary,
-    ZapretTestDegree,
+    RuntimeSnapshot, RuntimeStatus, ServerId, ServerLive, ServerSummary, ServiceSnapshot,
+    SourceKind, SplitRule, StatusSnapshot, Subscription, SystemProxyStatus, TestOutcome,
+    TrafficPoint, ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
+    ZapretStrategySummary, ZapretTestDegree,
 };
 use std::{
     cmp::Ordering,
@@ -1136,6 +1136,13 @@ pub struct UiState {
     pub profiles: Vec<Profile>,
     pub subscriptions: Vec<Subscription>,
     pub catalog: UiCatalog,
+    /// The admitted WARP sessions' own facts, by row (`ADR-0219`).
+    ///
+    /// Deliberately **beside** [`Self::catalog`] rather than inside it: a group switch replaces the
+    /// catalogue's rows, but a session on a row in another group is still running, and a live fact is
+    /// not a property of the row being displayed. The id is the key, so an entry costs one hash lookup
+    /// on a draw and disappears when the backend says the session did.
+    pub live: HashMap<ServerId, ServerLive>,
     pub focus: FocusPanel,
     pub cursor_id: Option<ServerId>,
     pub viewport_start: usize,
@@ -1342,7 +1349,12 @@ impl UiState {
         rows: Vec<ServerSummary>,
         sort: ServerSort,
         old_cursor: Option<ServerId>,
+        live: Vec<ServerLive>,
     ) -> Option<ServerId> {
+        self.live = live
+            .into_iter()
+            .map(|entry| (entry.server_id, entry))
+            .collect();
         let cursor = self.catalog.replace(revision, rows, sort, old_cursor);
         self.remember_endpoints();
         cursor
@@ -1460,7 +1472,13 @@ impl UiState {
     pub fn from_bootstrap(b: neko_domain::BootstrapSnapshot) -> Self {
         let mut catalog = UiCatalog::empty();
         let mut cursor = None;
+        let mut live = HashMap::new();
         if let Some(c) = b.catalog {
+            live = c
+                .live
+                .into_iter()
+                .map(|entry| (entry.server_id, entry))
+                .collect();
             cursor = c.rows.first().map(|r| r.id);
             cursor = catalog.replace(c.revision, c.rows, ServerSort::Original, cursor);
         }
@@ -1477,6 +1495,7 @@ impl UiState {
             profiles: b.profiles,
             subscriptions: b.subscriptions,
             catalog,
+            live,
             focus: FocusPanel::Servers,
             cursor_id: cursor,
             viewport_start: 0,
@@ -5522,6 +5541,41 @@ mod endpoint_cache_tests {
         }
     }
 
+    /// A catalogue install is also the live overlay's boundary: switching groups or reloading the
+    /// current one must not leave a claim from the previous snapshot, and the snapshot carries the
+    /// current sessions (`ADR-0219`).
+    #[test]
+    fn a_catalog_install_replaces_the_live_overlay() {
+        let mut state = test_state();
+        let group = GroupId::new();
+        let id = ServerId::new();
+        let live = ServerLive {
+            server_id: id,
+            via: "wg:162.159.195.200:5956".into(),
+            colo: Some("DME".into()),
+        };
+        state.install_catalog(
+            1,
+            vec![row(id, group, "162.159.192.10", 2408)],
+            ServerSort::Original,
+            None,
+            vec![live.clone()],
+        );
+        assert_eq!(state.live.get(&id), Some(&live));
+
+        state.install_catalog(
+            2,
+            vec![row(id, group, "162.159.192.10", 2408)],
+            ServerSort::Original,
+            None,
+            Vec::new(),
+        );
+        assert!(
+            state.live.is_empty(),
+            "a snapshot without sessions clears the overlay"
+        );
+    }
+
     /// A WARP-group Primary stays resolvable after the user goes back to a subscription group. This
     /// is the report, end to end: the row was loaded once, the catalogue moved on, and the map still
     /// needs the address.
@@ -5535,6 +5589,7 @@ mod endpoint_cache_tests {
             vec![row(warp_node, warp_group, "198.51.100.9", 8443)],
             ServerSort::Original,
             None,
+            Vec::new(),
         );
         assert_eq!(
             state.server_endpoint(warp_node),
@@ -5548,6 +5603,7 @@ mod endpoint_cache_tests {
             vec![row(other, GroupId::new(), "203.0.113.5", 443)],
             ServerSort::Original,
             None,
+            Vec::new(),
         );
         assert!(state.catalog.row(warp_node).is_none(), "the row is gone");
         // ...and the map still resolves it, which is the whole point.
@@ -5699,6 +5755,7 @@ mod endpoint_cache_tests {
             vec![row(id, group, "198.51.100.9", 8443)],
             ServerSort::Original,
             None,
+            Vec::new(),
         );
         // The same row comes back with a new address, as an edit would produce.
         state.install_catalog(
@@ -5706,6 +5763,7 @@ mod endpoint_cache_tests {
             vec![row(id, group, "203.0.113.77", 443)],
             ServerSort::Original,
             None,
+            Vec::new(),
         );
         assert_eq!(
             state.server_endpoint(id),

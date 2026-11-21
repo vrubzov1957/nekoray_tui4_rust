@@ -117,6 +117,15 @@ pub enum Event {
         update_rev: u64,
         patch: ServerPatch,
     },
+    /// The complete live-session set changed (`ADR-0219`).
+    ///
+    /// A whole replacement rather than a patch: the set is at most one entry per connected WARP row,
+    /// it has no `update_rev`, and a reader that merged deltas would have to decide when a session it
+    /// never saw stop was gone. Emitted only when something actually changed, so an unchanged 20 s
+    /// supervisor probe does not repaint the interface.
+    ServerLive {
+        entries: Vec<crate::ServerLive>,
+    },
     GroupsChanged {
         revision: u64,
     },

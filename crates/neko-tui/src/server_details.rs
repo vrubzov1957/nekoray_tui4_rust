@@ -1,8 +1,8 @@
 use neko_domain::{
-    RuntimeCompatibility, ServerDetails, ServerSpec, TestStatus, TlsOptions, Transport,
+    RuntimeCompatibility, ServerDetails, ServerLive, ServerSpec, TestStatus, TlsOptions, Transport,
 };
 
-pub(crate) fn format(details: &ServerDetails) -> String {
+pub(crate) fn format(details: &ServerDetails, live: Option<&ServerLive>) -> String {
     let summary = &details.summary;
     let mut rows = vec![
         ("Name", summary.name.to_string()),
@@ -14,6 +14,18 @@ pub(crate) fn format(details: &ServerDetails) -> String {
         ),
         ("Address", format!("{}:{}", summary.address, summary.port)),
     ];
+    // The row's persisted colo is a **measurement** of the configured endpoint; the live overlay
+    // describes the session that is running now. Both are shown when both exist, because they can
+    // name different edges — which is the whole defect this panel used to hide (`ADR-0219`).
+    if let Some(colo) = summary.colo.as_deref() {
+        rows.push(("Colo", colo.to_owned()));
+    }
+    if let Some(live) = live {
+        rows.push(("Live via", live.via.clone()));
+        if let Some(colo) = live.colo.as_deref() {
+            rows.push(("Live colo", colo.to_owned()));
+        }
+    }
 
     append_protocol_fields(&mut rows, &details.spec);
     rows.push((
@@ -567,8 +579,8 @@ fn human_bytes(value: u64) -> String {
 mod tests {
     use super::*;
     use neko_domain::{
-        Endpoint, GroupId, ImportFormat, RuntimeCompatibility, ServerId, ServerSummary, SocksSpec,
-        SocksVersion, SourceKind, SourceMeta,
+        Endpoint, GroupId, ImportFormat, RuntimeCompatibility, ServerId, ServerLive, ServerSummary,
+        SocksSpec, SocksVersion, SourceKind, SourceMeta,
     };
     use std::sync::Arc;
 
@@ -617,7 +629,7 @@ mod tests {
             compatibility: RuntimeCompatibility::Supported,
             canonical_uri: Some("socks5://127.0.0.1:1080".into()),
         };
-        let text = format(&details);
+        let text = format(&details, None);
         assert!(text.lines().any(|line| {
             line.starts_with("Raw URI") && line.ends_with("socks5://127.0.0.1:1080")
         }));
@@ -638,9 +650,10 @@ mod tests {
     /// the panel must not be the place they leak from.
     #[test]
     fn a_warp_node_shows_its_tunnel_but_not_its_keys() {
+        let id = ServerId::new();
         let details = ServerDetails {
             summary: ServerSummary {
-                id: ServerId::new(),
+                id,
                 group_id: GroupId::new(),
                 protocol: neko_domain::ProtocolKind::Wgx,
                 required_backend: neko_domain::RequiredBackend::Xray,
@@ -661,7 +674,7 @@ mod tests {
                 measured_via_chain: false,
                 unencrypted: false,
                 test_degree: None,
-                colo: None,
+                colo: Some("ARN".into()),
             },
             spec: ServerSpec::Wgx(neko_domain::WgWarpSpec {
                 tunnel: Endpoint {
@@ -693,7 +706,7 @@ mod tests {
             compatibility: RuntimeCompatibility::Supported,
             canonical_uri: None,
         };
-        let text = format(&details);
+        let text = format(&details, None);
         for needle in [
             "WireGuard/UDP",
             "162.159.192.1:2408",
@@ -708,6 +721,35 @@ mod tests {
                 "details should mention {needle}:\n{text}"
             );
         }
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Colo") && line.ends_with("ARN")),
+            "the measured colo is shown:\n{text}"
+        );
+        assert!(
+            !text.contains("Live via"),
+            "no session means no live rows:\n{text}"
+        );
+
+        // The session's own endpoint and colo are shown beside the saved ones, which is the whole
+        // answer to "the row says ARN but the tunnel is on DME" (`ADR-0219`).
+        let live = ServerLive {
+            server_id: id,
+            via: "wg:162.159.195.200:5956".into(),
+            colo: Some("DME".into()),
+        };
+        let text = format(&details, Some(&live));
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Live via")
+                    && line.ends_with("wg:162.159.195.200:5956")),
+            "the live endpoint is shown:\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Live colo") && line.ends_with("DME")),
+            "the live colo is shown:\n{text}"
+        );
         assert!(
             !text.contains("SUPER-SECRET-PRIVATE-KEY"),
             "the private key must never be displayed"

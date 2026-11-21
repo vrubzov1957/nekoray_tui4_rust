@@ -1,6 +1,8 @@
 # ADR-0218 — A WARP row says which colo its endpoint exits through
 
-**Status:** Accepted (iteration 81).
+**Status:** Accepted (iteration 81). **Amended by `ADR-0219`:** the row's `colo` is the last
+**observed** code — a test or the admitted session's own trace — while the live session's current
+facts and endpoint are a separate, in-memory overlay.
 **Date:** 2026-11-21
 **Related:** `ADR-0113` (the node is its tunnel), `ADR-0215` (the service badge), `ADR-0217` (the
 device/endpoint catalogues and the scan that measures the code), `ADR-0198` (`DB-perf`).

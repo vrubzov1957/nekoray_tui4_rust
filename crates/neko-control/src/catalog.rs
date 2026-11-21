@@ -1,4 +1,4 @@
-use neko_domain::{CatalogSnapshot, GroupId, ServerId, ServerPatch, ServerSummary};
+use neko_domain::{CatalogSnapshot, GroupId, ServerId, ServerLive, ServerPatch, ServerSummary};
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 
@@ -32,6 +32,11 @@ enum Cmd {
         update_rev: u64,
         patch: ServerPatch,
     },
+    /// Replace the live-session overlay; the reply says whether anything changed (`ADR-0219`).
+    Live {
+        entries: Vec<ServerLive>,
+        reply: oneshot::Sender<bool>,
+    },
     Snapshot {
         reply: oneshot::Sender<Option<CatalogSnapshot>>,
     },
@@ -46,6 +51,10 @@ impl CatalogHandle {
         let (tx, mut rx) = mpsc::channel(QUEUE);
         tokio::spawn(async move {
             let mut active: Option<ActiveCatalog> = None;
+            // Live sessions are not group-scoped: a plan can carry a Primary from one group and an
+            // AUX from another, and an `Install` for the group being displayed must not forget a
+            // session that is still running (`ADR-0219`).
+            let mut live: HashMap<ServerId, ServerLive> = HashMap::new();
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     Cmd::Install {
@@ -84,12 +93,26 @@ impl CatalogHandle {
                         }
                         let _ = row.apply_patch(update_rev, &patch);
                     }
+                    Cmd::Live { entries, reply } => {
+                        let next: HashMap<ServerId, ServerLive> = entries
+                            .into_iter()
+                            .map(|entry| (entry.server_id, entry))
+                            .collect();
+                        let changed = next != live;
+                        live = next;
+                        let _ = reply.send(changed);
+                    }
                     Cmd::Snapshot { reply } => {
+                        let mut live_entries: Vec<ServerLive> = live.values().cloned().collect();
+                        // Stable order for a payload that crosses a process boundary and is compared
+                        // in tests; the map itself has no order worth carrying.
+                        live_entries.sort_by_key(|entry| entry.server_id);
                         let snapshot = active.as_ref().map(|catalog| CatalogSnapshot {
                             group_id: catalog.group_id,
                             revision: catalog.revision,
                             total: catalog.rows.len(),
                             rows: catalog.rows.clone(),
+                            live: live_entries,
                         });
                         let _ = reply.send(snapshot);
                     }
@@ -125,6 +148,23 @@ impl CatalogHandle {
                 patch,
             })
             .await;
+    }
+
+    /// Replace the live-session overlay and answer whether the set changed (`ADR-0219`).
+    ///
+    /// No revision and no database write: these facts describe a process, not a row. The answer is
+    /// what lets the supervisor run every 20 s without waking the interface when nothing moved.
+    pub async fn set_live(&self, entries: Vec<ServerLive>) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Cmd::Live { entries, reply: tx })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     pub async fn meta(&self) -> Option<(GroupId, u64, usize)> {
@@ -259,5 +299,47 @@ mod tests {
         let snapshot = handle.snapshot().await.expect("catalog");
         assert_eq!(snapshot.rows[0].latency_ms, Some(42));
         assert_eq!(snapshot.rows[0].update_rev, 6);
+    }
+
+    /// The live overlay is not a row patch: it must not move `update_rev`, must survive an
+    /// `Install` of the same group, and must report whether it changed so the supervisor can stay
+    /// silent when the edge answers the same code (`ADR-0219`).
+    #[tokio::test]
+    async fn the_live_overlay_changes_without_touching_the_row_revision() {
+        let group_id = GroupId::new();
+        let server_id = ServerId::new();
+        let handle = CatalogHandle::spawn();
+        handle
+            .install(group_id, 7, vec![row(server_id, group_id, 5)])
+            .await;
+
+        let live = neko_domain::ServerLive {
+            server_id,
+            via: "wg:162.159.195.200:5956".into(),
+            colo: Some("DME".into()),
+        };
+        assert!(handle.set_live(vec![live.clone()]).await, "new entry");
+        assert!(
+            !handle.set_live(vec![live.clone()]).await,
+            "the same set is not a change"
+        );
+
+        let snapshot = handle.snapshot().await.expect("catalog");
+        assert_eq!(snapshot.live, vec![live.clone()]);
+        assert_eq!(
+            snapshot.rows[0].update_rev, 5,
+            "a live fact is not a row write"
+        );
+
+        // A group switch re-installs rows; a session on another group is still running.
+        handle
+            .install(group_id, 8, vec![row(server_id, group_id, 5)])
+            .await;
+        let snapshot = handle.snapshot().await.expect("catalog");
+        assert_eq!(snapshot.live, vec![live]);
+
+        assert!(handle.set_live(Vec::new()).await, "clearing is a change");
+        let snapshot = handle.snapshot().await.expect("catalog");
+        assert!(snapshot.live.is_empty());
     }
 }

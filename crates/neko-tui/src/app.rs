@@ -3411,7 +3411,7 @@ fn perform_action(
             if let Some(id) = state.cursor_id {
                 let details = rt.block_on(client.server_details(id))?;
                 let title = details.summary.name.to_string();
-                let body = server_details::format(&details);
+                let body = server_details::format(&details, state.live.get(&id));
                 let amnezia_conf = match &details.spec {
                     neko_domain::ServerSpec::Wgx(node) => Some(node.to_amnezia_wg_conf()),
                     // An AWG node's lossless export is its `.conf` too (`ADR-0209`); the action's
@@ -4745,7 +4745,8 @@ fn switch_group_index(
     state.status.current_group_id = Some(id);
     state.status.current_group_revision = Some(c.revision);
     state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
-    state.cursor_id = state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
+    state.cursor_id =
+        state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id, c.live);
     state.viewport_start = 0;
     Ok(())
 }
@@ -4758,7 +4759,8 @@ fn reload_current(
         let c = rt.block_on(client.catalog(group))?;
         state.status.current_group_revision = Some(c.revision);
         state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
-        state.cursor_id = state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
+        state.cursor_id =
+            state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id, c.live);
     }
     state.set_groups(rt.block_on(client.groups())?);
     Ok(())
@@ -4789,7 +4791,8 @@ fn refresh_group_context(
         let c = rt.block_on(client.catalog(group_id))?;
         state.status.current_group_revision = Some(c.revision);
         state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
-        state.cursor_id = state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
+        state.cursor_id =
+            state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id, c.live);
         state.viewport_start = 0;
     }
     Ok(())
@@ -7126,12 +7129,23 @@ fn apply_backend_event(
                 UiInvalidation::None
             }
         }
+        Event::ServerLive { entries } => {
+            // A whole replacement, because the backend's set is the answer to "which sessions are
+            // running now" — a merge would keep an entry for a session that stopped without an
+            // event of its own (`ADR-0219`). No revision, no projection rebuild: the order of rows is
+            // untouched, and only the three cells that read these facts change.
+            state.live = entries
+                .into_iter()
+                .map(|entry| (entry.server_id, entry))
+                .collect();
+            UiInvalidation::Full
+        }
         Event::CatalogInvalidated { group_id, .. } => {
             if state.status.current_group_id == Some(group_id)
                 && let Ok(c) = rt.block_on(client.catalog(group_id))
             {
                 state.cursor_id =
-                    state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
+                    state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id, c.live);
                 state.status.current_group_revision = Some(c.revision);
                 state.status.current_group_server_count =
                     u32::try_from(c.total).unwrap_or(u32::MAX);

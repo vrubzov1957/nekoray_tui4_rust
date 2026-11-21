@@ -111,6 +111,16 @@ const SPEED_TEST_PARALLELISM: usize = 3;
 const TEST_PROGRESS_BATCH: u64 = 32;
 const TEST_PROGRESS_MAX_DELAY: Duration = Duration::from_millis(100);
 
+/// Whether an observed live colo is a new value this process has not written yet (`ADR-0219`).
+///
+/// `None` means "nothing written by this process yet", so the first observation is always stored.
+/// The comparison is the whole load gate: the same code must cost no database write on the 20 s
+/// supervision pass, and a code that actually changed must be written once.
+#[cfg(feature = "warp")]
+fn live_colo_changed(known: Option<&str>, observed: &str) -> bool {
+    known != Some(observed)
+}
+
 /// The scope a zapret sweep is busy on, for [`OperationRegistry::begin_test`]'s mutual exclusion.
 ///
 /// One scope for the whole machine rather than one per group, because the raw tier is one per
@@ -285,6 +295,14 @@ pub(crate) struct Inner {
     /// panel sets it, and the scan loop checks it between candidates and stops every `scan:` key.
     #[cfg(feature = "warp")]
     pub(crate) warp_scan_cancel: Arc<AtomicBool>,
+    /// The last live `colo` this process wrote to the row, by node (`ADR-0219`).
+    ///
+    /// A plain `std` mutex because nothing awaits while it is held: it is read to decide whether a
+    /// database write is needed, and written after that write returns. Without it the 20 s supervisor
+    /// would rewrite the same code on every pass; with it, the steady state is zero writes and a
+    /// connect that observes a new code pays exactly one.
+    #[cfg(feature = "warp")]
+    pub(crate) live_colos: std::sync::Mutex<HashMap<ServerId, String>>,
     /// The read-modify-write gate every **public** runtime move is taken under
     /// (`nekotui-lan-share-implementation-handbook-v1.md` `D-05`, §8.2).
     ///
@@ -402,6 +420,8 @@ impl AppService {
                 auto_capture_suspended: AtomicBool::new(false),
                 #[cfg(feature = "warp")]
                 warp_scan_cancel: Arc::new(AtomicBool::new(false)),
+                #[cfg(feature = "warp")]
+                live_colos: std::sync::Mutex::new(HashMap::new()),
                 move_gate: Mutex::new(()),
             }),
         };
@@ -4041,11 +4061,27 @@ impl AppService {
         let Some(colo) = report.colo else {
             return;
         };
+        self.store_warp_colo(server_id, colo).await;
+    }
+
+    /// Write one observed colo to the row and publish it (`ADR-0219`).
+    ///
+    /// The one writer shared by the testers and the live-session path, so the in-memory
+    /// "last written" map can never disagree with what the database holds. A failed write leaves the
+    /// map untouched, which makes the next supervision pass retry rather than remember a value that
+    /// never landed.
+    #[cfg(feature = "warp")]
+    async fn store_warp_colo(&self, server_id: ServerId, colo: String) {
         let patch = ServerPatch {
             colo: Some(Some(colo.clone())),
             ..ServerPatch::default()
         };
-        match self.inner.db.patch_colo(server_id, Some(colo)).await {
+        match self
+            .inner
+            .db
+            .patch_colo(server_id, Some(colo.clone()))
+            .await
+        {
             Ok(rev) => {
                 self.inner
                     .catalog
@@ -4059,6 +4095,12 @@ impl AppService {
                         patch,
                     })
                     .await;
+                let mut known = self
+                    .inner
+                    .live_colos
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                known.insert(server_id, colo);
             }
             Err(error) => {
                 self.inner
@@ -4073,6 +4115,25 @@ impl AppService {
                     .await;
             }
         }
+    }
+
+    /// Persist a live session's colo, but only when this process has not already written it.
+    ///
+    /// The comparison is what keeps the 20 s supervisor free: a session that keeps exiting through
+    /// the same edge costs no database write.
+    #[cfg(feature = "warp")]
+    async fn persist_live_colo(&self, server_id: ServerId, colo: &str) {
+        {
+            let known = self
+                .inner
+                .live_colos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !live_colo_changed(known.get(&server_id).map(String::as_str), colo) {
+                return;
+            }
+        }
+        self.store_warp_colo(server_id, colo.to_owned()).await;
     }
 
     /// Measure a WARP node's service suite through `port` and publish the result.
@@ -5642,24 +5703,28 @@ impl AppService {
             last_probe.insert(key.clone(), now);
         }
         let at_ms = now_ms();
-        let reports = futures_util::future::join_all(live.into_iter().map(
-            |(key, port, requires_warp_probe)| async move {
-                let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-                let (carrying, verdict) = if requires_warp_probe {
-                    let report = neko_runtime::warp::probe::probe(&key, socks, at_ms).await;
-                    (report.is_success(), report.verdict.as_str().to_owned())
-                } else {
-                    let report = neko_runtime::upstream::probe(socks).await;
-                    (
-                        report.is_reachable(),
-                        report
-                            .detail
-                            .unwrap_or_else(|| "the upstream did not answer".to_owned()),
-                    )
-                };
-                (key, carrying, verdict)
-            },
-        ))
+        let reports = futures_util::future::join_all(live.into_iter().map(|sidecar| async move {
+            let crate::warp::LiveSidecar {
+                key,
+                port,
+                requires_warp_probe,
+                ..
+            } = sidecar;
+            let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+            let (carrying, verdict) = if requires_warp_probe {
+                let report = neko_runtime::warp::probe::probe(&key, socks, at_ms).await;
+                (report.is_success(), report.verdict.as_str().to_owned())
+            } else {
+                let report = neko_runtime::upstream::probe(socks).await;
+                (
+                    report.is_reachable(),
+                    report
+                        .detail
+                        .unwrap_or_else(|| "the upstream did not answer".to_owned()),
+                )
+            };
+            (key, carrying, verdict)
+        }))
         .await;
         for (key, carrying, verdict) in reports {
             if carrying {
@@ -5695,6 +5760,14 @@ impl AppService {
             dead.push(key.clone());
             silent.push(key);
         }
+        // The probes just read `colo` from each trace; publish the complete set now rather than
+        // storing it per key (`ADR-0219`). `set_live` is a comparison, so an edge that keeps answering
+        // the same code wakes nobody. The set is re-read from the actor instead of assembled from the
+        // reports because a sidecar that was not due still owns a valid entry. The keys come from the
+        // **current** plan rather than the pass's applied list: a connect that landed while the probes
+        // ran must not have its fresh entry replaced by an older set.
+        let plan_keys = self.plan_sidecar_keys();
+        self.sync_live_sidecars(&plan_keys).await;
     }
 
     fn spawn_connection_observer(&self) {
@@ -6461,6 +6534,47 @@ impl AppService {
                     ),
                 )
                 .await;
+        }
+        // The overlay follows the same boundary: a sidecar that is gone is not a session, and a
+        // sidecar that survived is one even when this apply did not start it itself (`ADR-0219`).
+        self.sync_live_sidecars(keep).await;
+    }
+
+    /// Publish the live facts of the sidecars among `keys` that are still running (`ADR-0219`).
+    ///
+    /// The actor, not the caller, is the authority: an entry in `keep` that has already exited is
+    /// absent here, which is what removes a claim about a session that no longer exists. The overlay
+    /// itself is in memory and has no revision; the observed code is written to the row through
+    /// [`Self::persist_live_colo`], which pays one database write only when it changed.
+    #[cfg(feature = "warp")]
+    async fn sync_live_sidecars(&self, keys: &[String]) {
+        let Ok(live) = self.inner.warp.live_ports(keys.to_vec()).await else {
+            return;
+        };
+        let entries: Vec<neko_domain::ServerLive> = live
+            .into_iter()
+            .filter_map(|sidecar| {
+                // Keys are a node id for every connect and every plan (the one exception is the
+                // acquire panel's `spec:`/`scan:` probes, which are not rows and must not publish).
+                let server_id = sidecar.key.parse().ok()?;
+                Some(neko_domain::ServerLive {
+                    server_id,
+                    via: sidecar.via,
+                    colo: sidecar.colo,
+                })
+            })
+            .collect();
+        // The observation is a measurement of the session, so it belongs on the row as well: losing
+        // it on disconnect is what made the table fall back to an older code (`ADR-0219`). The write
+        // is skipped unless the code changed since this process last wrote it, so a healthy session
+        // costs nothing on the 20 s pass.
+        for entry in &entries {
+            if let Some(colo) = entry.colo.as_deref() {
+                self.persist_live_colo(entry.server_id, colo).await;
+            }
+        }
+        if self.inner.catalog.set_live(entries.clone()).await {
+            self.inner.events.emit(Event::ServerLive { entries }).await;
         }
     }
 
@@ -8792,6 +8906,18 @@ fn wgx_import_destination_refusal(carries_wgx: bool, group: &GroupSummary) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The live-colo persistence gate: the first observation and a real change are written; a repeat
+    /// of what this process already stored is not. That is what keeps an unchanged 20 s supervisor
+    /// pass off the database (`ADR-0219`).
+    #[cfg(feature = "warp")]
+    #[test]
+    fn the_live_colo_write_gate_only_fires_on_a_new_code() {
+        assert!(live_colo_changed(None, "DME"));
+        assert!(!live_colo_changed(Some("DME"), "DME"));
+        assert!(live_colo_changed(Some("DME"), "ARN"));
+        assert!(live_colo_changed(Some("ARN"), "DME"));
+    }
 
     fn runtime_conn(server_id: ServerId, primary: bool) -> RuntimeConnection {
         RuntimeConnection {

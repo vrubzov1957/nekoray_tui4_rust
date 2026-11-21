@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — iteration 82
+
+### A WARP row says which colo the live session exits, not only what was measured
+
+- **Measured and live are still two different facts.** The row keeps one `colo` — now the **last
+  observed** code, whether a tester measured it or the admitted session's own trace reported it. A
+  separate in-memory overlay describes the session that is running now: the attempt that actually
+  dialled (`wg:<address>:<port>` or `h2`/`h3`) and its current code. The overlay itself writes
+  nothing and has no `update_rev`; the observed code is persisted through the existing column.
+- **The last real code survives a disconnect.** A connect that exits through DME writes DME to the
+  row, so switching to another node no longer falls back to an older ARN. The write is gated by an
+  in-memory “last written” map: a healthy session costs **zero** database writes on the 20 s
+  supervision pass, and a connect costs at most one when the code actually changed.
+- **The connect path captures it for free.** `up_inner` already had the winning attempt label and the
+  admission `cdn-cgi/trace` report; it now keeps both on the sidecar record. A reused sidecar keeps
+  its facts, so pressing Enter on an already-running node does not lose them.
+- **The supervisor refreshes it.** The existing 20 s liveness probe already read `colo` and discarded
+  it. It now republishes the complete live set, and the catalogue compares first: an edge that keeps
+  answering the same code emits no event, causes no repaint and writes nothing.
+- **The overlay follows the plan.** Stopping a sidecar outside the plan (including the `retain(&[])`
+  teardown) removes its entry, so a dead process never leaves a claim behind. Bootstrap and group
+  switches carry the current set in `CatalogSnapshot`.
+- **The table shows live, bold.** In the WARP group the `colo` cell is the live code while a session
+  exists (bold), otherwise the last observed code (plain). An undesired live code is red like any
+  other. If a WireGuard session dialled an endpoint other than the saved one, the address cell shows
+  the live `host:port` with a trailing `~`; an unchanged endpoint is untouched.
+- **The details panel spells both out.** `Colo` is the last observed code, `Live via` and `Live colo`
+  are the session, and the saved address row stays the saved address. A test that is not connected
+  shows no live rows.
+- **No schema bump, no migration, no config key, no extra probe.** `ADR-0219` records the design;
+  `ADR-0218` is amended to say its colo is the last observed code.
+
 ## Unreleased — iteration 81
 
 ### A WARP device and endpoint are stored apart, and the panel measures them
