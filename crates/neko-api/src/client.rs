@@ -1139,6 +1139,172 @@ impl Client {
         }
     }
 
+    /// The stored WARP devices the acquire panel lists (`ADR-0217`).
+    #[cfg(feature = "warp")]
+    pub async fn warp_devices(&self) -> Result<Vec<neko_domain::WarpDeviceSummary>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_devices().await,
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::WARP_DEVICES_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Register a device and store it without writing a node (`ADR-0217`).
+    #[cfg(feature = "warp")]
+    pub async fn warp_device_create(
+        &self,
+        transport: neko_domain::WarpTunnelKind,
+        via: Option<&str>,
+        accept_tos: bool,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_device_create(transport, via, accept_tos).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_DEVICES_PATH,
+                    Some(serde_json::json!({
+                        "kind": "generate",
+                        "transport": transport,
+                        "via": via,
+                        "accept_tos": accept_tos,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Store a device from a `.conf` on the service's host, without writing a node (`ADR-0217`).
+    #[cfg(feature = "warp")]
+    pub async fn warp_device_import(
+        &self,
+        path: &str,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_device_import(std::path::Path::new(path)).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_DEVICES_PATH,
+                    Some(serde_json::json!({ "kind": "import", "path": path })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Delete a device row and its measurements; nodes are snapshots and stay.
+    #[cfg(feature = "warp")]
+    pub async fn warp_device_delete(&self, id: &str) -> Result<(), PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_device_delete(id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_DEVICE_DELETE_PATH,
+                    Some(serde_json::json!({ "device_id": id })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// The measured endpoints of one device.
+    #[cfg(feature = "warp")]
+    pub async fn warp_endpoints(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_endpoints(device_id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::GET,
+                    &format!(
+                        "{}?device_id={}",
+                        crate::wire::WARP_ENDPOINTS_PATH,
+                        device_id
+                    ),
+                    None,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Measure one batch of endpoint candidates and answer the device's whole list.
+    #[cfg(feature = "warp")]
+    pub async fn warp_scan(
+        &self,
+        device_id: &str,
+        batch: usize,
+        seed: u64,
+        round: usize,
+        clear: bool,
+    ) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.warp_scan_endpoints(device_id, batch, seed, round, clear)
+                    .await
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_SCAN_PATH,
+                    Some(serde_json::json!({
+                        "device_id": device_id,
+                        "batch": batch,
+                        "seed": seed,
+                        "round": round,
+                        "clear": clear,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Cancel an in-flight scan. Returns at once; the backend stops its sidecars on its own.
+    #[cfg(feature = "warp")]
+    pub async fn warp_scan_cancel(&self) -> Result<(), PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.warp_scan_cancel();
+                Ok(())
+            }
+            Self::Remote(r) => {
+                r.request::<()>(Method::POST, crate::wire::WARP_SCAN_CANCEL_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Write a node from a device and one measured endpoint.
+    #[cfg(feature = "warp")]
+    pub async fn warp_accept_endpoint(
+        &self,
+        device_id: &str,
+        endpoint: neko_domain::WarpEndpointSummary,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_accept_endpoint(device_id, endpoint).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_ACCEPT_ENDPOINT_PATH,
+                    Some(serde_json::json!({
+                        "device_id": device_id,
+                        "endpoint": endpoint,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         self.start_latency_current_from(None, TestOrder::Original)
             .await

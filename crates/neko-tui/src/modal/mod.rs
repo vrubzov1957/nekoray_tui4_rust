@@ -21,6 +21,21 @@ use ratatui::{
 };
 use std::net::Ipv4Addr;
 
+/// Pad an ASCII row to the panel's inner width so an inverted selection covers the whole line.
+///
+/// The selector is the main table's idiom (`ADR-0217`): a highlighted row, not a `>` marker. A
+/// highlight that stops at the last glyph is a chip, which reads as a button; the user asked for the
+/// row.
+fn fill_row(text: String, width: usize) -> String {
+    let length = text.chars().count();
+    if length >= width {
+        return text;
+    }
+    let mut row = text;
+    row.push_str(&" ".repeat(width - length));
+    row
+}
+
 /// The rows of the `Groups` modal, in the order `[`/`]` walks: the virtual `Zapret` entry first,
 /// while the raw tier is enabled, then every group the user manages in the order `state.group_sort`
 /// asks for.
@@ -118,6 +133,10 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         // The default `(74, 72)` would cut the code off at 30 rows, which is the size the handbook
         // recommends for exactly this screen.
         ModalState::Share(_) => (74, 96),
+        // The endpoint table and its five columns need the room; at 74 % the address column was the
+        // first thing to shrink (`ADR-0217`).
+        #[cfg(feature = "warp")]
+        ModalState::WarpAdd { .. } => (88, 80),
         _ => (74, 72),
     };
     let area = centered(px, py, frame.area());
@@ -541,134 +560,411 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
             frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
         }
         ModalState::Info { body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(" Runtime / backend info ")).wrap(Wrap { trim: false }), area),
-        // The `a` modal (`ADR-0104`). The note at the top is the reason this modal exists rather than
-        // a decoration on it: on many networks the registration endpoint is blocked, and a user who
-        // presses `a` on a bare connection gets a timeout that reads like a defect in this product.
-        // The note names what makes it work — a way out that can reach the registration host, whether
-        // TUN or a live channel picked in `Via` — *before* the fields, because it is the answer to the
-        // question the user is about to have.
+        // The `a` modal (`ADR-0104`): two catalogues, device above and endpoint below (`ADR-0217`).
         //
-        // The two arms are one modal on purpose: the first question is where the profile comes from,
-        // and both answers share everything after it.
+        // The top half is the *account*: a stored device, or the three settings that obtain one. The
+        // bottom half is the *tunnel address*: measured endpoints of the selected device, ordered so
+        // that a colo the configuration calls undesirable sits below every other one. The two halves
+        // are separate because the laboratory measured them as separate: one account works through
+        // any endpoint, and the endpoint chooses the colo.
         //
-        // The rows are a **cursor list** (`ADR-0109`), and the shape is the one every list in
-        // this interface already has: a `>` marks the row the cursor is on, the arrows move it, and
-        // `Enter` does what the row says. The alternative — one field at a time with `Tab`, which is
-        // what this was — makes the user learn a second navigation idiom inside a modal that is only
-        // five rows tall, and hides the shape of the form: with a cursor the user can *see* that there
-        // are four settings and one action.
-        //
-        // The last row is the action rather than a fourth setting. A cursor list whose bottom row is
-        // what the user came to do is what lets plain `Enter` mean "do it" without a modifier, and the
-        // reason this modal used to refuse plain `Enter` was that it had no way to say *which* thing
-        // Enter would do.
+        // The selector is the main table's idiom — an inverted full-width row, not a `>` marker —
+        // because a panel that is two lists should look like the lists the user already reads. Both
+        // halves keep every row on screen for every device: a stored device shows its own transport
+        // and `—` for via rather than hiding them, and the endpoint table keeps its header even when
+        // it has no rows, so the panel never looks like it lost a control.
         #[cfg(feature = "warp")]
         ModalState::WarpAdd {
-            source,
             transport,
             via,
-            path,
             field,
             error,
+            section,
+            devices,
+            device_index,
+            devices_loaded,
+            endpoints,
+            endpoint_index,
+            bottom_row,
+            picking,
+            busy,
+            ..
         } => {
-            // The cursor marker, one per row, so the lines are the same width and the eye can find
-            // the cursor without the row shifting when it arrives.
-            let (c0, c1, c2, c3, c4) = (
-                if *field == 0 { ">" } else { " " },
-                if *field == 1 { ">" } else { " " },
-                if *field == 2 { ">" } else { " " },
-                if *field == 3 { ">" } else { " " },
-                if *field == 4 { ">" } else { " " },
-            );
-            let (generate, import) = if *source == 0 {
-                ("(*)", "( )")
-            } else {
-                ("( )", "(*)")
-            };
-            let (wireguard, masque) = if *transport == WarpTunnelKind::WireGuard {
-                ("(*)", "( )")
-            } else {
-                ("( )", "(*)")
-            };
-            // The via row lists the **live** plan on every draw (`UiState::warp_via_ports`): the
-            // Primary, every AUX channel, and every running zapret exit, by the loopback port the
-            // runtime actually bound — a wildcard bind included, because `_` publishes one and
-            // `127.0.0.1` still reaches it. `—` is a direct request.
-            let via_value = state
-                .warp_via_selected(*via)
-                .map_or_else(|| "— (direct)".to_owned(), |port| format!(":{port}"));
-            // Each arm draws only the rows it uses (`ADR-0205`). The generate arm reads no file and
-            // the import arm reads no network: an inert `Path` under `Generate` is the row the
-            // maintainer reported, and an inert `Via` under `Import` would be the same mistake in
-            // the other direction. `Enter` on `Source` is how the user gets back.
-            let arms = if *source == 0 {
-                vec![
-                    Line::from(format!(
-                        "{c0} Source      {generate} Generate here   {import} Import file"
-                    )),
-                    Line::from(format!(
-                        "{c1} Transport   {wireguard} WireGuard — bundled xray engine   {masque} MASQUE — Xray"
-                    )),
-                    Line::from(format!("{c2} Via         {via_value}")),
-                ]
-            } else {
-                vec![
-                    Line::from(format!(
-                        "{c0} Source      {generate} Generate here   {import} Import file"
-                    )),
-                    Line::from(format!("{c3} Path        {path}")),
-                ]
-            };
-            // The acceptance line replaces the tick that used to be here. It is a statement of what
-            // the button below it does, not a control: nothing to tab to, nothing to forget, and the
-            // user cannot arrive at a create that was refused for a box they did not notice.
-            let terms = if *source == 0 {
-                "Creating a profile registers a new device and accepts Cloudflare's terms of service."
-            } else {
-                "Importing registers nothing, so no terms are accepted."
-            };
-            // The action row is the footer's active-chip shape: a solid block of the accent with the
-            // base colour for text, bold — the same `CHAIN ACTIVE`/key-hint treatment (`ADR-0209`).
-            // It is the thing the user came to do, and it should read as pressable rather than as a
-            // fifth line of prose.
-            let chip = Style::default()
-                .bg(theme::BLUE)
-                .fg(theme::BASE)
-                .add_modifier(Modifier::BOLD);
-            let mut lines = vec![
-                Line::from(
-                    "! Cloudflare's registration endpoint is blocked by many providers.",
-                ),
-                Line::from(
-                    "  The request needs a way out that reaches api.devices.cloudflare.com:",
-                ),
-                Line::from(
-                    "  TUN, a live tunnel, or a zapret exit in Via. Direct often times out.",
-                ),
-                Line::from(""),
-            ];
-            lines.extend(arms);
-            lines.push(Line::from(vec![
-                Span::raw(format!("{c4} ")),
-                Span::styled(" Create ", chip),
-                Span::raw("    obtain the profile now"),
-            ]));
-            lines.extend([
-                Line::from(""),
-                Line::from(terms),
-                Line::from(""),
-                Line::from(
-                    "↑/↓ or Tab moves · ←/→ or Space changes the row · Enter activates the row · Esc cancels",
-                ),
-            ]);
-            if let Some(value) = error {
-                lines.push(Line::from(""));
-                lines.push(Line::from(format!("Error: {value}")));
+            let inner = area.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            });
+            if inner.width == 0 || inner.height == 0 {
+                return;
             }
+            let selected = devices.get(*device_index);
+            let is_new = selected.is_none();
+            let creating = matches!(busy, crate::state::WarpBusy::CreatingDevice);
+            let scanning = matches!(busy, crate::state::WarpBusy::Scanning { .. });
+            let scan_budget = match busy {
+                crate::state::WarpBusy::Scanning { budget, .. } => *budget,
+                _ => 0,
+            };
+            let accepting = matches!(busy, crate::state::WarpBusy::Accepting);
+            let cancelling = matches!(busy, crate::state::WarpBusy::Cancelling);
+            // Four rows, a blank, and the terms line; the busy sentence takes one more.
+            let top_height = if creating { 7 } else { 6 };
+            let chunks = Layout::vertical([
+                Constraint::Length(top_height),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                // Create, a separator, the hotkey hints, the navigation hint and an error.
+                Constraint::Length(5),
+            ])
+            .split(inner);
+            frame.render_widget(block.title(" WARP — device + endpoint "), area);
+
+            let invert = Style::default()
+                .bg(theme::SELECTION)
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD);
+            let muted = Style::default().fg(theme::MUTED);
+            let plain = Style::default().fg(theme::TEXT);
+            let top_style = if creating { muted } else { plain };
+            let bottom_style = if scanning || accepting || cancelling {
+                muted
+            } else {
+                plain
+            };
+            // `Create device` is the action that still has work to do; `Selected` is a statement
+            // about a stored device, so it is green rather than the blue of a pending action.
+            let action_style = |active: bool| {
+                if active {
+                    invert
+                } else {
+                    Style::default()
+                        .fg(if is_new { theme::BLUE } else { theme::GREEN })
+                        .add_modifier(Modifier::BOLD)
+                }
+            };
+
+            let width = usize::from(inner.width);
+            let mut top: Vec<Line> = Vec::new();
+            let device_value = selected
+                .map_or_else(|| "New".to_owned(), |device| device.name.clone());
+            let device_row = format!("Device      [ < {device_value:<40} > ]");
+            top.push(Line::from(Span::styled(
+                fill_row(device_row, width),
+                if *section == 0 && *field == 0 {
+                    invert
+                } else {
+                    top_style
+                },
+            )));
+            // The transport of a stored device is a fact about its credential, not a setting. The row
+            // stays — a form that drops two rows when the selection moves reads as a different form.
+            let transport_value = match selected.map_or(*transport, |device| device.kind) {
+                WarpTunnelKind::WireGuard => "WireGuard (xray)",
+                WarpTunnelKind::Masque => "MASQUE (xray)",
+            };
+            let transport_row = format!("Transport   [ < {transport_value:<40} > ]");
+            top.push(Line::from(Span::styled(
+                fill_row(transport_row, width),
+                if *section == 0 && *field == 1 && is_new {
+                    invert
+                } else if is_new {
+                    top_style
+                } else {
+                    muted
+                },
+            )));
+            let via_value = if is_new {
+                state
+                    .warp_via_selected(*via)
+                    .map_or_else(|| "— (direct)".to_owned(), |port| format!(":{port}"))
+            } else {
+                // An existing device was obtained earlier; this panel is not fetching it again.
+                "—".to_owned()
+            };
+            let via_row = format!("Get Via     [ < {via_value:<40} > ]");
+            top.push(Line::from(Span::styled(
+                fill_row(via_row, width),
+                if *section == 0 && *field == 2 && is_new {
+                    invert
+                } else if is_new {
+                    top_style
+                } else {
+                    muted
+                },
+            )));
+            top.push(Line::from(""));
+            let action = if is_new {
+                " Create device "
+            } else {
+                " Selected "
+            };
+            top.push(Line::from(Span::styled(
+                fill_row(action.to_owned(), width),
+                action_style(*section == 0 && *field == 3),
+            )));
+            top.push(Line::from(Span::styled(
+                if is_new {
+                    "  pressing Create accepts Cloudflare's terms of service"
+                } else {
+                    "  using Cloudflare's services means accepting its terms of service"
+                },
+                muted,
+            )));
+            if creating {
+                top.push(Line::from(Span::styled(
+                    "  obtaining a device from Cloudflare…   Esc cancels",
+                    muted,
+                )));
+            }
+            frame.render_widget(Paragraph::new(Text::from(top)), chunks[0]);
+
             frame.render_widget(
-                Paragraph::new(Text::from(lines))
-                    .block(block.title(" Add a WARP profile "))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(usize::from(chunks[1].width)),
+                    muted,
+                ))),
+                chunks[1],
+            );
+
+            // The endpoint half. `Scan`, `Select node` and `Create` are rows of the same cursor as
+            // the device form, drawn as full-width buttons (`ADR-0109`, `ADR-0217`): blue when
+            // available, inverted when the cursor is on them, grey when the action cannot run. The
+            // table header is drawn **before** any row exists (or any device is chosen), because an
+            // empty table with no headings reads as a broken one.
+            let bottom_selected = *section == 1;
+            let accept_row = 2;
+            let scan_style = if scanning || cancelling {
+                muted
+            } else if bottom_selected && *bottom_row == 0 {
+                invert
+            } else {
+                Style::default()
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD)
+            };
+            // Create needs **both** halves: a stored device and one of its measured endpoints. Grey
+            // is the panel saying "this cannot run yet", not a hidden key; the row is still on the
+            // navigation ring so `Enter` can explain what is missing.
+            let accept_ready = selected.is_some() && endpoints.get(*endpoint_index).is_some();
+            let accept_style = if scanning || accepting || cancelling {
+                muted
+            } else if !accept_ready {
+                // Grey says the button cannot run yet, but the cursor still has to be visible on it:
+                // the background marks focus while the text stays muted.
+                if bottom_selected && *bottom_row == accept_row {
+                    Style::default()
+                        .bg(theme::SELECTION)
+                        .fg(theme::MUTED)
+                } else {
+                    muted
+                }
+            } else if bottom_selected && *bottom_row == accept_row {
+                invert
+            } else {
+                Style::default()
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD)
+            };
+            // Scan, its hint, `Select node` and the table. `Create` lives in the footer, under this
+            // half and above the hotkey hints.
+            let bottom = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(chunks[2]);
+            // A batch can take seconds, so the row that started it says so: the dots cycle without
+            // touching anything else on the panel, because a frozen button reads as a lost keypress.
+            let scan_label = match busy {
+                crate::state::WarpBusy::Scanning { started, .. } => {
+                    format!(" [n] Scan {}", scan_dots(started.elapsed()))
+                }
+                crate::state::WarpBusy::Cancelling => " [n] Scan · cancelling…".to_owned(),
+                _ => " [n] Scan ".to_owned(),
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    fill_row(scan_label, width),
+                    scan_style,
+                ))),
+                bottom[0],
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  measure a small batch, then open the list with Select node",
+                    muted,
+                ))),
+                bottom[1],
+            );
+            // `Select node` is the only way into the list. While the mode is on, the same row is
+            // the hint that says how to leave it — the button *becomes* the mode's instructions.
+            let select_style = if scanning || cancelling {
+                muted
+            } else if *picking {
+                Style::default()
+                    .fg(theme::YELLOW)
+                    .add_modifier(Modifier::BOLD)
+            } else if bottom_selected && *bottom_row == 1 {
+                if endpoints.is_empty() { muted } else { invert }
+            } else if endpoints.is_empty() {
+                muted
+            } else {
+                Style::default()
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    if *picking {
+                        fill_row(
+                            "  [Enter] chooses the highlighted node   [Esc] leaves the list"
+                                .to_owned(),
+                            width,
+                        )
+                    } else {
+                        fill_row(" [s] Select node ".to_owned(), width)
+                    },
+                    select_style,
+                ))),
+                bottom[2],
+            );
+
+            let mut rows: Vec<Line> = Vec::new();
+            let ep_width = width.saturating_sub(24).max(12);
+            let header = format!(
+                " {:>2} {}  {:<ep_width$} {:>4} {:>7}",
+                "#", "S", "endpoint", "colo", "ping",
+            );
+            rows.push(Line::from(Span::styled(
+                header,
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if !*devices_loaded {
+                rows.push(Line::from(Span::styled("  reading devices…", muted)));
+            } else if is_new {
+                rows.push(Line::from(Span::styled(
+                    "  create or select a device to measure endpoints",
+                    muted,
+                )));
+            } else if endpoints.is_empty() {
+                rows.push(Line::from(Span::styled(
+                    "  no measured endpoints yet — choose Scan above",
+                    muted,
+                )));
+            } else {
+                let view_height = usize::from(bottom[3].height).saturating_sub(1).max(1);
+                // The window follows whichever row the user is looking at: the star outside the
+                // selection mode, the cursor inside it.
+                let focus = if *picking { *bottom_row } else { *endpoint_index };
+                let start = focus.saturating_sub(view_height.saturating_sub(1));
+                for (index, endpoint) in endpoints.iter().enumerate().skip(start).take(view_height) {
+                    // The row's backdrop follows the **cursor**, and only exists in the selection
+                    // mode. The star follows the chosen endpoint and moves only on `Enter`, so a
+                    // row the cursor passed over is not chosen.
+                    let on_cursor = *picking && *bottom_row == index;
+                    let star = if index == *endpoint_index { "*" } else { " " };
+                    let colo = endpoint.colo.as_deref().unwrap_or("—");
+                    let ping = endpoint
+                        .latency_ms
+                        .map_or_else(|| "—".to_owned(), |ms| format!("{ms}ms"));
+                    let unwanted = endpoint
+                        .colo
+                        .as_deref()
+                        .is_some_and(|code| state.colo_is_unwanted(code));
+                    let base = if on_cursor { invert } else { bottom_style };
+                    let colo_style = if on_cursor {
+                        invert
+                    } else if unwanted {
+                        Style::default().fg(theme::RED)
+                    } else {
+                        bottom_style
+                    };
+                    let head = format!(
+                        "{:>3} {}  {:<ep_width$} ",
+                        index + 1,
+                        star,
+                        endpoint.label(),
+                    );
+                    let colo_text = format!("{colo:>4} ");
+                    let used = head.chars().count() + colo_text.chars().count();
+                    let tail = fill_row(ping, width.saturating_sub(used));
+                    rows.push(Line::from(vec![
+                        Span::styled(head, base),
+                        Span::styled(colo_text, colo_style),
+                        Span::styled(tail, base),
+                    ]));
+                }
+            }
+            frame.render_widget(Paragraph::new(Text::from(rows)), bottom[3]);
+
+
+            let mut footer: Vec<Line> = Vec::new();
+            // The pair the button would build is a note **on** the button, not a separate
+            // `Selected:` row: the panel's last action is also its statement about what is chosen.
+            // A missing half is a `?` in its place, so the note says *what* is missing rather than
+            // disappearing when the form is incomplete.
+            let account = selected
+                .map(|device| device.name.clone())
+                .unwrap_or_else(|| "?".to_owned());
+            let node = endpoints
+                .get(*endpoint_index)
+                .map_or_else(|| "?".to_owned(), neko_domain::WarpEndpointSummary::label);
+            let create_label = format!(" [y] Create WARP-node  [{account} + {node}] ");
+            footer.push(Line::from(Span::styled(
+                fill_row(create_label, width),
+                accept_style,
+            )));
+            footer.push(Line::from(""));
+            if creating {
+                footer.push(Line::from(Span::styled(
+                    "obtaining a device…   Esc cancels",
+                    muted,
+                )));
+            } else if scanning {
+                footer.push(Line::from(Span::styled(
+                    format!("measuring up to {scan_budget} endpoints…   Esc cancels"),
+                    muted,
+                )));
+            } else if cancelling {
+                footer.push(Line::from(Span::styled(
+                    "cancelling the scan…   Esc waits; nothing is closed over live tunnels",
+                    muted,
+                )));
+            } else if accepting {
+                footer.push(Line::from(Span::styled("creating the node…", muted)));
+            } else {
+                footer.push(Line::from("[r] erase list and rescan   [Esc] close"));
+            }
+            footer.push(Line::from(Span::styled(
+                "↑/↓ one ring · ←/→ or [ ] walk devices · Enter activates the row",
+                muted,
+            )));
+            if let Some(value) = error {
+                footer.push(Line::from(Span::styled(
+                    format!("Error: {value}"),
+                    Style::default().fg(theme::RED),
+                )));
+            }
+            frame.render_widget(Paragraph::new(Text::from(footer)).wrap(Wrap { trim: false }), chunks[3]);
+        }
+        #[cfg(feature = "warp")]
+        ModalState::WarpNotice {
+            title,
+            message,
+            // The panel is the place to fix this, so the notice says so and returns to it. What it
+            // must not do is decide for the user: `previous` is the whole `WarpAdd`, cursor and
+            // measured rows included (`ADR-0217`); it is not drawn here.
+            previous: _,
+        } => {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{message}\n\nEnter / Esc returns to the panel; nothing was written."
+                ))
+                .block(block.title(format!(" {title} ")))
+                .wrap(Wrap { trim: false }),
                 area,
             );
         }
@@ -1315,6 +1611,7 @@ mod tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 
@@ -2028,6 +2325,19 @@ mod chain_modal_render_tests {
     }
 }
 
+/// The dot cycle at the end of the `Scan` row while a batch runs (`ADR-0217`).
+///
+/// Three steps, one every 400 ms: fast enough to read as motion, slow enough not to flicker at the
+/// terminal's refresh rate.
+#[cfg(feature = "warp")]
+fn scan_dots(elapsed: std::time::Duration) -> &'static str {
+    match (elapsed.as_millis() / 400) % 3 {
+        0 => ".",
+        1 => "..",
+        _ => "...",
+    }
+}
+
 /// The `a` modal's new **via** row and its inverted Create chip, asserted on a rendered buffer.
 #[cfg(all(test, feature = "warp"))]
 mod warp_add_render_tests {
@@ -2050,19 +2360,35 @@ mod warp_add_render_tests {
         }
     }
 
-    /// Render the modal on the given arm and return the terminal plus its buffer text, so a test can
-    /// read either.
-    fn draw_arm(source: u8, via: Option<u16>, path: &str) -> (Terminal<TestBackend>, String) {
+    /// Render the modal and return the terminal plus its buffer text, so a test can read either.
+    fn draw_with(
+        devices: Vec<neko_domain::WarpDeviceSummary>,
+        endpoint_rows: Vec<neko_domain::WarpEndpointSummary>,
+        via: Option<u16>,
+        field: u8,
+        section: u8,
+        bottom_row: usize,
+    ) -> (Terminal<TestBackend>, String) {
         let mut state = test_state();
         state.runtime.applied.connections =
             vec![connection("127.0.0.1:2080"), connection("127.0.0.1:2085")];
         state.modal = Some(ModalState::WarpAdd {
-            source,
             transport: WarpTunnelKind::WireGuard,
             via,
-            path: path.to_owned(),
-            field: 4,
+            field,
             error: None,
+            section,
+            devices,
+            device_index: 0,
+            devices_loaded: true,
+            endpoints: endpoint_rows,
+            endpoints_for: Some("row-1".to_owned()),
+            endpoint_index: 0,
+            bottom_row,
+            picking: false,
+            busy: crate::state::WarpBusy::Idle,
+            seed: 1,
+            round: 0,
         });
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
         terminal
@@ -2080,26 +2406,130 @@ mod warp_add_render_tests {
         (terminal, text)
     }
 
-    /// Render the generate arm, which is what most opens show.
-    fn draw(via: Option<u16>) -> (Terminal<TestBackend>, String) {
-        draw_arm(0, via, "")
+    /// A stored device with two measured rows, drawn with the panel's mode fields under the test's
+    /// control: the selection mode, the highlighted row, the starred row and what is in flight.
+    fn draw_configured(
+        picking: bool,
+        bottom_row: usize,
+        endpoint_index: usize,
+        busy: crate::state::WarpBusy,
+    ) -> (Terminal<TestBackend>, String) {
+        let mut state = test_state();
+        state.status.warp_unwanted_colos = vec!["DME".to_owned()];
+        state.runtime.applied.connections =
+            vec![connection("127.0.0.1:2080"), connection("127.0.0.1:2085")];
+        state.modal = Some(ModalState::WarpAdd {
+            transport: WarpTunnelKind::WireGuard,
+            via: None,
+            field: 0,
+            error: None,
+            section: 1,
+            devices: vec![existing()],
+            device_index: 0,
+            devices_loaded: true,
+            endpoints: vec![
+                endpoint_row("188.114.96.96", "ARN", 41),
+                endpoint_row("8.6.112.1", "DME", 38),
+            ],
+            endpoints_for: Some("row-1".to_owned()),
+            endpoint_index,
+            bottom_row,
+            picking,
+            busy,
+            seed: 1,
+            round: 0,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        let text = (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (terminal, text)
     }
 
-    /// Each arm draws only what it uses (ADR-0205): `Generate` has no inert `Path`, `Import` has no
-    /// inert `Via`. The old form drew both on both arms, which is the empty row the maintainer saw.
+    /// The first cell of the row containing `needle`, for a colour assertion.
+    fn row_cell<'a>(
+        buffer: &'a ratatui::buffer::Buffer,
+        text: &str,
+        needle: &str,
+    ) -> &'a ratatui::buffer::Cell {
+        let area = crate::layout::centered(88, 80, ratatui::layout::Rect::new(0, 0, WIDTH, HEIGHT));
+        let y = text
+            .lines()
+            .position(|line| line.contains(needle))
+            .expect("the row is drawn") as u16;
+        buffer.cell((area.x + 1, y)).expect("a painted cell")
+    }
+
+    /// The generate form: no device, the action row selected.
+    fn draw(via: Option<u16>) -> (Terminal<TestBackend>, String) {
+        draw_with(Vec::new(), Vec::new(), via, 3, 0, 0)
+    }
+
+    fn existing() -> neko_domain::WarpDeviceSummary {
+        neko_domain::WarpDeviceSummary {
+            id: "row-1".to_owned(),
+            name: "2de4 (WireGuard)".to_owned(),
+            kind: WarpTunnelKind::WireGuard,
+            device_id: "dev-2de4".to_owned(),
+            created_at_ms: 0,
+            last_used_at_ms: None,
+        }
+    }
+
+    /// Both halves are always drawn, on both selections: a stored device shows its own transport and
+    /// `—` for via instead of hiding the rows, the action row says `Selected`, and the terms line
+    /// stays. Importing a `.conf` is the ordinary importer's job, so there is no source or path row.
     #[test]
-    fn each_arm_draws_only_the_rows_it_uses() {
+    fn both_halves_are_drawn_for_a_new_and_a_stored_device() {
         let (_, generate) = draw(None);
-        assert!(generate.contains("Via         — (direct)"), "{generate}");
+        assert!(generate.contains("Transport"), "{generate}");
+        assert!(generate.contains("Get Via"), "{generate}");
+        assert!(generate.contains("Create device"), "{generate}");
+        assert!(generate.contains("Cloudflare"), "{generate}");
+        assert!(!generate.contains("Source"), "{generate}");
         assert!(!generate.contains("Path        "), "{generate}");
 
-        let (_, import) = draw_arm(1, None, "/tmp/wg.conf");
-        assert!(import.contains("Path        /tmp/wg.conf"), "{import}");
-        assert!(!import.contains("Via         "), "{import}");
+        let (terminal, stored) = draw_with(vec![existing()], Vec::new(), Some(2085), 0, 0, 0);
+        assert!(stored.contains("2de4 (WireGuard)"), "{stored}");
         assert!(
-            generate.contains("TUN, a live tunnel, or a zapret exit in Via"),
-            "the reason the modal exists stays on top: {generate}"
+            stored.contains("WireGuard (xray)"),
+            "the stored device's own transport is shown: {stored}"
         );
+        assert!(stored.contains("Selected"), "{stored}");
+        // The action row of a **stored** device is a green statement, not the blue of a pending
+        // action. The cursor is on the Device row, so the row is not inverted.
+        let buffer = terminal.backend().buffer();
+        let area = crate::layout::centered(88, 80, ratatui::layout::Rect::new(0, 0, WIDTH, HEIGHT));
+        let row = (area.y..area.bottom())
+            .find(|y| {
+                let text: String = (area.x..area.right())
+                    .filter_map(|x| buffer.cell((x, *y)).map(|cell| cell.symbol().to_owned()))
+                    .collect();
+                text.contains(" Selected ")
+            })
+            .expect("the Selected action row is drawn");
+        let cell = buffer.cell((area.x + 1, row)).expect("a painted cell");
+        assert_eq!(
+            cell.fg,
+            theme::GREEN,
+            "Selected is green for a stored device"
+        );
+        assert_ne!(cell.bg, theme::SELECTION, "and the cursor is not on it");
+        assert!(
+            stored.contains("Cloudflare"),
+            "the terms line stays for a stored device: {stored}"
+        );
+        assert!(!stored.contains("Create device"), "{stored}");
+        assert!(!stored.contains(":2085"), "{stored}");
     }
 
     /// The row names the live plan in the units the runtime uses — the loopback port it actually
@@ -2107,19 +2537,21 @@ mod warp_add_render_tests {
     #[test]
     fn the_via_row_names_the_live_port_and_defaults_to_direct() {
         let (_, text) = draw(Some(2085));
-        assert!(text.contains("Via         :2085"), "{text}");
+        assert!(text.contains("Get Via"), "{text}");
+        assert!(text.contains(":2085"), "{text}");
         assert!(
-            text.contains("MASQUE — Xray"),
-            "the transport line names the engine that runs it: {text}"
+            text.contains("WireGuard"),
+            "the transport row names the engine that runs it: {text}"
         );
 
         let (_, text) = draw(None);
-        assert!(text.contains("Via         — (direct)"), "{text}");
+        assert!(text.contains("Get Via"), "{text}");
+        assert!(text.contains("— (direct)"), "{text}");
     }
 
-    /// The action row is the footer's inverted chip: the accent as a block, the base colour for the
-    /// text, bold. The property is asserted on the **cells of the word**, because a style on a `Span`
-    /// that the widget never paints would still pass a string comparison.
+    /// The action row is the panel's inverted selection: the cursor's background as a block, the
+    /// text colour for the word. The property is asserted on the **cells of the word**, because a
+    /// style on a `Span` that the widget never paints would still pass a string comparison.
     #[test]
     fn the_create_row_is_an_inverted_chip() {
         let (terminal, text) = draw(None);
@@ -2135,26 +2567,306 @@ mod warp_add_render_tests {
         let row: String = (0..WIDTH)
             .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
             .collect();
-        // `String::find` is a **byte** offset, and the border glyph is multi-byte: convert to a cell
-        // column before indexing the buffer, or the assertion reads a cell three columns to the right.
         let x = u16::try_from(
             row[..row.find("Create").expect("the word is on the row")]
                 .chars()
                 .count(),
         )
         .expect("the row is inside the test terminal");
-        for offset in 0..u16::try_from(" Create ".len()).expect("a literal width") {
+        for offset in 0..u16::try_from(" Create device ".len()).expect("a literal width") {
             let cell = buffer
                 .cell((x - 1 + offset, y))
                 .expect("the chip's cells are painted");
-            assert_eq!(cell.bg, theme::BLUE, "the chip is a solid accent block");
-            assert_eq!(cell.fg, theme::BASE, "and its text is the base colour");
+            assert_eq!(cell.bg, theme::SELECTION, "the chip is a solid block");
+            assert_eq!(cell.fg, theme::TEXT, "and its text is the base colour");
             assert!(
                 cell.modifier.contains(Modifier::BOLD),
                 "the active chip is bold, like `CHAIN ACTIVE`"
             );
         }
-        assert!(text.contains("obtain the profile now"), "{text}");
+        assert!(text.contains("Create device"), "{text}");
+    }
+
+    /// The endpoint table keeps its headings with no rows at all, and the Scan chip sits above them:
+    /// the panel was asking for `n` in a footer line, which is not a control.
+    #[test]
+    fn an_empty_endpoint_table_still_shows_its_headings_and_the_scan_chip() {
+        let (_, text) = draw_with(vec![existing()], Vec::new(), None, 0, 1, 0);
+        assert!(text.contains("[n] Scan"), "{text}");
+        assert!(text.contains("open the list with Select node"), "{text}");
+        assert!(text.contains("[s] Select node"), "{text}");
+        for heading in ["endpoint", "colo", "ping"] {
+            assert!(
+                text.contains(heading),
+                "the `{heading}` heading is drawn before any row exists: {text}"
+            );
+        }
+    }
+
+    fn endpoint_row(address: &str, colo: &str, latency: u32) -> neko_domain::WarpEndpointSummary {
+        neko_domain::WarpEndpointSummary {
+            address: address.to_owned(),
+            port: 2408,
+            colo: Some(colo.to_owned()),
+            latency_ms: Some(latency),
+            measured_at_ms: 0,
+        }
+    }
+
+    /// Scan and Create are cursor rows, not footer shortcuts. Scan is blue and Create is grey until
+    /// **both** halves exist; with a device and a measured endpoint Create turns blue, and the cursor
+    /// inverts either one. The footer keeps only the keys without a row (`r`, `Esc`) and the hints
+    /// are separated from `Selected`/Create by a blank line.
+    #[test]
+    fn the_scan_and_create_rows_are_selectable_buttons() {
+        let (terminal, text) = draw_with(vec![existing()], Vec::new(), None, 0, 1, 0);
+        assert!(text.contains("[n] Scan"), "{text}");
+        assert!(text.contains("[y] Create WARP-node"), "{text}");
+        assert!(
+            text.contains("[r] erase list and rescan   [Esc] close"),
+            "the footer names only the keys without a button: {text}"
+        );
+        assert!(!text.contains("[n] scan"), "{text}");
+        assert!(!text.contains("[y] accept"), "{text}");
+
+        let buffer = terminal.backend().buffer();
+        let area = crate::layout::centered(88, 80, ratatui::layout::Rect::new(0, 0, WIDTH, HEIGHT));
+        let row_of = |needle: &str| {
+            (area.y..area.bottom()).find(|y| {
+                let row: String = (area.x..area.right())
+                    .filter_map(|x| buffer.cell((x, *y)).map(|cell| cell.symbol().to_owned()))
+                    .collect();
+                row.contains(needle)
+            })
+        };
+        let scan = row_of("[n] Scan").expect("the Scan row is drawn");
+        let scan_cell = buffer.cell((area.x + 1, scan)).expect("a painted cell");
+        assert_eq!(scan_cell.bg, theme::SELECTION, "the cursor is on Scan");
+        let create = row_of("[y] Create").expect("the Create row is drawn");
+        let create_cell = buffer.cell((area.x + 1, create)).expect("a painted cell");
+        assert_ne!(create_cell.bg, theme::SELECTION, "and not on Create");
+        assert_eq!(
+            create_cell.fg,
+            theme::MUTED,
+            "with no measured endpoint Create is grey, not blue"
+        );
+
+        let (terminal, _) = draw_with(
+            vec![existing()],
+            vec![endpoint_row("188.114.96.96", "ARN", 41)],
+            None,
+            0,
+            1,
+            0,
+        );
+        let buffer = terminal.backend().buffer();
+        let create = row_of("[y] Create").expect("the Create row is drawn");
+        let create_cell = buffer.cell((area.x + 1, create)).expect("a painted cell");
+        assert_eq!(
+            create_cell.fg,
+            theme::BLUE,
+            "a device plus a measured endpoint makes Create available"
+        );
+
+        let (terminal, _) = draw_with(
+            vec![existing()],
+            vec![endpoint_row("188.114.96.96", "ARN", 41)],
+            None,
+            0,
+            1,
+            2,
+        );
+        let buffer = terminal.backend().buffer();
+        let create = row_of("[y] Create").expect("the Create row is still drawn");
+        let create_cell = buffer.cell((area.x + 1, create)).expect("a painted cell");
+        assert_eq!(
+            create_cell.bg,
+            theme::SELECTION,
+            "the cursor can reach Create"
+        );
+    }
+
+    /// A batch takes seconds, so the `Scan` row counts them in dots and the hint under it is muted —
+    /// the panel has no way to show progress otherwise.
+    #[test]
+    fn the_scan_row_cycles_dots_and_its_hint_is_muted() {
+        use super::scan_dots;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(scan_dots(Duration::from_millis(0)), ".");
+        assert_eq!(scan_dots(Duration::from_millis(400)), "..");
+        assert_eq!(scan_dots(Duration::from_millis(800)), "...");
+        assert_eq!(scan_dots(Duration::from_millis(1_200)), ".");
+
+        let (terminal, text) = draw_configured(
+            false,
+            0,
+            0,
+            crate::state::WarpBusy::Scanning {
+                scanned: 0,
+                budget: 20,
+                started: Instant::now() - Duration::from_millis(900),
+            },
+        );
+        assert!(
+            text.contains("[n] Scan ..."),
+            "the dots say it is running: {text}"
+        );
+        assert!(
+            text.contains("measure a small batch"),
+            "the hint stays on screen: {text}"
+        );
+        let hint = row_cell(terminal.backend().buffer(), &text, "measure a small batch");
+        assert_eq!(hint.fg, theme::MUTED, "the hint is a note, not a value");
+        assert_ne!(hint.fg, theme::TEXT);
+    }
+
+    /// The chosen pair is a note on the button, not a `Selected:` row, and the footer keeps only the
+    /// keys without a button.
+    #[test]
+    fn the_create_button_carries_the_chosen_pair() {
+        let (_, text) = draw_configured(false, 2, 0, crate::state::WarpBusy::Idle);
+        assert!(
+            text.contains("[y] Create WARP-node  [2de4 (WireGuard) + 188.114.96.96:2408]"),
+            "the pair is the button's note: {text}"
+        );
+        assert!(
+            !text.contains("Selected:"),
+            "the extra line is gone: {text}"
+        );
+
+        let (_, text) = draw_configured(false, 2, 1, crate::state::WarpBusy::Idle);
+        assert!(
+            text.contains("[2de4 (WireGuard) + 8.6.112.1:2408]"),
+            "the note follows the star: {text}"
+        );
+
+        // A half that is not chosen is a `?` in its place, so the note says what is missing instead
+        // of disappearing when the form is incomplete.
+        let (_, text) = draw_with(Vec::new(), Vec::new(), None, 3, 0, 0);
+        assert!(text.contains("[y] Create WARP-node  [? + ?]"), "{text}");
+        let (terminal, text) = draw_with(vec![existing()], Vec::new(), None, 0, 1, 2);
+        assert!(
+            text.contains("[y] Create WARP-node  [2de4 (WireGuard) + ?]"),
+            "{text}"
+        );
+        let create = row_cell(terminal.backend().buffer(), &text, "[y] Create");
+        assert_eq!(
+            create.fg,
+            theme::MUTED,
+            "a node without an endpoint cannot be created, so the button stays grey"
+        );
+    }
+
+    /// `Select node` is a row above the table; in the selection mode the same row becomes the mode's
+    /// instructions, and no other row is highlighted except the one the cursor is on.
+    #[test]
+    fn the_select_row_opens_the_list_and_then_becomes_its_hint() {
+        let (terminal, text) = draw_configured(false, 1, 0, crate::state::WarpBusy::Idle);
+        assert!(text.contains("[s] Select node"), "{text}");
+        let idle = row_cell(terminal.backend().buffer(), &text, "[s] Select node");
+        assert_eq!(idle.bg, theme::SELECTION, "the cursor is on Select node");
+
+        let (terminal, text) = draw_configured(true, 1, 0, crate::state::WarpBusy::Idle);
+        assert!(
+            text.contains("[Enter] chooses the highlighted node"),
+            "{text}"
+        );
+        assert!(text.contains("[Esc] leaves the list"), "{text}");
+        assert!(!text.contains("[s] Select node"), "{text}");
+        let mode = row_cell(terminal.backend().buffer(), &text, "[Enter] chooses");
+        assert_eq!(mode.fg, theme::YELLOW, "the mode says it is on");
+        // The star is still on row 1 while the cursor is on row 2: walking is not choosing.
+        assert!(
+            text.lines()
+                .any(|line| line.contains("188.114.96.96") && line.contains('*')),
+            "the star stays where Enter left it: {text}"
+        );
+    }
+
+    /// The selector is a **row**, not a chip: the inverted background reaches the panel's inner edge,
+    /// and an unwanted colo stays red on a row the cursor is not on (`ADR-0217`, `ADR-0218`).
+    #[test]
+    fn the_selected_endpoint_row_is_highlighted_to_the_panel_edge() {
+        let mut state = test_state();
+        state.status.warp_unwanted_colos = vec!["DME".to_owned()];
+        state.modal = Some(ModalState::WarpAdd {
+            transport: WarpTunnelKind::WireGuard,
+            via: None,
+            field: 0,
+            error: None,
+            section: 1,
+            devices: vec![neko_domain::WarpDeviceSummary {
+                id: "row-1".to_owned(),
+                name: "2de4 (WireGuard)".to_owned(),
+                kind: WarpTunnelKind::WireGuard,
+                device_id: "dev-2de4".to_owned(),
+                created_at_ms: 0,
+                last_used_at_ms: None,
+            }],
+            device_index: 0,
+            devices_loaded: true,
+            endpoints: vec![
+                neko_domain::WarpEndpointSummary {
+                    address: "188.114.96.96".to_owned(),
+                    port: 2408,
+                    colo: Some("ARN".to_owned()),
+                    latency_ms: Some(41),
+                    measured_at_ms: 0,
+                },
+                neko_domain::WarpEndpointSummary {
+                    address: "8.6.112.1".to_owned(),
+                    port: 2408,
+                    colo: Some("DME".to_owned()),
+                    latency_ms: Some(38),
+                    measured_at_ms: 0,
+                },
+            ],
+            endpoints_for: Some("row-1".to_owned()),
+            endpoint_index: 0,
+            // In the selection mode this is the index of the highlighted **row**, not a button.
+            bottom_row: 0,
+            picking: true,
+            busy: crate::state::WarpBusy::Idle,
+            seed: 1,
+            round: 0,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        let area = crate::layout::centered(88, 80, ratatui::layout::Rect::new(0, 0, WIDTH, HEIGHT));
+        let row_of = |needle: &str| {
+            (area.y..area.bottom()).find(|y| {
+                let row: String = (area.x..area.right())
+                    .filter_map(|x| buffer.cell((x, *y)).map(|cell| cell.symbol().to_owned()))
+                    .collect();
+                row.contains(needle)
+            })
+        };
+        let selected = row_of("188.114.96.96").expect("the selected row is drawn");
+        let edge = buffer
+            .cell((area.right() - 2, selected))
+            .expect("the last inner cell is painted");
+        assert_eq!(
+            edge.bg,
+            theme::SELECTION,
+            "the highlight has to reach the panel's inner edge"
+        );
+
+        let other = row_of("8.6.112.1").expect("the unselected row is drawn");
+        let mut saw_red = false;
+        for x in area.x..area.right() {
+            let cell = buffer.cell((x, other)).expect("a painted cell");
+            if cell.symbol() == "D" && cell.fg == theme::RED {
+                saw_red = true;
+            }
+        }
+        assert!(
+            saw_red,
+            "an unwanted colo on a row without the cursor is red"
+        );
     }
 }
 
@@ -2206,6 +2918,7 @@ mod chain_map_render_tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         };
         let mut state = test_state();
         state.catalog.replace(

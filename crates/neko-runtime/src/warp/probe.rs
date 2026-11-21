@@ -48,30 +48,87 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// unfamiliar warp value" and "not a trace at all", so splitting them would add a state the interface
 /// has no rendering for.
 ///
-/// The reported latency is the trace's own `warp=` companion field when the body carries one, and
-/// `None` otherwise: it is Cloudflare's measurement of the round trip, which is the number worth
-/// ranking variants by, and it is not ours to substitute with our own timing.
+/// The reported latency is the trace's own `warp_latency` when the body carries one, and `None`
+/// otherwise. [`probe`] substitutes its own request time when the body has none, because an endpoint
+/// scan needs a number to rank — but the parser itself does not invent one: it only reads the body.
 #[must_use]
 pub fn parse_trace(body: &str) -> WarpVerdict {
-    // The last `warp=` line wins, which is what a line-oriented format does: a body that somehow
-    // carries two is malformed either way, and taking the later one means a proxy that prepends
-    // its own header cannot make a tunnelled client look untunnelled.
-    let mut warp = None;
-    for line in body.lines() {
-        // `split_once('=')` tolerates whitespace around `=` (e.g. `warp = on`)
-        // that `strip_prefix("warp=")` would miss, while still rejecting `notwarp=on`.
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "warp" {
-                warp = Some(value.trim());
-            }
+    parse_trace_body(body).verdict
+}
+
+/// Everything a `cdn-cgi/trace` body says that the runtime acts on (`ADR-0217`).
+///
+/// `verdict` is the tunnel question; `colo`/`loc`/`ip` are what the endpoint **is**, and the
+/// scanner and the table need them. `latency_ms` is the body's own `warp_latency`, when it carries
+/// one; the caller may substitute its request time when it does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trace {
+    pub verdict: WarpVerdict,
+    /// `warp_latency=` from the body, when present. Cloudflare's number, not ours.
+    pub latency_ms: Option<u32>,
+    /// `colo=` — the point of presence the tunnel exits through (`ARN`, `DME`, …).
+    pub colo: Option<String>,
+    /// `loc=` — the country Cloudflare sees the client from. Not the same thing as `colo`.
+    pub loc: Option<String>,
+    /// `ip=` — the egress address Cloudflare reports for this device.
+    pub ip: Option<String>,
+}
+
+impl Default for Trace {
+    /// `Error` rather than `Unreachable`: a value constructed without a body has not failed to
+    /// reach anything, and the parser is the only thing that may claim an unreachable edge.
+    fn default() -> Self {
+        Self {
+            verdict: WarpVerdict::Error,
+            latency_ms: None,
+            colo: None,
+            loc: None,
+            ip: None,
         }
     }
-    match warp {
-        Some("on") => WarpVerdict::On,
-        Some("plus") => WarpVerdict::Plus,
-        Some("off") => WarpVerdict::Off,
-        _ => WarpVerdict::Error,
+}
+
+/// Parse a trace body once into every field the product reads.
+///
+/// A line-oriented format, so the last value of a key wins for the same reason [`parse_trace`]
+/// documents: a body that carries two is malformed either way, and the later one is the one the
+/// tunnel's own answer ended with. Only `warp=` decides the verdict; `colo`/`loc`/`ip` are optional
+/// and never make a body invalid — an edge that omits `colo` still tunnels.
+#[must_use]
+pub fn parse_trace_body(body: &str) -> Trace {
+    let mut warp = None;
+    let mut colo = None;
+    let mut loc = None;
+    let mut ip = None;
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "warp" => warp = Some(value),
+            "colo" => colo = non_empty(value),
+            "loc" => loc = non_empty(value),
+            "ip" => ip = non_empty(value),
+            _ => {}
+        }
     }
+    Trace {
+        verdict: match warp {
+            Some("on") => WarpVerdict::On,
+            Some("plus") => WarpVerdict::Plus,
+            Some("off") => WarpVerdict::Off,
+            _ => WarpVerdict::Error,
+        },
+        latency_ms: parse_latency_ms(body),
+        colo,
+        loc,
+        ip,
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// The latency the same body reports, if it reports one.
@@ -143,7 +200,8 @@ pub async fn probe(variant_id: &str, socks: SocketAddr, at_ms: i64) -> WarpProbe
                     )),
                 );
             }
-            let verdict = parse_trace(&body);
+            let trace = parse_trace_body(&body);
+            let verdict = trace.verdict;
             let detail = if verdict == WarpVerdict::Error {
                 Some(format!(
                     "the answer carried no `warp=` line this build understands ({} bytes)",
@@ -152,7 +210,13 @@ pub async fn probe(variant_id: &str, socks: SocketAddr, at_ms: i64) -> WarpProbe
             } else {
                 None
             };
-            report(variant_id, at_ms, verdict, parse_latency_ms(&body), detail)
+            // Cloudflare's `warp_latency` is preferred when the body carries one; otherwise the
+            // request's own round trip is the only number the tunnel offered, and the scanner needs
+            // a latency to rank an endpoint (`ADR-0217`). It is marked as ours by being the value
+            // this function measured, not by a second field: a reader who cares can still tell from
+            // the body, and the table only ranks.
+            let elapsed = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            report_with_trace(variant_id, at_ms, trace, Some(elapsed), detail)
         }
         Err(error) => report(
             variant_id,
@@ -175,11 +239,35 @@ fn report(
     latency_ms: Option<u32>,
     detail: Option<String>,
 ) -> WarpProbeReport {
+    report_with_trace(
+        variant,
+        at_ms,
+        Trace {
+            verdict,
+            latency_ms,
+            ..Trace::default()
+        },
+        None,
+        detail,
+    )
+}
+
+/// Build the report from a parsed trace, with `elapsed_ms` as the latency when the body had none.
+fn report_with_trace(
+    variant: &str,
+    at_ms: i64,
+    trace: Trace,
+    elapsed_ms: Option<u32>,
+    detail: Option<String>,
+) -> WarpProbeReport {
     WarpProbeReport {
         variant: variant.to_owned(),
         at_ms,
-        verdict,
-        latency_ms,
+        verdict: trace.verdict,
+        latency_ms: trace.latency_ms.or(elapsed_ms),
+        colo: trace.colo,
+        loc: trace.loc,
+        ip: trace.ip,
         // Already redacted at the point of construction (handbook §15.2): this struct is serialized
         // into events and API responses, so there is no second place to filter.
         detail: detail.map(|text| crate::warp::redact::redact(&text)),
@@ -304,6 +392,33 @@ mod tests {
         assert_eq!(parse_latency_ms(PLUS), Some(17));
         assert_eq!(parse_latency_ms(OFF), None, "no warp_latency line");
         assert_eq!(parse_latency_ms("warp_latency=not-a-number"), None);
+    }
+
+    /// The trace names the route, and the ranking number is Cloudflare's when the body carries it
+    /// and ours when it does not (`ADR-0217`). An edge that omits `colo` still tunnels — it just has
+    /// no route to show.
+    #[test]
+    fn the_trace_carries_the_colo_and_ranks_by_the_body_latency_when_it_has_one() {
+        let trace = parse_trace_body("colo=ARN\nloc=RU\nip=172.16.0.2\nwarp=on\nwarp_latency=42\n");
+        assert_eq!(trace.colo.as_deref(), Some("ARN"));
+        assert_eq!(trace.loc.as_deref(), Some("RU"));
+        assert_eq!(trace.ip.as_deref(), Some("172.16.0.2"));
+        let report = report_with_trace("wg:arn", 7, trace, Some(999), None);
+        assert_eq!(report.latency_ms, Some(42), "the body's number wins");
+        assert_eq!(report.colo.as_deref(), Some("ARN"));
+
+        let trace = parse_trace_body("colo=DME\nwarp=on\n");
+        let report = report_with_trace("wg:dme", 7, trace, Some(38), None);
+        assert_eq!(
+            report.latency_ms,
+            Some(38),
+            "no `warp_latency`: the measured round trip is the only number there is"
+        );
+        assert_eq!(report.colo.as_deref(), Some("DME"));
+
+        let trace = parse_trace_body("warp=on\ncolo=\n");
+        assert_eq!(trace.colo, None, "an empty value is no value");
+        assert_eq!(trace.verdict, WarpVerdict::On, "and it is still a tunnel");
     }
 
     /// The incident text is the user's only clue, so the two cases must not read the same.

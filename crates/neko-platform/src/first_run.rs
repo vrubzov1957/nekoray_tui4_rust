@@ -44,7 +44,11 @@ pub const DEFAULTS_FILE_ENV: &str = "NEKOTUI_DEFAULTS_FILE";
 pub const DEFAULTS_FILE_NAME: &str = "nekotui-defaults.toml";
 
 /// The highest `format` this binary understands.
-pub const SUPPORTED_FORMAT: u32 = 1;
+///
+/// `2` is the release that also seeds the undesirable-colo list (`ADR-0217`). A `format` 1 file is
+/// still read; the seed's fields are merged, and the marker distinguishes an installation that has
+/// seen this version from one that has not.
+pub const SUPPORTED_FORMAT: u32 = 2;
 
 /// What a fresh installation is seeded with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +57,8 @@ pub struct FirstRunDefaults {
     pub masque_sni: Option<String>,
     /// `[warp.masque].candidates`, when present and non-empty.
     pub masque_sni_candidates: Vec<String>,
+    /// `[warp].unwanted_colos`, when present and non-empty.
+    pub unwanted_colos: Vec<String>,
 }
 
 impl FirstRunDefaults {
@@ -118,16 +124,26 @@ impl FirstRunDefaults {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .collect();
+        let unwanted_colos = file
+            .warp
+            .unwanted_colos
+            .into_iter()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .collect();
         Ok(Self {
             masque_sni: sni,
             masque_sni_candidates: candidates,
+            unwanted_colos,
         })
     }
 
     /// Whether this file names anything to seed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.masque_sni.is_none() && self.masque_sni_candidates.is_empty()
+        self.masque_sni.is_none()
+            && self.masque_sni_candidates.is_empty()
+            && self.unwanted_colos.is_empty()
     }
 }
 
@@ -142,6 +158,8 @@ struct DefaultsFile {
 #[serde(default)]
 struct WarpDefaults {
     masque: MasqueDefaults,
+    /// Cloudflare colos the acquire panel treats as undesirable (`ADR-0217`).
+    unwanted_colos: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -190,12 +208,13 @@ mod tests {
         let path = dir.join(DEFAULTS_FILE_NAME);
         std::fs::write(
             &path,
-            "format = 1\n[warp.masque]\nsni = \"  yandex.ru  \"\ncandidates = [\" ozon.ru \", \"\"]\n",
+            "format = 2\n[warp.masque]\nsni = \"  yandex.ru  \"\ncandidates = [\" ozon.ru \", \"\"]\n[warp]\nunwanted_colos = [\" dme \", \"\", \"WAW\"]\n",
         )
         .expect("write");
         let defaults = FirstRunDefaults::from_path(&path).expect("defaults");
         assert_eq!(defaults.masque_sni.as_deref(), Some("yandex.ru"));
         assert_eq!(defaults.masque_sni_candidates, ["ozon.ru"]);
+        assert_eq!(defaults.unwanted_colos, ["dme", "WAW"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -205,7 +224,7 @@ mod tests {
         let path = dir.join(DEFAULTS_FILE_NAME);
         std::fs::write(
             &path,
-            "format = 1\n[warp.masque]\nsni = \"yandex.ru\"\n[warp.other]\nfuture = true\n",
+            "format = 2\n[warp.masque]\nsni = \"yandex.ru\"\n[warp.other]\nfuture = true\n",
         )
         .expect("write");
         let defaults = FirstRunDefaults::from_path(&path).expect("defaults");
@@ -217,7 +236,7 @@ mod tests {
     fn a_newer_format_is_ignored_rather_than_guessed_at() {
         let dir = scratch("defaults-newer-format");
         let path = dir.join(DEFAULTS_FILE_NAME);
-        std::fs::write(&path, "format = 2\n[warp.masque]\nsni = \"yandex.ru\"\n").expect("write");
+        std::fs::write(&path, "format = 3\n[warp.masque]\nsni = \"yandex.ru\"\n").expect("write");
         assert_eq!(FirstRunDefaults::from_path(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -257,5 +276,10 @@ mod tests {
         let defaults = FirstRunDefaults::from_path(&path).expect("the shipped defaults parse");
         assert_eq!(defaults.masque_sni.as_deref(), Some("yandex.ru"));
         assert_eq!(defaults.masque_sni_candidates, ["yandex.ru"]);
+        assert_eq!(
+            defaults.unwanted_colos,
+            ["DME"],
+            "the measured bad colo reaches a fresh or upgraded installation"
+        );
     }
 }

@@ -43,6 +43,12 @@ pub struct ServerPatch {
     /// differently.
     #[serde(default)]
     pub test_degree: Option<Option<ZapretTestDegree>>,
+    /// The Cloudflare colo a WARP node's endpoint last exited through (`ADR-0217`).
+    ///
+    /// `None` is "this write is not a colo observation"; `Some(None)` clears it. A probe that did not
+    /// answer writes neither, because the last successful answer is still the last fact.
+    #[serde(default)]
+    pub colo: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

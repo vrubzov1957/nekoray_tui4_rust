@@ -34,12 +34,13 @@ const MIGRATION_25: &str = include_str!("../migrations/0025_sing_box_lx_backend.
 const MIGRATION_26: &str = include_str!("../migrations/0026_xhttp_backend_repair.sql");
 const MIGRATION_27: &str = include_str!("../migrations/0027_server_unencrypted.sql");
 const MIGRATION_28: &str = include_str!("../migrations/0028_server_test_degree.sql");
+const MIGRATION_29: &str = include_str!("../migrations/0029_warp_devices_endpoints.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
 /// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
 /// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 28;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 29;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -556,6 +557,18 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_28)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(28, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 29 {
+        // `0029` — the device and endpoint catalogues, and the colo a WARP node's last measurement
+        // saw (`ADR-0217`). Additive for `servers.colo`; the two tables are new, so an existing
+        // installation starts with none and measures on demand.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_29)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(29, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -2607,9 +2620,11 @@ mod tests {
              ALTER TABLE servers DROP COLUMN test_answered;\
              ALTER TABLE servers DROP COLUMN test_total;\
              ALTER TABLE servers DROP COLUMN test_clear_groups;\
-             ALTER TABLE servers DROP COLUMN test_partial_groups;",
+             ALTER TABLE servers DROP COLUMN test_partial_groups;\
+             ALTER TABLE servers DROP COLUMN colo;\
+             DROP TABLE IF EXISTS warp_devices; DROP TABLE IF EXISTS warp_endpoints;",
         )
-        .expect("drop the columns `0027` and `0028` add");
+        .expect("drop the columns `0027` and `0028` add, and the tables `0029` adds");
         let group: String = conn
             .query_row("SELECT id FROM groups LIMIT 1", [], |row| row.get(0))
             .expect("the seeded default group");

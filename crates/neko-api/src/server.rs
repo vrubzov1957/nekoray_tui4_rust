@@ -18,8 +18,10 @@ use crate::{
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg` (`ADR-0084`).
 #[cfg(feature = "warp")]
 use crate::wire::{
-    WARP_ACQUIRE_PATH, WARP_FORGET_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH, WarpProfileAddRequest,
-    WarpSetupRequest,
+    WARP_ACCEPT_ENDPOINT_PATH, WARP_ACQUIRE_PATH, WARP_DEVICE_DELETE_PATH, WARP_DEVICES_PATH,
+    WARP_ENDPOINTS_PATH, WARP_FORGET_PATH, WARP_SCAN_CANCEL_PATH, WARP_SCAN_PATH, WARP_SETUP_PATH,
+    WARP_STATUS_PATH, WarpAcceptRequest, WarpDeviceAddRequest, WarpDeviceIdRequest,
+    WarpEndpointsQuery, WarpProfileAddRequest, WarpScanRequest, WarpSetupRequest,
 };
 use axum::{
     Json, Router,
@@ -196,7 +198,13 @@ impl ApiServer {
             .route(WARP_STATUS_PATH, get(warp_status))
             .route(WARP_SETUP_PATH, post(warp_setup))
             .route(WARP_ACQUIRE_PATH, post(warp_acquire))
-            .route(WARP_FORGET_PATH, post(warp_forget));
+            .route(WARP_FORGET_PATH, post(warp_forget))
+            .route(WARP_DEVICES_PATH, get(warp_devices).post(warp_device_add))
+            .route(WARP_DEVICE_DELETE_PATH, post(warp_device_delete))
+            .route(WARP_ENDPOINTS_PATH, get(warp_endpoints))
+            .route(WARP_SCAN_PATH, post(warp_scan))
+            .route(WARP_SCAN_CANCEL_PATH, post(warp_scan_cancel))
+            .route(WARP_ACCEPT_ENDPOINT_PATH, post(warp_accept_endpoint));
         let import = Router::new()
             .route("/v1/import/preview", post(import_preview))
             .route("/v1/import/apply", post(import_apply))
@@ -721,6 +729,85 @@ async fn warp_acquire(
 #[cfg(feature = "warp")]
 async fn warp_forget(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
     Ok(Json(s.app.warp_forget().await?))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_devices(
+    State(s): State<ApiState>,
+) -> Result<Json<Vec<neko_domain::WarpDeviceSummary>>, ApiErr> {
+    Ok(Json(s.app.warp_devices().await?))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_device_add(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpDeviceAddRequest>,
+) -> Result<Json<neko_domain::WarpDeviceSummary>, ApiErr> {
+    match v {
+        WarpDeviceAddRequest::Generate {
+            transport,
+            via,
+            accept_tos,
+        } => Ok(Json(
+            s.app
+                .warp_device_create(transport, via.as_deref(), accept_tos)
+                .await?,
+        )),
+        WarpDeviceAddRequest::Import { path } => Ok(Json(
+            s.app
+                .warp_device_import(std::path::Path::new(&path))
+                .await?,
+        )),
+    }
+}
+
+#[cfg(feature = "warp")]
+async fn warp_device_delete(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpDeviceIdRequest>,
+) -> Result<Json<()>, ApiErr> {
+    s.app.warp_device_delete(&v.device_id).await?;
+    Ok(Json(()))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_endpoints(
+    State(s): State<ApiState>,
+    Query(v): Query<WarpEndpointsQuery>,
+) -> Result<Json<Vec<neko_domain::WarpEndpointSummary>>, ApiErr> {
+    Ok(Json(s.app.warp_endpoints(&v.device_id).await?))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_scan(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpScanRequest>,
+) -> Result<Json<Vec<neko_domain::WarpEndpointSummary>>, ApiErr> {
+    // `20` is `neko-runtime`'s `DEFAULT_BATCH`; this crate deliberately does not depend on the
+    // runtime, and a request that omits the field is a hand-written one, so the number is repeated
+    // here rather than reaching across the boundary. `neko-control` clamps it to `MAX_BATCH` anyway.
+    let batch = v.batch.unwrap_or(20);
+    Ok(Json(
+        s.app
+            .warp_scan_endpoints(&v.device_id, batch, v.seed, v.round, v.clear)
+            .await?,
+    ))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_scan_cancel(State(s): State<ApiState>) -> Json<()> {
+    s.app.warp_scan_cancel();
+    Json(())
+}
+
+#[cfg(feature = "warp")]
+async fn warp_accept_endpoint(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpAcceptRequest>,
+) -> Result<Json<neko_control::WarpProfileAdded>, ApiErr> {
+    Ok(Json(
+        s.app.warp_accept_endpoint(&v.device_id, v.endpoint).await?,
+    ))
 }
 
 async fn runtime_flows(

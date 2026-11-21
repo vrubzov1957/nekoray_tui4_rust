@@ -2143,14 +2143,19 @@ def check_dns_subsystem() -> None:
             and "WARP_PROFILES_PATH" not in read("crates/neko-api/src/wire.rs")
             # The route *constants* are counted rather than one name being looked for, because a
             # doc comment may legitimately mention a retired path (this file's own does) while a
-            # registered route may not. Four is the whole surface: read, register, acquire, forget.
+            # registered route may not. Ten is the whole surface since `ADR-0217`: read, setup,
+            # acquire, forget, devices read/add, device delete, endpoints, scan, scan cancel,
+            # accept. The five original ones are named beside the count.
+            and "WARP_DEVICES_PATH" in read("crates/neko-api/src/wire.rs")
+            and "WARP_SCAN_PATH" in read("crates/neko-api/src/wire.rs")
+            and "WARP_ACCEPT_ENDPOINT_PATH" in read("crates/neko-api/src/wire.rs")
             and len(
                 re.findall(
                     r"pub const WARP_\w+_PATH",
                     read("crates/neko-api/src/wire.rs"),
                 )
             )
-            == 4
+            == 10
             and "Event::WarpStateChanged" not in read("crates/neko-tui/src/app.rs")
             and "WarpSnapshot" not in read("crates/neko-api/src/wire.rs")
             and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
@@ -2654,8 +2659,10 @@ def check_dns_subsystem() -> None:
             in read("docs/adr/ADR-0109-the-add-modal-is-a-cursor-list-and-its-last-row-is-the-action.md")
             and "Amended by `ADR-0107` and `ADR-0109`"
             in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
-            and "fn warp_add_row_key" in read("crates/neko-tui/src/app.rs")
-            and "mod warp_add_row_tests" in read("crates/neko-tui/src/app.rs"),
+            and "fn warp_add_next_field" in read("crates/neko-tui/src/app.rs")
+            and "mod warp_add_navigation_tests" in read("crates/neko-tui/src/app.rs")
+            # The WARP panel only generates: no source arm and no path row (`ADR-0217`).
+            and "path: String::new()" not in read("crates/neko-tui/src/reducer.rs"),
         ),
         (
             "a WARP transition never blocks the render thread and always leaves a notice (iteration 37)",
@@ -3922,6 +3929,15 @@ def check_packaged_defaults() -> None:
         repr(candidates),
     )
 
+    unwanted = data.get("warp", {}).get("unwanted_colos") or []
+    require(
+        "packaged defaults: the undesirable colo list is seeded beside the MASQUE name (ADR-0217)",
+        isinstance(unwanted, list)
+        and all(isinstance(value, str) and value.strip() for value in unwanted)
+        and any(value.strip().upper() == "DME" for value in unwanted),
+        repr(unwanted),
+    )
+
     xtask = read("tools/xtask/src/main.rs")
     require(
         "packaged defaults: the packager stages the file beside the binaries",
@@ -4248,6 +4264,64 @@ def check_chain_off_release() -> None:
     )
 
 
+def check_warp_catalogues() -> None:
+    """The device/endpoint split and the colo fact (`ADR-0217`, `ADR-0218`).
+
+    The two decisions that are easy to undo by accident are asserted together with the code that
+    makes them true: a node must not grow a foreign key to a catalogue, and a scan must not quietly
+    grow the service suite. The colo is checked on both testers, because "measured by `l`" is one
+    call site a later edit can drop while the table still looks right.
+    """
+    migration = read("crates/neko-store/migrations/0029_warp_devices_endpoints.sql")
+    store = read("crates/neko-store/src/warp.rs")
+    control = read("crates/neko-control/src/warp.rs")
+    app = read("crates/neko-control/src/app.rs")
+    scan = read("crates/neko-runtime/src/warp/scan.rs")
+    table = read("crates/neko-tui/src/table.rs")
+    state = read("crates/neko-tui/src/state.rs")
+    tui_app = read("crates/neko-tui/src/app.rs")
+    require(
+        "WARP catalogues: a device and an endpoint are stored apart and a node points at neither (ADR-0217)",
+        "CREATE TABLE warp_devices" in migration
+        and "CREATE TABLE warp_endpoints" in migration
+        and "FOREIGN KEY" not in migration
+        and "UNIQUE(device_id, address, port)" in migration
+        and "ALTER TABLE servers ADD COLUMN colo TEXT;" in migration
+        and "pub async fn accept_endpoint(" in control
+        and "ErrorCode::WarpEndpointDuplicate" in control,
+        "the catalogues, the node snapshot rule or the duplicate refusal is missing",
+    )
+    require(
+        "WARP scan: a bounded shuffle, one cheap trace, and a cancel flag (ADR-0217)",
+        "pub const DEFAULT_BATCH: usize = 20;" in scan
+        and "pub const MAX_BATCH: usize = 40;" in scan
+        and "candidates.shuffle(&mut rng);" in scan
+        and "warp_scan_cancel" in app
+        and "probe(&key, socks, now_ms()).await" in app
+        and "service_suite" not in scan,
+        "the scanner lost its budget, its shuffle or its cheap-probe rule",
+    )
+    require(
+        "WARP colo: both testers write it and the table draws it only in the WARP group (ADR-0218)",
+        "fn record_warp_colo(" in app
+        and app.count("record_warp_colo(") >= 3
+        and "fn is_warp_spec(" in app
+        and app.count("is_warp_spec(&stored.spec)") == 2
+        and "fn colo_cell(" in table
+        and "colo_is_unwanted" in state
+        and "show_badge" in table
+        and "fn warp_bottom_next_row(" in tui_app
+        and "picking" in tui_app
+        and "[s] Select node" in read("crates/neko-tui/src/modal/mod.rs")
+        and "fn scan_dots(" in read("crates/neko-tui/src/modal/mod.rs")
+        and "[y] Create WARP-node" in read("crates/neko-tui/src/modal/mod.rs")
+        and "[r] erase list and rescan   [Esc] close"
+        in read("crates/neko-tui/src/modal/mod.rs"),
+        "a tester no longer measures the colo, the column is not gated on the WARP group, or the "
+        "acquire panel lost its Scan/Create rows",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -4270,6 +4344,7 @@ def main() -> int:
     check_lx_ordinary_nodes()
     check_unencrypted_mark()
     check_warp_service_badge()
+    check_warp_catalogues()
     check_chain_off_release()
     summary = f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed"
     if WARNINGS:

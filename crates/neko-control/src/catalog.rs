@@ -173,6 +173,7 @@ mod tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 

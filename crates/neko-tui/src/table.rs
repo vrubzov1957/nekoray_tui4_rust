@@ -99,6 +99,14 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         if let Some((badge, badge_style)) = badge {
             cells.push(Cell::from(Line::from(Span::styled(badge, badge_style))));
         }
+        if show_badge {
+            let unwanted = s
+                .colo
+                .as_deref()
+                .is_some_and(|code| state.colo_is_unwanted(code));
+            let (colo, colo_style) = colo_cell(s.colo.as_deref(), unwanted);
+            cells.push(Cell::from(Line::from(Span::styled(colo, colo_style))));
+        }
         cells.push(Cell::from(Line::from(Span::styled(result, result_style))));
         cells.push(Cell::from(traffic));
         rows.push(Row::new(cells).style(style));
@@ -108,6 +116,7 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     let mut header_cells = vec!["", "s", "c", "#", "proto", "address", "name"];
     if show_badge {
         header_cells.push("svc");
+        header_cells.push("colo");
     }
     header_cells.push("test result");
     header_cells.push("traffic");
@@ -684,8 +693,27 @@ fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
     };
     if show_badge {
         widths.insert(7, Constraint::Length(badge_width));
+        // `colo` is one short code (`ARN`, `DME`); `—` is "measured, no answer". It sits right after
+        // `svc` and before the tester's columns, which is the order the row reads in (`ADR-0217`).
+        widths.insert(8, Constraint::Length(4));
     }
     widths
+}
+
+/// The `colo` cell and its colour.
+///
+/// A code the configuration calls undesirable is painted red and nothing else: it is a working
+/// endpoint the laboratory saw carry YouTube in another window, and the row must not claim otherwise
+/// (`ADR-0217`). The style is empty for a wanted code so the row's own colour (cursor, applied)
+/// shows through.
+fn colo_cell(colo: Option<&str>, unwanted: bool) -> (String, Style) {
+    let code = colo.unwrap_or("—").to_owned();
+    let style = if unwanted {
+        Style::default().fg(theme::RED)
+    } else {
+        Style::default()
+    };
+    (code, style)
 }
 fn human_bytes(v: u64) -> String {
     if v >= 1_073_741_824 {
@@ -702,10 +730,11 @@ fn human_bytes(v: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        chain_marker, protocol_badge, responsive_widths, service_badge_display,
+        chain_marker, colo_cell, protocol_badge, responsive_widths, service_badge_display,
         stable_table_display_name, stable_table_name, test_result_display,
         visible_projection_range,
     };
+    use crate::theme;
     use neko_domain::{
         GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
         ZapretTestDegree,
@@ -745,16 +774,40 @@ mod tests {
         assert_eq!(service_badge_display(None).0, "");
     }
 
-    /// The `svc` column is inserted, not swapped in: every other width is what it was, and an
-    /// ordinary group's table is unchanged down to the constraint list.
+    /// The `svc` and `colo` columns are inserted, not swapped in: every other width is what it was,
+    /// and an ordinary group's table is unchanged down to the constraint list.
     #[test]
-    fn the_service_column_exists_only_when_the_group_asks_for_it() {
+    fn the_service_and_colo_columns_exist_only_when_the_group_asks_for_them() {
         assert_eq!(responsive_widths(120, false).len(), 9);
-        assert_eq!(responsive_widths(120, true).len(), 10);
+        assert_eq!(responsive_widths(120, true).len(), 11);
         assert_eq!(
             responsive_widths(120, true)[7],
             ratatui::layout::Constraint::Length(7),
-            "the badge sits between `name` (6) and `test result` (8)"
+            "the badge sits between `name` (6) and `colo` (8)"
+        );
+        assert_eq!(
+            responsive_widths(120, true)[8],
+            ratatui::layout::Constraint::Length(4),
+            "`colo` sits between `svc` (7) and `test result` (9)"
+        );
+    }
+
+    /// A code the configuration calls undesirable is red; a wanted one inherits the row's colour, so
+    /// the cursor and the applied-green row still read as themselves.
+    #[test]
+    fn an_unwanted_colo_is_red_and_a_wanted_one_is_not_painted_here() {
+        let (code, style) = colo_cell(Some("DME"), true);
+        assert_eq!(code, "DME");
+        assert_eq!(style.fg, Some(theme::RED));
+
+        let (code, style) = colo_cell(Some("ARN"), false);
+        assert_eq!(code, "ARN");
+        assert_eq!(style.fg, None, "a wanted code keeps the row's own colour");
+
+        let (code, _) = colo_cell(None, false);
+        assert_eq!(
+            code, "—",
+            "measured without an answer is an em dash, not a blank"
         );
     }
 
@@ -814,6 +867,7 @@ mod tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 
@@ -904,6 +958,7 @@ mod tests {
             measured_via_chain: false,
             unencrypted: true,
             test_degree: None,
+            colo: None,
         };
         assert_eq!(protocol_badge(&summary), "SOCKS!");
         summary.protocol = ProtocolKind::Vless;
@@ -947,6 +1002,7 @@ mod tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         };
         let (direct, _) = test_result_display(&server);
         assert_eq!(chain_marker(&server, direct.clone()), direct);
@@ -984,6 +1040,7 @@ mod tests {
             measured_via_chain: true,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         };
         let (blank, _) = test_result_display(&server);
         assert_eq!(blank, "");

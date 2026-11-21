@@ -2,16 +2,32 @@
 #
 # This file is **seeded**, not read on every start. When `config-v1.json` does not exist yet,
 # `AppConfig::load_or_create` copies these values into the new file once and never consults this
-# file again. An existing configuration is never rewritten: an installation that already has a
-# `config-v1.json` keeps every value in it, even if this file changes with an upgrade.
+# file again. A value the user already wrote always wins.
 #
-# To change an installation that already exists, edit `warp_masque_sni` in its `config-v1.json` (and
-# restart the daemon), or set `NEKOTUI_WARP_MASQUE_SNI` for a single run.
+# A `format` newer than the one recorded in `config-v1.json` is merged **once**: the marker records
+# that this version has run, so deleting a value afterwards keeps it deleted. That is how the
+# undesirable-colo list below reached installations that were created before it existed.
+#
+# To change an installation that already exists without waiting for a new format, edit the key in
+# its `config-v1.json` (and restart the daemon), or set `NEKOTUI_WARP_MASQUE_SNI` for a single run.
 #
 # `format` is the schema of this file. A newer bundle writes a higher number and an older binary
 # ignores the file rather than guessing at keys it does not know.
 
-format = 1
+format = 2
+
+[warp]
+# Cloudflare colos the WARP acquisition panel treats as **undesirable** (`ADR-0217`).
+#
+# A preference, not a refusal: a `DME` endpoint still tunnels and can carry YouTube. The panel paints
+# the code red and sorts such rows below every desirable one, even when their ping is lower; the
+# server table paints the same code red and never reorders by it. Empty means "no colo is
+# undesirable". The list lives here, beside the MASQUE name, because it describes a network rather
+# than a device.
+#
+# `DME` (Moscow) is the one this build was measured on: the YouTube block moved there while the same
+# account on another colo carried it. That is a fact about the measured line, not a global rule.
+unwanted_colos = ["DME"]
 
 [warp.masque]
 # The MASQUE TLS server name a fresh installation presents (`ADR-0203`).

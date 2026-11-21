@@ -415,6 +415,82 @@ pub const WARP_ACQUIRE_PATH: &str = "/v1/warp/acquire";
 #[cfg(feature = "warp")]
 pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
 
+/// The acquire panel's two catalogues and the operations over them (`ADR-0217`).
+///
+/// Flat paths rather than a nested resource tree because the panel drives them in one sequence and
+/// the device id is a body/query value, not a hierarchy the client navigates.
+#[cfg(feature = "warp")]
+pub const WARP_DEVICES_PATH: &str = "/v1/warp/devices";
+#[cfg(feature = "warp")]
+pub const WARP_DEVICE_DELETE_PATH: &str = "/v1/warp/devices/delete";
+#[cfg(feature = "warp")]
+pub const WARP_ENDPOINTS_PATH: &str = "/v1/warp/endpoints";
+#[cfg(feature = "warp")]
+pub const WARP_SCAN_PATH: &str = "/v1/warp/scan";
+#[cfg(feature = "warp")]
+pub const WARP_SCAN_CANCEL_PATH: &str = "/v1/warp/scan/cancel";
+#[cfg(feature = "warp")]
+pub const WARP_ACCEPT_ENDPOINT_PATH: &str = "/v1/warp/accept";
+
+/// `POST /v1/warp/devices` — create or import a device without writing a node (`ADR-0217`).
+///
+/// Internally tagged with struct variants, the same shape `WarpProfileAddRequest` uses and for the
+/// same serde reason.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WarpDeviceAddRequest {
+    Generate {
+        transport: neko_domain::WarpTunnelKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+        accept_tos: bool,
+    },
+    Import {
+        path: String,
+    },
+}
+
+/// `POST /v1/warp/devices/delete`.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpDeviceIdRequest {
+    pub device_id: String,
+}
+
+/// `GET /v1/warp/endpoints?device_id=…`.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpEndpointsQuery {
+    pub device_id: String,
+}
+
+/// `POST /v1/warp/scan` — measure one batch of candidates (`ADR-0217`).
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpScanRequest {
+    pub device_id: String,
+    /// Candidates in this batch. Clamped by the runtime to its own ceiling.
+    #[serde(default)]
+    pub batch: Option<usize>,
+    /// The shuffle seed. The client keeps it so "next" resumes the same order.
+    pub seed: u64,
+    /// How many batches this seed has already measured; `0` is the first.
+    #[serde(default)]
+    pub round: usize,
+    /// Erase the device's stored measurements before measuring (`r`, not `n`).
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// `POST /v1/warp/accept` — write a node from a device and one measured endpoint.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpAcceptRequest {
+    pub device_id: String,
+    pub endpoint: neko_domain::WarpEndpointSummary,
+}
+
 /// `POST /v1/warp/profiles` — the two ways a node comes into existence (`ADR-0117`).
 ///
 /// An **internally tagged** enum with **struct** variants, which is the only shape this codebase's

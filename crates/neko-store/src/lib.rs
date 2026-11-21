@@ -40,4 +40,4 @@ pub use runtime_journal::{
 // read the old secrets files), so the shape has to cross the crate boundary — and it is public only
 // for as long as the table it reads still exists.
 #[cfg(feature = "warp")]
-pub use warp::WarpLegacyProfile;
+pub use warp::{WarpDeviceRecord, WarpLegacyProfile};

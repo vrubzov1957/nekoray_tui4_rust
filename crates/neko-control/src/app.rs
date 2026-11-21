@@ -45,6 +45,12 @@ use neko_store::{DbHandle, SpeedSample, StoredServer, SystemProxyPersistedState}
 use crate::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle, WarpProfileAdded, WarpSetup};
 #[cfg(feature = "warp")]
 use neko_domain::WarpTunnelKind;
+#[cfg(feature = "warp")]
+use neko_runtime::sidecar::SidecarJob;
+#[cfg(feature = "warp")]
+use neko_runtime::warp::probe::probe;
+#[cfg(feature = "warp")]
+use neko_runtime::warp::profile::WarpSecrets;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -271,6 +277,14 @@ pub(crate) struct Inner {
     /// product behaving differently per platform for a reason nobody chose is exactly what this flag
     /// removes. It is *not* set by a user's disconnect: that is a state the next start must respect.
     pub(crate) auto_capture_suspended: AtomicBool,
+    /// The acquire panel's scan cancel flag (`ADR-0217`).
+    ///
+    /// One flag for the one scan a desktop user can be running. A scan is a user action, not a
+    /// background service, so a queue of them would be a feature nobody asked for; a second scan
+    /// while one runs is refused by the panel, and the flag is reset at each start. `Esc` on the
+    /// panel sets it, and the scan loop checks it between candidates and stops every `scan:` key.
+    #[cfg(feature = "warp")]
+    pub(crate) warp_scan_cancel: Arc<AtomicBool>,
     /// The read-modify-write gate every **public** runtime move is taken under
     /// (`nekotui-lan-share-implementation-handbook-v1.md` `D-05`, §8.2).
     ///
@@ -386,6 +400,8 @@ impl AppService {
                 layer_gate: Arc::new(Mutex::new(())),
                 layer_stage: Arc::new(AtomicU8::new(LayerStage::Done as u8)),
                 auto_capture_suspended: AtomicBool::new(false),
+                #[cfg(feature = "warp")]
+                warp_scan_cancel: Arc::new(AtomicBool::new(false)),
                 move_gate: Mutex::new(()),
             }),
         };
@@ -633,6 +649,15 @@ impl AppService {
             runtime: self.inner.runtime.snapshot(),
             system_proxy: proxy,
             dns,
+            warp_unwanted_colos: self
+                .inner
+                .cfg
+                .app_config
+                .warp_unwanted_colos
+                .iter()
+                .map(|code| code.trim().to_ascii_uppercase())
+                .filter(|code| !code.is_empty())
+                .collect(),
             operations: self.inner.operations.list().await,
             health_errors: Vec::new(),
         })
@@ -3247,6 +3272,13 @@ impl AppService {
             Some(result.measured_via_chain),
         )
         .await;
+        // A WARP row also records which colo its endpoint exits through. One trace request, on the
+        // sidecar this measurement already started; a failure writes nothing, because "not measured"
+        // is not "no colo" (`ADR-0217`).
+        #[cfg(feature = "warp")]
+        if let Some(port) = warp_port.filter(|_| is_warp_spec(&stored.spec)) {
+            self.record_warp_colo(row.id, port).await;
+        }
         Some(status)
     }
 
@@ -3977,7 +4009,8 @@ impl AppService {
         // Nothing is written when the suite was cancelled or probed nothing: the previous badge stays,
         // because "not measured" is not "nothing answered".
         #[cfg(feature = "warp")]
-        if let Some(port) = warp_port {
+        if let Some(port) = warp_port.filter(|_| is_warp_spec(&stored.spec)) {
+            self.record_warp_colo(server_id, port).await;
             self.record_service_suite(server_id, port, &cancellation)
                 .await;
         }
@@ -3986,6 +4019,60 @@ impl AppService {
         #[cfg(feature = "warp")]
         self.retain_warp_sidecars(&self.plan_sidecar_keys()).await;
         Ok(Some(result_status))
+    }
+
+    /// Measure the colo a WARP node's endpoint exits through and publish it (`ADR-0217`).
+    ///
+    /// One `cdn-cgi/trace` through the sidecar the test already started. Best effort: a probe that
+    /// did not answer leaves the previous code on the row, which is the only honest thing a failure
+    /// can say — the last measurement was still a measurement.
+    ///
+    /// Only a tunnelled answer counts. A `warp=off` body means the request left by some other path,
+    /// and its `colo` is that path's edge, not this endpoint's; writing it would put a code on the
+    /// row that the node never exited through.
+    #[cfg(feature = "warp")]
+    async fn record_warp_colo(&self, server_id: ServerId, port: u16) {
+        let socks: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let report =
+            neko_runtime::warp::probe::probe(&server_id.to_string(), socks, now_ms()).await;
+        if !report.verdict.is_tunnelled() {
+            return;
+        }
+        let Some(colo) = report.colo else {
+            return;
+        };
+        let patch = ServerPatch {
+            colo: Some(Some(colo.clone())),
+            ..ServerPatch::default()
+        };
+        match self.inner.db.patch_colo(server_id, Some(colo)).await {
+            Ok(rev) => {
+                self.inner
+                    .catalog
+                    .patch(server_id, rev, patch.clone())
+                    .await;
+                self.inner
+                    .events
+                    .emit(Event::ServerPatched {
+                        id: server_id,
+                        update_rev: rev,
+                        patch,
+                    })
+                    .await;
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "the colo for {server_id} could not be stored: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
     }
 
     /// Measure a WARP node's service suite through `port` and publish the result.
@@ -6487,6 +6574,252 @@ impl AppService {
         self.reload_warp_group().await;
         Ok(removed)
     }
+
+    /// The devices the acquire panel can combine with a measured endpoint (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports.
+    pub async fn warp_devices(&self) -> Result<Vec<neko_domain::WarpDeviceSummary>, PublicError> {
+        self.warp_acquire().list_devices().await
+    }
+
+    /// Register a fresh Cloudflare device and store it without writing a node (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpTosRequired`] before any request leaves the machine, plus the registration
+    /// and the store.
+    pub async fn warp_device_create(
+        &self,
+        transport: WarpTunnelKind,
+        via: Option<&str>,
+        accept_tos: bool,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        require_warp_tos(accept_tos)?;
+        self.warp_acquire().create_device(transport, via).await
+    }
+
+    /// Store a device from a `.conf` without writing a node (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::warp_profile_add_import`], plus the store.
+    pub async fn warp_device_import(
+        &self,
+        path: &Path,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        self.warp_acquire().import_device(path).await
+    }
+
+    /// Delete a device row and its measurements. Nodes are snapshots and stay (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports.
+    pub async fn warp_device_delete(&self, id: &str) -> Result<(), PublicError> {
+        self.warp_acquire().delete_device(id).await
+    }
+
+    /// The measured endpoints of one device, best first within each colo class.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports; an unknown device is `NotFound`.
+    pub async fn warp_endpoints(
+        &self,
+        device_row_id: &str,
+    ) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+        self.warp_acquire().endpoints(device_row_id).await
+    }
+
+    /// Stop an in-flight acquire-panel scan (`ADR-0217`).
+    ///
+    /// The scan checks the flag between candidates and stops every `scan:` sidecar on its way out;
+    /// this call itself returns immediately so the interface remains responsive.
+    pub fn warp_scan_cancel(&self) {
+        #[cfg(feature = "warp")]
+        self.inner
+            .warp_scan_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Measure one small batch of endpoint candidates for a device and store what answered.
+    ///
+    /// The order is the global shuffle of [`neko_runtime::warp::scan::ScanSpace`]; `round` is how
+    /// many batches this panel has already measured, so "next" resumes instead of repeating. Each
+    /// candidate is a real sidecar through the product's own `up_spec` with a one-endpoint pin, one
+    /// `cdn-cgi/trace` for colo and latency, then the sidecar is stopped. A candidate that did not
+    /// answer is not stored.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] for an unknown device,
+    /// [`ErrorCode::InvalidArgument`] for a `MASQUE` device (this iteration scans `WireGuard` only), and
+    /// the store's errors. A failed candidate is not an error.
+    #[cfg(feature = "warp")]
+    pub async fn warp_scan_endpoints(
+        &self,
+        device_row_id: &str,
+        batch: usize,
+        seed: u64,
+        round: usize,
+        clear: bool,
+    ) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+        let acquire = self.warp_acquire();
+        let (record, secrets) = acquire.device_material(device_row_id).await?;
+        let WarpSecrets::WireGuard(material) = &secrets else {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "MASQUE endpoint scanning is not part of this build",
+            )
+            .detail(
+                "the endpoint pool is a WireGuard measurement; a MASQUE device has two fixed \
+                 addresses and is scanned by a later step (ADR-0217)",
+            ));
+        };
+        // `clear` belongs to a scan that will actually run: erasing a MASQUE device's rows before
+        // refusing would be a write the user did not ask for.
+        if clear {
+            acquire
+                .clear_measurements(&record.summary.device_id)
+                .await?;
+        }
+        let ports = if material.account.endpoint_ports.is_empty() {
+            neko_runtime::warp::wgconf::REGISTERED_ENDPOINT_PORTS.to_vec()
+        } else {
+            material.account.endpoint_ports.clone()
+        };
+        let mut space = neko_runtime::warp::scan::ScanSpace::for_device(&ports, seed);
+        let mut candidates = Vec::new();
+        for _ in 0..=round {
+            candidates = space.next_batch(batch);
+        }
+        self.inner
+            .warp_scan_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut measured = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for candidate in candidates {
+            if self
+                .inner
+                .warp_scan_cancel
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                break;
+            }
+            let key = format!("scan:{}:{}", record.summary.device_id, candidate.label());
+            keys.push(key.clone());
+            let pinned = pin_candidate(&secrets, &candidate);
+            let port = match self
+                .inner
+                .warp
+                .up_spec(&key, SidecarJob::Warp(Box::new(pinned)), None, None)
+                .await
+            {
+                Ok(port) => port,
+                Err(error) => {
+                    tracing::debug!(target: "warp", endpoint = %candidate.label(), message = %error.message, "scan candidate did not tunnel");
+                    let _ = self.inner.warp.stop_keys(vec![key]).await;
+                    jitter().await;
+                    continue;
+                }
+            };
+            let socks: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+            let report = probe(&key, socks, now_ms()).await;
+            // Only a real tunnel with an answer is listed (`ADR-0217`): an edge that answered but
+            // reported `warp=off` did not carry the device, and a candidate nobody reached has no
+            // ping to rank. This is the whole filter — the expensive service suite belongs to the
+            // tester, not to an acquisition scan.
+            if report.verdict.is_tunnelled()
+                && let Some(latency_ms) = report.latency_ms
+            {
+                measured.push(neko_domain::WarpEndpointSummary {
+                    address: candidate.address.clone(),
+                    port: candidate.port,
+                    colo: report.colo.clone(),
+                    latency_ms: Some(latency_ms),
+                    measured_at_ms: now_ms(),
+                });
+            }
+            let _ = self.inner.warp.stop_keys(vec![key]).await;
+            jitter().await;
+        }
+        // A cancel that landed between candidates leaves every remaining key stopped; the sweep is
+        // idempotent, so doing it again is the safe way to cover an early return.
+        let _ = self.inner.warp.stop_keys(keys).await;
+        acquire
+            .record_measurements(
+                &record.summary.device_id,
+                &measured,
+                Some(&seed.to_string()),
+            )
+            .await?;
+        acquire.endpoints(device_row_id).await
+    }
+
+    /// Write one node from a device and one measured endpoint (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpEndpointDuplicate`] when that pair already has a node, plus the store's.
+    pub async fn warp_accept_endpoint(
+        &self,
+        device_row_id: &str,
+        endpoint: neko_domain::WarpEndpointSummary,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        let added = self
+            .warp_acquire()
+            .accept_endpoint(device_row_id, &endpoint)
+            .await?;
+        self.reload_warp_group().await;
+        Ok(added)
+    }
+}
+
+/// Whether a spec is a Cloudflare WARP tunnel.
+///
+/// The `colo` and the `svc` badge are facts about a WARP endpoint, and `warp_port` is not the gate:
+/// `ensure_sidecar_for` answers for an ordinary `lx` node and an `AmneziaWG` tunnel too (`ADR-0209`,
+/// `ADR-0212`). A trace through an ordinary proxy would report the proxy provider's edge and put a
+/// meaningless code on the row, and the service suite would spend nine probes on a node whose table
+/// has no `svc` column by construction (`ADR-0215`, `ADR-0218`).
+#[cfg(feature = "warp")]
+fn is_warp_spec(spec: &neko_domain::ServerSpec) -> bool {
+    matches!(
+        spec,
+        neko_domain::ServerSpec::Wgx(_)
+            | neko_domain::ServerSpec::Mx(_)
+            | neko_domain::ServerSpec::Mu(_)
+    )
+}
+
+/// Pin one candidate: the device's account with exactly this address and port.
+///
+/// A one-entry `endpoint_ports` is the documented "dial exactly this" form of
+/// [`neko_runtime::warp::attempts_for`], so the start loop cannot replace the measured endpoint with
+/// a random draw (`ADR-0217`).
+#[cfg(feature = "warp")]
+fn pin_candidate(
+    secrets: &WarpSecrets,
+    candidate: &neko_runtime::warp::scan::WarpCandidate,
+) -> WarpSecrets {
+    match secrets {
+        WarpSecrets::WireGuard(material) => {
+            let mut material = material.clone();
+            material.endpoint.clone_from(&candidate.address);
+            material.account.endpoint_ports = vec![candidate.port];
+            WarpSecrets::WireGuard(material)
+        }
+        WarpSecrets::Masque(account) => WarpSecrets::Masque(account.clone()),
+    }
+}
+
+/// The pause between two scan starts. Small enough not to dominate a batch, large enough that the
+/// handshakes are not one burst (`ADR-0217`).
+#[cfg(feature = "warp")]
+async fn jitter() {
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 }
 
 /// The terms gate for registering a WARP device (handbook §11.4).
@@ -8689,6 +9022,7 @@ mod tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 

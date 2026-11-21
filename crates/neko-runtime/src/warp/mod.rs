@@ -43,6 +43,7 @@ pub mod profile;
 pub mod profile_store;
 pub mod redact;
 pub mod register;
+pub mod scan;
 pub mod sni;
 pub mod spec;
 pub mod variants;
@@ -52,7 +53,7 @@ pub mod xray_wg;
 
 pub use account::AccountStore;
 pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy, noise_entries};
-pub use probe::{parse_trace, probe};
+pub use probe::{Trace, parse_trace, probe};
 pub use profile::{
     MASQUE_DIAL_PORT, WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for, dial_endpoint,
     without_quic_over_hop,
@@ -60,6 +61,7 @@ pub use profile::{
 pub use profile_store::ProfileStore;
 pub use redact::redact;
 pub use register::{RegisterOptions, register, register_wg};
+pub use scan::{DEFAULT_BATCH, MAX_BATCH, ScanSpace, WarpCandidate};
 pub use sni::{DEFAULT_MASQUE_SNI, SniChoice, SniInputs, SniSource};
 pub use spec::{SidecarLaunch, render_for};
 pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};

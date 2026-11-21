@@ -597,6 +597,7 @@ mod tests {
                 measured_via_chain: false,
                 unencrypted: false,
                 test_degree: None,
+                colo: None,
             },
             spec: ServerSpec::Socks(SocksSpec {
                 endpoint: Endpoint {
@@ -660,6 +661,7 @@ mod tests {
                 measured_via_chain: false,
                 unencrypted: false,
                 test_degree: None,
+                colo: None,
             },
             spec: ServerSpec::Wgx(neko_domain::WgWarpSpec {
                 tunnel: Endpoint {

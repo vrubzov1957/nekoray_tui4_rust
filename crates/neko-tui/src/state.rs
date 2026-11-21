@@ -518,6 +518,43 @@ impl UiCatalog {
     }
 }
 
+/// What the WARP acquire panel is currently doing (`ADR-0217`).
+///
+/// The panel has two sections and both can start work: the top obtains a device, the bottom
+/// measures endpoints. A single value rather than two flags, because the footer's `Esc` line asks
+/// one question — "is anything in flight" — and two flags would make it ask two.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarpBusy {
+    Idle,
+    /// Registering or importing a device in the top section.
+    CreatingDevice,
+    /// Measuring a batch in the bottom section. `scanned` is what the panel asked for, not what the
+    /// backend has already finished: the backend answers once, with the whole batch. `started` is
+    /// only there to animate the dots on the `Scan` row: a batch can take seconds, and a frozen
+    /// button is indistinguishable from a key that did nothing.
+    Scanning {
+        scanned: usize,
+        budget: usize,
+        started: std::time::Instant,
+    },
+    /// Writing the accepted node.
+    Accepting,
+    /// A scan was asked to stop and has not returned yet. Still in flight: a second `Esc` must not
+    /// close the panel over sidecars that are still being stopped, and a new scan must not start
+    /// beside them.
+    Cancelling,
+}
+
+#[cfg(feature = "warp")]
+impl WarpBusy {
+    /// Whether a request is in flight; the first `Esc` cancels, the second closes.
+    #[must_use]
+    pub const fn in_flight(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalState {
     /// The `?` screen: every binding this build has, grouped by context.
@@ -678,24 +715,22 @@ pub enum ModalState {
     },
     /// The `a` modal inside the `WARP` group (`ADR-0104`): where a profile is generated or imported.
     ///
-    /// One modal rather than two, because the first question a user has is *where the profile comes
-    /// from*, and the two answers share everything after it. The `source` and `field` are small
-    /// `u8`s rather than enums for the reason the group modal counts positions: they are a selected
-    /// row and a tab index, the keys move them, and an enum would only add a second name for a number.
+    /// One modal rather than two, because the device and the endpoint are two halves of one choice.
+    /// The `field` is a small `u8` rather than an enum for the reason the group modal counts
+    /// positions: it is a selected row, the keys move it, and an enum would only add a second name
+    /// for a number.
     ///
-    /// Gated with the subsystem (`ADR-0084`): the two arms name [`WarpTunnelKind`], which does not
+    /// The WARP group **generates** devices. Importing a `.conf` is the ordinary importer's job and
+    /// lands in an ordinary group; a WARP panel that also read a file grew a source row and a path
+    /// row for one arm, which is the form clutter the maintainer asked to remove.
+    ///
+    /// Gated with the subsystem (`ADR-0084`): the variant names [`WarpTunnelKind`], which does not
     /// exist without the feature.
     #[cfg(feature = "warp")]
     WarpAdd {
-        /// Which arm is selected: 0 generates a profile here, 1 imports a file.
-        source: u8,
-        /// The transport a **generated** profile registers as. The import arm reads the transport from
-        /// the file, so this is ignored there — kept rather than reset so switching arms and back does
-        /// not lose the choice.
+        /// The transport a new device registers as. A selected device shows its own transport here
+        /// read-only instead, so the row never disappears.
         transport: neko_domain::WarpTunnelKind,
-        /// The path the import arm reads. A path on the **service's** host: the daemon reads the file,
-        /// not the client.
-        path: String,
         /// The loopback SOCKS5 port the Cloudflare registration is sent through (`ADR-0203`), or
         /// `None` for a direct request.
         ///
@@ -704,14 +739,12 @@ pub enum ModalState {
         /// runtime already owns. A port that is no longer listening reads as `—` rather than being
         /// passed to the registrar.
         via: Option<u16>,
-        /// The **row the cursor is on**: 0 = source, 1 = transport, 2 = via, 3 = path, 4 = create.
+        /// The **row the cursor is on**: 0 = device, 1 = transport, 2 = via, 3 = action.
         ///
-        /// It used to mean "the field the keys act on" and it now means "the row the cursor is on",
-        /// because those stopped being the same question: `Up`/`Down` move the cursor and
-        /// `Left`/`Right` change the value **on the row it is on**, so the two are separate axes. The
-        /// last row is an *action* rather than a value, which is why it is named here and not a fifth
-        /// setting — a cursor list whose bottom row is what the user came to do is what makes `Enter`
-        /// mean "do it" without a modifier.
+        /// `Up`/`Down` move the cursor and `Left`/`Right` change the value **on the row it is on**,
+        /// so the two are separate axes. The last row is an *action* rather than a value, which is
+        /// why it is named here and not a fourth setting — a cursor list whose bottom row is what
+        /// the user came to do is what makes `Enter` mean "do it" without a modifier.
         field: u8,
         /// The last refusal, shown **inside** the modal rather than as a notice: the modal stays open
         /// so the user can correct the thing that was refused, and a notice would have dismissed it.
@@ -719,6 +752,69 @@ pub enum ModalState {
         /// A refusal from a *deferred* create reopens the modal with this filled in — the render
         /// thread owns the state and the task that failed must not write it (see `PendingWarp`).
         error: Option<String>,
+        /// Which half of the panel the cursor is in: 0 the device section, 1 the endpoint list.
+        ///
+        /// It is **derived by the navigation**, not selected by a key: `Down` from the device action
+        /// row enters the endpoint half at `Scan`, and `Up` from `Scan` returns to the action row.
+        #[cfg(feature = "warp")]
+        section: u8,
+        /// The stored devices, newest last. `device_index == devices.len()` is the "New" pseudo-row.
+        #[cfg(feature = "warp")]
+        devices: Vec<neko_domain::WarpDeviceSummary>,
+        #[cfg(feature = "warp")]
+        device_index: usize,
+        /// Whether the first device read has landed. A modal that has not read yet must not show
+        /// "no devices" — that is an observation, not the empty state.
+        #[cfg(feature = "warp")]
+        devices_loaded: bool,
+        /// The measured endpoints of the selected device, sorted by the panel's rule.
+        #[cfg(feature = "warp")]
+        endpoints: Vec<neko_domain::WarpEndpointSummary>,
+        /// The device id these endpoints belong to, so a device switch can tell it must reload.
+        #[cfg(feature = "warp")]
+        endpoints_for: Option<String>,
+        /// The endpoint the user marked (the `*` column) and `y` will accept.
+        #[cfg(feature = "warp")]
+        endpoint_index: usize,
+        /// The row the cursor is on in the endpoint half (`ADR-0217`): `0` is Scan, `1` is Select
+        /// node, `2` is Create. While [`Self::WarpAdd::picking`] is set it is instead the index of
+        /// the highlighted measured row.
+        ///
+        /// A separate index from [`Self::WarpAdd::endpoint_index`] because the cursor may sit on a
+        /// button, and the chosen endpoint must survive that: pressing `↓` through the buttons must
+        /// not clear the star.
+        #[cfg(feature = "warp")]
+        bottom_row: usize,
+        /// Whether the endpoint list is in its navigation mode (`ADR-0217`).
+        ///
+        /// The list is only walked after `Select node` is activated, and the star only moves when
+        /// `Enter` lands on a row — moving the cursor over the list is not choosing. Outside the
+        /// mode `↑`/`↓` walk the three buttons, so brushing past the list never changes what
+        /// `Create` would build.
+        #[cfg(feature = "warp")]
+        picking: bool,
+        /// What the panel is waiting for; drives the grey section, the footer and the first `Esc`.
+        #[cfg(feature = "warp")]
+        busy: WarpBusy,
+        /// The shuffle seed of this panel's scan. Kept so "next" resumes the same order.
+        #[cfg(feature = "warp")]
+        seed: u64,
+        /// How many batches this seed has already measured.
+        #[cfg(feature = "warp")]
+        round: usize,
+    },
+    /// A notice over the acquire panel (`ADR-0217`): a duplicate pair, or an accept with a part
+    /// missing.
+    ///
+    /// A modal of its own rather than a line inside the panel, because the user asked for a notice
+    /// and because the panel it covers must survive the answer: `previous` is the whole `WarpAdd`
+    /// state, restored when this closes. The title says which refusal this is; the message says what
+    /// to do about it, and the panel underneath is where it is done.
+    #[cfg(feature = "warp")]
+    WarpNotice {
+        title: String,
+        message: String,
+        previous: Box<ModalState>,
     },
     ConfigImportConfirm {
         source: String,
@@ -1572,6 +1668,50 @@ impl UiState {
     pub fn warp_via_selected(&self, via: Option<u16>) -> Option<u16> {
         let port = via?;
         self.warp_via_ports().contains(&port).then_some(port)
+    }
+
+    /// Whether `colo` is in the configuration's undesirable list (`ADR-0217`).
+    ///
+    /// Case-insensitive and trimmed on both sides: the config is hand-written and `dme` means the
+    /// same platform as `DME`. An empty code is never undesirable.
+    #[must_use]
+    pub fn colo_is_unwanted(&self, colo: &str) -> bool {
+        let colo = colo.trim();
+        !colo.is_empty()
+            && self
+                .status
+                .warp_unwanted_colos
+                .iter()
+                .any(|code| code.eq_ignore_ascii_case(colo))
+    }
+
+    /// The acquire panel's endpoint order: desirable colos first, then ping, then address.
+    ///
+    /// Recomputed wherever the list changes (a scan appended rows, a device switched), so a new row
+    /// lands in the right place immediately rather than waiting for a redraw that re-sorts.
+    #[must_use]
+    pub fn sorted_warp_endpoints(
+        &self,
+        endpoints: &[neko_domain::WarpEndpointSummary],
+    ) -> Vec<neko_domain::WarpEndpointSummary> {
+        let mut rows = endpoints.to_vec();
+        rows.sort_by(|left, right| {
+            let unwanted = |row: &neko_domain::WarpEndpointSummary| {
+                row.colo
+                    .as_deref()
+                    .is_some_and(|colo| self.colo_is_unwanted(colo))
+            };
+            unwanted(left)
+                .cmp(&unwanted(right))
+                .then_with(|| {
+                    left.latency_ms
+                        .unwrap_or(u32::MAX)
+                        .cmp(&right.latency_ms.unwrap_or(u32::MAX))
+                })
+                .then_with(|| left.address.cmp(&right.address))
+                .then_with(|| left.port.cmp(&right.port))
+        });
+        rows
     }
 
     /// The canonical URI the Share modal shows for its current selection (`D-09`, `D-22`).
@@ -3932,6 +4072,7 @@ pub(crate) fn test_state() -> UiState {
         runtime: RuntimeSnapshot::default(),
         system_proxy: neko_domain::SystemProxySnapshot::default(),
         dns: neko_domain::DnsSnapshot::default(),
+        warp_unwanted_colos: Vec::new(),
         operations: Vec::new(),
         health_errors: Vec::new(),
     };
@@ -5165,6 +5306,7 @@ mod warp_group_tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 
@@ -5376,6 +5518,7 @@ mod endpoint_cache_tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 
@@ -5789,5 +5932,80 @@ mod share_stage_tests {
             .capabilities
             .push(neko_domain::CAP_LAN_SHARE.to_owned());
         assert!(state.lan_share_capable());
+    }
+}
+
+/// The undesirable-colo policy, and the order it produces (`ADR-0217`).
+///
+/// Both are read by two surfaces — the acquire panel and the main table — so pinning them here is
+/// what keeps "red" and "sorted below" one rule rather than two copies that can disagree.
+#[cfg(test)]
+mod warp_colo_tests {
+    use super::test_state;
+    use neko_domain::WarpEndpointSummary;
+
+    fn endpoint(address: &str, colo: Option<&str>, latency: Option<u32>) -> WarpEndpointSummary {
+        WarpEndpointSummary {
+            address: address.to_owned(),
+            port: 2408,
+            colo: colo.map(str::to_owned),
+            latency_ms: latency,
+            measured_at_ms: 0,
+        }
+    }
+
+    /// Every non-idle state is "in flight", including the one that only waits for a cancel to land:
+    /// a second `Esc` must not close the panel while sidecars are still being stopped.
+    #[test]
+    fn a_cancelling_scan_is_still_in_flight() {
+        assert!(!super::WarpBusy::Idle.in_flight());
+        assert!(super::WarpBusy::CreatingDevice.in_flight());
+        assert!(super::WarpBusy::Accepting.in_flight());
+        assert!(
+            super::WarpBusy::Scanning {
+                scanned: 0,
+                budget: 20,
+                started: std::time::Instant::now()
+            }
+            .in_flight()
+        );
+        assert!(super::WarpBusy::Cancelling.in_flight());
+    }
+
+    #[test]
+    fn the_list_is_case_insensitive_and_an_empty_code_is_never_unwanted() {
+        let mut state = test_state();
+        state.status.warp_unwanted_colos = vec!["DME".to_owned(), "waw".to_owned()];
+        assert!(state.colo_is_unwanted("dme"));
+        assert!(state.colo_is_unwanted("DME"));
+        assert!(
+            state.colo_is_unwanted(" Waw "),
+            "the config is hand-written"
+        );
+        assert!(!state.colo_is_unwanted("ARN"));
+        assert!(!state.colo_is_unwanted(""));
+    }
+
+    /// Desirable colos come first **however low** the undesirable ping is, and the order inside each
+    /// class is ping then address. A new row is placed by the same comparator, so an appended scan
+    /// result lands where it belongs.
+    #[test]
+    fn undesirable_colos_sort_below_every_desirable_one() {
+        let mut state = test_state();
+        state.status.warp_unwanted_colos = vec!["DME".to_owned()];
+        let rows = vec![
+            endpoint("3.3.3.3", Some("DME"), Some(5)),
+            endpoint("2.2.2.2", Some("ARN"), Some(90)),
+            endpoint("1.1.1.1", None, Some(20)),
+            endpoint("4.4.4.4", Some("WAW"), Some(40)),
+        ];
+        let sorted = state.sorted_warp_endpoints(&rows);
+        assert_eq!(
+            sorted
+                .iter()
+                .map(|row| row.address.as_str())
+                .collect::<Vec<_>>(),
+            ["1.1.1.1", "4.4.4.4", "2.2.2.2", "3.3.3.3"]
+        );
     }
 }

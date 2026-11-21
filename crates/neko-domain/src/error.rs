@@ -147,6 +147,12 @@ pub enum ErrorCode {
     /// "this file is for a server this product cannot run" — and the message says which.
     #[cfg(feature = "warp")]
     WarpProfileImportRejected,
+    /// The requested device × endpoint pair already exists as a WARP node (`ADR-0217`).
+    ///
+    /// The remedy is another endpoint or another device — the panel says which pair collided — so it
+    /// is not `Conflict` (a revision race) and not `InvalidArgument` (a malformed request).
+    #[cfg(feature = "warp")]
+    WarpEndpointDuplicate,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

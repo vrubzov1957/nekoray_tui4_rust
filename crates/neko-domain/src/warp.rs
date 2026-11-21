@@ -95,10 +95,74 @@ pub struct WarpProbeReport {
     pub at_ms: i64,
     pub verdict: WarpVerdict,
     /// The round trip Cloudflare reported in the trace body, when the body carried one.
+    ///
+    /// When the body has no `warp_latency` line, this is the time the probe request itself took:
+    /// the endpoint answered, and a measurement of the request is the only latency the tunnel can
+    /// offer at that point (`ADR-0217`). A body value is still preferred, because it is Cloudflare's
+    /// own number rather than this machine's path to it.
     pub latency_ms: Option<u32>,
+    /// The Cloudflare point of presence the endpoint exits through (`colo=ARN`).
+    ///
+    /// Read from the **answer**, never derived from the address: the prefix-to-colo map is a
+    /// property of the provider's BGP at one moment, and the measurement that matters is what
+    /// Cloudflare says after the tunnel is up (`ADR-0217`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    /// The country Cloudflare sees the client from (`loc=RU`). Not the same thing as `colo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc: Option<String>,
+    /// The egress address the trace reports (a WARP address, per device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
     /// Redacted: never an account address, a token or a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// A WARP device (an account) as the acquire panel lists it.
+///
+/// Secrets stay in the store's `account_json` column and never appear here: this is the shape the
+/// interface selects from, renders and passes back by id. The Cloudflare `device_id` is public
+/// (rule §22.11) and is the provenance a node records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpDeviceSummary {
+    /// The catalogue row id — this product's own UUID, not Cloudflare's.
+    pub id: String,
+    /// The label the user sees, e.g. `2de4 (WireGuard)`.
+    pub name: String,
+    /// The transport the device was registered for. A device speaks one transport only.
+    pub kind: crate::WarpTunnelKind,
+    /// Cloudflare's device id. Public, and the identity a node is deduped by.
+    pub device_id: String,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub last_used_at_ms: Option<i64>,
+}
+
+/// One measured endpoint of one device, as the acquire panel lists it.
+///
+/// Keyed by **device and address**, not by address alone: the cross-device experiment showed the
+/// same Cloudflare address accepting one device and refusing another in the same window, so a scan
+/// result without its device is not evidence (`ADR-0217`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpEndpointSummary {
+    pub address: String,
+    pub port: u16,
+    /// `colo` from the tunnel's own trace answer, when the probe got one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    /// The measured round trip. `None` means the endpoint did not answer and is not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    pub measured_at_ms: i64,
+}
+
+impl WarpEndpointSummary {
+    /// The `address:port` spelling the node's `tunnel` and the table's address column use.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.address, self.port)
+    }
 }
 
 impl WarpProbeReport {
@@ -154,6 +218,9 @@ mod tests {
             at_ms: 1,
             verdict,
             latency_ms: None,
+            colo: None,
+            loc: None,
+            ip: None,
             detail: None,
         };
         assert!(report(WarpVerdict::On).is_success());

@@ -200,28 +200,29 @@ struct PendingWarp {
 /// profile**. That is the whole difference between the `WARP` group and an ordinary one.
 #[cfg(feature = "warp")]
 enum WarpIntent {
-    /// The `a` modal's create row: register a new device, or import a profile from a file.
-    ///
-    /// Both arms are deferred even though the import one only reads a local file, and the reason is
-    /// the one `request_import` already gives for the same shape: one code path, one place the result
-    /// lands, and one notice while it runs. The generate arm is the one that needs it — it posts to
-    /// Cloudflare's registration endpoint, which on a network that blocks it runs to the client's
-    /// timeout — and a modal whose two arms behaved differently under the same key would be a second
-    /// thing for the user to learn for no gain.
-    ///
-    /// `path` arrives **trimmed**, because the trim is part of the decision ("did the user name a
-    /// file?") rather than part of the work.
-    Add {
-        /// 0 generates a profile here, 1 imports a file.
-        source: u8,
-        /// The transport a generated profile registers as; ignored by the import arm.
+    /// The panel's top section: register a new device. No node is written.
+    CreateDevice {
+        /// The transport the device registers as.
         transport: neko_domain::WarpTunnelKind,
-        /// The loopback SOCKS5 port the registration is sent through, when the user picked one from
-        /// the modal's `Via` row. `None` is a direct request.
+        /// The loopback SOCKS5 port the registration is sent through. `None` is direct.
         via: Option<u16>,
-        /// The path the import arm reads.
-        path: String,
     },
+    /// The panel's bottom section: measure one batch of endpoint candidates.
+    Scan {
+        device_row: String,
+        batch: usize,
+        seed: u64,
+        round: usize,
+        /// Erase the stored list before measuring (`r`), rather than append (`n`).
+        clear: bool,
+    },
+    /// Write a node from the selected device and endpoint.
+    Accept {
+        device_row: String,
+        endpoint: neko_domain::WarpEndpointSummary,
+    },
+    /// Delete a device row; its nodes are snapshots and stay.
+    DeleteDevice { id: String },
 }
 
 /// What a finished WARP acquire hands back to the render thread.
@@ -246,6 +247,28 @@ struct WarpOutcome {
 /// reachability is the ordinary `l`/`s` result the table already draws.
 #[cfg(feature = "warp")]
 enum WarpMessage {
+    /// A device was registered or imported; the panel appends it and selects it.
+    DeviceCreated {
+        device: neko_domain::WarpDeviceSummary,
+    },
+    /// A device create was refused.
+    DeviceRefused {
+        error: neko_domain::PublicError,
+        transport: neko_domain::WarpTunnelKind,
+        via: Option<u16>,
+    },
+    /// A scan finished; the whole (stored) list is the answer.
+    Endpoints {
+        endpoints: Vec<neko_domain::WarpEndpointSummary>,
+    },
+    /// A scan could not run at all.
+    ScanRefused { error: neko_domain::PublicError },
+    /// Writing the node was refused for a reason other than a duplicate.
+    AcceptRefused { error: neko_domain::PublicError },
+    /// A device row was removed.
+    DeviceDeleted { id: String },
+    /// The accept hit an existing device × endpoint pair.
+    Duplicate { message: String },
     /// The create ran, and the new profile now has its node.
     ///
     /// `server_id` travels because the cursor lands on the **node**, not on the catalogue entry: since
@@ -255,22 +278,6 @@ enum WarpMessage {
     Added {
         name: String,
         server_id: Option<neko_domain::ServerId>,
-    },
-    /// The create was refused, and the modal comes back with the refusal inside it.
-    ///
-    /// The three ordinary refusals — a blocked registration endpoint (`Timeout`), a file that is not
-    /// a WARP profile, and the terms — are all fixed by changing something *in the modal*, so the
-    /// modal has to be there. The synchronous version got that by never closing; this version closes
-    /// (so the footer can carry the request notice) and rebuilds, which is why the fields travel back
-    /// with the refusal rather than being re-read from a modal that no longer exists.
-    AddRefused {
-        error: neko_domain::PublicError,
-        /// What the user had typed, so the reopened modal is the one they left.
-        source: u8,
-        transport: neko_domain::WarpTunnelKind,
-        /// The via port they chose, so the reopened form still offers the same path.
-        via: Option<u16>,
-        path: String,
     },
 }
 
@@ -665,6 +672,10 @@ fn run_blocking(
     let effects_started = Instant::now();
     let mut last_effect = Instant::now();
     let mut last_flow_refresh = Instant::now();
+    // The `Scan` row's dots are drawn from the batch's own start time, so the frame has to be
+    // repainted while one runs; nothing else on the panel moves meanwhile.
+    #[cfg(feature = "warp")]
+    let mut last_scan_dots = Instant::now();
     // How often the container router is re-checked while the raw tier is on. Slow on purpose: the
     // check shells out to the runtime's CLI, and the fact it watches (does Docker still answer) changes
     // on human timescales, not on frame timescales. It is what turns the `zapret` control red after a
@@ -871,6 +882,18 @@ fn run_blocking(
                 dirty = true;
             }
         }
+        #[cfg(feature = "warp")]
+        if matches!(
+            state.modal.as_ref(),
+            Some(ModalState::WarpAdd {
+                busy: crate::state::WarpBusy::Scanning { .. } | crate::state::WarpBusy::Cancelling,
+                ..
+            })
+        ) && last_scan_dots.elapsed() >= Duration::from_millis(400)
+        {
+            last_scan_dots = Instant::now();
+            dirty = true;
+        }
         if matches!(state.modal.as_ref(), Some(ModalState::Connections { .. }))
             && last_flow_refresh.elapsed() >= Duration::from_secs(1)
         {
@@ -885,6 +908,10 @@ fn run_blocking(
         }
         if state.exit_requested {
             break;
+        }
+        #[cfg(feature = "warp")]
+        if hydrate_warp_panel(&client, &rt, &mut state) {
+            dirty = true;
         }
         if dirty {
             guard
@@ -1110,6 +1137,95 @@ fn warp_notice(error: &neko_domain::PublicError) -> String {
 fn seed_after_bootstrap(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
     resolve_runtime_servers(state, client, rt);
     refresh_zapret_state(client, rt, state);
+}
+
+/// Fill the acquire panel's two catalogues the first time it is drawn (`ADR-0217`).
+///
+/// The devices and the selected device's endpoints are small reads, and they happen **once per
+/// panel** (and once per device switch), not per frame: the two `*_loaded`/`*_for` fields say what is
+/// already in hand. A failure is written into the panel's error line rather than reported as a notice:
+/// the panel is the thing that needs the answer, and a user who sees the list empty has to know why.
+///
+/// Answers whether anything changed, so the caller repaints.
+#[cfg(feature = "warp")]
+fn hydrate_warp_panel(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) -> bool {
+    let Some(mut modal) = state.modal.take() else {
+        return false;
+    };
+    let ModalState::WarpAdd {
+        devices,
+        device_index,
+        devices_loaded,
+        endpoints,
+        endpoints_for,
+        endpoint_index,
+        bottom_row,
+        picking,
+        busy,
+        error,
+        ..
+    } = &mut modal
+    else {
+        state.modal = Some(modal);
+        return false;
+    };
+    if busy.in_flight() {
+        state.modal = Some(modal);
+        return false;
+    }
+    let mut changed = false;
+    if !*devices_loaded {
+        match rt.block_on(client.warp_devices()) {
+            Ok(list) => {
+                *devices = list;
+                *device_index = 0;
+                endpoints.clear();
+                *endpoints_for = None;
+                *endpoint_index = 0;
+                *bottom_row = 0;
+                *picking = false;
+                *error = None;
+            }
+            Err(failure) => {
+                *error = Some(warp_notice(&failure));
+            }
+        }
+        *devices_loaded = true;
+        changed = true;
+    }
+    let selected = devices.get(*device_index).map(|device| device.id.clone());
+    match selected {
+        Some(id) if endpoints_for.as_deref() != Some(id.as_str()) => {
+            match rt.block_on(client.warp_endpoints(&id)) {
+                Ok(list) => {
+                    *endpoints = state.sorted_warp_endpoints(&list);
+                    *endpoints_for = Some(id);
+                    *endpoint_index = 0;
+                    *bottom_row = 0;
+                    *picking = false;
+                    *error = None;
+                }
+                Err(failure) => {
+                    *error = Some(warp_notice(&failure));
+                    *endpoints_for = Some(id);
+                }
+            }
+            changed = true;
+        }
+        None => {
+            if !endpoints.is_empty() || endpoints_for.is_some() {
+                endpoints.clear();
+                *endpoints_for = None;
+                *endpoint_index = 0;
+                *bottom_row = 0;
+                *picking = false;
+                changed = true;
+            }
+        }
+        Some(_) => {}
+    }
+    state.modal = Some(modal);
+    changed
 }
 
 /// Load the zapret catalog and engine snapshot, best-effort.
@@ -4279,17 +4395,27 @@ fn request_warp(
     intent: WarpIntent,
 ) {
     let notice = match &intent {
-        // The request notice item 2 asks for, and it is only possible because the work moved off the
-        // render thread: a notice drawn while the thread is blocked in the request would appear *after*
-        // it, which is not a notice but a report.
-        WarpIntent::Add { source, .. } => {
-            if *source == 0 {
-                "obtaining a WARP profile from Cloudflare…".to_owned()
-            } else {
-                "importing a WARP profile…".to_owned()
-            }
+        WarpIntent::CreateDevice { .. } => "obtaining a WARP device from Cloudflare…".to_owned(),
+        WarpIntent::Scan { round, batch, .. } => {
+            format!("scanning endpoints… batch {}, up to {batch}", round + 1)
         }
+        WarpIntent::Accept { .. } => "creating the WARP node…".to_owned(),
+        WarpIntent::DeleteDevice { .. } => "deleting the WARP device…".to_owned(),
     };
+    // The panel's own busy state, so the working section is grey and the first `Esc` knows to
+    // cancel (`ADR-0217`).
+    if let Some(ModalState::WarpAdd { busy, .. }) = state.modal.as_mut() {
+        *busy = match &intent {
+            WarpIntent::CreateDevice { .. } => crate::state::WarpBusy::CreatingDevice,
+            WarpIntent::Scan { batch, .. } => crate::state::WarpBusy::Scanning {
+                scanned: 0,
+                budget: *batch,
+                started: std::time::Instant::now(),
+            },
+            WarpIntent::Accept { .. } => crate::state::WarpBusy::Accepting,
+            WarpIntent::DeleteDevice { .. } => crate::state::WarpBusy::Idle,
+        };
+    }
     let client = client.clone();
     let handle = rt.spawn(async move { run_warp_intent(&client, intent).await });
     pending.warp = Some(PendingWarp { handle });
@@ -4305,64 +4431,71 @@ fn request_warp(
 #[cfg(feature = "warp")]
 async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
     match intent {
-        WarpIntent::Add {
-            source,
-            transport,
-            via,
-            path,
-        } => {
-            // The terms are accepted **by the action**, not by a tick: pressing create on the
-            // generate row is the user saying yes, and the modal says in one line what that means.
-            // The backend's gate is unchanged and still refuses a caller that has not accepted —
-            // this passes `true` because the user just did (handbook §11.4 is about defaults).
-            let added = if source == 0 {
-                // The registration is what needs the path: Cloudflare's API is what a blocked network
-                // cannot reach, and the modal's `Via` row names the loopback SOCKS listener to send it
-                // through. `socks5h` is deliberate — the proxy resolves the API host name, so a
-                // split-DNS or a hosts file on this machine cannot change what is dialled.
-                let via_url = via.map(|port| format!("socks5h://127.0.0.1:{port}"));
-                client
-                    .warp_profile_add_generated(transport, via_url.as_deref(), true)
-                    .await
-            } else if path.is_empty() {
-                return WarpOutcome {
-                    message: Some(WarpMessage::AddRefused {
-                        error: neko_domain::PublicError::new(
-                            ErrorCode::InvalidArgument,
-                            "a path is required to import a profile",
-                        ),
-                        source,
-                        transport,
-                        via,
-                        path,
-                    }),
-                };
-            } else {
-                client.warp_profile_add_import(&path).await
-            };
-            match added {
-                Ok(added) => {
-                    // The backend wrote the **node row** in the same operation (`ADR-0117`): there is
-                    // no catalogue to ensure behind it. The row's id is the added id.
-                    let row = added.id.parse::<neko_domain::ServerId>().ok();
-                    WarpOutcome {
-                        message: Some(WarpMessage::Added {
-                            name: added.name,
-                            server_id: row,
-                        }),
-                    }
-                }
+        WarpIntent::CreateDevice { transport, via } => {
+            let via_url = via.map(|port| format!("socks5h://127.0.0.1:{port}"));
+            match client
+                .warp_device_create(transport, via_url.as_deref(), true)
+                .await
+            {
+                Ok(device) => WarpOutcome {
+                    message: Some(WarpMessage::DeviceCreated { device }),
+                },
                 Err(error) => WarpOutcome {
-                    message: Some(WarpMessage::AddRefused {
+                    message: Some(WarpMessage::DeviceRefused {
                         error,
-                        source,
                         transport,
                         via,
-                        path,
                     }),
                 },
             }
         }
+        WarpIntent::Scan {
+            device_row,
+            batch,
+            seed,
+            round,
+            clear,
+        } => match client
+            .warp_scan(&device_row, batch, seed, round, clear)
+            .await
+        {
+            Ok(endpoints) => WarpOutcome {
+                message: Some(WarpMessage::Endpoints { endpoints }),
+            },
+            Err(error) => WarpOutcome {
+                message: Some(WarpMessage::ScanRefused { error }),
+            },
+        },
+        WarpIntent::Accept {
+            device_row,
+            endpoint,
+        } => match client.warp_accept_endpoint(&device_row, endpoint).await {
+            Ok(added) => {
+                let row = added.id.parse::<neko_domain::ServerId>().ok();
+                WarpOutcome {
+                    message: Some(WarpMessage::Added {
+                        name: added.name,
+                        server_id: row,
+                    }),
+                }
+            }
+            Err(error) if error.code == ErrorCode::WarpEndpointDuplicate => WarpOutcome {
+                message: Some(WarpMessage::Duplicate {
+                    message: warp_notice(&error),
+                }),
+            },
+            Err(error) => WarpOutcome {
+                message: Some(WarpMessage::AcceptRefused { error }),
+            },
+        },
+        WarpIntent::DeleteDevice { id } => match client.warp_device_delete(&id).await {
+            Ok(()) => WarpOutcome {
+                message: Some(WarpMessage::DeviceDeleted { id }),
+            },
+            Err(error) => WarpOutcome {
+                message: Some(WarpMessage::ScanRefused { error }),
+            },
+        },
     }
 }
 
@@ -4385,9 +4518,19 @@ fn apply_pending_warp(
     state: &mut UiState,
     joined: Result<WarpOutcome, tokio::task::JoinError>,
 ) -> bool {
+    // A task that ended without a message has ended all the same: the panel must not stay grey,
+    // and a cancelled scan must not stay `Cancelling` because its answer never arrived. This is the
+    // one place every ending passes through, which is why the reset lives here rather than in each
+    // message arm.
+    fn settle(state: &mut UiState) {
+        if let Some(ModalState::WarpAdd { busy, .. }) = state.modal.as_mut() {
+            *busy = crate::state::WarpBusy::Idle;
+        }
+    }
     let outcome = match joined {
         Ok(outcome) => outcome,
         Err(join_error) => {
+            settle(state);
             state.set_error_flash(format!("WARP task failed: {join_error}"));
             return false;
         }
@@ -4396,9 +4539,170 @@ fn apply_pending_warp(
     // will want, and the alternative (`message: Option<…>` with a fallback string) would have made
     // silence a special case of speech.
     let Some(message) = outcome.message else {
+        settle(state);
         return false;
     };
     match message {
+        WarpMessage::DeviceCreated { device } => {
+            if let Some(ModalState::WarpAdd {
+                devices,
+                device_index,
+                endpoints,
+                endpoints_for,
+                endpoint_index,
+                bottom_row,
+                picking,
+                busy,
+                error,
+                ..
+            }) = state.modal.as_mut()
+            {
+                let existing = devices.iter().position(|row| row.id == device.id);
+                *device_index = match existing {
+                    Some(index) => index,
+                    None => {
+                        devices.push(device.clone());
+                        devices.len() - 1
+                    }
+                };
+                endpoints.clear();
+                *endpoints_for = None;
+                *endpoint_index = 0;
+                *bottom_row = 0;
+                *picking = false;
+                *busy = crate::state::WarpBusy::Idle;
+                *error = None;
+            }
+            state.set_flash(format!("WARP device added: {}", device.name));
+            false
+        }
+        WarpMessage::DeviceRefused {
+            error,
+            transport,
+            via,
+        } => {
+            let notice = warp_notice(&error);
+            if let Some(ModalState::WarpAdd {
+                error: slot,
+                busy,
+                transport: current_transport,
+                via: current_via,
+                ..
+            }) = state.modal.as_mut()
+            {
+                *slot = Some(notice);
+                *busy = crate::state::WarpBusy::Idle;
+                *current_transport = transport;
+                *current_via = via;
+            } else {
+                // The panel is normally still there; this covers the one case where it is not — the
+                // refusal has to land somewhere the user can fix it, and rebuilding it from the
+                // fields the task carried back is what makes that true without a second read.
+                state.modal = Some(ModalState::WarpAdd {
+                    transport,
+                    via,
+                    field: 3,
+                    error: Some(notice),
+                    section: 0,
+                    devices: Vec::new(),
+                    device_index: 0,
+                    devices_loaded: false,
+                    endpoints: Vec::new(),
+                    endpoints_for: None,
+                    endpoint_index: 0,
+                    bottom_row: 0,
+                    picking: false,
+                    busy: crate::state::WarpBusy::Idle,
+                    seed: 1,
+                    round: 0,
+                });
+            }
+            false
+        }
+        WarpMessage::Endpoints { endpoints } => {
+            let sorted = state.sorted_warp_endpoints(&endpoints);
+            if let Some(ModalState::WarpAdd {
+                endpoints: stored,
+                endpoint_index,
+                bottom_row,
+                picking,
+                busy,
+                round,
+                ..
+            }) = state.modal.as_mut()
+            {
+                // The list was replaced, so no row of the old one can still be highlighted. The
+                // cursor goes back to `Scan`, and the chosen endpoint stays the top desirable row:
+                // a scan is the user's answer to "measure", not a browse of the list.
+                *stored = sorted;
+                *endpoint_index = 0;
+                *bottom_row = 0;
+                *picking = false;
+                *busy = crate::state::WarpBusy::Idle;
+                *round += 1;
+            }
+            false
+        }
+        WarpMessage::ScanRefused { error } => {
+            if let Some(ModalState::WarpAdd {
+                error: slot, busy, ..
+            }) = state.modal.as_mut()
+            {
+                *slot = Some(warp_notice(&error));
+                *busy = crate::state::WarpBusy::Idle;
+            }
+            false
+        }
+        WarpMessage::AcceptRefused { error } => {
+            if let Some(ModalState::WarpAdd {
+                error: slot, busy, ..
+            }) = state.modal.as_mut()
+            {
+                *slot = Some(warp_notice(&error));
+                *busy = crate::state::WarpBusy::Idle;
+            }
+            false
+        }
+        WarpMessage::DeviceDeleted { id } => {
+            if let Some(ModalState::WarpAdd {
+                devices,
+                device_index,
+                endpoints,
+                endpoints_for,
+                endpoint_index,
+                bottom_row,
+                picking,
+                busy,
+                ..
+            }) = state.modal.as_mut()
+            {
+                devices.retain(|row| row.id != id);
+                *device_index = 0;
+                endpoints.clear();
+                *endpoints_for = None;
+                *endpoint_index = 0;
+                *bottom_row = 0;
+                *picking = false;
+                *busy = crate::state::WarpBusy::Idle;
+            }
+            false
+        }
+        WarpMessage::Duplicate { message } => {
+            if let Some(mut panel) = state.modal.take() {
+                // The panel underneath is the place to choose another pair, so it must come back
+                // ready for a key — not stuck in the `Accepting` state the refusal ended.
+                if let ModalState::WarpAdd { busy, error, .. } = &mut panel {
+                    *busy = crate::state::WarpBusy::Idle;
+                    *error = None;
+                }
+                state.modal = Some(ModalState::WarpNotice {
+                    title: "Duplicate device × endpoint".to_owned(),
+                    message,
+                    previous: Box::new(panel),
+                });
+            }
+            false
+        }
         WarpMessage::Added { name, server_id } => {
             // The profile is **not** made active: obtaining a tunnel and connecting to one are two
             // actions, and the second is `Enter` on the node. Switching the active profile here would
@@ -4413,30 +4717,11 @@ fn apply_pending_warp(
             if let Some(row) = server_id {
                 state.cursor_id = Some(row);
             }
+            // The panel's job is done: the node is the row the cursor now names. Leaving it open
+            // would hide the table the user just changed and offer an accept of the same pair again.
+            state.modal = None;
             state.set_flash(format!("WARP profile added: {name}"));
             true
-        }
-        WarpMessage::AddRefused {
-            error,
-            source,
-            transport,
-            via,
-            path,
-        } => {
-            // The modal comes back with the refusal inside it, because every ordinary refusal here is
-            // fixed by changing something in it — the blocked endpoint, a file that is not a WARP
-            // profile, a path that was not given. The cursor is put back on the row that failed, which
-            // is the difference between a form that reopens and a form that reopens *helpfully*: an
-            // import refusal lands on the path row, a generate refusal on the action row.
-            state.modal = Some(ModalState::WarpAdd {
-                source,
-                transport,
-                path,
-                via,
-                field: if source == 0 { 4 } else { 3 },
-                error: Some(warp_notice(&error)),
-            });
-            false
         }
     }
 }
@@ -4678,117 +4963,84 @@ const fn flip_transport(current: neko_domain::WarpTunnelKind) -> neko_domain::Wa
     }
 }
 
-/// The `a` modal's rows, driven by a key — the whole of the cursor list (`ADR-0109`).
+/// The next row of the acquire form: `0` device, `1` transport, `2` via, `3` action.
 ///
-/// Extracted from the modal's arm so the new navigation is testable without a backend: the arm needs
-/// a `Client` and a runtime to reach the create, and a test that had to build both in order to press
-/// `Down` is a test nobody writes. This function touches no backend, no state and no terminal — it is
-/// the four fields the modal owns and one keystroke.
+/// Four rows are always drawn. For a **generated** device the ring visits all four; for a stored one
+/// only Device and the action are choices, because transport and via are facts about the stored
+/// credential and are drawn read-only. Leaving the cursor on a read-only row would draw no highlight
+/// at all, which reads as a lost cursor.
 ///
-/// The shape is two axes, which is the change: `Up`/`Down` (and `Tab`/`Shift+Tab`) move the cursor
-/// between rows, `Left`/`Right`/`Space` change the value **on the row the cursor is on**, and `Enter`
-/// activates that row. The create is *not* here — the caller owns it, because submitting leaves the
-/// modal and enters the pending machinery.
-///
-/// `error` is cleared by every movement and every change, because the refusal it held was about the
-/// value that has just stopped being the value.
+/// A named function rather than the arithmetic at two call sites because the row indices are the
+/// contract: a reordered row that kept an old index would activate the wrong thing, and only a pure
+/// function can be tested for that (`ADR-0109`).
 #[cfg(feature = "warp")]
-/// The acquire modal's cursor list.
-///
-/// Eight parameters is one more than clippy's limit, and the alternative — a temporary borrow struct
-/// for five references that live for exactly one key press — would be a second shape for the same
-/// state. The function is private, named for its one caller, and every parameter is a distinct part
-/// of the modal, so the long signature is the honest one.
-#[allow(clippy::too_many_arguments)]
-fn warp_add_row_key(
-    source: &mut u8,
-    transport: &mut neko_domain::WarpTunnelKind,
-    via: &mut Option<u16>,
-    path: &mut String,
-    field: &mut u8,
-    error: &mut Option<String>,
-    ports: &[u16],
-    key: crossterm::event::KeyEvent,
-) {
-    match key.code {
-        KeyCode::Tab | KeyCode::Down => {
-            *field = warp_add_next_field(*source, *field, 1);
-            *error = None;
-        }
-        KeyCode::BackTab | KeyCode::Up => {
-            *field = warp_add_next_field(*source, *field, -1);
-            *error = None;
-        }
-        // `Enter` on a setting row flips it, so the cursor list has one "do the thing" key rather
-        // than `Enter` on one row and `Space` on the rest. On the action row the caller has already
-        // taken it, and on the path row there is nothing to activate — the text is edited live.
-        KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 0 => {
-            *source = 1 - *source;
-            *error = None;
-        }
-        KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
-            *transport = flip_transport(*transport);
-            *error = None;
-        }
-        // The via row is a **cycle over the live list**, not a text field: `—` (direct), then every
-        // loopback SOCKS endpoint the applied plan is listening on. `Left` steps back so the row can
-        // be corrected without going all the way round; the others step forward, which keeps `Enter`
-        // meaning "the next value" like every other setting.
-        KeyCode::Left if *field == 2 => {
-            cycle_warp_via(via, ports, -1);
-            *error = None;
-        }
-        KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') if *field == 2 => {
-            cycle_warp_via(via, ports, 1);
-            *error = None;
-        }
-        KeyCode::Enter => {}
-        // The path row belongs to the import arm (`ADR-0205`): it is a text field, so every
-        // remaining key goes to the editor there. On the generate arm this arm cannot be reached —
-        // the cursor never lands on row 3 — and the fall-through stays a no-op.
-        _ if *field == 3 && *source == 1 => {
-            edit_text(path, key, false);
-            *error = None;
-        }
-        _ => {}
+const fn warp_add_next_field(field: u8, direction: i8, generated: bool) -> u8 {
+    if !generated {
+        return if field == 0 { 3 } else { 0 };
+    }
+    const ROWS: u8 = 4;
+    if direction < 0 {
+        (field + ROWS - 1) % ROWS
+    } else {
+        (field + 1) % ROWS
     }
 }
 
-/// Whether the acquire modal draws row `field` for the arm `source` selects.
-///
-/// The two arms share a `Source` row and an action row and nothing else: `Generate` reads no file,
-/// `Import` reads no network. Drawing the other arm's row is the inert `Path` the maintainer
-/// reported, so the cursor is built from this predicate rather than from a fixed `0..5` (ADR-0205).
-const fn warp_add_row_used(source: u8, field: u8) -> bool {
-    match field {
-        0 | 4 => true,
-        1 | 2 => source == 0,
-        3 => source == 1,
-        _ => false,
+#[cfg(all(test, feature = "warp"))]
+mod warp_add_navigation_tests {
+    use super::warp_add_next_field;
+
+    /// For a generated device the ring visits the four rows in order and wraps at both ends. For a
+    /// stored device only Device and the action are choices, because the other two are read-only.
+    #[test]
+    fn the_row_ring_visits_every_drawn_row_and_wraps() {
+        let mut field = 0;
+        let mut seen = vec![field];
+        for _ in 0..4 {
+            field = warp_add_next_field(field, 1, true);
+            seen.push(field);
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 0]);
+        assert_eq!(
+            warp_add_next_field(0, -1, true),
+            3,
+            "and `Up` wraps to the action"
+        );
+
+        assert_eq!(warp_add_next_field(0, 1, false), 3);
+        assert_eq!(warp_add_next_field(3, 1, false), 0);
+        assert_eq!(warp_add_next_field(0, -1, false), 3);
+    }
+
+    /// The endpoint half's ring is the three buttons and nothing else: the measured rows are only
+    /// reachable through the selection mode.
+    #[test]
+    fn the_bottom_ring_has_three_buttons_and_no_measured_rows() {
+        use super::warp_bottom_next_row;
+
+        let mut row = 0;
+        let mut seen = vec![row];
+        for _ in 0..3 {
+            row = warp_bottom_next_row(row, 1, 3);
+            seen.push(row);
+        }
+        assert_eq!(seen, [0, 1, 2, 0], "Scan → Select node → Create → Scan");
+        assert_eq!(warp_bottom_next_row(0, -1, 3), 2, "Up wraps to Create");
     }
 }
 
-/// The next visible row in `direction`, wrapping at both ends.
+/// The next row of the endpoint half: `0` Scan, `1` Select node, `2` Create.
 ///
-/// `field` is expected to be visible; a stale value (only reachable by editing state by hand) lands
-/// on `Source`, which is always drawn.
-fn warp_add_next_field(source: u8, field: u8, direction: i8) -> u8 {
-    const ROWS: u8 = 5;
-    if !warp_add_row_used(source, field) {
-        return 0;
+/// The measured rows are deliberately absent: the list is walked only in the selection mode, and
+/// the caller handles the two ends by crossing into the device half (`Scan` ↔ the device action).
+/// The wrap here is a guard for a malformed starting row, not the edge behaviour the user sees.
+#[cfg(feature = "warp")]
+const fn warp_bottom_next_row(row: usize, direction: i8, rows: usize) -> usize {
+    if direction < 0 {
+        if row == 0 { rows - 1 } else { row - 1 }
+    } else {
+        (row + 1) % rows
     }
-    let mut row = field;
-    for _ in 0..ROWS {
-        row = if direction < 0 {
-            (row + ROWS - 1) % ROWS
-        } else {
-            (row + 1) % ROWS
-        };
-        if warp_add_row_used(source, row) {
-            return row;
-        }
-    }
-    field
 }
 
 /// Move the acquire modal's via choice by `step`, over `—` followed by every live port.
@@ -4872,6 +5124,59 @@ fn handle_modal_key(
                 ShareStage::Enabling { .. } => {}
             }
             return Ok(true);
+        }
+        #[cfg(feature = "warp")]
+        if let ModalState::WarpNotice { previous, .. } = modal {
+            state.modal = Some(*previous);
+            return Ok(true);
+        }
+        // The selection mode owns `Esc`: it leaves the list and puts the cursor back on
+        // `Select node`, so the same key that entered the mode leaves it. The panel is not closed
+        // and nothing in flight is cancelled, because nothing is running.
+        #[cfg(feature = "warp")]
+        let warp_picking = matches!(&modal, ModalState::WarpAdd { picking: true, .. });
+        #[cfg(feature = "warp")]
+        if warp_picking {
+            if let ModalState::WarpAdd {
+                picking,
+                bottom_row,
+                ..
+            } = &mut modal
+            {
+                *picking = false;
+                *bottom_row = 1;
+            }
+            state.modal = Some(modal);
+            return Ok(true);
+        }
+        #[cfg(feature = "warp")]
+        if let ModalState::WarpAdd { busy, .. } = &mut modal {
+            if busy.in_flight() {
+                // `Esc` cancels the work, not the panel (`ADR-0217`). A scan is stopped through the
+                // one cancel flag; a create or an accept is a spawned task, so its handle is aborted
+                // — a registration that arrives after the abort is not stored, which is what "a
+                // cancelled create writes no device" means.
+                match *busy {
+                    crate::state::WarpBusy::Scanning { .. } => {
+                        let _ = rt.block_on(client.warp_scan_cancel());
+                        // The scan is still in flight until its sidecars are stopped and it answers
+                        // with the rows it got. Saying "idle" here would let a second `Esc` close the
+                        // panel over live processes and let a new scan start beside them.
+                        *busy = crate::state::WarpBusy::Cancelling;
+                    }
+                    crate::state::WarpBusy::CreatingDevice | crate::state::WarpBusy::Accepting => {
+                        if let Some(finished) = pending.warp.take() {
+                            finished.handle.abort();
+                        }
+                        *busy = crate::state::WarpBusy::Idle;
+                    }
+                    // The cancel is already on its way; a second `Esc` waits rather than closing.
+                    crate::state::WarpBusy::Cancelling | crate::state::WarpBusy::Idle => {}
+                }
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+            // Nothing in flight: the generic block below closes it.
         }
         match &modal {
             ModalState::NewGroup {
@@ -5079,47 +5384,309 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
-        // The `a` modal of the `WARP` group (`ADR-0104`). Four fields, moved with `Tab`; `Ctrl+Enter`
-        // creates. `Enter` deliberately does **not** submit: registering a device accepts Cloudflare's
-        // terms and writes a secrets file, and a modal with four fields is one where Enter is the key
-        // that moves on, not the key that commits.
+        // The `a` modal of the `WARP` group (`ADR-0104`). Four rows in the device half and three
+        // buttons in the endpoint half — Scan, Select node, and Create — plus the list that
+        // `Select node` opens.
+        //
+        // `Ctrl+Enter` creates a device from anywhere on the form; `Enter` on a value row never
+        // submits: registering a device accepts Cloudflare's terms and writes a secrets file, so
+        // every action is its own row.
+        //
+        // Importing a `.conf` is the ordinary importer's job and lands in an ordinary group: the
+        // WARP panel only generates, which is why there is no source row and no path row to skip
+        // over. A **selected** device keeps the Transport and Get Via rows on screen, read-only, so
+        // the form does not appear to lose fields when the user switches to an existing account.
         #[cfg(feature = "warp")]
         ModalState::WarpAdd {
-            source,
             transport,
             via,
-            path,
             field,
             error,
+            section,
+            devices,
+            device_index,
+            devices_loaded: _,
+            endpoints,
+            endpoints_for: _,
+            endpoint_index,
+            bottom_row,
+            picking,
+            busy,
+            seed,
+            round,
         } => {
-            // The create is **deferred**, and that is the second half of the reported freeze: the
-            // generate arm posts to Cloudflare's registration endpoint, which on a network that blocks
-            // it runs until the client's timeout. Awaiting it here froze the interface *and* made the
-            // "requesting a config" notice impossible — there was no frame in between to draw it in.
-            // The decision is made here; `run_warp_intent` does the work; `apply_pending_warp` lands
-            // the result, reopening this modal with the refusal inside it when the create failed.
-            if submit || (key.code == KeyCode::Enter && *field == 4) {
-                // Only a port that is still live is passed: the list is derived from the applied plan,
-                // and a selection whose listener went away is the default `—`, not a dead proxy.
-                let via = state.warp_via_selected(*via);
-                let create = WarpIntent::Add {
-                    source: *source,
-                    transport: *transport,
-                    via,
-                    path: path.trim().to_owned(),
-                };
-                // The modal closes and the notice explains the wait. A refusal reopens it, so the
-                // typed path is not lost — which is the property the synchronous version got by
-                // simply not closing, and the only thing that had to be rebuilt here.
-                request_warp(client, rt, state, pending, create);
+            // `Esc` is handled before this arm: it cancels the work in flight, or closes a panel
+            // with nothing in flight. While work is in flight the panel draws grey and refuses a
+            // second start, which is this guard.
+            if busy.in_flight() {
+                state.modal = Some(modal);
                 return Ok(true);
             }
-            // Two axes, and this is the whole of the change (`ADR-0109`): `Up`/`Down` move the cursor
-            // between rows and `Left`/`Right` change the value **on the row it is on**. `Tab`/`Shift+Tab`
-            // keep working as the second way to move, because they are what a user of the old modal
-            // already has in their fingers and nothing about a cursor list makes them wrong.
-            let ports = state.warp_via_ports();
-            warp_add_row_key(source, transport, via, path, field, error, &ports, key);
+            let selected_device = devices.get(*device_index).cloned();
+            let is_new = selected_device.is_none();
+            let endpoint_count = endpoints.len();
+            // The endpoint half has three rows: `0` Scan, `1` Select node, `2` Create. The measured
+            // rows are **not** on this ring: they are entered by activating `Select node`, because a
+            // cursor that brushed past a measured row used to choose it, and choosing is a decision
+            // (`ADR-0217` decision 9b).
+            let select_row = 1;
+            let accept_row = 2;
+            let bottom_rows = 3;
+            // A row that no longer exists — the list shrank under a cursor that was in the selection
+            // mode when a message arrived — puts the cursor back on the buttons.
+            if *picking && endpoint_count == 0 {
+                *picking = false;
+                *bottom_row = select_row;
+            }
+            if *picking {
+                // A list that shrank under a message cannot leave the highlight past its end.
+                *bottom_row = (*bottom_row).min(endpoint_count - 1);
+                // Navigation **inside** the list: `↑`/`↓` move the highlight, `Enter` stars the row
+                // and leaves the mode, `Esc` leaves without choosing. Every other key is refused
+                // here: the mode is for choosing a node and nothing else.
+                match key.code {
+                    KeyCode::Up => {
+                        *bottom_row = if *bottom_row == 0 {
+                            endpoint_count - 1
+                        } else {
+                            *bottom_row - 1
+                        };
+                    }
+                    KeyCode::Down => {
+                        *bottom_row = (*bottom_row + 1) % endpoint_count;
+                    }
+                    KeyCode::Enter => {
+                        // The star moves **only** here, never because the cursor walked over a row.
+                        *endpoint_index = (*bottom_row).min(endpoint_count - 1);
+                        *picking = false;
+                        *bottom_row = select_row;
+                    }
+                    _ => {}
+                }
+                *section = 1;
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+            *bottom_row = (*bottom_row).min(bottom_rows - 1);
+            // `s` and `Enter` on the Select row open the list; the cursor lands on the row the star
+            // is already on, so the mode starts where the user left off.
+            let wants_select = key.code == KeyCode::Char('s')
+                || (*section == 1 && *bottom_row == select_row && key.code == KeyCode::Enter);
+            if wants_select && endpoint_count > 0 {
+                *picking = true;
+                *section = 1;
+                *bottom_row = (*endpoint_index).min(endpoint_count - 1);
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+            // `y` and `Enter` on the Create row are one action. The row exists so the bottom of the
+            // panel shows what completes the form, instead of leaving `y` to a footer line only.
+            let wants_accept = key.code == KeyCode::Char('y')
+                || (*section == 1 && *bottom_row == accept_row && key.code == KeyCode::Enter);
+            if wants_accept {
+                let Some(device) = selected_device else {
+                    state.modal = Some(ModalState::WarpNotice {
+                        title: "Device and endpoint required".to_owned(),
+                        message: "A WARP node is one device plus one measured endpoint.\n\nObtain \
+                                  or select a device in the top section, then scan and select an \
+                                  endpoint below; the Create row makes the node only when both are \
+                                  chosen."
+                            .to_owned(),
+                        previous: Box::new(modal),
+                    });
+                    return Ok(true);
+                };
+                let Some(endpoint) = endpoints.get(*endpoint_index).cloned() else {
+                    state.modal = Some(ModalState::WarpNotice {
+                        title: "Endpoint required".to_owned(),
+                        message: "This device has no measured endpoint selected.\n\nMove to the \
+                                  Scan row to measure a small batch; a row that answers is listed, \
+                                  and the top desirable row is selected for you. Then choose \
+                                  Create again."
+                            .to_owned(),
+                        previous: Box::new(modal),
+                    });
+                    return Ok(true);
+                };
+                let accept = WarpIntent::Accept {
+                    device_row: device.id,
+                    endpoint,
+                };
+                state.modal = Some(modal);
+                request_warp(client, rt, state, pending, accept);
+                return Ok(true);
+            }
+            // `n`/`r` and `Enter` on the Scan row are one action. They work from either half: the
+            // visible button lives in the endpoint half, but a user reading the device list should
+            // not have to walk the cursor down first to start the work the panel is asking for.
+            let wants_scan = matches!(key.code, KeyCode::Char('n' | 'r'))
+                || (*section == 1 && *bottom_row == 0 && key.code == KeyCode::Enter);
+            if wants_scan {
+                let Some(device) = selected_device else {
+                    state.modal = Some(ModalState::WarpNotice {
+                        title: "Device required".to_owned(),
+                        message: "Endpoints are measured for one device, and this panel has none \
+                                  selected.\n\nObtain a device with Create device, or use ←/→ on \
+                                  the Device row to select a stored one; then scan again."
+                            .to_owned(),
+                        previous: Box::new(modal),
+                    });
+                    return Ok(true);
+                };
+                if device.kind == neko_domain::WarpTunnelKind::Masque {
+                    state.modal = Some(ModalState::WarpNotice {
+                        title: "MASQUE endpoint scanning".to_owned(),
+                        message:
+                            "This build scans WireGuard endpoints.\n\nA MASQUE device has two \
+                                  fixed Cloudflare addresses rather than the measured pool, and \
+                                  choosing one is a later step; the device can still be selected \
+                                  and an existing endpoint accepted."
+                                .to_owned(),
+                        previous: Box::new(modal),
+                    });
+                    return Ok(true);
+                }
+                let clear = key.code == KeyCode::Char('r');
+                if clear {
+                    endpoints.clear();
+                    *endpoint_index = 0;
+                    *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    *round = 0;
+                }
+                // The row that started the work is the row the cursor stays on while the bottom half
+                // is grey, so `Esc` and the footer describe the thing that is actually running. A
+                // selection mode cannot survive a list that is about to be replaced.
+                *section = 1;
+                *bottom_row = 0;
+                *picking = false;
+                let scan = WarpIntent::Scan {
+                    device_row: device.id,
+                    batch: 20,
+                    seed: *seed,
+                    round: *round,
+                    clear,
+                };
+                state.modal = Some(modal);
+                request_warp(client, rt, state, pending, scan);
+                return Ok(true);
+            }
+            if *section == 0 {
+                // `Ctrl+Enter` is the create from anywhere on the form; `Enter` on the action row is
+                // the same call. A selected device has nothing to create, so both do nothing.
+                if is_new && (submit || (key.code == KeyCode::Enter && *field == 3)) {
+                    let transport_value = *transport;
+                    let via = state.warp_via_selected(*via);
+                    state.modal = Some(modal);
+                    let create = WarpIntent::CreateDevice {
+                        transport: transport_value,
+                        via,
+                    };
+                    request_warp(client, rt, state, pending, create);
+                    return Ok(true);
+                }
+                match key.code {
+                    // One ring over both halves: the device rows, then `Scan`, the measured rows,
+                    // `Create`, and back to the first device row. There is no `Tab` split to
+                    // remember, and the two edges are the only places the cursor changes halves.
+                    KeyCode::Up => {
+                        if *field == 0 {
+                            *section = 1;
+                            *bottom_row = bottom_rows - 1;
+                        } else {
+                            *field = warp_add_next_field(*field, -1, is_new);
+                        }
+                        *error = None;
+                    }
+                    KeyCode::Down => {
+                        if *field == 3 {
+                            *section = 1;
+                            *bottom_row = 0;
+                        } else {
+                            *field = warp_add_next_field(*field, 1, is_new);
+                        }
+                        *error = None;
+                    }
+                    // Device row: `←`/`→` and `[`/`]` walk the stored devices and then `New` (the
+                    // last slot). The bracket keys are the ones the group bar uses, so the
+                    // horizontal selector answers to the same gesture everywhere.
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char('[' | ']') if *field == 0 => {
+                        let len = devices.len();
+                        if len > 0 {
+                            *device_index =
+                                if matches!(key.code, KeyCode::Left | KeyCode::Char('[')) {
+                                    (*device_index + len) % (len + 1)
+                                } else {
+                                    (*device_index + 1) % (len + 1)
+                                };
+                            // A stored device has no editable transport or via, so the cursor goes
+                            // back to the row that is always a choice. Leaving it on a read-only
+                            // row would draw no highlight at all.
+                            *field = 0;
+                        }
+                        *error = None;
+                    }
+                    // `d` removes the selected device. Its nodes are snapshots and stay.
+                    KeyCode::Char('d') if !is_new => {
+                        if let Some(device) = &selected_device {
+                            let id = device.id.clone();
+                            state.modal = Some(modal);
+                            request_warp(
+                                client,
+                                rt,
+                                state,
+                                pending,
+                                WarpIntent::DeleteDevice { id },
+                            );
+                            return Ok(true);
+                        }
+                    }
+                    // A generated device's two settings. A stored device shows its own transport and
+                    // `—` for via, and neither can be changed: the credential is what it is.
+                    KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                        if is_new && *field == 1 =>
+                    {
+                        *transport = flip_transport(*transport);
+                        *error = None;
+                    }
+                    KeyCode::Left if is_new && *field == 2 => {
+                        let ports = state.warp_via_ports();
+                        cycle_warp_via(via, &ports, -1);
+                        *error = None;
+                    }
+                    KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ')
+                        if is_new && *field == 2 =>
+                    {
+                        let ports = state.warp_via_ports();
+                        cycle_warp_via(via, &ports, 1);
+                        *error = None;
+                    }
+                    _ => {}
+                }
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+            // The endpoint half: `Scan`, `Select node`, `Create`. Outside the selection mode the
+            // measured rows are not on the ring at all, so an arrow can never star a row by
+            // accident; `Enter` inside the list is the only thing that chooses.
+            match key.code {
+                KeyCode::Up => {
+                    if *bottom_row == 0 {
+                        *section = 0;
+                        *field = 3;
+                    } else {
+                        *bottom_row = warp_bottom_next_row(*bottom_row, -1, bottom_rows);
+                    }
+                }
+                KeyCode::Down => {
+                    if *bottom_row == accept_row {
+                        *section = 0;
+                        *field = 0;
+                    } else {
+                        *bottom_row = warp_bottom_next_row(*bottom_row, 1, bottom_rows);
+                    }
+                }
+                _ => {}
+            }
             state.modal = Some(modal);
         }
         ModalState::EditGroup {
@@ -7574,10 +8141,10 @@ mod warp_transition_tests {
         assert_eq!(state.cursor_id, None, "there is no row to select");
     }
 
-    /// A refusal from the create comes back **inside the modal**, on the row that failed, and it asks
-    /// for no re-read: nothing was created, so the catalogue is what it was.
+    /// A refusal from the create comes back **inside the modal**, with the settings the task carried
+    /// back, and it asks for no re-read: nothing was created, so the catalogue is what it was.
     #[test]
-    fn a_refused_create_reopens_the_modal_on_the_row_that_failed() {
+    fn a_refused_create_reopens_the_modal_with_its_settings() {
         use crate::state::ModalState;
         use neko_domain::WarpTunnelKind;
 
@@ -7589,23 +8156,29 @@ mod warp_transition_tests {
         let reload = apply_pending_warp(
             &mut state,
             Ok(WarpOutcome {
-                message: Some(WarpMessage::AddRefused {
+                message: Some(WarpMessage::DeviceRefused {
                     error,
-                    source: 1,
-                    transport: WarpTunnelKind::WireGuard,
-                    via: None,
-                    path: "/tmp/wg.conf".to_owned(),
+                    transport: WarpTunnelKind::Masque,
+                    via: Some(2085),
                 }),
             }),
         );
         assert!(!reload);
-        let Some(ModalState::WarpAdd { path, error, .. }) = state.modal.as_ref() else {
+        let Some(ModalState::WarpAdd {
+            transport,
+            via,
+            error,
+            ..
+        }) = state.modal.as_ref()
+        else {
             panic!("the refusal has to reopen the modal it came from");
         };
         assert_eq!(
-            path, "/tmp/wg.conf",
-            "the typed path survives, which is the property the synchronous version got by not closing"
+            *transport,
+            WarpTunnelKind::Masque,
+            "the chosen transport survives, which is the property the synchronous version got by not closing"
         );
+        assert_eq!(*via, Some(2085), "and so does the chosen via port");
         assert!(
             error
                 .as_deref()
@@ -7613,260 +8186,131 @@ mod warp_transition_tests {
             "the refusal is shown inside the modal: {error:?}"
         );
     }
-}
-
-/// The `a` modal's cursor list (`ADR-0109`), pinned row by row.
-///
-/// The question these answer is H4: *does the new navigation lose any action the old one had?* The old
-/// modal moved with `Tab`/`Shift+Tab`, flipped with `Left`/`Right`/`Space`, and edited the path with
-/// whatever fell through — so every one of those has a test here, beside the new `Up`/`Down`/`Enter`.
-#[cfg(all(test, feature = "warp"))]
-mod warp_add_row_tests {
-    use super::{cycle_warp_via, warp_add_row_key};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use neko_domain::WarpTunnelKind;
-
-    /// The modal's five rows, as a fixture: generate, `WireGuard`, direct (`—`), an empty path, the
-    /// cursor on the first row.
-    struct Form {
-        source: u8,
-        transport: WarpTunnelKind,
-        via: Option<u16>,
-        path: String,
-        field: u8,
-        error: Option<String>,
-    }
-
-    fn a_form() -> Form {
-        Form {
-            source: 0,
-            transport: WarpTunnelKind::WireGuard,
+    /// A panel with one device and the given rows, ready for a key.
+    fn panel(endpoints: Vec<neko_domain::WarpEndpointSummary>) -> crate::state::ModalState {
+        crate::state::ModalState::WarpAdd {
+            transport: neko_domain::WarpTunnelKind::WireGuard,
             via: None,
-            path: String::new(),
-            field: 0,
+            field: 3,
             error: None,
+            section: 1,
+            devices: vec![neko_domain::WarpDeviceSummary {
+                id: "row-1".to_owned(),
+                name: "2de4 (WireGuard)".to_owned(),
+                kind: neko_domain::WarpTunnelKind::WireGuard,
+                device_id: "dev-2de4".to_owned(),
+                created_at_ms: 0,
+                last_used_at_ms: None,
+            }],
+            device_index: 0,
+            devices_loaded: true,
+            endpoints,
+            endpoints_for: Some("row-1".to_owned()),
+            endpoint_index: 0,
+            bottom_row: 1,
+            picking: false,
+            busy: crate::state::WarpBusy::Idle,
+            seed: 1,
+            round: 0,
         }
     }
 
-    /// The live endpoints the fixture offers: a Primary at `:2080` and an AUX at `:2085`.
-    const PORTS: [u16; 2] = [2080, 2085];
-
-    fn press(form: &mut Form, code: KeyCode) {
-        warp_add_row_key(
-            &mut form.source,
-            &mut form.transport,
-            &mut form.via,
-            &mut form.path,
-            &mut form.field,
-            &mut form.error,
-            &PORTS,
-            KeyEvent::new(code, KeyModifiers::NONE),
-        );
-    }
-
-    /// The cursor walks only the rows the arm draws, in both directions and wraps: on `Generate`
-    /// that is Source → Transport → Via → Create, on `Import` Source → Path → Create. The old
-    /// fixed five-row walk is what let the cursor land on a row that did nothing.
-    #[test]
-    fn the_cursor_walks_the_visible_rows_in_both_directions() {
-        let mut form = a_form();
-        for expected in [1, 2, 4] {
-            press(&mut form, KeyCode::Down);
-            assert_eq!(form.field, expected, "Down moves to the next visible row");
+    fn endpoint(
+        address: &str,
+        colo: Option<&str>,
+        latency: u32,
+    ) -> neko_domain::WarpEndpointSummary {
+        neko_domain::WarpEndpointSummary {
+            address: address.to_owned(),
+            port: 2408,
+            colo: colo.map(str::to_owned),
+            latency_ms: Some(latency),
+            measured_at_ms: 0,
         }
-        press(&mut form, KeyCode::Down);
-        assert_eq!(form.field, 0, "and it wraps, like the three tables");
-        press(&mut form, KeyCode::Up);
-        assert_eq!(form.field, 4, "Up is the other direction");
+    }
 
-        let mut form = a_form();
-        form.source = 1;
-        for expected in [3, 4] {
-            press(&mut form, KeyCode::Down);
-            assert_eq!(form.field, expected, "import arm: Source → Path → Create");
+    /// A duplicate is a notice **over** the panel, and closing it puts the panel back ready for a
+    /// key — not stuck in the `Accepting` state the refusal ended.
+    #[test]
+    fn a_duplicate_wraps_the_panel_and_leaves_it_ready() {
+        use crate::state::{ModalState, WarpBusy};
+
+        let mut state = test_state();
+        state.modal = Some(panel(Vec::new()));
+        if let Some(ModalState::WarpAdd { busy, .. }) = state.modal.as_mut() {
+            *busy = WarpBusy::Accepting;
         }
-        press(&mut form, KeyCode::Down);
-        assert_eq!(form.field, 0);
-        press(&mut form, KeyCode::Up);
-        assert_eq!(form.field, 4);
+        let reload = apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                message: Some(WarpMessage::Duplicate {
+                    message: "this device and endpoint already have a node".to_owned(),
+                }),
+            }),
+        );
+        assert!(!reload);
+        let Some(ModalState::WarpNotice {
+            title,
+            message,
+            previous,
+        }) = &state.modal
+        else {
+            panic!("a duplicate is its own modal, as the maintainer asked");
+        };
+        assert!(title.contains("Duplicate"), "{title}");
+        assert!(message.contains("already"), "{message}");
+        let ModalState::WarpAdd { busy, .. } = previous.as_ref() else {
+            panic!("the panel is the state underneath");
+        };
+        assert_eq!(*busy, WarpBusy::Idle);
     }
 
-    /// The old binding survives: `Tab` still advances and `Shift+Tab` still goes back, because a user
-    /// who learned the modal as it was must not find their key doing something else.
+    /// A finished scan lands sorted, selects the best **desirable** row, and counts the round — so
+    /// `n` resumes rather than repeating the batch.
     #[test]
-    fn tab_still_moves_the_cursor() {
-        let mut form = a_form();
-        press(&mut form, KeyCode::Tab);
-        assert_eq!(form.field, 1);
-        press(&mut form, KeyCode::BackTab);
-        assert_eq!(form.field, 0);
-    }
+    fn a_finished_scan_selects_the_best_desirable_endpoint() {
+        use crate::state::{ModalState, WarpBusy};
 
-    /// `Enter` activates the row under the cursor, and on a setting that is the setting. This is what
-    /// makes the create on the action row unambiguous: `Enter` never reaches the backend from a row
-    /// that is not the action row.
-    #[test]
-    fn enter_activates_the_row_it_is_on() {
-        let mut form = a_form();
-        press(&mut form, KeyCode::Enter);
-        assert_eq!(form.source, 1, "Enter on the source row flips the source");
-        assert_eq!(
-            form.transport,
-            WarpTunnelKind::WireGuard,
-            "and nothing else"
+        let mut state = test_state();
+        state.status.warp_unwanted_colos = vec!["DME".to_owned()];
+        state.modal = Some(panel(Vec::new()));
+        let rows = vec![
+            endpoint("8.6.112.1", Some("DME"), 5),
+            endpoint("188.114.96.96", Some("ARN"), 90),
+            endpoint("162.159.195.1", Some("WAW"), 20),
+        ];
+        apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                message: Some(WarpMessage::Endpoints { endpoints: rows }),
+            }),
         );
-
-        let mut form = a_form();
-        form.field = 1;
-        press(&mut form, KeyCode::Enter);
+        let Some(ModalState::WarpAdd {
+            endpoints,
+            endpoint_index,
+            bottom_row,
+            round,
+            busy,
+            ..
+        }) = &state.modal
+        else {
+            panic!("the panel stays open after a scan");
+        };
         assert_eq!(
-            form.transport,
-            WarpTunnelKind::Masque,
-            "Enter on the transport row"
+            endpoints
+                .iter()
+                .map(|row| row.address.as_str())
+                .collect::<Vec<_>>(),
+            ["162.159.195.1", "188.114.96.96", "8.6.112.1"],
+            "a DME row at 5 ms is still below a desirable one at 90 ms"
         );
-        assert_eq!(form.source, 0, "and not the source");
-
-        let mut form = a_form();
-        form.field = 2;
-        press(&mut form, KeyCode::Enter);
+        assert_eq!(*endpoint_index, 0, "the top row is selected by default");
         assert_eq!(
-            form.via,
-            Some(2080),
-            "Enter on the via row takes the first live port"
+            *bottom_row, 0,
+            "the cursor stays on Scan: the list is entered through Select node"
         );
-        press(&mut form, KeyCode::Enter);
-        assert_eq!(form.via, Some(2085), "then the next");
-        press(&mut form, KeyCode::Enter);
-        assert_eq!(form.via, None, "and wraps back to direct");
-
-        // On the action row the caller has already taken the key, so this function must leave the
-        // form alone rather than half-activating something on its way out.
-        let mut form = a_form();
-        form.field = 4;
-        press(&mut form, KeyCode::Enter);
-        assert_eq!(
-            (form.source, form.transport, form.field),
-            (0, WarpTunnelKind::WireGuard, 4)
-        );
-    }
-
-    /// The old `Left`/`Right`/`Space` bindings still change the row they are on, and only that row.
-    #[test]
-    fn the_old_value_keys_still_work() {
-        let mut form = a_form();
-        form.field = 1;
-        press(&mut form, KeyCode::Right);
-        assert_eq!(form.transport, WarpTunnelKind::Masque);
-        press(&mut form, KeyCode::Char(' '));
-        assert_eq!(
-            form.transport,
-            WarpTunnelKind::WireGuard,
-            "Space is a second way"
-        );
-        press(&mut form, KeyCode::Left);
-        assert_eq!(form.transport, WarpTunnelKind::Masque);
-
-        let mut form = a_form();
-        press(&mut form, KeyCode::Right);
-        assert_eq!(
-            form.source, 1,
-            "on the source row the same keys flip the source"
-        );
-        assert_eq!(form.transport, WarpTunnelKind::WireGuard);
-
-        // `Left` steps back from the default to the last live endpoint rather than getting stuck.
-        let mut form = a_form();
-        form.field = 2;
-        press(&mut form, KeyCode::Left);
-        assert_eq!(form.via, Some(2085));
-    }
-
-    /// A stored port that is no longer live is treated as direct when stepping, so a plan that
-    /// changed under a reopened modal cannot move the cursor through a listener that is gone.
-    #[test]
-    fn a_via_port_that_stopped_is_the_default_again() {
-        let mut form = a_form();
-        form.field = 2;
-        form.via = Some(9999);
-        press(&mut form, KeyCode::Enter);
-        assert_eq!(
-            form.via,
-            Some(2080),
-            "stepping starts from direct, not from 9999"
-        );
-    }
-
-    /// The cycles themselves, away from the key map: no ports, one port, and a wrap in both
-    /// directions.
-    #[test]
-    fn the_cycle_visits_every_option_exactly_once() {
-        let mut via = None;
-        cycle_warp_via(&mut via, &[], 1);
-        assert_eq!(via, None, "nothing live means direct is the only option");
-
-        let mut seen = Vec::new();
-        let mut via = None;
-        for _ in 0..3 {
-            cycle_warp_via(&mut via, &PORTS, 1);
-            seen.push(via);
-        }
-        assert_eq!(seen, vec![Some(2080), Some(2085), None]);
-    }
-
-    /// The path row is a text field on the import arm: printable keys go into it and nothing else
-    /// happens. This is the arm that must not fall through, so it is tested with a key that would
-    /// otherwise be a command.
-    #[test]
-    fn the_path_row_edits_text() {
-        let mut form = a_form();
-        form.source = 1;
-        form.field = 3;
-        for ch in "/tmp/wg0.conf".chars() {
-            press(&mut form, KeyCode::Char(ch));
-        }
-        assert_eq!(form.path, "/tmp/wg0.conf");
-        assert_eq!(form.field, 3, "and the cursor did not move");
-        press(&mut form, KeyCode::Backspace);
-        assert_eq!(form.path, "/tmp/wg0.con");
-    }
-
-    /// The path editor exists only where the path is used. On `Generate` the same keys are inert;
-    /// they must not silently type into a field the arm does not draw.
-    #[test]
-    fn the_generate_arm_has_no_path_editor() {
-        let mut form = a_form();
-        form.field = 3;
-        press(&mut form, KeyCode::Char('x'));
-        assert_eq!(form.path, "");
-        assert_eq!(form.field, 3);
-    }
-
-    /// A refusal is cleared by the movement or the change that answers it, and by nothing else: a
-    /// modal that kept showing "a path is required" after the path was typed would be the same defect
-    /// one layer down.
-    #[test]
-    fn a_refusal_is_cleared_by_the_change_that_answers_it() {
-        let mut form = a_form();
-        form.error = Some("a path is required to import a profile".to_owned());
-        form.source = 1;
-        form.field = 3;
-        press(&mut form, KeyCode::Char('x'));
-        assert_eq!(
-            form.error, None,
-            "typing in the path answers a path refusal"
-        );
-
-        let mut form = a_form();
-        form.error = Some("something was refused".to_owned());
-        press(&mut form, KeyCode::Down);
-        assert_eq!(form.error, None, "and moving on clears it too");
-
-        // An unrelated key on a row that has nothing to do with it leaves the refusal where it is.
-        let mut form = a_form();
-        form.field = 4;
-        form.error = Some("something was refused".to_owned());
-        press(&mut form, KeyCode::Char('q'));
-        assert_eq!(form.error.as_deref(), Some("something was refused"));
+        assert_eq!(*round, 1);
+        assert_eq!(*busy, WarpBusy::Idle);
     }
 }
 
@@ -7902,6 +8346,7 @@ mod connect_intent_tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 
@@ -7994,6 +8439,7 @@ mod chain_intercept_tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 
@@ -9695,5 +10141,231 @@ mod termination_tests {
             termination_exit(BackendMode::Embedded),
             TerminationExit::StopThenQuit
         );
+    }
+}
+
+/// The `a` panel's navigation: one ring over the device rows and the three bottom buttons, and a
+/// separate mode for the measured list (`ADR-0217` decisions 9a and 10).
+#[cfg(all(test, feature = "warp"))]
+mod warp_panel_key_tests {
+    use super::{PendingWork, handle_modal_key};
+    use crate::state::{ModalState, test_state};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn endpoint(address: &str, colo: &str, latency: u32) -> neko_domain::WarpEndpointSummary {
+        neko_domain::WarpEndpointSummary {
+            address: address.to_owned(),
+            port: 2408,
+            colo: Some(colo.to_owned()),
+            latency_ms: Some(latency),
+            measured_at_ms: 0,
+        }
+    }
+
+    /// A stored device with two measured rows, the cursor on `Scan` and the star on the first row.
+    fn panel() -> ModalState {
+        ModalState::WarpAdd {
+            transport: neko_domain::WarpTunnelKind::WireGuard,
+            via: None,
+            field: 0,
+            error: None,
+            section: 1,
+            devices: vec![neko_domain::WarpDeviceSummary {
+                id: "row-1".to_owned(),
+                name: "2de4 (WireGuard)".to_owned(),
+                kind: neko_domain::WarpTunnelKind::WireGuard,
+                device_id: "dev-2de4".to_owned(),
+                created_at_ms: 0,
+                last_used_at_ms: None,
+            }],
+            device_index: 0,
+            devices_loaded: true,
+            endpoints: vec![
+                endpoint("188.114.96.96", "ARN", 41),
+                endpoint("8.6.112.1", "WAW", 20),
+            ],
+            endpoints_for: Some("row-1".to_owned()),
+            endpoint_index: 0,
+            bottom_row: 0,
+            picking: false,
+            busy: crate::state::WarpBusy::Idle,
+            seed: 1,
+            round: 0,
+        }
+    }
+
+    fn press(
+        client: &neko_api::Client,
+        rt: &tokio::runtime::Handle,
+        state: &mut crate::state::UiState,
+        pending: &mut PendingWork,
+        code: KeyCode,
+    ) {
+        handle_modal_key(
+            client,
+            rt,
+            state,
+            pending,
+            KeyEvent::new(code, KeyModifiers::NONE),
+        )
+        .expect("the panel takes the key");
+    }
+
+    fn fields(state: &crate::state::UiState) -> (u8, usize, usize, bool) {
+        let Some(ModalState::WarpAdd {
+            section,
+            bottom_row,
+            endpoint_index,
+            picking,
+            ..
+        }) = state.modal.as_ref()
+        else {
+            panic!("the panel stays open");
+        };
+        (*section, *bottom_row, *endpoint_index, *picking)
+    }
+
+    /// The client is pointed at a closed port: these keys read and write the panel only, and a test
+    /// that reached the network would be testing something else.
+    fn client() -> neko_api::Client {
+        neko_api::Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+                .expect("a client is buildable"),
+        )
+    }
+
+    /// Without the selection mode the measured rows are not on the ring: `↓` walks
+    /// `Scan → Select node → Create` and then leaves the half, so no arrow can star a row.
+    #[tokio::test]
+    async fn arrows_walk_the_three_buttons_and_never_the_list() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let mut state = test_state();
+        state.modal = Some(panel());
+        let mut pending = PendingWork::default();
+
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+        assert_eq!(fields(&state), (1, 1, 0, false), "Scan → Select node");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+        assert_eq!(fields(&state), (1, 2, 0, false), "Select node → Create");
+        assert_eq!(
+            fields(&state).2,
+            0,
+            "passing the list did not star its second row"
+        );
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+        assert_eq!(fields(&state).0, 0, "Create → the device half");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+        assert_eq!(fields(&state).1, 2, "Up from the first device row → Create");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+        assert_eq!(fields(&state), (1, 0, 0, false), "Select node → Scan");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+        assert_eq!(fields(&state).0, 0, "Scan → the device action row");
+    }
+
+    /// Inside the list only `Enter` stars a row; walking, `y` and `Esc` leave the star alone, and
+    /// `Esc` leaves the mode instead of closing the panel.
+    #[tokio::test]
+    async fn the_star_moves_only_when_enter_lands_on_a_row() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let mut state = test_state();
+        state.modal = Some(panel());
+        let mut pending = PendingWork::default();
+
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
+        assert_eq!(
+            fields(&state),
+            (1, 0, 0, true),
+            "Select node opens the list on the starred row"
+        );
+
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+        assert_eq!(fields(&state), (1, 1, 0, true), "the cursor moved");
+        assert_eq!(fields(&state).2, 0, "but the star did not");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Char('y'));
+        assert_eq!(
+            fields(&state),
+            (1, 1, 0, true),
+            "the mode refuses every key but navigation and Enter"
+        );
+
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
+        assert_eq!(
+            fields(&state),
+            (1, 1, 1, false),
+            "Enter stars the row it is on and leaves the list"
+        );
+
+        // Re-enter, walk to the other row and leave with `Esc`: no star change, panel still open.
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+        assert_eq!(fields(&state), (1, 0, 1, true));
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Esc);
+        assert_eq!(
+            fields(&state),
+            (1, 1, 1, false),
+            "Esc leaves the list, keeps the star and keeps the panel"
+        );
+    }
+
+    /// `s` is the button's own hotkey: it opens the list from either half, like `n` and `y` work
+    /// without walking the ring first.
+    #[tokio::test]
+    async fn the_select_hotkey_opens_the_list_from_the_device_half() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let mut state = test_state();
+        state.modal = Some(panel());
+        if let Some(ModalState::WarpAdd {
+            section,
+            endpoint_index,
+            ..
+        }) = state.modal.as_mut()
+        {
+            *section = 0;
+            *endpoint_index = 1;
+        }
+        let mut pending = PendingWork::default();
+
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Char('s'));
+        assert_eq!(
+            fields(&state),
+            (1, 1, 1, true),
+            "the list opens on the starred row, from the top half"
+        );
+    }
+
+    /// The device selector answers to `[`/`]` as well as `←`/`→`, because that is the gesture the
+    /// group bar uses.
+    #[tokio::test]
+    async fn the_device_selector_also_walks_with_brackets() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let mut state = test_state();
+        state.modal = Some(panel());
+        let mut pending = PendingWork::default();
+
+        let index = |state: &crate::state::UiState| {
+            let Some(ModalState::WarpAdd { device_index, .. }) = state.modal.as_ref() else {
+                panic!("the panel stays open");
+            };
+            *device_index
+        };
+        if let Some(ModalState::WarpAdd { section, field, .. }) = state.modal.as_mut() {
+            *section = 0;
+            *field = 0;
+        }
+
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Char(']'));
+        assert_eq!(index(&state), 1, "] walks forward to `New`");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Char(']'));
+        assert_eq!(index(&state), 0, "and wraps");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Char('['));
+        assert_eq!(index(&state), 1, "[ walks back");
+        press(&client, &rt, &mut state, &mut pending, KeyCode::Right);
+        assert_eq!(index(&state), 0, "the arrows still do the same");
     }
 }

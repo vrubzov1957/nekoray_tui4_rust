@@ -121,7 +121,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             // backend — both open a modal (`ADR-0104`, `ADR-0112` decision 1).
             #[cfg(feature = "warp")]
             if state.in_warp_group() {
-                open_warp_add(state, 0);
+                open_warp_add(state);
                 return;
             }
             state.modal = Some(ModalState::AddServers {
@@ -181,19 +181,32 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
 /// that opened on an arm not measured on this network would be a default the user has to undo before
 /// anything can succeed.
 ///
-/// The rows start on the **source** row, which is the first question, and the terms are not a field
+/// The rows start on the **device** row, which is the first question, and the terms are not a field
 /// at all: the acceptance is the *action* — pressing create is what agrees to Cloudflare's rules, and
 /// the modal says so in one line under the rows rather than asking for a tick that the user would
 /// have to be told to give (handbook §11.4 is about *defaults*, and an explicit create is not one).
 #[cfg(feature = "warp")]
-pub(crate) fn open_warp_add(state: &mut UiState, source: u8) {
+pub(crate) fn open_warp_add(state: &mut UiState) {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |elapsed| elapsed.as_nanos() as u64);
     state.modal = Some(ModalState::WarpAdd {
-        source,
         transport: neko_domain::WarpTunnelKind::WireGuard,
-        path: String::new(),
         via: None,
         field: 0,
         error: None,
+        section: 0,
+        devices: Vec::new(),
+        device_index: 0,
+        devices_loaded: false,
+        endpoints: Vec::new(),
+        endpoints_for: None,
+        endpoint_index: 0,
+        bottom_row: 0,
+        picking: false,
+        busy: crate::state::WarpBusy::Idle,
+        seed,
+        round: 0,
     });
 }
 

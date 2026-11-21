@@ -336,3 +336,305 @@ pub(crate) fn drop_warp_state_table(conn: &Connection) -> Result<(), PublicError
         .map_err(db_error)?;
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────────
+// the device and endpoint catalogues (`ADR-0217`)
+// ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// A device as the acquisition panel reads it: the non-secret summary plus the secret material the
+/// control layer needs to start a tunnel and write a node.
+///
+/// Deliberately **not** `Serialize`: `account_json` and `decoy_json` are a private key and its
+/// recipe, and nothing on the API surface may ever hold this type. The panel lists
+/// [`WarpDeviceSummary`]; only `WarpAcquire` reads this record.
+pub struct WarpDeviceRecord {
+    pub summary: neko_domain::WarpDeviceSummary,
+    /// The serialized `WgAccount`/`MasqueAccount`. A secret.
+    pub account_json: String,
+    /// The serialized `WarpDecoy`. Empty object when the device had none.
+    pub decoy_json: String,
+}
+
+impl std::fmt::Debug for WarpDeviceRecord {
+    /// Prints the public half only. `account_json` is a private key and `decoy_json` is its recipe;
+    /// the `DbMsg` that carries this record derives `Debug`, so the redaction has to live here or a
+    /// `{:?}` on a message would put the key in a log (`rule §22.11`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarpDeviceRecord")
+            .field("summary", &self.summary)
+            .field("account_json", &"<redacted>")
+            .field("decoy_json", &"<redacted>")
+            .finish()
+    }
+}
+
+fn device_kind_from_db(raw: &str) -> Result<neko_domain::WarpTunnelKind, PublicError> {
+    match raw {
+        "wireguard" => Ok(neko_domain::WarpTunnelKind::WireGuard),
+        "masque" => Ok(neko_domain::WarpTunnelKind::Masque),
+        other => Err(PublicError::new(
+            ErrorCode::Internal,
+            format!("the warp_devices row carries an unknown kind: {other}"),
+        )),
+    }
+}
+
+fn device_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, String, String, i64, Option<i64>)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+/// List the devices without their secrets, newest last so the panel's first row is the old one the
+/// user has been using.
+pub(crate) fn list_warp_devices(
+    conn: &Connection,
+) -> Result<Vec<neko_domain::WarpDeviceSummary>, PublicError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id,name,kind,device_id,created_at_ms,last_used_at_ms \
+             FROM warp_devices ORDER BY created_at_ms,id",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([], device_row)
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    rows.into_iter()
+        .map(
+            |(id, name, kind, device_id, created_at_ms, last_used_at_ms)| {
+                Ok(neko_domain::WarpDeviceSummary {
+                    id,
+                    name,
+                    kind: device_kind_from_db(&kind)?,
+                    device_id,
+                    created_at_ms,
+                    last_used_at_ms,
+                })
+            },
+        )
+        .collect()
+}
+
+/// Read one device **with** its secrets. The only reader of `account_json`, and only the acquire
+/// path calls it.
+pub(crate) fn read_warp_device(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<WarpDeviceRecord>, PublicError> {
+    conn.query_row(
+        "SELECT id,name,kind,device_id,created_at_ms,last_used_at_ms,account_json,decoy_json \
+         FROM warp_devices WHERE id=?1",
+        [id],
+        |row| {
+            let (id, name, kind, device_id, created_at_ms, last_used_at_ms) = device_row(row)?;
+            Ok((
+                id,
+                name,
+                kind,
+                device_id,
+                created_at_ms,
+                last_used_at_ms,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(db_error)?
+    .map(
+        |(id, name, kind, device_id, created_at_ms, last_used_at_ms, account_json, decoy_json)| {
+            Ok(WarpDeviceRecord {
+                summary: neko_domain::WarpDeviceSummary {
+                    id,
+                    name,
+                    kind: device_kind_from_db(&kind)?,
+                    device_id,
+                    created_at_ms,
+                    last_used_at_ms,
+                },
+                account_json,
+                decoy_json,
+            })
+        },
+    )
+    .transpose()
+}
+
+/// Store a device. Idempotent by Cloudflare `device_id`: importing the same `.conf` twice updates
+/// the row rather than growing a second copy, which is the same rule the node's dedupe key uses.
+pub(crate) fn create_warp_device(
+    conn: &Connection,
+    name: &str,
+    kind: neko_domain::WarpTunnelKind,
+    device_id: &str,
+    account_json: &str,
+    decoy_json: &str,
+) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO warp_devices(id,name,kind,device_id,account_json,decoy_json,created_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7) \
+         ON CONFLICT(device_id) DO UPDATE SET name=excluded.name,kind=excluded.kind, \
+             account_json=excluded.account_json,decoy_json=excluded.decoy_json",
+        params![
+            ServerId::new().to_string(),
+            name,
+            kind.as_str(),
+            device_id,
+            account_json,
+            decoy_json,
+            now
+        ],
+    )
+    .map_err(db_error)?;
+    conn.query_row(
+        "SELECT id,name,kind,device_id,created_at_ms,last_used_at_ms \
+         FROM warp_devices WHERE device_id=?1",
+        [device_id],
+        device_row,
+    )
+    .map_err(db_error)
+    .and_then(
+        |(id, name, kind, device_id, created_at_ms, last_used_at_ms)| {
+            Ok(neko_domain::WarpDeviceSummary {
+                id,
+                name,
+                kind: device_kind_from_db(&kind)?,
+                device_id,
+                created_at_ms,
+                last_used_at_ms,
+            })
+        },
+    )
+}
+
+/// Delete a device and its endpoint measurements. Nodes are snapshots and are untouched.
+pub(crate) fn delete_warp_device(conn: &Connection, id: &str) -> Result<(), PublicError> {
+    let device_id: Option<String> = conn
+        .query_row(
+            "SELECT device_id FROM warp_devices WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(device_id) = device_id else {
+        return Err(PublicError::new(
+            ErrorCode::NotFound,
+            "the WARP device is not in the catalogue",
+        ));
+    };
+    conn.execute(
+        "DELETE FROM warp_endpoints WHERE device_id=?1",
+        [&device_id],
+    )
+    .map_err(db_error)?;
+    conn.execute("DELETE FROM warp_devices WHERE id=?1", [id])
+        .map_err(db_error)?;
+    Ok(())
+}
+
+/// Mark a device as used, so the panel can put it first after a restart if that is ever wanted.
+pub(crate) fn touch_warp_device(conn: &Connection, id: &str) -> Result<(), PublicError> {
+    conn.execute(
+        "UPDATE warp_devices SET last_used_at_ms=?1 WHERE id=?2",
+        params![now_ms(), id],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// The columns [`list_warp_endpoints`] reads, named so the row mapper does not restate a five-tuple
+/// at two call sites.
+type EndpointRow = (String, i64, Option<String>, Option<i64>, i64);
+
+fn endpoint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EndpointRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+/// Every measured endpoint of one device, best first.
+pub(crate) fn list_warp_endpoints(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT address,port,colo,latency_ms,measured_at_ms FROM warp_endpoints \
+             WHERE device_id=?1 ORDER BY latency_ms IS NULL, latency_ms, address, port",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([device_id], endpoint_row)
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    rows.into_iter()
+        .map(|(address, port, colo, latency_ms, measured_at_ms)| {
+            Ok(neko_domain::WarpEndpointSummary {
+                address,
+                port: u16::try_from(port).map_err(|_| {
+                    PublicError::new(
+                        ErrorCode::Internal,
+                        "a warp_endpoints row has an invalid port",
+                    )
+                })?,
+                colo,
+                latency_ms: latency_ms.and_then(|value| u32::try_from(value).ok()),
+                measured_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// Record measurements for one device. Called with only the rows that answered; a failure is not a
+/// row (the panel must not offer an endpoint nobody reached).
+pub(crate) fn record_warp_endpoints(
+    conn: &Connection,
+    device_id: &str,
+    rows: &[neko_domain::WarpEndpointSummary],
+    seed: Option<&str>,
+) -> Result<(), PublicError> {
+    for row in rows {
+        conn.execute(
+            "INSERT INTO warp_endpoints(id,device_id,address,port,colo,latency_ms,measured_at_ms,seed) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) \
+             ON CONFLICT(device_id,address,port) DO UPDATE SET colo=excluded.colo, \
+                 latency_ms=excluded.latency_ms,measured_at_ms=excluded.measured_at_ms, \
+                 seed=excluded.seed",
+            params![
+                ServerId::new().to_string(),
+                device_id,
+                row.address,
+                i64::from(row.port),
+                row.colo,
+                row.latency_ms.map(i64::from),
+                row.measured_at_ms,
+                seed
+            ],
+        )
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// Forget every measured endpoint of a device — the `r` key's "erase the list and rescan".
+pub(crate) fn delete_warp_endpoints(conn: &Connection, device_id: &str) -> Result<(), PublicError> {
+    conn.execute("DELETE FROM warp_endpoints WHERE device_id=?1", [device_id])
+        .map_err(db_error)?;
+    Ok(())
+}

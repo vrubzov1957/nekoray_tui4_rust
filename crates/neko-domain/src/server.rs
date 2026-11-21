@@ -170,6 +170,15 @@ pub struct ServerSummary {
     /// existed readable.
     #[serde(default)]
     pub test_degree: Option<crate::ZapretTestDegree>,
+    /// The Cloudflare colo the node's endpoint last exited through (`colo=ARN`), when measured.
+    ///
+    /// A WARP-only fact, stored on the row for the same reason the service degree is: the table has
+    /// no access to the spec or the probe, and a value that vanished on restart would make a row
+    /// unreadable for the reader who sorts by it. `None` means never measured; an empty string is
+    /// not used, so a row that predates the column and a row measured with no colo answer both read
+    /// as "no observation" (ADR-0217).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colo: Option<Arc<str>>,
 }
 
 impl ServerSummary {
@@ -230,6 +239,9 @@ impl ServerSummary {
         }
         if let Some(value) = patch.test_degree.as_ref() {
             self.test_degree.clone_from(value);
+        }
+        if let Some(value) = patch.colo.as_ref() {
+            self.colo = value.as_deref().map(Arc::from);
         }
         self.update_rev = update_rev;
         true
@@ -1563,6 +1575,7 @@ mod server_patch_tests {
             measured_via_chain: false,
             unencrypted: false,
             test_degree: None,
+            colo: None,
         }
     }
 

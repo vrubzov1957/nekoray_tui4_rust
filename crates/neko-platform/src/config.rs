@@ -78,12 +78,24 @@ pub struct AppConfig {
     /// a list of them would be shipping one country's policy to every installation.
     #[serde(default)]
     pub warp_masque_sni_candidates: Vec<String>,
+    /// Cloudflare colos the WARP acquire panel treats as **undesirable** (`ADR-0217`).
+    ///
+    /// A denylist, not a refusal: a `DME` endpoint still tunnels, and the laboratory measured the
+    /// YouTube block moving within one day. The panel paints these rows red and sorts them below
+    /// every other colo, and the server table paints the same code red. Empty (the default) means
+    /// "no colo is undesirable".
+    ///
+    /// Part of the configuration rather than of the database because it is a policy about a
+    /// network, like [`Self::warp_masque_sni`], not a fact about a device.
+    #[serde(default)]
+    pub warp_unwanted_colos: Vec<String>,
     /// The `format` of `nekotui-defaults.toml` already merged into this file.
     ///
-    /// The marker exists so the seed happens **once per installation**, not "whenever the field
-    /// happens to be empty": a user who deletes `warp_masque_sni` after the upgrade must keep it
-    /// deleted, and a later package must not quietly put it back. `None` is the only state in which
-    /// an existing file is modified at all.
+    /// The marker exists so the seed happens **once per format**, not "whenever a field happens to
+    /// be empty": a user who deletes `warp_masque_sni` after the upgrade must keep it deleted, and a
+    /// later package must not quietly put it back. Only `None` or a value below
+    /// [`crate::first_run::SUPPORTED_FORMAT`] lets an existing file be modified at all — and the
+    /// merge fills empty values only, so the same deletion stays deleted after the next bump.
     ///
     /// Additive and ignorable: a binary from before iteration 74 does not know the key, keeps every
     /// field it does know, and still loads the file, so a rollback is not blocked by it.
@@ -135,6 +147,7 @@ impl Default for AppConfig {
             sing_box_lx_path: None,
             warp_masque_sni: None,
             warp_masque_sni_candidates: Vec::new(),
+            warp_unwanted_colos: Vec::new(),
             applied_defaults_format: None,
             warp_masque_sni_env: None,
             linux_tun_auto_redirect: true,
@@ -199,14 +212,15 @@ impl AppConfig {
     ///
     /// Two different situations reach the seed, and both are one-shot:
     /// * the file does not exist — it is written with the defaults already in it;
-    /// * the file exists but has **never** seen packaged defaults
-    ///   ([`Self::applied_defaults_format`] is `None`) — the missing values are merged into it,
+    /// * the file exists but records an **older** defaults format
+    ///   ([`Self::applied_defaults_format`] is `None` or below
+    ///   [`crate::first_run::SUPPORTED_FORMAT`]) — the missing values are merged into it,
     ///   preserving every key the seed does not own, after a backup copy is made.
     ///
-    /// A file that already carries the marker is never rewritten, even if its name is empty: that is
-    /// what keeps a deliberate deletion deleted. A failure to write the merge is a warning and no
-    /// change — the same configuration is read again next start, so the behaviour never differs
-    /// between two runs because of a half-applied seed.
+    /// A file that already carries the current marker is never rewritten, even if a value is empty:
+    /// that is what keeps a deliberate deletion deleted. A failure to write the merge is a warning
+    /// and no change — the same configuration is read again next start, so the behaviour never
+    /// differs between two runs because of a half-applied seed.
     fn load_or_create_with(
         paths: &AppPaths,
         defaults: Option<FirstRunDefaults>,
@@ -224,7 +238,13 @@ impl AppConfig {
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut cfg) => {
                 cfg.validate()?;
-                if cfg.applied_defaults_format.is_none()
+                // A file seeded by an **older** defaults format is upgraded once when this bundle
+                // carries a newer one. `format` 2 adds the undesirable-colo list (`ADR-0217`); values
+                // already present still win, and the marker records that this version has run, so a
+                // list the user deletes afterwards is not resurrected.
+                if cfg
+                    .applied_defaults_format
+                    .is_none_or(|applied| applied < crate::first_run::SUPPORTED_FORMAT)
                     && let Some(defaults) = defaults.as_ref()
                 {
                     let seeded = cfg.clone().with_packaged_defaults(Some(defaults));
@@ -258,9 +278,9 @@ impl AppConfig {
     /// Apply the bundle's defaults to this configuration, once.
     ///
     /// Only a name that is absent or blank is filled, so a value the user wrote always wins. The
-    /// candidates are filled only when the list is empty. The **marker is set even when nothing was
-    /// filled**, and that is deliberate: it is the evidence that this installation has seen the
-    /// packaged defaults, so deleting the seeded name later does not bring it back.
+    /// candidates and the undesirable-colo list are filled only when empty. The **marker is set even
+    /// when nothing was filled**, and that is deliberate: it is the evidence that this installation
+    /// has seen this format's defaults, so deleting a seeded value later does not bring it back.
     ///
     /// The seeded name is a normal configuration value from that point on: the runtime's four-level
     /// priority is unchanged, and `warp status` reports it as `config`, not as a hidden fifth level.
@@ -284,6 +304,10 @@ impl AppConfig {
         if self.warp_masque_sni_candidates.is_empty() {
             self.warp_masque_sni_candidates
                 .clone_from(&defaults.masque_sni_candidates);
+        }
+        if self.warp_unwanted_colos.is_empty() {
+            self.warp_unwanted_colos
+                .clone_from(&defaults.unwanted_colos);
         }
         self.applied_defaults_format = Some(crate::first_run::SUPPORTED_FORMAT);
         self
@@ -468,7 +492,7 @@ fn backup_and_persist_seed(path: &Path, cfg: &AppConfig) -> Result<(), PublicErr
     persist_seed(path, cfg)
 }
 
-/// Merge the three seeded keys into the file that is actually on disk.
+/// Merge the seeded keys into the file that is actually on disk.
 fn persist_seed(path: &Path, cfg: &AppConfig) -> Result<(), PublicError> {
     let raw = std::fs::read(path).map_err(|error| io_error(&error))?;
     let mut value: serde_json::Value = serde_json::from_slice(&raw).map_err(|error| {
@@ -494,6 +518,15 @@ fn persist_seed(path: &Path, cfg: &AppConfig) -> Result<(), PublicError> {
         object.insert(
             "warp_masque_sni_candidates".to_owned(),
             serde_json::to_value(&cfg.warp_masque_sni_candidates).map_err(|error| {
+                PublicError::new(ErrorCode::Internal, "config serialization failed")
+                    .detail(error.to_string())
+            })?,
+        );
+    }
+    if !cfg.warp_unwanted_colos.is_empty() {
+        object.insert(
+            "warp_unwanted_colos".to_owned(),
+            serde_json::to_value(&cfg.warp_unwanted_colos).map_err(|error| {
                 PublicError::new(ErrorCode::Internal, "config serialization failed")
                     .detail(error.to_string())
             })?,
@@ -656,7 +689,7 @@ mod tests {
         let path = dir.join(crate::DEFAULTS_FILE_NAME);
         std::fs::write(
             &path,
-            "format = 1\n[warp.masque]\nsni = \"yandex.ru\"\ncandidates = [\"yandex.ru\"]\n",
+            "format = 2\n[warp]\nunwanted_colos = [\"DME\"]\n[warp.masque]\nsni = \"yandex.ru\"\ncandidates = [\"yandex.ru\"]\n",
         )
         .expect("write packaged defaults");
         let defaults = FirstRunDefaults::from_path(&path).expect("packaged defaults parse");
@@ -676,6 +709,7 @@ mod tests {
             AppConfig::load_or_create_with(&paths, Some(defaults.clone())).expect("first run");
         assert_eq!(created.warp_masque_sni.as_deref(), Some("yandex.ru"));
         assert_eq!(created.warp_masque_sni_candidates, ["yandex.ru"]);
+        assert_eq!(created.warp_unwanted_colos, ["DME"]);
         assert_eq!(
             created.applied_defaults_format,
             Some(crate::first_run::SUPPORTED_FORMAT),
@@ -770,6 +804,70 @@ mod tests {
         let second = AppConfig::load_or_create_with(&paths, Some(defaults)).expect("second load");
         assert_eq!(second.warp_masque_sni.as_deref(), Some("yandex.ru"));
         assert_eq!(std::fs::read(paths.config_file()).expect("bytes"), before);
+
+        let _ = std::fs::remove_dir_all(&packaged_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The undesirable-colo list is part of the configuration, beside the MASQUE name, and survives
+    /// a round trip (`ADR-0217`). Empty is the default and means "no colo is undesirable".
+    #[test]
+    fn the_undesirable_colo_list_round_trips_beside_the_masque_name() {
+        let (paths, root) = scratch_paths("config-unwanted-colos");
+        assert!(AppConfig::default().warp_unwanted_colos.is_empty());
+        AppConfig {
+            warp_masque_sni: Some("yandex.ru".to_owned()),
+            warp_unwanted_colos: vec!["DME".to_owned(), "WAW".to_owned()],
+            ..AppConfig::default()
+        }
+        .store(&paths)
+        .expect("store the policy");
+        let loaded = AppConfig::load_or_create(&paths).expect("the file loads");
+        assert_eq!(loaded.warp_unwanted_colos, ["DME", "WAW"]);
+        assert_eq!(loaded.warp_masque_sni.as_deref(), Some("yandex.ru"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `format` 1 installation is upgraded **once**: the list arrives, the marker moves to 2, and a
+    /// list the user then empties stays empty. The same one-shot property the SNI has, applied to the
+    /// setting `ADR-0217` added later.
+    #[test]
+    fn an_older_defaults_format_is_upgraded_once_with_the_colo_list() {
+        let (paths, root) = scratch_paths("config-seed-format-upgrade");
+        AppConfig {
+            applied_defaults_format: Some(1),
+            ..AppConfig::default()
+        }
+        .store(&paths)
+        .expect("store a format 1 configuration");
+        let (defaults, packaged_root) = packaged("config-seed-format-upgrade-file");
+
+        let upgraded =
+            AppConfig::load_or_create_with(&paths, Some(defaults.clone())).expect("upgrade");
+        assert_eq!(upgraded.warp_unwanted_colos, ["DME"]);
+        assert_eq!(
+            upgraded.applied_defaults_format,
+            Some(crate::first_run::SUPPORTED_FORMAT)
+        );
+        let on_disk: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.config_file()).expect("read the merged file"),
+        )
+        .expect("JSON");
+        assert_eq!(
+            on_disk["warp_unwanted_colos"],
+            serde_json::json!(["DME"]),
+            "the merge writes the list into the file, not only into memory"
+        );
+
+        let mut cleared = AppConfig::load_or_create_with(&paths, None).expect("load without seed");
+        cleared.warp_unwanted_colos.clear();
+        cleared.store(&paths).expect("the user empties the list");
+
+        let after = AppConfig::load_or_create_with(&paths, Some(defaults)).expect("load again");
+        assert!(
+            after.warp_unwanted_colos.is_empty(),
+            "the marker, not the empty list, decides that the seed already ran"
+        );
 
         let _ = std::fs::remove_dir_all(&packaged_root);
         let _ = std::fs::remove_dir_all(&root);

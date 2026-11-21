@@ -54,6 +54,15 @@ pub struct StatusSnapshot {
     /// predates the subsystem should see "off", not fail to parse.
     #[serde(default)]
     pub dns: DnsSnapshot,
+    /// The Cloudflare colos the configuration calls undesirable (`ADR-0217`).
+    ///
+    /// Carried in the status snapshot for the same reason `dns` and `system_proxy` are: the table
+    /// paints a colo from it on every draw, and a second round trip would let the colour and the
+    /// value disagree about which moment they describe. `#[serde(default)]` keeps an older peer's
+    /// payload readable — a TUI talking to a daemon that predates the field sees no policy, which is
+    /// the empty list.
+    #[serde(default)]
+    pub warp_unwanted_colos: Vec<String>,
     pub operations: Vec<OperationSnapshot>,
     pub health_errors: Vec<String>,
 }

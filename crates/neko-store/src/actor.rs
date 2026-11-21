@@ -20,7 +20,11 @@ use crate::{
 // The WARP row's writer, imported separately from the group above because an attribute on a nested
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`.
 #[cfg(feature = "warp")]
-use crate::warp::{ensure_warp_group, fold_warp_node, insert_warp_node};
+use crate::warp::{
+    create_warp_device, delete_warp_device, delete_warp_endpoints, ensure_warp_group,
+    fold_warp_node, insert_warp_node, list_warp_devices, list_warp_endpoints, read_warp_device,
+    record_warp_endpoints, touch_warp_device,
+};
 use neko_domain::{
     AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
     Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
@@ -276,6 +280,54 @@ enum DbMsg {
         server_id: ServerId,
         degree: ZapretTestDegree,
         reply: Reply<u64>,
+    },
+    PatchColo {
+        server_id: ServerId,
+        colo: Option<String>,
+        reply: Reply<u64>,
+    },
+    #[cfg(feature = "warp")]
+    WarpListDevices(Reply<Vec<neko_domain::WarpDeviceSummary>>),
+    #[cfg(feature = "warp")]
+    WarpCreateDevice {
+        name: String,
+        kind: neko_domain::WarpTunnelKind,
+        device_id: String,
+        account_json: String,
+        decoy_json: String,
+        reply: Reply<neko_domain::WarpDeviceSummary>,
+    },
+    #[cfg(feature = "warp")]
+    WarpReadDevice {
+        id: String,
+        reply: Reply<Option<crate::warp::WarpDeviceRecord>>,
+    },
+    #[cfg(feature = "warp")]
+    WarpDeleteDevice {
+        id: String,
+        reply: Reply<()>,
+    },
+    #[cfg(feature = "warp")]
+    WarpTouchDevice {
+        id: String,
+        reply: Reply<()>,
+    },
+    #[cfg(feature = "warp")]
+    WarpListEndpoints {
+        device_id: String,
+        reply: Reply<Vec<neko_domain::WarpEndpointSummary>>,
+    },
+    #[cfg(feature = "warp")]
+    WarpRecordEndpoints {
+        device_id: String,
+        rows: Vec<neko_domain::WarpEndpointSummary>,
+        seed: Option<String>,
+        reply: Reply<()>,
+    },
+    #[cfg(feature = "warp")]
+    WarpDeleteEndpoints {
+        device_id: String,
+        reply: Reply<()>,
     },
     AddTraffic {
         server_id: ServerId,
@@ -1030,6 +1082,121 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// Write the colo a WARP probe observed on this node's row (`ADR-0217`). `None` clears it; the
+    /// probe path never passes `None` for a failed request.
+    pub async fn patch_colo(
+        &self,
+        server_id: ServerId,
+        colo: Option<String>,
+    ) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::PatchColo {
+            server_id,
+            colo,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_list_devices(
+        &self,
+    ) -> Result<Vec<neko_domain::WarpDeviceSummary>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpListDevices(tx)).await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_create_device(
+        &self,
+        name: String,
+        kind: neko_domain::WarpTunnelKind,
+        device_id: String,
+        account_json: String,
+        decoy_json: String,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpCreateDevice {
+            name,
+            kind,
+            device_id,
+            account_json,
+            decoy_json,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_read_device(
+        &self,
+        id: String,
+    ) -> Result<Option<crate::warp::WarpDeviceRecord>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpReadDevice { id, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_delete_device(&self, id: String) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpDeleteDevice { id, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_touch_device(&self, id: String) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpTouchDevice { id, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_list_endpoints(
+        &self,
+        device_id: String,
+    ) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpListEndpoints {
+            device_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_record_endpoints(
+        &self,
+        device_id: String,
+        rows: Vec<neko_domain::WarpEndpointSummary>,
+        seed: Option<String>,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpRecordEndpoints {
+            device_id,
+            rows,
+            seed,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    #[cfg(feature = "warp")]
+    pub async fn warp_delete_endpoints(&self, device_id: String) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpDeleteEndpoints {
+            device_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     pub async fn add_traffic(
         &self,
         server_id: ServerId,
@@ -1722,6 +1889,49 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         #[cfg(feature = "warp")]
         DbMsg::WarpEnsureGroup { name, reply } => {
             send_reply(reply, ensure_warp_group(conn, &name));
+        }
+        DbMsg::PatchColo {
+            server_id,
+            colo,
+            reply,
+        } => send_reply(reply, patch_colo(conn, server_id, colo.as_deref())),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpListDevices(reply) => send_reply(reply, list_warp_devices(conn)),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpCreateDevice {
+            name,
+            kind,
+            device_id,
+            account_json,
+            decoy_json,
+            reply,
+        } => send_reply(
+            reply,
+            create_warp_device(conn, &name, kind, &device_id, &account_json, &decoy_json),
+        ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpReadDevice { id, reply } => send_reply(reply, read_warp_device(conn, &id)),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpDeleteDevice { id, reply } => send_reply(reply, delete_warp_device(conn, &id)),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpTouchDevice { id, reply } => send_reply(reply, touch_warp_device(conn, &id)),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpListEndpoints { device_id, reply } => {
+            send_reply(reply, list_warp_endpoints(conn, &device_id));
+        }
+        #[cfg(feature = "warp")]
+        DbMsg::WarpRecordEndpoints {
+            device_id,
+            rows,
+            seed,
+            reply,
+        } => send_reply(
+            reply,
+            record_warp_endpoints(conn, &device_id, &rows, seed.as_deref()),
+        ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpDeleteEndpoints { device_id, reply } => {
+            send_reply(reply, delete_warp_endpoints(conn, &device_id));
         }
         #[cfg(feature = "warp")]
         DbMsg::WarpInsertNode {
@@ -2437,6 +2647,7 @@ fn row_summary(row: &Row<'_>) -> rusqlite::Result<ServerSummary> {
         measured_via_chain: row.get::<_, i64>(18)? != 0,
         unencrypted: row.get::<_, i64>(19)? != 0,
         test_degree: row_test_degree(row)?,
+        colo: row.get::<_, Option<String>>(24)?.map(Into::into),
     })
 }
 
@@ -2461,7 +2672,7 @@ fn row_test_degree(row: &Row<'_>) -> rusqlite::Result<Option<ZapretTestDegree>> 
     }))
 }
 
-const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain,unencrypted,test_answered,test_total,test_clear_groups,test_partial_groups";
+const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain,unencrypted,test_answered,test_total,test_clear_groups,test_partial_groups,colo";
 
 fn list_summaries(
     conn: &Connection,
@@ -2488,17 +2699,16 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     );
     conn.query_row(&sql, [server_id.to_string()], |row| {
         let summary = row_summary(row)?;
-        // The summary now ends at `test_partial_groups` (index 23), so the spec and the three
-        // trailing columns start after it. They are deliberately not in `SUMMARY_COLUMNS`
-        // (`DB-perf`), which is why this is the only query that reads them and the only one that has
-        // to count past it.
-        let spec_json: String = row.get(24)?;
+        // The summary now ends at `colo` (index 24), so the spec and the three trailing columns
+        // start after it. They are deliberately not in `SUMMARY_COLUMNS` (`DB-perf`), which is why
+        // this is the only query that reads them and the only one that has to count past it.
+        let spec_json: String = row.get(25)?;
         let spec: ServerSpec = serde_json::from_str(&spec_json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(24, Type::Text, Box::new(err))
+            rusqlite::Error::FromSqlConversionFailure(25, Type::Text, Box::new(err))
         })?;
-        let canonical_uri: Option<String> = row.get(25)?;
-        let dedupe_key: String = row.get(26)?;
-        let meta: Option<String> = row.get(27)?;
+        let canonical_uri: Option<String> = row.get(26)?;
+        let dedupe_key: String = row.get(27)?;
+        let meta: Option<String> = row.get(28)?;
         let compatibility = meta
             .as_deref()
             .and_then(read_compatibility)
@@ -3796,6 +4006,32 @@ fn patch_speed(
 /// together: a row that carried a count without the group lists would render a badge that does not
 /// match the numbers beside it. There is no `CASE WHEN` here — unlike latency, a degree has no
 /// "restore the previous verdict" call: a caller with no observation does not call this at all.
+fn patch_colo(
+    conn: &Connection,
+    server_id: ServerId,
+    colo: Option<&str>,
+) -> Result<u64, PublicError> {
+    // The caller only passes a measured code; a probe without an answer does not call this. A
+    // future explicit clear would write SQL `NULL`, which is why the parameter is an `Option`.
+    let changed = conn
+        .execute(
+            "UPDATE servers SET colo=?1,update_rev=update_rev+1,updated_at=?2 WHERE id=?3",
+            params![colo, now_ms(), server_id.to_string()],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
+    }
+    let rev: i64 = conn
+        .query_row(
+            "SELECT update_rev FROM servers WHERE id=?1",
+            [server_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    Ok(u64::try_from(rev).unwrap_or_default())
+}
+
 fn patch_test_degree(
     conn: &Connection,
     server_id: ServerId,
@@ -6517,6 +6753,98 @@ mod tests {
             .expect("create");
         let groups = db.list_groups().await.expect("groups");
         assert!(groups.iter().all(|group| !group.warp_label));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The two catalogues round-trip, an endpoint is keyed by device × address × port, and a second
+    /// measurement updates rather than duplicates (`ADR-0217`).
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn a_warp_device_and_its_endpoints_round_trip() {
+        let (db, path) = warp_db("catalogue");
+        let device = db
+            .warp_create_device(
+                "2de4 (WireGuard)".to_owned(),
+                neko_domain::WarpTunnelKind::WireGuard,
+                "device-2de4".to_owned(),
+                "{\"private_key\":\"secret\"}".to_owned(),
+                "{}".to_owned(),
+            )
+            .await
+            .expect("create device");
+        assert_eq!(device.device_id, "device-2de4");
+        assert_eq!(db.warp_list_devices().await.expect("list").len(), 1);
+
+        let record = db
+            .warp_read_device(device.id.clone())
+            .await
+            .expect("read")
+            .expect("the row is there");
+        assert_eq!(record.account_json, "{\"private_key\":\"secret\"}");
+        assert!(
+            !format!("{record:?}").contains("secret"),
+            "Debug is redacted"
+        );
+
+        let first = neko_domain::WarpEndpointSummary {
+            address: "188.114.96.96".to_owned(),
+            port: 2408,
+            colo: Some("ARN".to_owned()),
+            latency_ms: Some(41),
+            measured_at_ms: 1,
+        };
+        let second = neko_domain::WarpEndpointSummary {
+            address: "8.6.112.1".to_owned(),
+            port: 2408,
+            colo: Some("DME".to_owned()),
+            latency_ms: Some(38),
+            measured_at_ms: 1,
+        };
+        db.warp_record_endpoints(
+            "device-2de4".to_owned(),
+            vec![first.clone(), second.clone()],
+            Some("7".to_owned()),
+        )
+        .await
+        .expect("record");
+        let rows = db
+            .warp_list_endpoints("device-2de4".to_owned())
+            .await
+            .expect("list endpoints");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].address, "8.6.112.1", "best ping first");
+
+        let mut remeasured = first.clone();
+        remeasured.latency_ms = Some(12);
+        remeasured.colo = Some("WAW".to_owned());
+        db.warp_record_endpoints("device-2de4".to_owned(), vec![remeasured], None)
+            .await
+            .expect("re-record");
+        let rows = db
+            .warp_list_endpoints("device-2de4".to_owned())
+            .await
+            .expect("list endpoints");
+        assert_eq!(
+            rows.len(),
+            2,
+            "the same tuple updates, it does not duplicate"
+        );
+        assert_eq!(rows[0].address, "188.114.96.96");
+        assert_eq!(rows[0].colo.as_deref(), Some("WAW"));
+
+        db.warp_delete_endpoints("device-2de4".to_owned())
+            .await
+            .expect("clear");
+        assert!(
+            db.warp_list_endpoints("device-2de4".to_owned())
+                .await
+                .expect("list")
+                .is_empty()
+        );
+
+        db.warp_delete_device(device.id).await.expect("delete");
+        assert!(db.warp_list_devices().await.expect("list").is_empty());
         drop(db);
         let _ = std::fs::remove_file(path);
     }

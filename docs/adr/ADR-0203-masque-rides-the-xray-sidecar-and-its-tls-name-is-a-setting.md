@@ -66,14 +66,17 @@ release, and the second must keep walking.
 rather than read as a live level.** `packaging/defaults/nekotui-defaults.toml` is staged beside the
 binaries (`xtask package` copies it, both installers require it) and is looked for at
 `<exe_dir>/nekotui-defaults.toml` — the same `current_exe` anchor the tool resolvers use — or at
-`NEKOTUI_DEFAULTS_FILE` in development. It is applied **once per installation**: when `config-v1.json`
+`NEKOTUI_DEFAULTS_FILE` in development. It is applied **once per format**: when `config-v1.json`
 is created, and — for installations that already have one — on the first start of a build that
-carries the seed, guarded by the `applied_defaults_format` marker in the file. The marker is what
-makes the step one-shot: a user who later deletes the seeded name keeps it deleted, and a new package
-does not put it back.
+carries a **newer** `format`, guarded by the `applied_defaults_format` marker in the file. The marker
+is what makes the step one-shot: a user who later deletes a seeded value keeps it deleted, and a new
+package does not put it back. A new `format` is the mechanism by which a value added by a later
+release (the undesirable-colo list, `format = 2`, `ADR-0217`) reaches an installation that already
+has a configuration.
 
 Applying the seed to an existing file is deliberately narrow. Only an absent or blank
-`warp_masque_sni` (and an empty candidate list) is filled; a name the user wrote always wins. The
+`warp_masque_sni`, an empty candidate list, and (since `format = 2`) an empty
+`warp_unwanted_colos` list are filled; a value the user wrote always wins. The
 write merges the seeded keys into the JSON that is on disk instead of round-tripping through the
 struct, so a key this version does not know survives, and a `config-v1.json.pre-defaults-<ms>` copy
 is made first. A failed merge is a warning and no change, so two consecutive starts cannot disagree

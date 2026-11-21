@@ -399,6 +399,7 @@ mod tests {
         // vacuous for this table.
         conn.execute_batch(
             "DROP TABLE runtime_layer; DROP TABLE runtime_layer_auto;\
+             DROP TABLE IF EXISTS warp_devices; DROP TABLE IF EXISTS warp_endpoints;\
              ALTER TABLE zapret_strategies DROP COLUMN test_reason;",
         )
         .expect("drop the tables and the column the later steps create");
@@ -421,7 +422,15 @@ mod tests {
             &before,
             &columns_before,
             "0020",
-            &["runtime_layer", "runtime_layer_auto"],
+            &[
+                "runtime_layer",
+                "runtime_layer_auto",
+                "warp_devices",
+                "warp_endpoints",
+                "idx_warp_devices_kind",
+                "idx_warp_devices_device",
+                "idx_warp_endpoints_device",
+            ],
         );
     }
 
@@ -437,6 +446,7 @@ mod tests {
         // testing 21.
         conn.execute_batch(
             "DROP TABLE runtime_layer_auto;\
+             DROP TABLE IF EXISTS warp_devices; DROP TABLE IF EXISTS warp_endpoints;\
              ALTER TABLE zapret_strategies DROP COLUMN test_reason;",
         )
         .expect("drop the new table and the later column");
@@ -458,7 +468,14 @@ mod tests {
             &before,
             &columns_before,
             "0021",
-            &["runtime_layer_auto"],
+            &[
+                "runtime_layer_auto",
+                "warp_devices",
+                "warp_endpoints",
+                "idx_warp_devices_kind",
+                "idx_warp_devices_device",
+                "idx_warp_endpoints_device",
+            ],
         );
     }
 

@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased — iteration 81
+
+### A WARP device and endpoint are stored apart, and the panel measures them
+
+- **The `a` panel is two sections.** The top obtains a Cloudflare device (transport and `Get Via`)
+  or selects a stored one; the bottom lists the measured endpoints of that device with `#`, a `*` on
+  the chosen row, `endpoint`, `colo` and `ping`. The selector is the main table's inverted full-width
+  row, not a `>` marker. The WARP panel only **generates**: importing a `.conf` stays the ordinary
+  importer's path into an ordinary group, so there is no source row and no path row.
+- **A stored device keeps its rows.** Transport shows the device's own `WireGuard` read-only, Get Via
+  shows `—`, the action row says `Selected`, and the Cloudflare terms line stays (using the service
+  is the agreement). Nothing is hidden and nothing is triggered by the action row.
+- **The endpoint half has three cursor buttons.** `[n] Scan` is the first row of that half,
+  `[s] Select node` sits above the table and `[y] Create WARP-node` under the half with a blank line
+  before the hotkey hints. They are cursor rows like `Selected`/`Create device`; `Enter` activates
+  them, and `n`/`s`/`y` still work from anywhere. `Create` is grey until a device **and** a measured
+  endpoint are both available, then blue, and carries the chosen pair in brackets as its note
+  (`[2de4 (WireGuard) + 188.114.96.96:2408]`; a missing half is a `?`) — the separate `Selected:` row
+  is gone. `Selected` for a stored device is green. While a batch runs the `Scan` row counts dots and
+  the loop repaints for it; the hint under it is muted. The footer names only `r` and `Esc`. The
+  table headings (`#`, `S`, `endpoint`, `colo`, `ping`) are drawn even when the list is empty, and
+  the panel is 88 % wide so the addresses are not squeezed.
+- **Choosing a node is a mode.** `[s] Select node` opens the list: `↑`/`↓` move the highlight,
+  `[Enter]` stars the row and leaves, `[Esc]` leaves without choosing, every other key is refused.
+  The row becomes the mode's instructions while it is on. Walking can no longer choose, and outside
+  the mode the arrow keys reach only `Scan`, `Select node` and `Create`.
+- **A scanned node is born named and coloured.** Accepting an endpoint writes the row as
+  `WARP <device short> (<protocol>)` — the account's code and transport, not the colo and address —
+  and patches the measured `colo` onto it in the same transition, so the table shows the real code
+  instead of a dash until the first tester run.
+- **One navigation ring, no `Tab`.** `↑`/`↓` walk the device rows, `Scan`, `Select node`, `Create`,
+  and back to the device rows; `Tab` no longer splits the panel into two panes. `[`/`]` walk the
+  device selector beside `←`/`→`, like the group bar.
+- **Two catalogues, and a node is still a snapshot.** Schema 29 adds `warp_devices` and
+  `warp_endpoints`; `servers` does not reference either. A device keeps its keys and decoy, an
+  endpoint keeps its address, port, colo, ping and timestamp, and accepting a pair writes one
+  self-contained node through the existing path. Deleting a device never touches a node.
+- **Scanning is cheap and bounded.** `n` measures a batch of 20 (capped at 40) from a seeded global
+  shuffle of the `(prefix, octet)` pool, with a real tunnel per candidate and one `cdn-cgi/trace` for
+  `colo` and latency — no YouTube suite. A candidate that never answered is not listed. `r` erases
+  the list and starts a fresh shuffle; `Esc` cancels the scan and stops its sidecars.
+- **Unwanted colos are a preference, not a refusal.** `warp_unwanted_colos` sits beside
+  `warp_masque_sni` in `config-v1.json`, and `nekotui-defaults.toml` seeds `["DME"]` for a new or
+  upgraded installation (`format = 2`). Such rows are painted red and sorted below every desirable
+  row even when their ping is lower; the list itself is never displayed. A desirable row is selected
+  by default.
+- **`y` needs both halves.** With no device or no selected endpoint it opens a notice over the panel
+  that says which half is missing; the panel returns with its state when the notice closes. The same
+  device and raw endpoint a second time is a `WarpEndpointDuplicate` notice, not a second node.
+- **The chosen endpoint is dialled first.** A node's own `tunnel.host:port` is passed as
+  `preferred`, so an endpoint accepted on ARN is not silently replaced by a random DME draw at
+  connect time.
+- **Busy work is grey and `Esc` is two keys in one.** While a device is being obtained or endpoints
+  are scanned, the working section is muted and says so. The first `Esc` cancels the create or the
+  scan (a cancelled create stores no device), the second closes the panel; the footer names the one
+  that is current.
+
+### A WARP row says which colo its endpoint exits through
+
+- **`colo` column in the WARP group**, between `svc` and the tester's columns. It is the code the
+  node's endpoint last exited through (`ARN`, `DME`, `WAW`), and unwanted codes are red.
+- **Measured by both tests.** `s` asks for it after the service suite and `l` pays one extra
+  `cdn-cgi/trace` per WARP row, because a provider can rebalance BGP routes and the code can change
+  within days. A trace that fails writes nothing — the previous answer is still the last fact.
+- **No colo-based reordering in the table.** The row keeps the user's order; only the colour is new.
+- **Schema 29 adds `servers.colo`**, nullable, so a row measured before this iteration reads as
+  "not measured" rather than as a colo it never had.
+
 ## Unreleased — iteration 80
 
 ### A WARP row says what its tunnel carries

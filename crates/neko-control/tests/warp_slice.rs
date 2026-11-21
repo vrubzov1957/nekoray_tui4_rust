@@ -425,3 +425,121 @@ async fn a_sweep_larger_than_the_actor_queue_is_queued_not_refused() {
         );
     }
 }
+
+// ── the device and endpoint catalogue (`ADR-0217`) ──────────────────────────────────────────────
+
+/// A device is not a node: importing one stores an account and nothing else. A measured endpoint
+/// accepted against it writes exactly one self-contained node whose tunnel is the measured pair, and
+/// the same pair a second time is `WarpEndpointDuplicate` rather than a second node.
+#[tokio::test]
+async fn a_device_and_an_endpoint_become_one_node_and_a_duplicate_is_refused() {
+    use neko_domain::{ServerSpec, WarpEndpointSummary};
+
+    let root = TempRoot::new("device-endpoint");
+    let acquire = root.acquire();
+    let file = root.write("device.conf", WARP_CONF);
+
+    let device = acquire
+        .import_device(&file)
+        .await
+        .expect("import the device");
+    assert_eq!(acquire.list_devices().await.expect("list devices").len(), 1);
+    assert!(
+        root.warp_group().await.is_none(),
+        "a device must not create the WARP group or a node"
+    );
+
+    let endpoint = WarpEndpointSummary {
+        address: "188.114.96.96".to_owned(),
+        port: 2408,
+        colo: Some("ARN".to_owned()),
+        latency_ms: Some(41),
+        measured_at_ms: 1,
+    };
+    root.db
+        .warp_record_endpoints(
+            device.device_id.clone(),
+            vec![endpoint.clone()],
+            Some("1".to_owned()),
+        )
+        .await
+        .expect("record the measurement");
+    let stored = acquire.endpoints(&device.id).await.expect("endpoints");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].colo.as_deref(), Some("ARN"));
+
+    let added = acquire
+        .accept_endpoint(&device.id, &endpoint)
+        .await
+        .expect("accept the endpoint");
+    let group = root.warp_group().await.expect("the WARP group exists now");
+    let rows = root.rows(group.id).await;
+    assert_eq!(rows.len(), 1, "one device × endpoint, one node");
+    assert_eq!(added.id, rows[0].id.to_string());
+    assert_eq!(
+        rows[0].colo.as_deref(),
+        Some("ARN"),
+        "the colo the scan measured is written with the node, not left for the tester"
+    );
+    assert!(
+        added.name.starts_with("WARP ") && added.name.ends_with(" (WireGuard)"),
+        "the node is named for its account and protocol, not for the endpoint: {}",
+        added.name
+    );
+    assert!(
+        !added.name.contains("188.114.96.96") && !added.name.contains("ARN"),
+        "neither the address nor the colo belongs in the name: {}",
+        added.name
+    );
+    let stored_node = root
+        .db
+        .get_server(rows[0].id)
+        .await
+        .expect("read the node")
+        .expect("the node is there");
+    let ServerSpec::Wgx(spec) = stored_node.spec else {
+        panic!("a WireGuard WARP node stores a Wgx spec");
+    };
+    assert_eq!(
+        spec.tunnel.host, "188.114.96.96",
+        "the node's tunnel is the measured address, not a random pool draw"
+    );
+    assert_eq!(spec.tunnel.port, 2408);
+    assert_eq!(
+        spec.account.endpoint_ports,
+        vec![2408],
+        "the port is pinned"
+    );
+
+    let refusal = acquire
+        .accept_endpoint(&device.id, &endpoint)
+        .await
+        .expect_err("the same pair is a duplicate");
+    assert_eq!(refusal.code, ErrorCode::WarpEndpointDuplicate);
+    assert_eq!(root.rows(group.id).await.len(), 1, "nothing was written");
+
+    // A different endpoint of the same device is a different node, which is the whole point of
+    // separating the two catalogues.
+    let other = WarpEndpointSummary {
+        address: "8.6.112.1".to_owned(),
+        port: 2408,
+        colo: Some("DME".to_owned()),
+        latency_ms: Some(38),
+        measured_at_ms: 2,
+    };
+    let second = acquire
+        .accept_endpoint(&device.id, &other)
+        .await
+        .expect("a second endpoint is not a duplicate");
+    let rows = root.rows(group.id).await;
+    assert_eq!(rows.len(), 2);
+    let stored = rows
+        .iter()
+        .find(|row| row.id.to_string() == second.id)
+        .expect("the second node is listed");
+    assert_eq!(
+        stored.colo.as_deref(),
+        Some("DME"),
+        "each node carries the colo of the endpoint it was made from"
+    );
+}

@@ -1033,9 +1033,29 @@ impl Actor {
         // back does not re-pay for a bad first draw. Absent for a node this process has never brought
         // up, which is the current behaviour and the fallback either way.
         let remembered = self.last_ok.get(key).cloned();
-        let table = attempts_for(secrets, None, remembered.as_deref()).inspect_err(|_| {
-            tracing::info!(target: "warp", node = %key, "no variant to try");
-        })?;
+        // The node's own endpoint is the **choice** the acquire panel measured (`ADR-0217`), so it
+        // goes first. Before this, the table was the own address followed by random draws and the
+        // remembered label only *reordered* what happened to be in it; a node accepted on ARN could
+        // therefore start by re-rolling DME.
+        let preferred = match &**secrets {
+            WarpSecrets::WireGuard(material) => {
+                let ports = if material.account.endpoint_ports.is_empty() {
+                    neko_runtime::warp::wgconf::REGISTERED_ENDPOINT_PORTS.to_vec()
+                } else {
+                    material.account.endpoint_ports.clone()
+                };
+                Some(format!(
+                    "wg:{}:{}",
+                    material.endpoint,
+                    neko_runtime::warp::wgconf::own_endpoint_port(&ports)
+                ))
+            }
+            WarpSecrets::Masque(_) => None,
+        };
+        let table = attempts_for(secrets, preferred.as_deref(), remembered.as_deref())
+            .inspect_err(|_| {
+                tracing::info!(target: "warp", node = %key, "no variant to try");
+            })?;
         // The hop is TCP, so the QUIC attempt cannot cross it (`ADR-0203` §5).
         let table = without_quic_over_hop(table, hop);
         // Decided once, before the loop: the verdict that admits a variant and the question the
@@ -1578,6 +1598,346 @@ impl WarpAcquire {
         Ok(removed)
     }
 
+    /// The devices the acquire panel can combine with an endpoint (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the database reports.
+    pub async fn list_devices(&self) -> Result<Vec<neko_domain::WarpDeviceSummary>, PublicError> {
+        self.db.warp_list_devices().await
+    }
+
+    /// Register a fresh Cloudflare device and store it, without writing a node.
+    ///
+    /// The same two registrations [`Self::add_generated`] performs; the difference is the end. A
+    /// node is only written when a measured endpoint is accepted, because the endpoint is now a
+    /// choice the user makes in the panel (`ADR-0217`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the registration or the store reports.
+    pub async fn create_device(
+        &self,
+        transport: WarpTunnelKind,
+        via: Option<&str>,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        let mut options = RegisterOptions::accepting_tos();
+        options.via = via.map(ToOwned::to_owned);
+        match transport {
+            WarpTunnelKind::WireGuard => {
+                let WgRegistration {
+                    account,
+                    endpoint: _,
+                    notes,
+                } = register_wg(&options).await?;
+                for note in notes {
+                    tracing::info!(target: "warp", note = %note, "WARP registration note");
+                }
+                let name = named_with_device("WARP (WireGuard)", &account.device_id);
+                let account_json = serde_json::to_string(&account).map_err(internal)?;
+                let decoy_json =
+                    serde_json::to_string(&WarpDecoy::default_quic()).map_err(internal)?;
+                self.db
+                    .warp_create_device(
+                        name,
+                        WarpTunnelKind::WireGuard,
+                        account.device_id,
+                        account_json,
+                        decoy_json,
+                    )
+                    .await
+            }
+            WarpTunnelKind::Masque => {
+                let account = register(&options).await?;
+                let name = named_with_device(WARP_LEGACY_PROFILE_NAME, &account.device_id);
+                let account_json = serde_json::to_string(&account).map_err(internal)?;
+                let decoy_json = serde_json::to_string(&WarpDecoy::none()).map_err(internal)?;
+                self.db
+                    .warp_create_device(
+                        name,
+                        WarpTunnelKind::Masque,
+                        account.device_id,
+                        account_json,
+                        decoy_json,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Store a device from a `wg-quick`/`AmneziaWG` `.conf`, without writing a node.
+    ///
+    /// The same parse and the same decoy repair as [`Self::add_import`]; the endpoint in the file
+    /// becomes the first measured endpoint the panel offers, because that is where it was dialled
+    /// from.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_import`], plus the store's.
+    pub async fn import_device(
+        &self,
+        path: &Path,
+    ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            PublicError::new(ErrorCode::IoError, "cannot read the WARP profile file")
+                .detail(format!("{}: {error}", path.display()))
+        })?;
+        if let Some(error) = vpn_export_refusal(&text) {
+            return Err(error);
+        }
+        let import = neko_runtime::warp::wgconf::parse(&text)?;
+        let mut decoy = import.decoy;
+        if decoy.is_effectively_empty() {
+            decoy = WarpDecoy::default_quic();
+        }
+        let name = path.file_stem().map_or_else(
+            || "WARP (imported)".to_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let account_json = serde_json::to_string(&import.account).map_err(internal)?;
+        let decoy_json = serde_json::to_string(&decoy).map_err(internal)?;
+        // The imported account may have no Cloudflare device id. Its identity is then the digest of
+        // the private key, the same rule the node import uses — and the same function, because the
+        // duplicate check has to arrive at the identical string from the node's stored account.
+        let device_id = account_identity(
+            &import.account.device_id,
+            import.account.private_key.expose(),
+        );
+        let summary = self
+            .db
+            .warp_create_device(
+                name,
+                WarpTunnelKind::WireGuard,
+                device_id,
+                account_json,
+                decoy_json,
+            )
+            .await?;
+        // The endpoint the file named is **not** stored: it has not answered a probe, and the panel
+        // may only offer rows that did (`ADR-0217`). The first `n` measures the pool, and the file's
+        // own address is one of the candidates when the shuffle reaches it.
+        Ok(summary)
+    }
+
+    /// Delete a device row and its measurements. Nodes are snapshots and are not touched.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports; a missing id is `NotFound`.
+    pub async fn delete_device(&self, id: &str) -> Result<(), PublicError> {
+        self.db.warp_delete_device(id.to_owned()).await
+    }
+
+    /// The measured endpoints of one device.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports.
+    pub async fn endpoints(
+        &self,
+        device_row_id: &str,
+    ) -> Result<Vec<neko_domain::WarpEndpointSummary>, PublicError> {
+        let record = self
+            .db
+            .warp_read_device(device_row_id.to_owned())
+            .await?
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::NotFound,
+                    "the WARP device is not in the catalogue",
+                )
+            })?;
+        self.db.warp_list_endpoints(record.summary.device_id).await
+    }
+
+    /// The secrets and engine material behind a device row, for starting a scan tunnel.
+    ///
+    /// Public to the control crate only: the record carries the private key and the panel must
+    /// never see it. Used by [`crate::AppService::warp_scan_endpoints`].
+    pub(crate) async fn device_material(
+        &self,
+        device_row_id: &str,
+    ) -> Result<(neko_store::WarpDeviceRecord, WarpSecrets), PublicError> {
+        let record = self
+            .db
+            .warp_read_device(device_row_id.to_owned())
+            .await?
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::NotFound,
+                    "the WARP device is not in the catalogue",
+                )
+            })?;
+        let decoy: WarpDecoy = serde_json::from_str(&record.decoy_json).unwrap_or_default();
+        let secrets = match record.summary.kind {
+            WarpTunnelKind::WireGuard => {
+                let account: neko_domain::WgAccount = serde_json::from_str(&record.account_json)
+                    .map_err(|error| {
+                        PublicError::new(
+                            ErrorCode::Internal,
+                            "the device's WireGuard account is unreadable",
+                        )
+                        .detail(error.to_string())
+                    })?;
+                WarpSecrets::WireGuard(WireGuardMaterial {
+                    account,
+                    decoy,
+                    endpoint: neko_runtime::warp::wgconf::pool_endpoint(),
+                })
+            }
+            WarpTunnelKind::Masque => {
+                let account: neko_domain::MasqueAccount =
+                    serde_json::from_str(&record.account_json).map_err(|error| {
+                        PublicError::new(
+                            ErrorCode::Internal,
+                            "the device's MASQUE account is unreadable",
+                        )
+                        .detail(error.to_string())
+                    })?;
+                WarpSecrets::Masque(account)
+            }
+        };
+        Ok((record, secrets))
+    }
+
+    /// Store the measurements one scan round produced.
+    pub(crate) async fn record_measurements(
+        &self,
+        cloudflare_device_id: &str,
+        rows: &[neko_domain::WarpEndpointSummary],
+        seed: Option<&str>,
+    ) -> Result<(), PublicError> {
+        self.db
+            .warp_record_endpoints(
+                cloudflare_device_id.to_owned(),
+                rows.to_vec(),
+                seed.map(str::to_owned),
+            )
+            .await
+    }
+
+    /// Forget a device's measured endpoints (the panel's `r`).
+    pub(crate) async fn clear_measurements(
+        &self,
+        cloudflare_device_id: &str,
+    ) -> Result<(), PublicError> {
+        self.db
+            .warp_delete_endpoints(cloudflare_device_id.to_owned())
+            .await
+    }
+
+    /// Write one node from a device and one measured endpoint.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpEndpointDuplicate`] when the labelled group already holds a node with the
+    /// same Cloudflare device id and the same raw `address:port`; everything the store reports.
+    pub async fn accept_endpoint(
+        &self,
+        device_row_id: &str,
+        endpoint: &neko_domain::WarpEndpointSummary,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        let (record, secrets) = self.device_material(device_row_id).await?;
+        self.refuse_duplicate(&record, endpoint).await?;
+        let secrets = match secrets {
+            WarpSecrets::WireGuard(mut material) => {
+                material.endpoint.clone_from(&endpoint.address);
+                // One port is the documented pin: `attempts_for` returns exactly this endpoint
+                // instead of drawing a random table (`ADR-0217`), and `spec_from_secrets` writes
+                // this address and this port as the node's tunnel.
+                material.account.endpoint_ports = vec![endpoint.port];
+                WarpSecrets::WireGuard(material)
+            }
+            WarpSecrets::Masque(account) => WarpSecrets::Masque(account),
+        };
+        // The node is named for its **account**, like every other generated WARP row: the device's
+        // four-character code and the protocol it tunnels. The colo and the address are facts about
+        // the endpoint, and they live in the row's `colo` column and its table columns — a name that
+        // repeated them made the row say the same thing three times and the node list impossible to
+        // read once one device had several endpoints.
+        let base = match record.summary.kind {
+            WarpTunnelKind::WireGuard => "WARP (WireGuard)",
+            WarpTunnelKind::Masque => WARP_LEGACY_PROFILE_NAME,
+        };
+        let name = named_with_device(base, &record.summary.device_id);
+        let key = format!(
+            "{}:{}:{}",
+            record.summary.device_id, endpoint.address, endpoint.port
+        );
+        let server_id = self.write_node("scan", &key, &name, &secrets).await?;
+        // The scan measured this endpoint's colo before the node existed (`ADR-0218`), so the row
+        // starts with the real code instead of a dash until the first tester run. Best effort: the
+        // node is written, and failing the accept over a decoration would report a failure for a
+        // create that succeeded — and the retry would then be refused as a duplicate.
+        if let Some(colo) = endpoint.colo.as_deref() {
+            if let Err(error) = self.db.patch_colo(server_id, Some(colo.to_owned())).await {
+                tracing::warn!(
+                    target: "warp",
+                    node = %server_id,
+                    message = %error.message,
+                    "the measured colo could not be written onto the new node"
+                );
+            }
+        }
+        let _ = self.db.warp_touch_device(device_row_id.to_owned()).await;
+        tracing::info!(target: "warp", node = %server_id, device = %record.summary.device_id, endpoint = %endpoint.label(), "a WARP node was created from a scanned endpoint");
+        Ok(WarpProfileAdded {
+            id: server_id.to_string(),
+            name,
+        })
+    }
+
+    async fn refuse_duplicate(
+        &self,
+        record: &neko_store::WarpDeviceRecord,
+        endpoint: &neko_domain::WarpEndpointSummary,
+    ) -> Result<(), PublicError> {
+        let Some(group) = self
+            .db
+            .list_groups()
+            .await?
+            .into_iter()
+            .find(|group| group.warp_label)
+        else {
+            return Ok(());
+        };
+        let summaries = self.db.list_summaries(group.id).await?.1;
+        for summary in summaries {
+            let Some(stored) = self.db.get_server(summary.id).await? else {
+                continue;
+            };
+            let duplicate = match secrets_from_spec(&stored.spec) {
+                Some(WarpSecrets::WireGuard(material)) => {
+                    account_identity(
+                        &material.account.device_id,
+                        material.account.private_key.expose(),
+                    ) == record.summary.device_id
+                        && summary.address.as_ref() == endpoint.address.as_str()
+                        && summary.port == endpoint.port
+                }
+                Some(WarpSecrets::Masque(account)) => {
+                    account.device_id == record.summary.device_id
+                        && summary.address.as_ref() == endpoint.address.as_str()
+                        && summary.port == endpoint.port
+                }
+                None => false,
+            };
+            if duplicate {
+                return Err(PublicError::new(
+                    ErrorCode::WarpEndpointDuplicate,
+                    "this device and endpoint already have a WARP node",
+                )
+                .detail(format!(
+                    "{} × {} is the row `{}`; choose another endpoint, or another device",
+                    record.summary.name,
+                    endpoint.label(),
+                    summary.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The iteration-39 fold (`ADR-0117`): every old profile becomes a self-contained node.
     ///
     /// Runs once at startup. Three steps, in this order, because each one is what makes the next
@@ -1797,6 +2157,21 @@ fn vpn_export_refusal(text: &str) -> Option<PublicError> {
     )
 }
 
+/// The identity a device is deduped by: Cloudflare's `device_id` when the account has one, and the
+/// private key's digest when it does not.
+///
+/// One function for both sides of the duplicate check — the catalogue row and the node's stored
+/// account — because a `.conf` import keeps its account as parsed (an empty `device_id`) while the
+/// catalogue row has to invent one. Two spellings of "who is this device" would let the same pair be
+/// accepted twice (`ADR-0217`).
+fn account_identity(device_id: &str, private_key: &str) -> String {
+    if device_id.trim().is_empty() {
+        format!("import:{}", key_digest(private_key))
+    } else {
+        device_id.to_owned()
+    }
+}
+
 fn key_digest(private_key: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(private_key.as_bytes());
@@ -1813,8 +2188,11 @@ fn key_digest(private_key: &str) -> String {
 /// the API answered with. An empty id yields an empty code, and the caller then writes the plain
 /// name rather than a name with a dangling suffix.
 fn device_code(device_id: &str) -> String {
-    device_id
-        .chars()
+    // An imported device has no Cloudflare id; its identity is `import:<key digest>` (`ADR-0217`).
+    // The branch word is not part of the code, so it is skipped and the digest's first characters
+    // name the device — otherwise every imported device would be called `impo`.
+    let id = device_id.strip_prefix("import:").unwrap_or(device_id);
+    id.chars()
         .filter(char::is_ascii_alphanumeric)
         .take(4)
         .collect::<String>()
@@ -1826,6 +2204,14 @@ fn device_code(device_id: &str) -> String {
 /// The code goes **before** the parenthesised transport, which keeps the transport the last word of
 /// the name and the device the sortable fragment: `${prefix} ${code} (${rest})`. A `base` that does
 /// not carry a parenthesised transport simply gets ` <code>` appended.
+fn internal(error: impl std::fmt::Display) -> PublicError {
+    PublicError::new(
+        ErrorCode::Internal,
+        "a WARP device record could not be serialized",
+    )
+    .detail(error.to_string())
+}
+
 fn named_with_device(base: &str, device_id: &str) -> String {
     let code = device_code(device_id);
     if code.is_empty() {
@@ -2101,6 +2487,13 @@ mod tests {
         assert_eq!(
             named_with_device("WARP (WireGuard)", ""),
             "WARP (WireGuard)"
+        );
+        // An imported **device** has the synthetic `import:<digest>` identity: the branch word is
+        // not a code, so the name takes the digest's first characters.
+        assert_eq!(device_code("import:a1b2c3d4e5f60718"), "a1b2");
+        assert_eq!(
+            named_with_device("WARP (WireGuard)", "import:a1b2c3d4e5f60718"),
+            "WARP a1b2 (WireGuard)"
         );
     }
 }
