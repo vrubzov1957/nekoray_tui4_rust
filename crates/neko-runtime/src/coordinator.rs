@@ -2,6 +2,7 @@ use crate::{
     plan::RuntimePlan,
     recovery::RuntimeJournalRecord,
     runtime_log::RuntimeLogLine,
+    sidecar::SidecarInfo,
     singbox::{CompileInput, SingBoxInfo, compile_plan},
     supervisor::{RunningSlot, prevalidate_slot},
     tester::{ServerTestMode, ServerTestResult, ServerTester},
@@ -114,6 +115,7 @@ impl RuntimeManager {
         paths: AppPaths,
         sing_box: SingBoxInfo,
         xray: Option<XrayInfo>,
+        sing_box_lx: Option<SidecarInfo>,
         zapret_engines: ZapretEngineResolver,
         // Where the raw-tier engine lives on the one platform that has a choice (D1): an embedded
         // runtime's daemon is its child, a daemon runtime's is the installed service. Ignored off
@@ -125,7 +127,12 @@ impl RuntimeManager {
         controller_port: u16,
         linux_auto_redirect: bool,
     ) -> RuntimeHandle {
-        let tester = ServerTester::new(sing_box.clone(), xray.clone(), paths.runtime_dir.clone());
+        let tester = ServerTester::new(
+            sing_box.clone(),
+            xray.clone(),
+            sing_box_lx,
+            paths.runtime_dir.clone(),
+        );
         let (tx, mut rx) = mpsc::channel(RUNTIME_QUEUE);
         let initial = RuntimeSnapshot {
             observed: ObservedRuntime {

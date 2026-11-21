@@ -2535,6 +2535,7 @@ mod remedy_tests {
                 capabilities: Default::default(),
             },
             None,
+            None,
             ZapretEngineResolver::new(root.join("install"), false),
             ZapretPlacement::Embed,
             RuntimeOwner::EmbeddedTui,

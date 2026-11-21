@@ -1067,12 +1067,13 @@ def check_architecture_constants() -> None:
             and "let xray = fetch_xray(Some(target)).await?" in xtask,
         ),
         (
-            "XHTTP is a typed canonical transport rendered only by the auxiliary Xray backend",
+            "XHTTP is a typed canonical transport whose engine is chosen by capability, not by name",
             "Supersedes: ADR-0022 decision 7" in xhttp_adr
             and "typed canonical transport" in xhttp_adr
             and "Transport::Xhttp" in domain_server
             and "pub enum XhttpMode" in domain_server
-            and "transport_requires_xray" in domain_server
+            and "transport_is_xhttp" in domain_server
+            and "return RequiredBackend::SingBoxLx;" in domain_server
             and "Xhttp" in read("crates/neko-import/src/canonical.rs")
             and "Xhttp" in normalize
             and "splithttp" in importer
@@ -3238,16 +3239,14 @@ def check_layer_invariants() -> None:
         "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
-    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 25 by iteration 78,
-    #    which widened `servers.runtime_backend` to a third engine name (`0025`, `ADR-0209`); the
-    #    assertion's meaning is unchanged — the number the store migrates to must be the number this
-    #    file pins, so a migration that is written and never wired into `CURRENT_SCHEMA_VERSION` fails
-    #    here.
+    # 4. `§6.1`: the schema step exists and is the current one. Parsed, not restated, since iteration
+    #    21: the constant, the highest registered `MIGRATION_n` and its `.sql` file must agree. The
+    #    last step that moved this was 26, the data-only lx repair (`ADR-0213`).
     migrations = sources["crates/neko-store/src/migrations.rs"]
     require(
-        "layer: CURRENT_SCHEMA_VERSION is 25 (§6.1, ADR-0169)",
-        "CURRENT_SCHEMA_VERSION: i64 = 25;" in migrations,
-        "the schema version is not 25",
+        "layer: CURRENT_SCHEMA_VERSION names the highest registered step (§6.1, ADR-0169)",
+        schema_step_is_current(migrations),
+        "the schema version, the registered MIGRATION_n constants and the .sql files disagree",
     )
 
     # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.
@@ -3986,12 +3985,19 @@ def check_sidecar_engines() -> None:
         "crates/neko-domain/src/sidecar.rs does not carry the three engine facts",
     )
     require(
-        "engines: AmneziaWG is a node kind that requires lx, and its badge ends in `l`",
+        "engines: AmneziaWG is a node kind that requires lx, and its badge ends in `lx`",
         "Awg(Box<AwgSpec>)," in server
         and 'Self::Awg => "AWG"' in server
         and "return RequiredBackend::SingBoxLx;" in server
-        and "neko_domain::RequiredBackend::SingBoxLx => label.push('l')" in badge,
-        "AWG is not a ServerSpec/RequiredBackend that renders as `AWGl`",
+        and 'neko_domain::RequiredBackend::SingBoxLx => label.push_str("lx")' in badge,
+        "AWG is not a ServerSpec/RequiredBackend that renders as `AWGlx`",
+    )
+    require(
+        "engines: WGx/Mx are WireGuard/MASQUE over Xray and are never suffixed",
+        "let is_a_warp_pair = matches!(" in badge
+        and "neko_domain::ProtocolKind::Wgx" in badge
+        and "neko_domain::ProtocolKind::Mu" in badge,
+        "`protocol_badge` would print `WGxx` or claim an lx WARP path",
     )
     require(
         "engines: the lx pin is the measured build and covers every release target",
@@ -4033,9 +4039,9 @@ def check_sidecar_engines() -> None:
         # coordinator-managed Xray (`ADR-0210`). The test is named because a deleted test and a
         # passing one are otherwise indistinguishable.
         and "Some(SidecarJob::Xray(Box::new(spec.clone())))" in read("crates/neko-control/src/warp.rs")
-        and "_ if !is_primary && spec.required_backend() == neko_domain::RequiredBackend::Xray"
+        and "RequiredBackend::Xray if !is_primary => Some(SidecarJob::Xray(Box::new(spec.clone())))"
         in read("crates/neko-control/src/warp.rs")
-        and "a_sidecar_job_names_the_engine_and_the_primary_keeps_its_xray"
+        and "a_sidecar_job_names_the_stored_engine_and_the_primary_keeps_its_xray"
         in read("crates/neko-control/src/warp.rs")
         # The details window's `.conf` copy is the lossless export for AWG as well as WARP.
         and "neko_domain::ServerSpec::Awg(node) => Some(node.to_awg_conf())"
@@ -4076,6 +4082,103 @@ def check_sidecar_engines() -> None:
     )
 
 
+def check_lx_ordinary_nodes() -> None:
+    """Iteration 79: an ordinary XHTTP node has an lx engine, and the stored backend decides.
+
+    Each assertion stands for a mechanism measured in the iteration-79 working document: the
+    renderer is the stock outbound builder with XHTTP enabled, the job reads the stored engine, and
+    the data step moves only the rows the stored engine cannot render (`ADR-0212`, `ADR-0213`).
+    """
+    server = read("crates/neko-domain/src/server.rs")
+    compiler = read("crates/neko-runtime/src/singbox/compiler.rs")
+    sidecar = read("crates/neko-runtime/src/sidecar/mod.rs")
+    lx = read("crates/neko-runtime/src/sidecar/lx.rs")
+    warp = read("crates/neko-control/src/warp.rs")
+    app = read("crates/neko-control/src/app.rs")
+    tester = read("crates/neko-runtime/src/tester.rs")
+    migrations = read("crates/neko-store/src/migrations.rs")
+    adr = read("docs/adr/ADR-0213-the-stored-backend-is-the-engine-and-the-repair-moves-only-what-cannot-run.md")
+
+    require(
+        "lx nodes: the renderer is the stock outbound builder with XHTTP enabled (ADR-0212)",
+        'Transport::Xhttp { path, host, mode }' in compiler
+        and 'xhttp["host"] = json!(host);' in compiler
+        and "pub(crate) fn lx_sidecar_config(" in compiler
+        and 'proxy["tag"] = json!("proxy");' in compiler
+        and "set_detour(proxy)?;" in compiler
+        and "crate::singbox::compiler::lx_sidecar_config(spec, port, hop)" in lx
+        and 'label: format!("lx:{}:{}", endpoint.host, endpoint.port),' in lx
+        and "engine: SidecarEngineKind::SingBoxLx," in lx,
+        "the lx ordinary-node renderer is missing or no longer reuses the sing-box outbound builder",
+    )
+    require(
+        "lx nodes: the job names lx, and the stored backend is what it reads (ADR-0213)",
+        "Lx(Box<ServerSpec>)," in sidecar
+        and "Self::Awg(_) | Self::Lx(_) => SidecarEngineKind::SingBoxLx," in sidecar
+        and "(SidecarJob::Lx(spec), _) => lx::render(spec, port, config_path, hop)," in sidecar
+        and "RequiredBackend::SingBoxLx => Some(SidecarJob::Lx(Box::new(spec.clone()))),"
+        in warp
+        and "stored_backend: neko_domain::RequiredBackend," in app
+        and "crate::warp::sidecar_job_for(spec, stored_backend, is_primary)" in app
+        and "stored.summary.required_backend," in app
+        and "matches!(job, SidecarJob::Xray(_) | SidecarJob::Lx(_))" in warp,
+        "an lx node is not selected from its stored backend, or is not admitted on its listener",
+    )
+    require(
+        "lx nodes: the repair moves only what Xray cannot render, and the tester follows the engine",
+        "pub fn xray_can_render(&self) -> bool" in server
+        and "Self::Vless(v) => v.tls.mode != TlsMode::Disabled," in server
+        and "fn apply_xhttp_backend_migration(" in migrations
+        and "!spec.xray_can_render()" in migrations
+        and "wanted == neko_domain::RequiredBackend::SingBoxLx" in migrations
+        # The version is parsed, not restated: `0027` moved it and a literal would go stale exactly
+        # as it did when `0013` landed.
+        and schema_step_is_current(migrations)
+        and "RequiredBackend::SingBoxLx =>" in tester
+        and "async fn run_lx(" in tester
+        and "crate::sidecar::lx::render(spec, port, &paths.config, hop.as_ref())?" in tester
+        and "The stored backend is the engine." in adr
+        and "moves only what cannot run" in adr,
+        "the data repair or the tester's engine choice is missing",
+    )
+
+
+def check_unencrypted_mark() -> None:
+    """The table's `!` mark is derived once, stored, and read from the summary (ADR-0214).
+
+    The failure mode this catches is a renderer that reads `spec_json` to answer the question: it
+    would look right in a test and turn every list query into a full-row read, which the 100k
+    contract forbids. Three places have to agree — the predicate, the migration that backfills the
+    bit, and the badge — so all three are named.
+    """
+    server = read("crates/neko-domain/src/server.rs")
+    migrations = read("crates/neko-store/src/migrations.rs")
+    actor = read("crates/neko-store/src/actor.rs")
+    table = read("crates/neko-tui/src/table.rs")
+    adr = read("docs/adr/ADR-0214-the-table-marks-a-node-with-no-encryption.md")
+    require(
+        "encryption: one domain predicate answers what the `!` mark means (ADR-0214)",
+        "pub fn is_encrypted(&self) -> bool" in server
+        and "Self::Socks(_) => false," in server,
+        "`ServerSpec::is_encrypted` is missing or no longer treats SOCKS as unencrypted",
+    )
+    require(
+        "encryption: the summary carries the derived bit and no query reads a spec for it",
+        "pub unencrypted: bool," in server
+        and "unencrypted" in actor
+        and "fn apply_encryption_flag_migration(" in migrations
+        and "spec.is_encrypted()" in migrations
+        and "server.unencrypted" in table
+        and "label.push('!')" in table,
+        "the `!` mark is not stored, backfilled and rendered from the summary",
+    )
+    require(
+        "encryption: the ADR records why the bit is stored and where it is ordered",
+        "ADR-0214" in adr and "after the engine suffix" in adr,
+        "ADR-0214 is missing or does not record the badge order",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -4095,6 +4198,8 @@ def main() -> int:
     check_archive_hygiene()
     check_packaged_defaults()
     check_sidecar_engines()
+    check_lx_ordinary_nodes()
+    check_unencrypted_mark()
     summary = f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed"
     if WARNINGS:
         summary += f", {len(WARNINGS)} warned"

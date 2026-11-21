@@ -400,12 +400,42 @@ fn test_outcome_display(outcome: Option<neko_domain::TestOutcome>) -> (String, S
 
 fn protocol_badge(server: &neko_domain::ServerSummary) -> String {
     let mut label = server.protocol.to_string();
-    // The suffix names the **engine**, not the protocol (`ADR-0209`): `x` for the Xray sidecar,
-    // `l` for the `sing-box-lx` build. `AWG` + `l` is the badge the maintainer asked for.
-    match server.required_backend {
-        neko_domain::RequiredBackend::SingBox => {}
-        neko_domain::RequiredBackend::Xray => label.push('x'),
-        neko_domain::RequiredBackend::SingBoxLx => label.push('l'),
+    // The suffix names the **engine**, not the protocol (`ADR-0209`, `ADR-0213`): `x` for the Xray
+    // sidecar, `lx` for the `sing-box-lx` build, nothing for stock sing-box. `AWG` + `lx` is the
+    // badge the maintainer asked for.
+    //
+    // It is read from the **stored** backend, so the badge changes exactly when the stored value
+    // does: a row migration 26 moved from Xray to lx reads `lx` from then on, and a row Xray can
+    // still render keeps `x` even though the classifier would send a new import of the same URI to
+    // lx. There is no second decision here, which is the point — the badge, the log and the running
+    // process all read one stored field.
+    //
+    // WARP is not an ordinary protocol that this function badges. `Wgx` is **WireGuard through the
+    // Xray sidecar**, `Mx` is **MASQUE through it**, and `Mu` is the read-only legacy spelling of the
+    // same MASQUE path (`ADR-0203`). The label is already the pair "protocol + the engine that will
+    // run it", and the engine is fixed: `SidecarJob::Warp` picks Xray by construction, which is also
+    // why `required_backend` for those rows is `SingBox` — nothing is selected from it. The stored
+    // backend therefore must not relabel them: `lx` would claim an engine WARP does not run on, and
+    // `x` would double the letter into `WGxx`.
+    let is_a_warp_pair = matches!(
+        server.protocol,
+        neko_domain::ProtocolKind::Wgx
+            | neko_domain::ProtocolKind::Mx
+            | neko_domain::ProtocolKind::Mu
+    );
+    if !is_a_warp_pair {
+        match server.required_backend {
+            neko_domain::RequiredBackend::SingBox => {}
+            neko_domain::RequiredBackend::Xray => label.push('x'),
+            neko_domain::RequiredBackend::SingBoxLx => label.push_str("lx"),
+        }
+    }
+    // And the last mark is the one the user needs before sending anything: `!` means the node has no
+    // encryption layer at all (`ADR-0214`). It is a derived bit on the summary, not a spec read in
+    // the render loop, so a list of 100k rows pays nothing for it. `VLESSlx!` is a valid final badge:
+    // engine first, warning last.
+    if server.unencrypted {
+        label.push('!');
     }
     label
 }
@@ -571,7 +601,7 @@ fn responsive_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(0),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Length(7),
+            Constraint::Length(9),
             Constraint::Length(15),
             Constraint::Min(6),
             Constraint::Length(0),
@@ -583,7 +613,7 @@ fn responsive_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Length(7),
+            Constraint::Length(9),
             Constraint::Length(17),
             Constraint::Min(6),
             Constraint::Length(12),
@@ -595,7 +625,7 @@ fn responsive_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(20),
             Constraint::Min(8),
             Constraint::Length(14),
@@ -607,7 +637,7 @@ fn responsive_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(24),
             Constraint::Min(12),
             Constraint::Length(18),
@@ -680,16 +710,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn xray_backend_is_visible_in_protocol_badge() {
-        let summary = ServerSummary {
+    fn badge_row(protocol: ProtocolKind, backend: RequiredBackend) -> ServerSummary {
+        ServerSummary {
             id: ServerId::new(),
             group_id: GroupId::new(),
-            protocol: ProtocolKind::Vless,
-            required_backend: RequiredBackend::Xray,
+            protocol,
+            required_backend: backend,
             address: Arc::from("example.com"),
             port: 443,
-            name: Arc::from("xray-node"),
+            name: Arc::from("node"),
             geo_country_code: None,
             geo_city: None,
             test_status: TestStatus::Unknown,
@@ -699,15 +728,104 @@ mod tests {
             traffic_up_total: 0,
             traffic_down_total: 0,
             sort_order: 0,
-            search_key: Arc::from("xray-node"),
+            search_key: Arc::from("node"),
             update_rev: 1,
             measured_via_chain: false,
-        };
-        assert_eq!(protocol_badge(&summary), "VLESSx");
+            unencrypted: false,
+        }
+    }
 
-        let mut sing_box = summary;
-        sing_box.required_backend = RequiredBackend::SingBox;
-        assert_eq!(protocol_badge(&sing_box), "VLESS");
+    /// The suffix names the **stored** engine, and it is the whole answer: the same VLESS row reads
+    /// `x` or `lx` depending on what the database says, never on what the classifier would say today
+    /// (`ADR-0213`). That is what makes the badge honest after migration 26 — it moved the stored
+    /// value, so the badge followed.
+    #[test]
+    fn the_engine_suffix_is_the_stored_backend() {
+        assert_eq!(
+            protocol_badge(&badge_row(ProtocolKind::Vless, RequiredBackend::Xray)),
+            "VLESSx"
+        );
+        assert_eq!(
+            protocol_badge(&badge_row(ProtocolKind::Vless, RequiredBackend::SingBoxLx)),
+            "VLESSlx"
+        );
+        assert_eq!(
+            protocol_badge(&badge_row(ProtocolKind::Vless, RequiredBackend::SingBox)),
+            "VLESS"
+        );
+    }
+
+    /// `WGx` is not a protocol with a suffix: it is **WireGuard through the Xray sidecar**, and `Mx`
+    /// is **MASQUE through the same sidecar** (`Mu` is the read-only legacy spelling). WARP's engine
+    /// is fixed by the job, not by `required_backend`, so the stored value must never relabel the
+    /// badge — neither to an `lx` pair the product does not have, nor to a doubled `WGxx`.
+    #[test]
+    fn wgx_and_mx_are_wireguard_and_masque_over_xray() {
+        for (protocol, badge) in [
+            (ProtocolKind::Wgx, "WGx"),
+            (ProtocolKind::Mx, "Mx"),
+            (ProtocolKind::Mu, "Mu"),
+        ] {
+            // A real WARP row stores `SingBox`: no sidecar is selected from that field.
+            assert_eq!(
+                protocol_badge(&badge_row(protocol, RequiredBackend::SingBox)),
+                badge
+            );
+            // A row written before iteration 74 could still say `xray`; the engine is already in the
+            // name and must not be appended twice.
+            assert_eq!(
+                protocol_badge(&badge_row(protocol, RequiredBackend::Xray)),
+                badge
+            );
+            // And `lx` is not an engine WARP runs on in this build, so a stray value cannot create
+            // a `WGlx`/`Mxlx` badge that no process would back.
+            assert_eq!(
+                protocol_badge(&badge_row(protocol, RequiredBackend::SingBoxLx)),
+                badge
+            );
+        }
+        // AmneziaWG is the counter-example: `AWG` names a protocol and lx is its real engine, so it
+        // is suffixed. `AWG` is the one WARP-family label that is not a protocol+engine pair.
+        assert_eq!(
+            protocol_badge(&badge_row(ProtocolKind::Awg, RequiredBackend::SingBoxLx)),
+            "AWGlx"
+        );
+        // The widest badge is what the protocol column must fit: `TROJANlx!` is nine cells.
+        let mut widest = badge_row(ProtocolKind::Trojan, RequiredBackend::SingBoxLx);
+        widest.unencrypted = true;
+        assert_eq!(protocol_badge(&widest), "TROJANlx!");
+    }
+
+    /// The last mark is the one that matters before sending traffic (`ADR-0214`): no encryption at
+    /// all. It is independent of the engine, so it sits after the engine suffix.
+    #[test]
+    fn an_unencrypted_node_says_so_with_a_bang_after_its_engine() {
+        let mut summary = ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Socks,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("127.0.0.1"),
+            port: 1080,
+            name: Arc::from("plain"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("plain"),
+            update_rev: 1,
+            measured_via_chain: false,
+            unencrypted: true,
+        };
+        assert_eq!(protocol_badge(&summary), "SOCKS!");
+        summary.protocol = ProtocolKind::Vless;
+        summary.required_backend = RequiredBackend::SingBoxLx;
+        assert_eq!(protocol_badge(&summary), "VLESSlx!");
     }
 
     #[test]
@@ -744,6 +862,7 @@ mod tests {
             search_key: Arc::from("node"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         };
         let (direct, _) = test_result_display(&server);
         assert_eq!(chain_marker(&server, direct.clone()), direct);
@@ -779,6 +898,7 @@ mod tests {
             search_key: Arc::from("node"),
             update_rev: 1,
             measured_via_chain: true,
+            unencrypted: false,
         };
         let (blank, _) = test_result_display(&server);
         assert_eq!(blank, "");

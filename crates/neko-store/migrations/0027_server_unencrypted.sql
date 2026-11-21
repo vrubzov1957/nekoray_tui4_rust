@@ -1,0 +1,12 @@
+-- 0027 — the table can say "this node has no encryption layer" without reading the spec
+-- (`ADR-0214`).
+--
+-- The compact summary query deliberately never selects `spec_json` (a 100k-row list must stay a
+-- narrow scan), and the table has no access to a spec at all — it renders `ServerSummary` rows. The
+-- badge's `!` therefore needs one derived bit beside `runtime_backend`, which is in the same position
+-- for the same reason: the UI asks a question the spec could answer, and the store answers it once.
+--
+-- `StoredServer::from_draft` and every spec-writing UPDATE keep it in step; the data step that added
+-- the column backfills it from `spec_json` in Rust (`apply_encryption_flag_migration`), because the
+-- predicate is `ServerSpec::is_encrypted()` and must not be restated in SQL.
+ALTER TABLE servers ADD COLUMN unencrypted INTEGER NOT NULL DEFAULT 0;

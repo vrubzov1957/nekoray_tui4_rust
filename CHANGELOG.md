@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased — iteration 79
+
+### XHTTP has an engine that can start it
+
+- **An XHTTP node now runs on `sing-box-lx`.** Stock `sing-box` has never had XHTTP, and Xray 26
+  refuses the shape most catalogues publish: **VLESS without TLS** (`vless without TLS or other
+  encryption is prohibited`). On the live catalogue that is **281 rows** that no Xray configuration
+  could start. `sing-box-lx` renders XHTTP in all four modes over TLS, REALITY and h2c, so a new
+  XHTTP import is classified as `SingBoxLx` and shows the **`lx`** badge.
+- **Working rows keep their engine and their badge.** The engine is a **stored** property: a row
+  imported before this iteration keeps Xray — and `x` — as long as Xray can render it. A schema-26
+  data step moves only the rows whose stored engine cannot render their own spec, and only to what
+  the classifier names: on the live copy, `xray` 1 157 → 876, `sing_box_lx` 0 → 281, and **zero**
+  VLESS rows remain on Xray without TLS. The 745 TLS/REALITY XHTTP rows were not touched.
+- **The Xray-only features still select Xray.** `xtls-rprx-vision-udp443` and the `unsafe`,
+  `randomizednoalpn` and `hello*` ClientHello presets outrank the transport, because lx cannot
+  express them. Everything else lx can express already ran on stock sing-box.
+- **An lx node is an ordinary sidecar.** Its renderer is the stock sing-box outbound builder with the
+  XHTTP arm enabled; the plan dials its loopback SOCKS listener through `synthetic_socks_spec`, and a
+  chain hop is the same `detour` + `chain-hop` pair every AUX uses. The process is admitted when its
+  listener binds, like the Xray AUX, so the test — not the admission step — decides reachability.
+- **Measured:** a no-TLS VLESS/XHTTP node served by Xray 26.10.31 was rendered by the product's own
+  `lx` path, started, bridged and measured **available in 244 ms**; the same config through a local
+  `chain-in` answered **204**. `sing-box-lx check` accepts the config that `xray run -test` refuses.
+- **WARP was assessed for the same move and stays on Xray.** lx's `wireguard` endpoint can express the
+  decoy natively (`i1…i5` + `jc`) and lx's `masque` maps the account's key material, and live probes
+  matched Xray on the working accounts (one WireGuard account worked on lx where Xray failed in the
+  same run). The gain for working rows is consolidation, not reliability, and the WARP subsystem's
+  variant/SNI/probe machine is built around the current engine; the mapping and the live table are
+  recorded for a dedicated iteration.
+
+### The table says when a node has no encryption at all
+
+- **`!` at the end of the badge.** Plain VLESS, a bare SOCKS proxy, a VMess/Shadowsocks row with its
+  crypto switched off — any node with **no encryption layer of any kind** now reads `VLESSlx!` or
+  `SOCKS!` in the protocol column, so it is visible at a glance which rows are safe to send traffic
+  through and which are not (`ADR-0214`). REALITY/TLS, WireGuard/AmneziaWG, MASQUE, VMess default
+  crypto and Shadowsocks AEAD never carry it; authentication does not count as encryption.
+- **Derived once, stored, read from the summary.** `ServerSpec::is_encrypted()` is the single
+  predicate; schema 27 adds `servers.unencrypted` and backfills it from `spec_json` in Rust, and every
+  spec-writing path keeps it in step. The list query grows by one integer column and still never
+  selects a spec, so the 100k-row budget is unchanged.
+- **Order is engine, then warning.** The suffix names the engine (`x`/`lx`) and `!` comes last, which
+  is why the protocol column is two cells wider than before the mark (7 → 9): the widest badge is
+  `TROJANlx!`.
+
 ## Unreleased — iteration 78
 
 ### AmneziaWG has an engine, and an Xray AUX has a chain
@@ -9,8 +55,9 @@
   a `min-max` range, the `I1…I5` tag strings untouched), and reaches the same import path from both
   the `.conf` grammar and an AmneziaVPN `vpn://` export, and the details window's `C` copy writes
   it back as a `.conf` (the only lossless export form; a share link cannot carry the fields). The
-  badge is **`AWGl`**: `protocol_badge`
-  appends `l` for the new engine, because the suffix names the engine, not the protocol.
+  badge was **`AWGl`** as shipped in this release (`AWGlx` from iteration 79, when the lx suffix
+  became two letters): `protocol_badge` appends the engine, because the suffix names the engine, not
+  the protocol.
 - **The two kinds are told apart by fields, not by file name.** `S = 0` with `H = 1..4` is vanilla
   WireGuard (`Wgx` on Xray, including the `Jc`/`I` decoy); anything else is AWG on lx. A `vpn://`
   export is a container list: the side that carries a `last_config` wins, so the same link may hold

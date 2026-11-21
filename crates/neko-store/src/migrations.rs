@@ -29,10 +29,16 @@ const MIGRATION_22: &str = include_str!("../migrations/0022_zapret_test_reason.s
 const MIGRATION_23: &str = include_str!("../migrations/0023_warp_masque_on_xray.sql");
 const MIGRATION_24: &str = include_str!("../migrations/0024_warp_one_engine.sql");
 const MIGRATION_25: &str = include_str!("../migrations/0025_sing_box_lx_backend.sql");
+/// `0026` is data-only, but it still has a file: the schema version and a registered step must not
+/// drift apart (`verify-static.py`'s `schema_step_is_current`). See the file's own header.
+const MIGRATION_26: &str = include_str!("../migrations/0026_xhttp_backend_repair.sql");
+const MIGRATION_27: &str = include_str!("../migrations/0027_server_unencrypted.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 25;
+/// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
+/// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 27;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -519,6 +525,27 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         outcome?;
         restored?;
     }
+    if current < 26 {
+        // `0026` — a **data** repair, not a schema change: `0025` already admits `sing_box_lx`, so
+        // there is no SQL file. It moves only the rows whose stored engine cannot render its own
+        // spec (`ADR-0212`, `ADR-0213`): on the live catalogue that is the 281 `vless|xhttp|disabled`
+        // rows, because Xray 26 refuses VLESS without TLS and lx accepts it.
+        //
+        // Working rows are not touched. A stored `xray` row that Xray can render keeps its engine and
+        // its `x` badge even though the classifier now sends a *new* XHTTP import to lx; that is the
+        // per-row compatibility rule, and it is why this step reads specs rather than re-deriving
+        // every backend from `required_backend()` the way `0003` did.
+        //
+        // Idempotent by construction: it only updates a row that still fails its engine, so a second
+        // run (or a database that already ran it) writes nothing.
+        apply_xhttp_backend_migration(conn)?;
+    }
+    if current < 27 {
+        // `0027` — one derived bit for the table's `!` mark (`ADR-0214`). The column is additive and
+        // defaults to 0 (no warning); the Rust half backfills it from `spec_json`, because the
+        // predicate is `ServerSpec::is_encrypted()` and a second copy in SQL would drift.
+        apply_encryption_flag_migration(conn)?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
 }
@@ -580,6 +607,101 @@ fn apply_servers_backend_migration(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     tx.commit()?;
     verify_foreign_keys(conn, "0025")
+}
+
+/// `0026`: move only the rows whose stored engine cannot render their own spec (`ADR-0213`).
+///
+/// Two shapes are repaired:
+///
+/// * `stored = sing_box` and the classifier now says `sing_box_lx` (an XHTTP row written by a build
+///   that did not classify it): stock sing-box would refuse its transport, so it cannot stay;
+/// * `stored = xray` and [`neko_domain::ServerSpec::xray_can_render`] is `false` (VLESS without TLS,
+///   the measured Xray 26 refusal): the row is moved to whatever the classifier says it needs —
+///   `sing_box` for an ordinary no-TLS node, `sing_box_lx` for XHTTP.
+///
+/// Everything else is deliberately left alone, including an `xray` row that Xray can render.
+fn apply_xhttp_backend_migration(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    // The file is comments only; executing it is what keeps the step's file and its version coupled.
+    tx.execute_batch(MIGRATION_26)?;
+    {
+        let mut stmt = tx.prepare("SELECT id,spec_json,runtime_backend FROM servers")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (id, spec_json, stored) = row?;
+            let Ok(spec) = serde_json::from_str::<ServerSpec>(&spec_json) else {
+                continue;
+            };
+            let wanted = spec.required_backend();
+            let target =
+                if stored == "sing_box" && wanted == neko_domain::RequiredBackend::SingBoxLx {
+                    Some("sing_box_lx".to_owned())
+                } else if stored == "xray" && !spec.xray_can_render() {
+                    Some(wanted.to_string().replace('-', "_"))
+                } else {
+                    None
+                };
+            if let Some(target) = target {
+                updates.push((id, target));
+            }
+        }
+        drop(stmt);
+        for (id, backend) in updates {
+            tx.execute(
+                "UPDATE servers SET runtime_backend=?1 WHERE id=?2",
+                rusqlite::params![backend, id],
+            )?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(26, ?1)",
+        [now_ms()],
+    )?;
+    tx.commit()
+}
+
+/// `0027`: add `servers.unencrypted` and fill it from each row's spec (`ADR-0214`).
+///
+/// The DDL makes the column; the Rust half is the migration: `ServerSpec::is_encrypted()` decides
+/// which rows get the mark, and it is the **same** function the store uses when a spec is written. A
+/// SQL `CASE` over `json_extract` would be a second classifier that has to be kept in step with the
+/// domain.
+fn apply_encryption_flag_migration(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(MIGRATION_27)?;
+    {
+        let mut stmt = tx.prepare("SELECT id,spec_json FROM servers")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (id, spec_json) = row?;
+            let Ok(spec) = serde_json::from_str::<ServerSpec>(&spec_json) else {
+                continue;
+            };
+            updates.push((id, i64::from(!spec.is_encrypted())));
+        }
+        drop(stmt);
+        for (id, unencrypted) in updates {
+            tx.execute(
+                "UPDATE servers SET unencrypted=?1 WHERE id=?2",
+                rusqlite::params![unencrypted, id],
+            )?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(27, ?1)",
+        [now_ms()],
+    )?;
+    tx.commit()
 }
 
 /// `0014`: rebuild `zapret_strategies` so its `test_outcome` `CHECK` admits `harmful` and `unusable`.
@@ -2407,6 +2529,170 @@ mod tests {
             !table_exists(&conn, "warp_profiles").expect("sqlite_master is readable"),
             "the retired catalogue must not be recreated"
         );
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0026` is a data repair: it moves only the rows whose stored engine cannot render its own
+    /// spec, and it moves them to the engine the classifier names (`ADR-0213`).
+    ///
+    /// The fixture is a current-schema database with version 26 removed, which is the exact state a
+    /// v25 installation presents to the step. Four shapes are checked against the live catalogue's
+    /// classes: the broken no-TLS XHTTP row, the working TLS XHTTP row, a no-TLS node an older build
+    /// had written to Xray, and a stale `sing_box` row that carries XHTTP.
+    #[test]
+    fn migration_26_moves_only_the_rows_xray_cannot_render() {
+        use neko_domain::{
+            Endpoint, ImportFormat, SecretString, SourceKind, SourceMeta, TlsMode, TlsOptions,
+            Transport, VlessSpec, XhttpMode,
+        };
+
+        fn source() -> SourceMeta {
+            SourceMeta {
+                source_kind: SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: ImportFormat::Uri,
+            }
+        }
+
+        fn vless(transport: Transport, mode: TlsMode, flow: Option<&str>) -> ServerSpec {
+            ServerSpec::Vless(VlessSpec {
+                endpoint: Endpoint {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                uuid: SecretString::new("11111111-1111-4111-8111-111111111111"),
+                flow: flow.map(str::to_owned),
+                transport,
+                tls: TlsOptions {
+                    mode,
+                    ..TlsOptions::default()
+                },
+                packet_encoding: None,
+                source: source(),
+            })
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v26-xhttp-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = Connection::open(&path).expect("open a fresh database");
+        migrate(&conn).expect("build the current schema from empty");
+        // Present the v25 state: neither data step has run, and `unencrypted` (added by `0027`) does
+        // not exist yet, so `migrate` executes both of them in order rather than skipping ahead.
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 26", [])
+            .expect("present the v25 state to the data step");
+        conn.execute_batch("ALTER TABLE servers DROP COLUMN unencrypted;")
+            .expect("drop the column `0027` adds");
+        let group: String = conn
+            .query_row("SELECT id FROM groups LIMIT 1", [], |row| row.get(0))
+            .expect("the seeded default group");
+
+        let xhttp = || Transport::Xhttp {
+            path: "/".into(),
+            host: None,
+            mode: XhttpMode::Auto,
+        };
+        let cases = [
+            (
+                "broken-no-tls-xhttp",
+                vless(xhttp(), TlsMode::Disabled, None),
+                "xray",
+                "sing_box_lx",
+                true,
+            ),
+            (
+                "working-tls-xhttp",
+                vless(xhttp(), TlsMode::Tls, None),
+                "xray",
+                "xray",
+                false,
+            ),
+            (
+                "stale-no-tls-tcp",
+                vless(Transport::Tcp, TlsMode::Disabled, None),
+                "xray",
+                "sing_box",
+                true,
+            ),
+            (
+                "stale-sing-box-xhttp",
+                vless(xhttp(), TlsMode::Disabled, None),
+                "sing_box",
+                "sing_box_lx",
+                true,
+            ),
+            (
+                "vision-udp443-keeps-xray",
+                vless(
+                    Transport::Tcp,
+                    TlsMode::Tls,
+                    Some("xtls-rprx-vision-udp443"),
+                ),
+                "xray",
+                "xray",
+                false,
+            ),
+        ];
+        for (id, spec, stored, _, _) in &cases {
+            conn.execute(
+                "INSERT INTO servers(id,group_id,protocol,runtime_backend,address,port,name,\
+                 dedupe_key,sort_order,search_key,spec_schema_version,spec_json,created_at,updated_at) \
+                 VALUES(?1,?2,'vless',?3,'example.com',443,?1,?1,0,?1,1,?4,0,0)",
+                params![
+                    *id,
+                    group,
+                    *stored,
+                    serde_json::to_string(spec).expect("serialize the spec")
+                ],
+            )
+            .expect("seed a server row");
+        }
+
+        migrate(&conn).expect("run the data step");
+
+        for (id, _, stored, expected, unencrypted) in &cases {
+            let (after, marked): (String, i64) = conn
+                .query_row(
+                    "SELECT runtime_backend, unencrypted FROM servers WHERE id=?1",
+                    [*id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("read the backend back");
+            assert_eq!(
+                after, *expected,
+                "{id} started as {stored} and must end as {expected}"
+            );
+            assert_eq!(
+                marked != 0,
+                *unencrypted,
+                "{id}: `0027` must derive the `!` mark from the spec, not from the engine"
+            );
+        }
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM schema_migrations WHERE version = 26"
+            ),
+            1
+        );
+
+        // Idempotent: a second run has no version-26 work and cannot move a working row.
+        migrate(&conn).expect("a second migrate is a no-op for the data step");
+        for (id, _, _, expected, unencrypted) in &cases {
+            let (after, marked): (String, i64) = conn
+                .query_row(
+                    "SELECT runtime_backend, unencrypted FROM servers WHERE id=?1",
+                    [*id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("read the backend back");
+            assert_eq!(after, *expected, "{id} must not move twice");
+            assert_eq!(marked != 0, *unencrypted, "{id} must not re-mark twice");
+        }
 
         drop(conn);
         let _ = std::fs::remove_file(path);

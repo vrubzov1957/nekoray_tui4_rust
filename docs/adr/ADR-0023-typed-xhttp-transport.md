@@ -114,3 +114,18 @@ server rather than two. That is the intended outcome: the two links describe the
 - ADR-0022 decision 7 — superseded by this ADR
 - `docs/iteration_reports/nekotui-rs-iteration-11-report.md` — records XHTTP/splitHTTP as remaining
   typed-canonical work
+
+---
+
+## Addendum — iteration 79: the typed transport did not change, its engine did
+
+This ADR's subject is the **canonical shape** — one typed `Transport::Xhttp { path, host, mode }`,
+parsed from `xhttp`/`splithttp` spellings, exported back, and rendered by an engine that speaks it.
+That remains true and is what the parser/export/dedupe fixtures still pin.
+
+Its engine half is superseded by `ADR-0212`/`ADR-0213`. Xray 26.10.31 cannot start the no-TLS VLESS
+shape that most of the catalogue's XHTTP rows carry (`vless without TLS or other encryption is
+prohibited`), and `sing-box-lx` can. A new XHTTP import therefore classifies as `SingBoxLx`, and the
+sidecar renderer is the stock sing-box outbound builder with the XHTTP arm enabled. The Xray renderer
+is still present and still correct: it is what an existing `xray` row and the coordinator's Xray
+Primary use, and what the migration predicate is measured against.

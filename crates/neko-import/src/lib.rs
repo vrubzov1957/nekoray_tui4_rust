@@ -1003,8 +1003,8 @@ Endpoint = 198.51.100.7:51820
             Some(neko_domain::Transport::WebSocket { .. })
         ));
 
-        // XHTTP is preserved as a typed transport and classified onto the Xray sidecar instead of
-        // being rejected, because stock sing-box cannot carry it.
+        // XHTTP is preserved as a typed transport and classified onto the `sing-box-lx` sidecar
+        // instead of being rejected, because stock sing-box cannot carry it.
         let xhttp = preview
             .servers
             .iter()
@@ -1023,7 +1023,7 @@ Endpoint = 198.51.100.7:51820
         );
         assert_eq!(
             xhttp.spec.required_backend(),
-            neko_domain::RequiredBackend::Xray
+            neko_domain::RequiredBackend::SingBoxLx
         );
 
         // `&amp;` hides `pbk=`, which used to be reported as a missing Reality public key.

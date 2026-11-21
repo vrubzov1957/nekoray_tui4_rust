@@ -3,8 +3,8 @@ use crate::chain::{
 };
 use crate::plan::{RuntimePlan, SlotPlan};
 use neko_domain::{
-    ChainRoute, DesiredRuntime, Endpoint, Profile, ProfileMode, RuleAction, RuleKind, RuntimeSlot,
-    ServerId, ServerSpec, SocksVersion, SplitRule, TlsMode, Transport,
+    ChainHop, ChainRoute, DesiredRuntime, Endpoint, Profile, ProfileMode, RuleAction, RuleKind,
+    RuntimeSlot, ServerId, ServerSpec, SocksVersion, SplitRule, TlsMode, Transport,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -270,6 +270,50 @@ pub fn compile_test_config(
         "dns":{"servers":[{"type":"local","tag":"direct"}],"final":"direct"},
         "inbounds":[
             {"type":"mixed","tag":"test-in","listen":"127.0.0.1","listen_port":listen_port}
+        ],
+        "outbounds":outbounds,
+        "route":{
+            "auto_detect_interface":true,
+            "rules":[],
+            "final":"proxy",
+            "default_domain_resolver":domain_resolver("direct")
+        }
+    }))
+}
+
+/// The `sing-box-lx` sidecar's ordinary-node config.
+///
+/// This is the one place an ordinary node is rendered on the fork (`ADR-0212`): a SOCKS listener on
+/// `listen_port`, one proxy outbound built by the same [`outbound_with`] the plan uses, and — in chain
+/// mode — the same `detour` + `chain-hop` pair an AUX carries in every other sidecar. The plan then
+/// dials the listener through `synthetic_socks_spec`, exactly as it dials a WARP or AWG sidecar, so
+/// the control layer, the port policy, the digest and the sweep are unchanged.
+pub(crate) fn lx_sidecar_config(
+    spec: &ServerSpec,
+    listen_port: u16,
+    hop: Option<&ChainHop>,
+) -> Result<Value, String> {
+    let mut proxy = outbound_with(spec, true)?;
+    proxy["tag"] = json!("proxy");
+    let mut outbounds = vec![proxy];
+    // The same three calls `compile_test_config` makes for a chained measurement (`CD-03`, `CD-08`):
+    // the proxy carries the hop, loses its own resolver, and the hop outbound names the Primary's
+    // loopback `chain-in`.
+    if let Some(hop) = hop {
+        let proxy = outbounds
+            .first_mut()
+            .ok_or("the lx sidecar proxy outbound is missing")?;
+        strip_domain_resolver(proxy);
+        set_detour(proxy)?;
+        outbounds.push(chain_hop_socks(hop.port, hop.password.expose()));
+    }
+    outbounds.push(json!({"type":"direct","tag":"direct"}));
+    outbounds.push(json!({"type":"block","tag":"block"}));
+    Ok(json!({
+        "log":{"level":"warn","timestamp":true},
+        "dns":{"servers":[{"type":"local","tag":"direct"}],"final":"direct"},
+        "inbounds":[
+            {"type":"mixed","tag":"sidecar-in","listen":"127.0.0.1","listen_port":listen_port}
         ],
         "outbounds":outbounds,
         "route":{
@@ -746,10 +790,21 @@ fn domain_resolver(server: &str) -> Value {
 }
 
 fn outbound(spec: &ServerSpec) -> Result<Value, String> {
+    // The plan's own binary has no XHTTP (`ADR-0212`); only the lx sidecar renders that transport.
+    outbound_with(spec, false)
+}
+
+/// The same builder with the **lx-only** transports enabled.
+///
+/// One description of a VLESS/VMess/Trojan outbound serves both engines: the stock plan compiles it
+/// with `allow_xhttp = false`, and the `sing-box-lx` sidecar compiles it with `true`. A second
+/// Xray-shaped renderer for the sidecar would be a second place for every field to drift, and the
+/// two engines already share the schema for every field except the one transport.
+fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> {
     let mut value = match spec {
         ServerSpec::Vless(v) => {
             let mut x = json!({"type":"vless","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("vless uuid", v.uuid.expose())?});
-            add_transport_tls(&mut x, &v.transport, &v.tls)?;
+            add_transport_tls(&mut x, &v.transport, &v.tls, allow_xhttp)?;
             if let Some(flow) = &v.flow {
                 x["flow"] = json!(flow);
             }
@@ -760,7 +815,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
         }
         ServerSpec::Vmess(v) => {
             let mut x = json!({"type":"vmess","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("vmess uuid", v.uuid.expose())?,"security":v.security.clone().unwrap_or_else(||"auto".into()),"alter_id":v.alter_id});
-            add_transport_tls(&mut x, &v.transport, &v.tls)?;
+            add_transport_tls(&mut x, &v.transport, &v.tls, allow_xhttp)?;
             x
         }
         ServerSpec::Shadowsocks(v) => {
@@ -809,7 +864,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
         }
         ServerSpec::Trojan(v) => {
             let mut x = json!({"type":"trojan","server":v.endpoint.host,"server_port":v.endpoint.port,"password":v.password.expose()});
-            add_transport_tls(&mut x, &v.transport, &v.tls)?;
+            add_transport_tls(&mut x, &v.transport, &v.tls, allow_xhttp)?;
             x
         }
         ServerSpec::Hysteria2(v) => {
@@ -912,6 +967,7 @@ fn add_transport_tls(
     x: &mut Value,
     transport: &Transport,
     tls: &neko_domain::TlsOptions,
+    allow_xhttp: bool,
 ) -> Result<(), String> {
     match transport {
         Transport::Tcp => {}
@@ -939,15 +995,22 @@ fn add_transport_tls(
             }
             x["transport"] = json!({"type":"httpupgrade","path":path,"headers":headers});
         }
-        // XHTTP is a Project X transport with no stock sing-box equivalent. Reaching this arm means
-        // the plan asked sing-box to render an XHTTP node; falling through would silently emit a
-        // raw TCP outbound that cannot connect. Fail closed instead — the semantic classifier
-        // routes these servers to the Xray sidecar.
-        Transport::Xhttp { .. } => {
-            return Err(
-                "xhttp transport cannot be rendered by sing-box; it requires the Xray backend"
-                    .into(),
-            );
+        // XHTTP is a Project X transport that only `sing-box-lx` implements (`ADR-0212`). The plan's
+        // own binary reaching this arm means the caller skipped the sidecar bridge; falling through
+        // would silently emit a raw TCP outbound that cannot connect, so fail closed.
+        Transport::Xhttp { path, host, mode } => {
+            if !allow_xhttp {
+                return Err(
+                    "xhttp transport cannot be rendered by sing-box; it requires the sing-box-lx \
+                     sidecar"
+                        .into(),
+                );
+            }
+            let mut xhttp = json!({"type":"xhttp","path":path,"mode":mode.as_str()});
+            if let Some(host) = host {
+                xhttp["host"] = json!(host);
+            }
+            x["transport"] = xhttp;
         }
     }
     add_tls(x, tls);
@@ -1512,6 +1575,7 @@ mod tests {
                 host: Some("cdn.example".into()),
             },
             &neko_domain::TlsOptions::default(),
+            false,
         )
         .expect("map http transport");
         assert_eq!(http["transport"]["type"], "http");
@@ -1525,6 +1589,7 @@ mod tests {
                 host: Some("front.example".into()),
             },
             &neko_domain::TlsOptions::default(),
+            false,
         )
         .expect("map httpupgrade transport");
         assert_eq!(upgrade["transport"]["headers"]["Host"], "front.example");

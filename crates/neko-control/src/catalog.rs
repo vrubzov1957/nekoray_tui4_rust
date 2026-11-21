@@ -171,6 +171,7 @@ mod tests {
             search_key: Arc::from("node 127.0.0.1"),
             update_rev,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 

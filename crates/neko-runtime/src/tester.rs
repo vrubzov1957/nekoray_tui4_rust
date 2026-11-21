@@ -1,9 +1,13 @@
 use crate::{
+    sidecar::{
+        SidecarInfo,
+        process::{RunningSidecar, SidecarRuntimePaths},
+    },
     singbox::{SingBoxInfo, compiler::compile_test_config, validate_config, validator::redact},
     xray::{RunningXray, XrayInfo, synthetic_socks_spec},
 };
 use futures_util::StreamExt;
-use neko_domain::{ChainRoute, ErrorCode, PublicError, RequiredBackend, ServerSpec};
+use neko_domain::{ChainHop, ChainRoute, ErrorCode, PublicError, RequiredBackend, ServerSpec};
 use reqwest::{Body, Client, Proxy};
 use std::{
     collections::VecDeque,
@@ -154,15 +158,27 @@ pub struct ServerTestResult {
 pub struct ServerTester {
     sing_box: SingBoxInfo,
     xray: Option<XrayInfo>,
+    /// The `sing-box-lx` binary, when the installation has one (`ADR-0212`).
+    ///
+    /// Only the direct measurement path needs it: the application starts a node's sidecar before
+    /// asking for a test, and then measures through its loopback listener. This is the fallback for a
+    /// caller that holds a spec with no sidecar — the same role `xray` plays for the Xray path.
+    sing_box_lx: Option<SidecarInfo>,
     root: Arc<PathBuf>,
 }
 
 impl ServerTester {
     #[must_use]
-    pub fn new(sing_box: SingBoxInfo, xray: Option<XrayInfo>, runtime_dir: PathBuf) -> Self {
+    pub fn new(
+        sing_box: SingBoxInfo,
+        xray: Option<XrayInfo>,
+        sing_box_lx: Option<SidecarInfo>,
+        runtime_dir: PathBuf,
+    ) -> Self {
         Self {
             sing_box,
             xray,
+            sing_box_lx,
             root: Arc::new(runtime_dir.join("tests")),
         }
     }
@@ -238,8 +254,14 @@ impl ServerTester {
             let bridged = crate::xray::synthetic_socks_spec(spec, port);
             return self.run_sing_box(&bridged, mode, cancellation, None).await;
         }
-        if spec.required_backend() != RequiredBackend::Xray {
-            return self.run_sing_box(spec, mode, cancellation, chain).await;
+        match spec.required_backend() {
+            RequiredBackend::SingBox => {
+                return self.run_sing_box(spec, mode, cancellation, chain).await;
+            }
+            RequiredBackend::SingBoxLx => {
+                return self.run_lx(spec, mode, cancellation, chain).await;
+            }
+            RequiredBackend::Xray => {}
         }
         let xray = self.xray.as_ref().ok_or_else(|| {
             PublicError::new(
@@ -266,6 +288,51 @@ impl ServerTester {
             (Ok(result), Ok(())) => Ok(result),
             // A failed probe wins over a failed stop: the caller wants to know why the test
             // failed, and the stop can only ever add a second cause to it.
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    /// Measure a node the plan's own binary cannot render (`ADR-0212`).
+    ///
+    /// The same shape as the Xray branch above and for the same reason: start the engine on a
+    /// loopback listener, compile a **synthetic SOCKS spec** for the measuring plan, and let
+    /// `run_sing_box` make the one measurement. The application normally passes the node's sidecar
+    /// port, so this branch is the direct caller's path — and it is here so that "the engine is a
+    /// property of the node" holds for a test that never went through the actor.
+    async fn run_lx(
+        &self,
+        spec: &ServerSpec,
+        mode: ServerTestMode,
+        cancellation: CancellationToken,
+        chain: Option<&ChainRoute>,
+    ) -> Result<ServerTestResult, PublicError> {
+        let lx = self.sing_box_lx.as_ref().ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::NotFound,
+                "this server requires sing-box-lx, but that executable is unavailable",
+            )
+        })?;
+        if cancellation.is_cancelled() {
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "server test cancelled",
+            ));
+        }
+        // A chained measurement goes through the chain, exactly as the Xray branch's does (`CD-13`).
+        let hop = chain.map(|route| ChainHop::from_route(route, 0));
+        let reservation = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .map_err(io_error)?;
+        let port = reservation.local_addr().map_err(io_error)?.port();
+        drop(reservation);
+        let paths = SidecarRuntimePaths::under(self.root.join("lx").join(port.to_string()));
+        let launch = crate::sidecar::lx::render(spec, port, &paths.config, hop.as_ref())?;
+        let sidecar =
+            RunningSidecar::start(&lx.path, &launch, port, paths, cancellation.clone()).await?;
+        let bridged = synthetic_socks_spec(spec, port);
+        let result = self.run_sing_box(&bridged, mode, cancellation, None).await;
+        let stop_result = sidecar.stop().await;
+        match (result, stop_result) {
+            (Ok(result), Ok(())) => Ok(result),
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         }
     }

@@ -1438,10 +1438,10 @@ mod tests {
                 mode: XhttpMode::PacketUp,
             }
         );
-        // XHTTP cannot run on stock sing-box, so the node must be routed to the Xray sidecar.
+        // XHTTP cannot run on stock sing-box; since `ADR-0212` it is the `sing-box-lx` sidecar.
         assert_eq!(
             parsed.draft.spec.required_backend(),
-            neko_domain::RequiredBackend::Xray
+            neko_domain::RequiredBackend::SingBoxLx
         );
     }
 

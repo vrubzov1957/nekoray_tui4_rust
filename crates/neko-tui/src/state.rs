@@ -5163,6 +5163,7 @@ mod warp_group_tests {
             search_key: Arc::from("key"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 
@@ -5372,6 +5373,7 @@ mod endpoint_cache_tests {
             search_key: Arc::from("key"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 

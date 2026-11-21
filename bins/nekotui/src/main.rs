@@ -13,7 +13,8 @@ use neko_platform::{
 #[cfg(feature = "warp")]
 #[allow(deprecated)]
 use neko_runtime::{
-    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
+    RuntimeManager, SidecarResolver, SingBoxResolver, XrayResolver, ZapretEngineResolver,
+    ZapretPlacement,
 };
 use neko_store::DbHandle;
 use serde::Deserialize;
@@ -399,10 +400,23 @@ async fn embedded(
             None
         }
     };
+    let sing_box_lx = match (SidecarResolver {
+        install_root: install_root(),
+        release_mode: false,
+    })
+    .resolve_optional(neko_domain::SidecarEngineKind::SingBoxLx, &cfg)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(message=%error.message, detail=?error.detail, "sing-box-lx backend is unavailable");
+            None
+        }
+    };
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        sing_box_lx,
         // See `nekotuid`: the raw-tier engine is searched for lazily, on the first `ZapretApply`.
         ZapretEngineResolver {
             install_root: install_root(),

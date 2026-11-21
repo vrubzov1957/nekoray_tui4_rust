@@ -1313,6 +1313,7 @@ mod tests {
             search_key: Arc::from("key"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 
@@ -2202,6 +2203,7 @@ mod chain_map_render_tests {
             search_key: Arc::from("key"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         };
         let mut state = test_state();
         state.catalog.replace(

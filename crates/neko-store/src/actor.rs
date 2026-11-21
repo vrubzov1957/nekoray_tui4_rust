@@ -2410,10 +2410,11 @@ fn row_summary(row: &Row<'_>) -> rusqlite::Result<ServerSummary> {
         search_key: row.get::<_, String>(16)?.into(),
         update_rev: u64::try_from(row.get::<_, i64>(17)?).unwrap_or_default(),
         measured_via_chain: row.get::<_, i64>(18)? != 0,
+        unencrypted: row.get::<_, i64>(19)? != 0,
     })
 }
 
-const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain";
+const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain,unencrypted";
 
 fn list_summaries(
     conn: &Connection,
@@ -2440,15 +2441,16 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     );
     conn.query_row(&sql, [server_id.to_string()], |row| {
         let summary = row_summary(row)?;
-        // `SUMMARY_COLUMNS` now ends at `measured_via_chain` (index 18), so the spec and the four
-        // trailing columns start one past where they used to.
-        let spec_json: String = row.get(19)?;
+        // The summary now ends at `unencrypted` (index 19), so the spec and the three trailing
+        // columns start after it. They are deliberately not in `SUMMARY_COLUMNS` (`DB-perf`), which
+        // is why this is the only query that reads them and the only one that has to count past it.
+        let spec_json: String = row.get(20)?;
         let spec: ServerSpec = serde_json::from_str(&spec_json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(19, Type::Text, Box::new(err))
+            rusqlite::Error::FromSqlConversionFailure(20, Type::Text, Box::new(err))
         })?;
-        let canonical_uri: Option<String> = row.get(20)?;
-        let dedupe_key: String = row.get(21)?;
-        let meta: Option<String> = row.get(22)?;
+        let canonical_uri: Option<String> = row.get(21)?;
+        let dedupe_key: String = row.get(22)?;
+        let meta: Option<String> = row.get(23)?;
         let compatibility = meta
             .as_deref()
             .and_then(read_compatibility)
@@ -2495,9 +2497,9 @@ pub(crate) fn insert_server(
     let meta_json = compatibility_json(&server.compatibility)?;
     let now = now_ms();
     tx.execute(
-        "INSERT OR IGNORE INTO servers(id,group_id,protocol,runtime_backend,address,port,name,geo_country_code,geo_city,dedupe_schema,dedupe_key,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,search_key,update_rev,spec_schema_version,spec_json,canonical_uri,source_meta_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,1,?20,?21,?22,?23,?23)",
+        "INSERT OR IGNORE INTO servers(id,group_id,protocol,runtime_backend,address,port,name,geo_country_code,geo_city,dedupe_schema,dedupe_key,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,search_key,update_rev,spec_schema_version,spec_json,canonical_uri,source_meta_json,unencrypted,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,1,?20,?21,?22,?23,?24,?24)",
         params![
-            server.summary.id.to_string(), server.summary.group_id.to_string(), protocol_to_db(server.summary.protocol), backend_to_db(server.summary.required_backend), server.summary.address.as_ref(), i64::from(server.summary.port), server.summary.name.as_ref(), server.summary.geo_country_code.as_deref(), server.summary.geo_city.as_deref(), server.dedupe_key, server.summary.sort_order, test_status_to_db(server.summary.test_status), server.summary.latency_ms.map(i64::from), server.summary.speed_down_mbps, server.summary.speed_up_mbps, i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX), i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX), server.summary.search_key.as_ref(), i64::try_from(server.summary.update_rev).unwrap_or(i64::MAX), spec_json, server.canonical_uri, meta_json, now
+            server.summary.id.to_string(), server.summary.group_id.to_string(), protocol_to_db(server.summary.protocol), backend_to_db(server.summary.required_backend), server.summary.address.as_ref(), i64::from(server.summary.port), server.summary.name.as_ref(), server.summary.geo_country_code.as_deref(), server.summary.geo_city.as_deref(), server.dedupe_key, server.summary.sort_order, test_status_to_db(server.summary.test_status), server.summary.latency_ms.map(i64::from), server.summary.speed_down_mbps, server.summary.speed_up_mbps, i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX), i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX), server.summary.search_key.as_ref(), i64::try_from(server.summary.update_rev).unwrap_or(i64::MAX), spec_json, server.canonical_uri, meta_json, i64::from(server.summary.unencrypted), now
         ],
     ).map_err(db_error)
 }
@@ -3068,8 +3070,8 @@ fn update_existing_server(tx: &Transaction<'_>, server: &StoredServer) -> Result
     })?;
     let meta_json = compatibility_json(&server.compatibility)?;
     tx.execute(
-        "UPDATE servers SET protocol=?1,runtime_backend=?2,address=?3,port=?4,name=?5,geo_country_code=?6,geo_city=?7,sort_order=?8,test_status=?9,latency_ms=?10,speed_down_mbps=?11,speed_up_mbps=?12,traffic_up_total=?13,traffic_down_total=?14,search_key=?15,update_rev=update_rev+1,spec_schema_version=1,spec_json=?16,canonical_uri=?17,source_meta_json=?18,updated_at=?19 WHERE id=?20",
-        params![protocol_to_db(server.summary.protocol),backend_to_db(server.summary.required_backend),server.summary.address.as_ref(),i64::from(server.summary.port),server.summary.name.as_ref(),server.summary.geo_country_code.as_deref(),server.summary.geo_city.as_deref(),server.summary.sort_order,test_status_to_db(server.summary.test_status),server.summary.latency_ms.map(i64::from),server.summary.speed_down_mbps,server.summary.speed_up_mbps,i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX),i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX),server.summary.search_key.as_ref(),spec_json,server.canonical_uri,meta_json,now_ms(),server.summary.id.to_string()],
+        "UPDATE servers SET protocol=?1,runtime_backend=?2,address=?3,port=?4,name=?5,geo_country_code=?6,geo_city=?7,sort_order=?8,test_status=?9,latency_ms=?10,speed_down_mbps=?11,speed_up_mbps=?12,traffic_up_total=?13,traffic_down_total=?14,search_key=?15,update_rev=update_rev+1,spec_schema_version=1,spec_json=?16,canonical_uri=?17,source_meta_json=?18,unencrypted=?19,updated_at=?20 WHERE id=?21",
+        params![protocol_to_db(server.summary.protocol),backend_to_db(server.summary.required_backend),server.summary.address.as_ref(),i64::from(server.summary.port),server.summary.name.as_ref(),server.summary.geo_country_code.as_deref(),server.summary.geo_city.as_deref(),server.summary.sort_order,test_status_to_db(server.summary.test_status),server.summary.latency_ms.map(i64::from),server.summary.speed_down_mbps,server.summary.speed_up_mbps,i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX),i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX),server.summary.search_key.as_ref(),spec_json,server.canonical_uri,meta_json,i64::from(server.summary.unencrypted),now_ms(),server.summary.id.to_string()],
     ).map_err(db_error)?;
     Ok(())
 }

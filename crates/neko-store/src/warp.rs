@@ -176,7 +176,8 @@ pub(crate) fn insert_warp_node(
         // the traffic counters are the only record that the old tunnel carried a byte.
         tx.execute(
             "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
-                 spec_json=?6,search_key=?7,update_rev=update_rev+1,updated_at=?8 WHERE id=?9",
+                 spec_json=?6,search_key=?7,unencrypted=?8,update_rev=update_rev+1,\
+                 updated_at=?9 WHERE id=?10",
             params![
                 stored.summary.name.as_ref(),
                 protocol_to_db(stored.summary.protocol),
@@ -185,6 +186,7 @@ pub(crate) fn insert_warp_node(
                 i64::from(stored.summary.port),
                 spec_json,
                 stored.summary.search_key.as_ref(),
+                i64::from(stored.summary.unencrypted),
                 now_ms(),
                 id
             ],
@@ -239,7 +241,7 @@ pub(crate) fn fold_warp_node(
     if let Some(id) = server_id {
         conn.execute(
             "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
-                 spec_json=?6,search_key=?7,updated_at=?8 WHERE id=?9",
+                 spec_json=?6,search_key=?7,unencrypted=?8,updated_at=?9 WHERE id=?10",
             params![
                 stored.summary.name.as_ref(),
                 protocol_to_db(stored.summary.protocol),
@@ -248,6 +250,7 @@ pub(crate) fn fold_warp_node(
                 i64::from(stored.summary.port),
                 spec_json,
                 stored.summary.search_key.as_ref(),
+                i64::from(stored.summary.unencrypted),
                 now_ms(),
                 id.to_string()
             ],

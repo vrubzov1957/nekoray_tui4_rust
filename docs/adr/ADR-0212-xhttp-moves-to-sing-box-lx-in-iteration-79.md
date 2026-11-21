@@ -1,6 +1,6 @@
 # ADR-0212 — XHTTP moves to `sing-box-lx` in iteration 79
 
-**Status:** Accepted direction; implementation scheduled for iteration 79.
+**Status:** Accepted and implemented (iteration 79).
 **Date:** 2026-11-21
 **Related:** `ADR-0210` (an Xray-required AUX is a sidecar with a hop; its "XHTTP stays on Xray"
 alternative is superseded here), `ADR-0209` (the lx engine seam), `ADR-0015` (auxiliary-fallback
@@ -54,10 +54,11 @@ port, digest and sweep as every other sidecar.
 **3. Per-row compatibility, migration only for rows Xray cannot render.**
 - An existing `runtime_backend = 'xray'` row keeps Xray **if Xray can render it** (TLS/REALITY XHTTP,
   `unsafe` uTLS, vision-udp443). Its badge stays `*x`.
-- An existing `xray` row whose spec Xray refuses (no-TLS XHTTP, `allowInsecure`, legacy HTTP, a
-  refused pin/flow) is migrated to `sing_box_lx` and its badge becomes `*l`. These are the rows that
-  are red today; the migration can only improve them.
-- New imports are classified by the XHTTP rule above and therefore arrive as `*l`.
+- An existing `xray` row whose spec Xray refuses is migrated to the backend the classifier names and
+  its badge follows (`*lx` or no suffix). On the live catalogue this is exactly the no-TLS VLESS class:
+  the measured refusal is `vless without TLS`, and the rows that carry it are XHTTP. A working row —
+  TLS/REALITY XHTTP, `unsafe`, vision-udp443 — is never moved (`ADR-0213`).
+- New imports are classified by the XHTTP rule above and therefore arrive as `*lx`.
 
 This needs the sidecar decision to read the **stored** backend, not only `spec.required_backend()`:
 otherwise a compatibility row would silently change engine. `sidecar_job_for` and
@@ -67,8 +68,8 @@ otherwise a compatibility row would silently change engine. `sidecar_job_for` an
 `ensure_sidecar_for` (`is_primary = true`) and reaches the plan as `synthetic_socks_spec`; the
 coordinator's Xray-primary path is not extended. Existing Xray primaries keep the coordinator path.
 
-**5. The badge names the engine.** `protocol_badge` already appends `l` for `SingBoxLx` and `x` for
-`Xray`; no third suffix is invented.
+**5. The badge names the engine.** `protocol_badge` appends `lx` for `SingBoxLx` and `x` for `Xray`
+(iteration 79's badge work made the lx suffix two letters); no third suffix is invented.
 
 ## Consequences
 
@@ -83,6 +84,23 @@ coordinator's Xray-primary path is not extended. Existing Xray primaries keep th
   boundary as Xray, so those nodes are moved for their transport, not for a fingerprint promise.
 - The migration is data, not schema: `runtime_backend` already allows `sing_box_lx` (schema 25). It
   must be idempotent and must leave FK-enforced tables untouched.
+
+## Implementation (iteration 79)
+
+- `required_backend()` returns `SingBoxLx` for every XHTTP transport. Xray still answers for
+  `xtls-rprx-vision-udp443` and for the three ClientHello names lx cannot express; those outrank the
+  transport, so a node carrying both keeps Xray.
+- `sidecar::lx::render` is the stock sing-box outbound builder with the XHTTP arm enabled, wrapped in
+  a loopback SOCKS listener. `SidecarJob::Lx` names `sing-box-lx`, is admitted on its listener like
+  the Xray AUX, and carries the same `detour` + `chain-hop` pair in chain mode.
+- The stored backend is the engine (`ADR-0213`); schema 26 is the data repair for rows that cannot
+  run. On the live copy it moved **281** rows and left **745** working XHTTP rows on Xray.
+- Live proof: a no-TLS VLESS/XHTTP node served by **Xray 26.10.31** measured through the product's own
+  `lx` renderer, sidecar, synthetic SOCKS bridge and tester — **available, 244 ms, no error**. The
+  same config through a local `chain-in` answered **204**. `sing-box-lx check` accepts the rendered
+  sidecar config; `xray run -test` refuses the equivalent client outbound.
+- The WARP transports were assessed for the same move and are **not** part of this iteration; the
+  mapping and live comparison are in the iteration-79 working document §4.
 
 ## Alternatives considered
 

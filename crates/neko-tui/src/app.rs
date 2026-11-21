@@ -7900,6 +7900,7 @@ mod connect_intent_tests {
             search_key: Arc::from("node"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 
@@ -7990,6 +7991,7 @@ mod chain_intercept_tests {
             search_key: Arc::from("key"),
             update_rev: 1,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 
@@ -9309,6 +9311,7 @@ mod raw_tier_tests {
                     version: "1.14.3".to_owned(),
                     capabilities: SingBoxCapabilities::default(),
                 },
+                None,
                 None,
                 ZapretEngineResolver::new(self.root.join("install"), false),
                 ZapretPlacement::Embed,

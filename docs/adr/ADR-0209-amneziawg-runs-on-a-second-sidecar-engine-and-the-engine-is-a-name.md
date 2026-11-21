@@ -63,9 +63,10 @@ so nothing else in the pipeline has to learn the protocol. Migration `0025` wide
 row: no existing node names the new engine, and an older build reading the same database still
 understands every value it meets.
 
-The badge follows the engine: `protocol_badge` appends `l` for `SingBoxLx`, which makes an
-AmneziaWG node read **`AWGl`**. The rule is "the suffix names the engine", not "the suffix names
-WireGuard": a future non-WG lx node reads `…l` for the same reason.
+The badge follows the engine: `protocol_badge` appends `lx` for `SingBoxLx`, which makes an
+AmneziaWG node read **`AWGlx`**. The rule is "the suffix names the engine", not "the suffix names
+WireGuard": a future non-WG lx node reads `…lx` for the same reason. (The suffix was the single
+letter `l` when this ADR was written; iteration 79 renamed it to `lx` — see the addendum below.)
 
 **3. Obfuscation is stored verbatim.** `WgRange` keeps "a number or an inclusive `min-max` range" as
 a validated canonical string (`"3-7"` has no numeric equivalent, and dropping half of it would be a
@@ -123,7 +124,7 @@ machine that fetched it with `just upstreams` runs it without being told.
 
 ## Consequences
 
-- An AmneziaWG `.conf` imports as a node, shows `AWGl`, connects, and can be measured. Both the
+- An AmneziaWG `.conf` imports as a node, shows `AWGlx`, connects, and can be measured. Both the
   `.conf` grammar and the AmneziaVPN `vpn://` last-config path reach the same `ServerSpec::Awg`.
 - The product ships **three** external engines. That is a real cost: three pins, three binaries in
   the archive, three "not found" messages. It is accepted only because the two established engines
@@ -153,3 +154,30 @@ machine that fetched it with `just upstreams` runs it without being told.
 - **Build lx from source at install time.** Rejected for the same reason `ADR-0031` gives: the
   release bundles a pinned binary whose digest is checked, and a source build would need a Go
   toolchain on every user's machine.
+
+## Addendum (iteration 79): the suffix is `lx`, and WARP's labels are exempt
+
+Two clarifications from the badge work of iteration 79 (`ADR-0213`, `ADR-0214`). They change the
+spelling of a badge and make the rule explicit; they do not change which engine runs a node.
+
+**1. `lx`, not `l`.** The maintainer's request was that a row on the lx build ends with the engine's
+name, as a row on Xray ends with `x`. The suffix is therefore the two letters `lx`: an AmneziaWG node
+reads **`AWGlx`**, an ordinary XHTTP node on the fork reads **`VLESSlx`**, and the warning mark of
+`ADR-0214` comes last — `VLESSlx!`. The protocol column is nine cells wide, which is exactly
+`TROJANlx!`.
+
+**2. The suffix is the *stored* backend, so it changes only when the stored value does.** This is
+the rule `ADR-0213` makes possible: the badge is not a fresh classification of the URI. A row that
+migration 26 moved from `xray` to `sing_box_lx` reads `lx` from the next list load; a row Xray can
+still render keeps `x` even though the classifier now sends a new import of the same URI to lx. The
+badge, the log line and the process therefore agree on one field, and a legacy database is repaired
+once — by the migration — rather than reinterpreted at render time.
+
+**3. WARP's labels are not protocols, so they are not suffixed.** `Wgx`, `Mx` and the read-only
+legacy `Mu` (`ADR-0203`) are the product's names for **WireGuard through the Xray sidecar** and
+**MASQUE through the Xray sidecar**: each label is already the pair "protocol + the one engine that
+runs it". `SidecarJob::Warp` selects Xray by construction, and their `required_backend` is `SingBox`
+only because no sidecar is selected from that field — so the stored value must never relabel them.
+Appending the suffix would either print `WGxx` or claim an `lx` WARP path this build does not have;
+the badge function leaves the three labels alone and the test pins both cases. `AWG` is the
+counter-example: it names a protocol, its engine really is lx, and it becomes `AWGlx`.

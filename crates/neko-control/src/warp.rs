@@ -837,7 +837,10 @@ impl Actor {
         // `AmneziaWG` is different and keeps the probe: there the sidecar **is** the tunnel, the
         // process hands us its endpoint, and "started but carries nothing" is a fact about this
         // machine's rendering rather than about a remote node.
-        if matches!(job, SidecarJob::Xray(_)) {
+        //
+        // An ordinary lx node (`ADR-0212`) is the same kind of process as the Xray AUX: a proxy to a
+        // remote node, not a tunnel this machine owns, so it is admitted on its listener too.
+        if matches!(job, SidecarJob::Xray(_) | SidecarJob::Lx(_)) {
             self.running.insert(
                 key.to_owned(),
                 Live {
@@ -1819,22 +1822,31 @@ fn endpoint_address(raw: &str) -> Option<String> {
 /// node whose registration advertised no ports leaves `endpoint_ports` empty, and
 /// [`neko_runtime::warp::profile::attempts_for`] falls back to `REGISTERED_ENDPOINT_PORTS`, which is
 /// where that default lives now instead of being written into the account on the way past.
-/// The sidecar job a node needs, if any (`ADR-0209`, `ADR-0210`).
+/// The sidecar job a node needs, if any (`ADR-0209`, `ADR-0210`, `ADR-0212`).
 ///
 /// This is the **one** place a spec is classified into a sidecar:
 ///
 /// * a WARP transport (`WGx`/`Mx`/`Mu`) — the plan dials a loopback SOCKS listener, never the peer;
 /// * an `AmneziaWG` node — stock sing-box and Xray both cannot render it, so the lx sidecar carries it;
-/// * an ordinary node that needs Xray **and is not the Primary** — the Primary's Xray is started by
-///   the coordinator, and a second process for it would be a second tunnel.
+/// * an ordinary node whose **stored** backend needs an engine **and is not the Primary on Xray** —
+///   the Primary's Xray is started by the coordinator, and a second process for it would be a second
+///   tunnel. A Primary on `sing-box-lx` is a sidecar like AWG, because the coordinator has no lx
+///   slot.
+///
+/// `stored_backend` is the row's `runtime_backend`, not `spec.required_backend()`. The two agree for
+/// a fresh import; they deliberately differ for a compatibility row, and the stored value is the
+/// contract (`ADR-0213`): an XHTTP row imported before iteration 79 keeps the Xray engine that already
+/// works for it until the migration can prove Xray cannot render it.
 ///
 /// `None` means the node is compiled straight into the plan's own sing-box config, which is every
 /// ordinary protocol and remains the default.
 #[must_use]
 pub fn sidecar_job_for(
     spec: &neko_domain::ServerSpec,
+    stored_backend: neko_domain::RequiredBackend,
     is_primary: bool,
 ) -> Option<neko_runtime::sidecar::SidecarJob> {
+    use neko_domain::RequiredBackend;
     use neko_runtime::sidecar::SidecarJob;
     match spec {
         neko_domain::ServerSpec::Wgx(_)
@@ -1843,10 +1855,11 @@ pub fn sidecar_job_for(
             secrets_from_spec(spec).map(|secrets| SidecarJob::Warp(Box::new(secrets)))
         }
         neko_domain::ServerSpec::Awg(node) => Some(SidecarJob::Awg(node.clone())),
-        _ if !is_primary && spec.required_backend() == neko_domain::RequiredBackend::Xray => {
-            Some(SidecarJob::Xray(Box::new(spec.clone())))
-        }
-        _ => None,
+        _ => match stored_backend {
+            RequiredBackend::SingBoxLx => Some(SidecarJob::Lx(Box::new(spec.clone()))),
+            RequiredBackend::Xray if !is_primary => Some(SidecarJob::Xray(Box::new(spec.clone()))),
+            RequiredBackend::Xray | RequiredBackend::SingBox => None,
+        },
     }
 }
 
@@ -2193,11 +2206,14 @@ mod spec_key_tests {
         })
     }
 
-    /// The job names the engine; the caller does not. AWG needs lx even as a Primary, an Xray-only
-    /// node is a sidecar only as an AUX (the Primary keeps its coordinator-managed Xray), and a
-    /// stock node is compiled into the plan instead of starting a process (`ADR-0209`, `ADR-0210`).
+    /// The stored engine is the one the job names, and the caller does not choose it. AWG needs lx
+    /// even as a Primary; an Xray-only **AUX** is a sidecar while a Primary on Xray keeps the
+    /// coordinator-managed engine; an XHTTP row whose stored engine is the fork is an lx sidecar even
+    /// as a Primary; and a stock node is compiled into the plan instead of starting a process
+    /// (`ADR-0209`, `ADR-0210`, `ADR-0212`, `ADR-0213`).
     #[test]
-    fn a_sidecar_job_names_the_engine_and_the_primary_keeps_its_xray() {
+    fn a_sidecar_job_names_the_stored_engine_and_the_primary_keeps_its_xray() {
+        use neko_domain::RequiredBackend;
         let conf = "\
 [Interface]
 PrivateKey = <placeholder>
@@ -2217,7 +2233,8 @@ Endpoint = 198.51.100.9:37330
             panic!("S1 is set, so this is not vanilla WireGuard");
         };
         let awg = neko_domain::ServerSpec::Awg(Box::new(import.into_spec(source())));
-        let job = sidecar_job_for(&awg, true).expect("AWG needs a sidecar");
+        let job =
+            sidecar_job_for(&awg, RequiredBackend::SingBoxLx, true).expect("AWG needs a sidecar");
         assert!(matches!(job, neko_runtime::sidecar::SidecarJob::Awg(_)));
         assert_eq!(job.engine(), neko_domain::SidecarEngineKind::SingBoxLx);
 
@@ -2226,17 +2243,29 @@ Endpoint = 198.51.100.9:37330
             host: None,
             mode: neko_domain::XhttpMode::Auto,
         });
-        let job = sidecar_job_for(&xhttp, false).expect("an Xray AUX is a sidecar");
+        // New imports classify as lx, and a Primary on lx is a sidecar like AWG.
+        let job = sidecar_job_for(&xhttp, xhttp.required_backend(), false)
+            .expect("an XHTTP node needs the fork");
+        assert!(matches!(job, neko_runtime::sidecar::SidecarJob::Lx(_)));
+        assert_eq!(job.engine(), neko_domain::SidecarEngineKind::SingBoxLx);
+        let job = sidecar_job_for(&xhttp, RequiredBackend::SingBoxLx, true)
+            .expect("a Primary on lx is a sidecar too");
+        assert!(matches!(job, neko_runtime::sidecar::SidecarJob::Lx(_)));
+
+        // A compatibility row stored on Xray stays there: it is an AUX sidecar, and the Primary
+        // keeps the coordinator-managed Xray.
+        let job = sidecar_job_for(&xhttp, RequiredBackend::Xray, false)
+            .expect("an Xray AUX is a sidecar");
         assert!(matches!(job, neko_runtime::sidecar::SidecarJob::Xray(_)));
         assert_eq!(job.engine(), neko_domain::SidecarEngineKind::Xray);
         assert!(
-            sidecar_job_for(&xhttp, true).is_none(),
+            sidecar_job_for(&xhttp, RequiredBackend::Xray, true).is_none(),
             "the Primary keeps the coordinator-managed Xray"
         );
 
         let stock = vless_with(neko_domain::Transport::Tcp);
         assert!(
-            sidecar_job_for(&stock, false).is_none(),
+            sidecar_job_for(&stock, stock.required_backend(), false).is_none(),
             "a stock node is compiled into the plan"
         );
     }

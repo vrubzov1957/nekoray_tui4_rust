@@ -74,6 +74,7 @@ impl TempRoot {
                 capabilities: SingBoxCapabilities::default(),
             },
             None,
+            None,
             ZapretEngineResolver::new(self.root.join("install"), false),
             ZapretPlacement::Embed,
             RuntimeOwner::EmbeddedTui,

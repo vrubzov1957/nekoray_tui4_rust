@@ -47,7 +47,8 @@ use neko_platform::{AppConfig, AppPaths, OwnerLock, owner_lock::OwnerKind};
 #[cfg(feature = "warp")]
 #[allow(deprecated)]
 use neko_runtime::{
-    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
+    RuntimeManager, SidecarResolver, SingBoxResolver, XrayResolver, ZapretEngineResolver,
+    ZapretPlacement,
     zapret::tester::{HttpsProbe, ZapretTestConfig, ZapretTestReport},
 };
 use neko_store::DbHandle;
@@ -1037,10 +1038,17 @@ fn session(
     }
     .resolve_optional(cfg)
     .unwrap_or(None);
+    let sing_box_lx = SidecarResolver {
+        install_root: root.to_path_buf(),
+        release_mode: false,
+    }
+    .resolve_optional(neko_domain::SidecarEngineKind::SingBoxLx, cfg)
+    .unwrap_or(None);
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing,
         xray,
+        sing_box_lx,
         ZapretEngineResolver {
             install_root: root.to_path_buf(),
             release_mode: false,

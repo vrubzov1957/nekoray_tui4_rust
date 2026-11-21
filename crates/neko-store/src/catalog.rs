@@ -19,6 +19,9 @@ impl StoredServer {
     ) -> Self {
         let endpoint = draft.spec.endpoint().clone();
         let protocol = draft.spec.protocol();
+        // Derived before the spec moves into the row: the table's `!` mark and the stored engine both
+        // describe the spec, and both are read without it (`ADR-0209`, `ADR-0214`).
+        let unencrypted = !draft.spec.is_encrypted();
         let name = if draft.name.trim().is_empty() {
             "noname".to_owned()
         } else {
@@ -52,6 +55,7 @@ impl StoredServer {
                 search_key: search_key.into(),
                 update_rev: 1,
                 measured_via_chain: false,
+                unencrypted,
             },
             spec: draft.spec,
             compatibility: draft.compatibility,

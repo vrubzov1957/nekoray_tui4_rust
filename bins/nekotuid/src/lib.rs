@@ -13,7 +13,7 @@
 use anyhow::{Context, Result};
 use neko_api::ApiServer;
 use neko_control::{AppService, AppServiceConfig};
-use neko_domain::{BackendMode, InstanceId, RuntimeOwner};
+use neko_domain::{BackendMode, InstanceId, RuntimeOwner, SidecarEngineKind};
 use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
@@ -24,7 +24,8 @@ use neko_platform::{
 #[cfg(feature = "warp")]
 #[allow(deprecated)]
 use neko_runtime::{
-    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
+    RuntimeManager, SidecarResolver, SingBoxResolver, XrayResolver, ZapretEngineResolver,
+    ZapretPlacement,
 };
 use neko_store::DbHandle;
 use serde::Serialize;
@@ -131,10 +132,23 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             None
         }
     };
+    let sing_box_lx = match (SidecarResolver {
+        install_root: install_root(),
+        release_mode: false,
+    })
+    .resolve_optional(SidecarEngineKind::SingBoxLx, &cfg)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(message=%error.message, detail=?error.detail, "sing-box-lx backend is unavailable");
+            None
+        }
+    };
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        sing_box_lx,
         // The raw-tier engine is resolved lazily by the coordinator, on the first `ZapretApply`, so
         // an installation without zapret pays nothing at startup and gains no new startup failure
         // mode. Only the *search* is deferred: it is the one step that must not repeat per apply.

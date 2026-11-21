@@ -1,0 +1,17 @@
+-- 0026 — the XHTTP engine repair (`ADR-0212`, `ADR-0213`).
+--
+-- This step has no SQL to run. `0025` already widened `servers.runtime_backend` to admit
+-- `sing_box_lx`; what 0026 changes is which value a row carries, and the decision reads
+-- `spec_json` and the engine-capability predicate, not a column. The work therefore lives in
+-- `apply_xhttp_backend_migration` in `src/migrations.rs`, which walks the rows, records this
+-- version, and is idempotent.
+--
+-- The file exists so the schema version and a step file cannot drift apart: `verify-static.py`'s
+-- `schema_step_is_current` requires every `CURRENT_SCHEMA_VERSION` to have a `NNNN_*.sql` and a
+-- registered `MIGRATION_n`, and a data-only step is no reason to weaken that invariant.
+--
+-- What it moves, and only this:
+--   stored `sing_box` + classifier `sing_box_lx`   -> `sing_box_lx`
+--   stored `xray`     + Xray cannot render the spec -> the classifier's answer
+--
+-- A working row keeps its engine and its badge.

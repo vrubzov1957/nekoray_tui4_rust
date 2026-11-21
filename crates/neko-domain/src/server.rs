@@ -37,7 +37,7 @@ pub enum ProtocolKind {
     /// `AmneziaWG` 2.0/3.x, built by the `sing-box-lx` sidecar (`ADR-0209`).
     ///
     /// `WireGuard` plus packet reshaping; a plain `wireguard` outbound cannot carry it. The badge is
-    /// `AWGl` — the protocol name plus the engine suffix the product uses for the lx binary.
+    /// `AWGlx` — the protocol name plus the engine suffix the product uses for the lx binary.
     Awg,
     /// Cloudflare WARP over MASQUE, rendered by the `xray` sidecar since `ADR-0203`.
     ///
@@ -148,6 +148,16 @@ pub struct ServerSummary {
     /// column existed readable, and the migration's `DEFAULT 0` is the same answer on the SQL side.
     #[serde(default)]
     pub measured_via_chain: bool,
+    /// Whether the node's own configuration has **no encryption layer at all** (`ADR-0214`).
+    ///
+    /// The table marks such a row with `!` so a user can see at a glance that the traffic is not
+    /// protected: plain VLESS, a bare SOCKS proxy, a VMess/Shadowsocks outbound with its crypto
+    /// switched off. It is a derived bit, stored beside `required_backend` for the same reason the
+    /// engine is: the table never sees the spec, and the compact summary query must not start
+    /// carrying it (`DB-perf` §"summary columns"). `false` is the default so an old snapshot shows no
+    /// warning it cannot justify.
+    #[serde(default)]
+    pub unencrypted: bool,
 }
 
 impl ServerSummary {
@@ -823,9 +833,13 @@ impl ServerSpec {
             fp == "unsafe" || fp == "randomizednoalpn" || fp.starts_with("hello")
         }
 
-        // XHTTP is a Project X transport with no stock sing-box equivalent, so any protocol that
-        // carries it must run through the auxiliary Xray sidecar (ADR-0015 decision 10).
-        fn transport_requires_xray(transport: &Transport) -> bool {
+        // XHTTP is a Project X transport with no stock sing-box equivalent. It used to select the
+        // auxiliary Xray sidecar (`ADR-0015` decision 10); since `ADR-0212` it selects the
+        // `sing-box-lx` sidecar instead, because Xray 26 refuses the one shape the catalogues are
+        // full of — VLESS without TLS — and lx accepts every mode over TLS, REALITY and h2c. Xray
+        // now answers only for the features lx cannot express (it has no `unsafe`,
+        // `randomizednoalpn` or `hello*` ClientHello).
+        fn transport_is_xhttp(transport: &Transport) -> bool {
             matches!(transport, Transport::Xhttp { .. })
         }
 
@@ -842,10 +856,9 @@ impl ServerSpec {
                     .as_deref()
                     .is_some_and(|flow| flow.trim().eq_ignore_ascii_case("xtls-rprx-vision-udp443"))
                     || tls_requires_xray(&v.tls)
-                    || transport_requires_xray(&v.transport)
             }
-            Self::Vmess(v) => tls_requires_xray(&v.tls) || transport_requires_xray(&v.transport),
-            Self::Trojan(v) => tls_requires_xray(&v.tls) || transport_requires_xray(&v.transport),
+            Self::Vmess(v) => tls_requires_xray(&v.tls),
+            Self::Trojan(v) => tls_requires_xray(&v.tls),
             // Keep ordinary Hysteria2 on sing-box, matching the Go reference. Xray becomes
             // necessary for HY2 only when backend-specific canonical semantics (notably a valid
             // FinalMask) are preserved by the domain model. Routing every HY2 node through Xray
@@ -881,9 +894,89 @@ impl ServerSpec {
             | Self::Mx(_)
             | Self::Mu(_) => false,
         } {
-            RequiredBackend::Xray
-        } else {
-            RequiredBackend::SingBox
+            return RequiredBackend::Xray;
+        }
+        // XHTTP on lx, after the Xray-only features above have had their say (`ADR-0212`): a
+        // `vision-udp443` or `unsafe` node keeps Xray whatever its transport, and every other XHTTP
+        // node gets the engine that can actually start it.
+        let carries_xhttp = match self {
+            Self::Vless(v) => transport_is_xhttp(&v.transport),
+            Self::Vmess(v) => transport_is_xhttp(&v.transport),
+            Self::Trojan(v) => transport_is_xhttp(&v.transport),
+            _ => false,
+        };
+        if carries_xhttp {
+            return RequiredBackend::SingBoxLx;
+        }
+        RequiredBackend::SingBox
+    }
+
+    /// Whether the pinned Xray can start this node at all.
+    ///
+    /// This is the migration predicate, not the classifier: a row whose **stored** engine is
+    /// [`RequiredBackend::Xray`] is only moved when this answers `false`. The single measured refusal
+    /// of Xray 26.10.31 is VLESS without TLS or another encryption layer —
+    ///
+    /// ```text
+    /// vless without TLS or other encryption is prohibited unless the server address is a private
+    /// IP or domain
+    /// ```
+    ///
+    /// — reproduced with `xray run -test` on a minimal outbound (`tmp/iter79/x1.json`), while the same
+    /// config on VMess validates. It is an engine property, so it holds for every transport: the
+    /// no-TLS VLESS rows in the live catalogue are XHTTP, but a no-TLS `tcp`/`ws` VLESS row written by
+    /// an older build would fail the same way, and this predicate catches both.
+    #[must_use]
+    pub fn xray_can_render(&self) -> bool {
+        match self {
+            Self::Vless(v) => v.tls.mode != TlsMode::Disabled,
+            _ => true,
+        }
+    }
+
+    /// Whether the outbound has **no encryption of any kind** (`ADR-0214`).
+    ///
+    /// This is the question the table's `!` mark answers, so it is deliberately about the wire, not
+    /// about authentication: a SOCKS username/password proves who is dialling and protects nothing.
+    /// The answer is `false` (the row is marked) for:
+    ///
+    /// * **VLESS without TLS/REALITY.** VLESS itself has no encryption; the pinned model keeps no
+    ///   `encryption` field, so no TLS means the payload is plain once it leaves the transport.
+    /// * **SOCKS, always.** The model has no TLS layer for it, and SOCKS5 auth is cleartext.
+    /// * **VMess with `security = none`/`zero` and no TLS.** Its header is authenticated but the
+    ///   payload is not encrypted, which is exactly the "no encryption at all" case.
+    /// * **Shadowsocks with method `none` and no TLS.** The AEAD is the encryption; `none` removes it.
+    /// * **Trojan/Hysteria2/TUIC/Naive/AnyTLS with TLS disabled.** None of them has a second cipher;
+    ///   such a row is also one the engine will refuse, but the badge should not claim protection.
+    ///
+    /// WireGuard/AmneziaWG (Noise), MASQUE (TLS), Shadowsocks' AEAD and VMess's default crypto are
+    /// encrypted by construction, so they never carry the mark.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        fn tls(tls: &TlsOptions) -> bool {
+            tls.mode != TlsMode::Disabled
+        }
+        match self {
+            Self::Vless(v) => tls(&v.tls),
+            Self::Vmess(v) => {
+                let security = v
+                    .security
+                    .as_deref()
+                    .unwrap_or("auto")
+                    .trim()
+                    .to_ascii_lowercase();
+                tls(&v.tls) || !matches!(security.as_str(), "none" | "zero")
+            }
+            Self::Shadowsocks(v) => !v.method.trim().eq_ignore_ascii_case("none"),
+            Self::Trojan(v) => tls(&v.tls),
+            Self::Hysteria2(v) => tls(&v.tls),
+            Self::Tuic(v) => tls(&v.tls),
+            Self::Naive(v) => tls(&v.tls),
+            Self::AnyTls(v) => tls(&v.tls),
+            // A SOCKS row has no TLS layer in the model, and its auth is cleartext; a WARP tunnel is
+            // Noise (WireGuard) or TLS (MASQUE) by construction.
+            Self::Socks(_) => false,
+            Self::Wgx(_) | Self::Awg(_) | Self::Mx(_) | Self::Mu(_) => true,
         }
     }
 
@@ -1011,8 +1104,9 @@ mod test_status_tests {
         vless.flow = Some("xtls-rprx-vision-udp443".into());
         assert_eq!(xray.required_backend(), RequiredBackend::Xray);
 
-        // XHTTP has no stock sing-box equivalent, so it must classify onto the Xray sidecar even
-        // with an otherwise ordinary TLS/flow configuration.
+        // XHTTP has no stock sing-box equivalent. Since `ADR-0212` it selects `sing-box-lx`, which
+        // renders every mode over TLS, REALITY and h2c — the engine that can start the no-TLS rows
+        // Xray 26 refuses.
         let mut xhttp = ordinary.clone();
         let ServerSpec::Vless(vless) = &mut xhttp else {
             unreachable!()
@@ -1022,7 +1116,7 @@ mod test_status_tests {
             host: None,
             mode: XhttpMode::Auto,
         };
-        assert_eq!(xhttp.required_backend(), RequiredBackend::Xray);
+        assert_eq!(xhttp.required_backend(), RequiredBackend::SingBoxLx);
         // The classifier keys off the transport, not off the protocol, so a VMess or Trojan node
         // carrying XHTTP is routed the same way.
         let vmess_xhttp = ServerSpec::Vmess(VmessSpec {
@@ -1044,7 +1138,22 @@ mod test_status_tests {
             },
             source: source(),
         });
-        assert_eq!(vmess_xhttp.required_backend(), RequiredBackend::Xray);
+        assert_eq!(vmess_xhttp.required_backend(), RequiredBackend::SingBoxLx);
+
+        // An Xray-only feature outranks the transport: lx has no `vision-udp443` flow and no
+        // `unsafe` ClientHello, so those rows keep Xray even when they also carry XHTTP.
+        let mut vision = xhttp.clone();
+        let ServerSpec::Vless(vless) = &mut vision else {
+            unreachable!()
+        };
+        vless.flow = Some("xtls-rprx-vision-udp443".into());
+        assert_eq!(vision.required_backend(), RequiredBackend::Xray);
+        let mut unsafe_hello = xhttp.clone();
+        let ServerSpec::Vless(vless) = &mut unsafe_hello else {
+            unreachable!()
+        };
+        vless.tls.utls_fingerprint = Some("unsafe".into());
+        assert_eq!(unsafe_hello.required_backend(), RequiredBackend::Xray);
 
         // The `chacha20-poly1305` spelling is the `-ietf-` AEAD under Xray's name for it, so a
         // Shadowsocks node never needs the Xray sidecar (`ADR-0210`).
@@ -1084,6 +1193,59 @@ mod test_status_tests {
         });
         assert_eq!(plain_hy2.required_backend(), RequiredBackend::SingBox);
     }
+
+    /// The migration predicate is the engine's own refusal, not a second classifier (`ADR-0213`).
+    ///
+    /// Xray 26.10.31 refuses a VLESS outbound with no TLS layer; the same shape on VMess validates.
+    /// A row's stored engine only changes when this answers `false`.
+    #[test]
+    fn xray_can_render_refuses_only_the_measured_vless_no_tls_case() {
+        let vless = |mode: TlsMode| {
+            ServerSpec::Vless(VlessSpec {
+                endpoint: Endpoint {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
+                flow: None,
+                transport: Transport::Xhttp {
+                    path: "/".into(),
+                    host: None,
+                    mode: XhttpMode::Auto,
+                },
+                tls: TlsOptions {
+                    mode,
+                    ..TlsOptions::default()
+                },
+                packet_encoding: None,
+                source: source(),
+            })
+        };
+        assert!(!vless(TlsMode::Disabled).xray_can_render());
+        assert!(vless(TlsMode::Tls).xray_can_render());
+        assert!(vless(TlsMode::Reality).xray_can_render());
+
+        let vmess = ServerSpec::Vmess(VmessSpec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("00000000-0000-0000-0000-000000000002"),
+            alter_id: 0,
+            security: None,
+            transport: Transport::Xhttp {
+                path: "/".into(),
+                host: None,
+                mode: XhttpMode::Auto,
+            },
+            tls: TlsOptions::default(),
+            source: source(),
+        });
+        assert!(
+            vmess.xray_can_render(),
+            "VMess without TLS validates on Xray"
+        );
+    }
 }
 
 /// The WARP node kind (`ADR-0113`), pinned where the interface reads it.
@@ -1097,8 +1259,9 @@ mod test_status_tests {
 #[cfg(test)]
 mod warp_node_tests {
     use super::{
-        Endpoint, ImportFormat, MasqueWarpSpec, ProtocolKind, RequiredBackend, ServerSpec,
-        SocksSpec, SocksVersion, SourceKind, SourceMeta, WgWarpSpec,
+        Endpoint, ImportFormat, MasqueWarpSpec, ProtocolKind, RequiredBackend, SecretString,
+        ServerSpec, ShadowsocksSpec, SocksSpec, SocksVersion, SourceKind, SourceMeta, TlsMode,
+        TlsOptions, Transport, VlessSpec, VmessSpec, WgWarpSpec,
     };
     use crate::WarpDecoy;
     use crate::warp_node::{MasqueAccount, WgAccount};
@@ -1238,7 +1401,91 @@ mod warp_node_tests {
         }
     }
 
-    /// The wire round trip, which is the shape the store's `spec_json` column is.
+    /// The table's `!` mark answers one question — is there any encryption at all — and it must not
+    /// mistake authentication, a protocol's AEAD or a tunnel's Noise handshake for a TLS layer
+    /// (`ADR-0214`).
+    #[test]
+    fn only_a_node_with_no_encryption_is_marked() {
+        let vless = |mode: TlsMode| {
+            ServerSpec::Vless(VlessSpec {
+                endpoint: Endpoint {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
+                flow: None,
+                transport: Transport::Tcp,
+                tls: TlsOptions {
+                    mode,
+                    ..TlsOptions::default()
+                },
+                packet_encoding: None,
+                source: source(),
+            })
+        };
+        assert!(!vless(TlsMode::Disabled).is_encrypted(), "plain VLESS");
+        assert!(vless(TlsMode::Tls).is_encrypted());
+        assert!(vless(TlsMode::Reality).is_encrypted());
+
+        let vmess = |security: Option<&str>, mode: TlsMode| {
+            ServerSpec::Vmess(VmessSpec {
+                endpoint: Endpoint {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                uuid: SecretString::new("00000000-0000-0000-0000-000000000002"),
+                alter_id: 0,
+                security: security.map(str::to_owned),
+                transport: Transport::Tcp,
+                tls: TlsOptions {
+                    mode,
+                    ..TlsOptions::default()
+                },
+                source: source(),
+            })
+        };
+        assert!(vmess(None, TlsMode::Disabled).is_encrypted(), "VMess auto");
+        assert!(!vmess(Some("none"), TlsMode::Disabled).is_encrypted());
+        assert!(vmess(Some("none"), TlsMode::Tls).is_encrypted());
+
+        let ss = |method: &str| {
+            ServerSpec::Shadowsocks(ShadowsocksSpec {
+                endpoint: Endpoint {
+                    host: "example.com".into(),
+                    port: 8388,
+                },
+                method: method.into(),
+                password: SecretString::new("secret"),
+                plugin: None,
+                plugin_opts: None,
+                source: source(),
+            })
+        };
+        assert!(ss("chacha20-poly1305").is_encrypted());
+        assert!(!ss("none").is_encrypted());
+
+        let socks = ServerSpec::Socks(SocksSpec {
+            endpoint: Endpoint {
+                host: "127.0.0.1".into(),
+                port: 1080,
+            },
+            version: SocksVersion::V5,
+            username: Some(SecretString::new("user")),
+            password: Some(SecretString::new("pass")),
+            source: source(),
+        });
+        assert!(!socks.is_encrypted(), "SOCKS auth is not encryption");
+
+        // A tunnel's own handshake is the encryption; it never carries the mark.
+        for spec in [
+            ServerSpec::Wgx(wg_node()),
+            ServerSpec::Mx(masque_node()),
+            ServerSpec::Mu(masque_node()),
+        ] {
+            assert!(spec.is_encrypted());
+        }
+    }
+
     ///
     /// Internally-tagged serde flattens **struct** variants only, so a new variant is worth a real
     /// serialization rather than a `matches!`: a variant that failed to serialize would compile,
@@ -1299,6 +1546,7 @@ mod server_patch_tests {
             search_key: Arc::from("node 127.0.0.1"),
             update_rev,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 

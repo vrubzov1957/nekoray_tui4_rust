@@ -13,6 +13,9 @@
 //! * **An AUX that needs Xray** (`ADR-0210`): a VLESS/XHTTP, `unsafe` uTLS or vision-udp443 node in
 //!   chain mode. Its renderer is `xray`'s own plan builder plus a `chain-hop` outbound, and its
 //!   lifecycle is the one this layer already implements.
+//! * **An ordinary node that needs `sing-box-lx`** (`ADR-0212`): an XHTTP node whose stored backend is
+//!   the fork, including the no-TLS VLESS shape Xray 26 refuses. Its renderer is the stock outbound
+//!   builder with the one lx-only transport enabled (`sidecar::lx`).
 //!
 //! # What is generic, and what is not
 //!
@@ -31,6 +34,7 @@
 //! entry, not a change to the actor, the port policy, the digest or the sweep (`ADR-0209`).
 
 pub mod awg;
+pub mod lx;
 pub mod process;
 pub mod resolver;
 
@@ -41,8 +45,8 @@ use crate::warp::profile::WarpSecrets;
 use crate::warp::spec::render_for;
 use neko_domain::{AwgSpec, ChainHop, ErrorCode, PublicError, ServerSpec, SidecarEngineKind};
 
-/// What one sidecar is carrying. The three answers are the three node kinds the product runs
-/// outside the plan's own binary.
+/// What one sidecar is carrying. The four answers are the node kinds the product runs outside the
+/// plan's own binary.
 ///
 /// The spec is carried **whole**, not as a rendered config: the actor re-renders when the chain
 /// `epoch` moves, and a renderer is a pure function of the spec, the port and the hop. That is what
@@ -55,9 +59,15 @@ pub enum SidecarJob {
     Awg(Box<AwgSpec>),
     /// An ordinary node that needs Xray, on `xray` (`ADR-0210`).
     ///
-    /// Only `required_backend() == Xray` specs are ever wrapped here; a stock sing-box node in the
-    /// plan is compiled in, not sidecarred.
+    /// Only a spec whose **stored** backend is `Xray` is ever wrapped here; a stock sing-box node in
+    /// the plan is compiled in, not sidecarred.
     Xray(Box<ServerSpec>),
+    /// An ordinary node that needs `sing-box-lx`, on `sing-box-lx` (`ADR-0212`).
+    ///
+    /// XHTTP is the transport that sends an ordinary node here: the plan's own binary has no XHTTP,
+    /// and Xray refuses the no-TLS VLESS shape 281 live rows carry. The renderer is the stock
+    /// outbound builder with that one transport enabled.
+    Lx(Box<ServerSpec>),
 }
 
 impl SidecarJob {
@@ -66,7 +76,7 @@ impl SidecarJob {
     pub const fn engine(&self) -> SidecarEngineKind {
         match self {
             Self::Warp(_) | Self::Xray(_) => SidecarEngineKind::Xray,
-            Self::Awg(_) => SidecarEngineKind::SingBoxLx,
+            Self::Awg(_) | Self::Lx(_) => SidecarEngineKind::SingBoxLx,
         }
     }
 
@@ -79,7 +89,7 @@ impl SidecarJob {
     pub fn requires_warp_probe(&self) -> bool {
         match self {
             Self::Warp(secrets) => secrets.requires_warp_probe(),
-            Self::Awg(_) | Self::Xray(_) => false,
+            Self::Awg(_) | Self::Xray(_) | Self::Lx(_) => false,
         }
     }
 
@@ -95,6 +105,10 @@ impl SidecarJob {
                 let endpoint = spec.endpoint();
                 format!("xray:{}:{}", endpoint.host, endpoint.port)
             }
+            Self::Lx(spec) => {
+                let endpoint = spec.endpoint();
+                format!("lx:{}:{}", endpoint.host, endpoint.port)
+            }
         }
     }
 
@@ -109,11 +123,12 @@ impl SidecarJob {
 /// Render `job` into the bytes and argv the engine is started with.
 ///
 /// WARP takes the attempt the actor is currently trying (its variant table is a measurement, not a
-/// property of the account); the other two jobs have exactly one way to be rendered, and an attempt
+/// property of the account); the other three jobs have exactly one way to be rendered, and an attempt
 /// is ignored — a caller that passes one is not wrong, it just has nothing to choose.
 ///
-/// `hop` is chain mode's route+epoch. All three renderers place it on the sidecar's own dial:
-/// `sockopt.dialerProxy` for Xray, a `detour` for lx (`ADR-0203`, `ADR-0209`, `ADR-0210`).
+/// `hop` is chain mode's route+epoch. Every renderer places it on the sidecar's own dial:
+/// `sockopt.dialerProxy` for Xray, a `detour` for lx (`ADR-0203`, `ADR-0209`, `ADR-0210`,
+/// `ADR-0212`).
 ///
 /// # Errors
 ///
@@ -140,6 +155,7 @@ pub fn render(
         (SidecarJob::Xray(spec), _) => {
             crate::sidecar::xray_aux_render(spec, port, config_path, hop)
         }
+        (SidecarJob::Lx(spec), _) => lx::render(spec, port, config_path, hop),
     }
 }
 
@@ -206,6 +222,33 @@ mod tests {
         assert_eq!(job.engine().as_str(), "sing-box-lx");
         assert!(!job.requires_warp_probe());
         assert_eq!(job.label(), "awg:198.51.100.9:37330");
+    }
+
+    /// An ordinary XHTTP node on the fork is an `lx:` process, and it is **not** a WARP node: it has
+    /// one rendering and no Cloudflare probe (`ADR-0212`).
+    #[test]
+    fn an_ordinary_lx_job_names_the_fork_and_needs_no_warp_probe() {
+        let spec = ServerSpec::Vless(neko_domain::VlessSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "cdn.example.com".into(),
+                port: 443,
+            },
+            uuid: neko_domain::SecretString::new("11111111-1111-4111-8111-111111111111"),
+            flow: None,
+            transport: neko_domain::Transport::Xhttp {
+                path: "/".into(),
+                host: None,
+                mode: neko_domain::XhttpMode::Auto,
+            },
+            tls: neko_domain::TlsOptions::default(),
+            packet_encoding: None,
+            source: source(),
+        });
+        let job = SidecarJob::Lx(Box::new(spec));
+        assert_eq!(job.engine(), SidecarEngineKind::SingBoxLx);
+        assert!(!job.requires_warp_probe());
+        assert!(!job.is_warp());
+        assert_eq!(job.label(), "lx:cdn.example.com:443");
     }
 
     /// A WARP job is the only one asked Cloudflare's question, and it must be asked for exactly the

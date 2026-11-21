@@ -3172,6 +3172,7 @@ impl AppService {
             .ensure_sidecar_for(
                 Some(row.id),
                 &stored.spec,
+                stored.summary.required_backend,
                 self.sidecar_hop_for_node(row.id),
                 false,
             )
@@ -3842,6 +3843,7 @@ impl AppService {
             .ensure_sidecar_for(
                 Some(server_id),
                 &stored.spec,
+                stored.summary.required_backend,
                 self.sidecar_hop_for_node(server_id),
                 false,
             )
@@ -4565,6 +4567,7 @@ impl AppService {
                 .ensure_sidecar_for(
                     Some(connection.server_id),
                     &stored.spec,
+                    stored.summary.required_backend,
                     if connection.primary {
                         None
                     } else {
@@ -6069,13 +6072,16 @@ impl AppService {
         &self,
         server_id: Option<ServerId>,
         spec: &ServerSpec,
+        stored_backend: neko_domain::RequiredBackend,
         hop: Option<ChainHop>,
         is_primary: bool,
     ) -> Result<Option<u16>, PublicError> {
         // One answer for every kind of node: a WARP transport, an AmneziaWG tunnel, or an ordinary
-        // node that needs Xray (`ADR-0209`, `ADR-0210`). The question is asked of the spec, because
-        // the spec is what the caller always has in hand.
-        let Some(job) = crate::warp::sidecar_job_for(spec, is_primary) else {
+        // node whose **stored** engine needs a sidecar (`ADR-0209`, `ADR-0210`, `ADR-0212`). The
+        // question is asked of the spec plus the stored backend, because the spec alone would
+        // silently re-engine a compatibility row written before the classifier changed
+        // (`ADR-0213`).
+        let Some(job) = crate::warp::sidecar_job_for(spec, stored_backend, is_primary) else {
             return Ok(None);
         };
         // The node's own TLS name, when it has one; the actor resolves the other three levels
@@ -6116,16 +6122,21 @@ impl AppService {
         hop: Option<ChainHop>,
         is_primary: bool,
     ) -> Result<(), PublicError> {
-        let spec = self
+        let stored = self
             .inner
             .db
             .get_server(server_id)
             .await?
-            .map(|stored| stored.spec)
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
-        self.ensure_sidecar_for(Some(server_id), &spec, hop, is_primary)
-            .await
-            .map(|_| ())
+        self.ensure_sidecar_for(
+            Some(server_id),
+            &stored.spec,
+            stored.summary.required_backend,
+            hop,
+            is_primary,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// The hop a sidecar carries while a chain is **applied** (`CD-04`).
@@ -8578,6 +8589,7 @@ mod tests {
             search_key: name.to_ascii_lowercase().into(),
             update_rev: 0,
             measured_via_chain: false,
+            unencrypted: false,
         }
     }
 

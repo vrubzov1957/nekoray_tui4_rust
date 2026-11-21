@@ -650,7 +650,7 @@ mod tests {
             "file"
         );
         // Shadowsocks, Trojan and Hysteria2 map; the xhttp node maps too, as a typed canonical
-        // transport that the classifier routes to the auxiliary Xray sidecar.
+        // transport that the classifier routes to the auxiliary `sing-box-lx` sidecar.
         assert_eq!(file_group.servers.len(), 4);
         let xhttp = file_group
             .servers
@@ -658,7 +658,7 @@ mod tests {
             .find(|server| server.summary.name.as_ref() == "xhttp-1")
             .expect("the xhttp node must survive the legacy restore");
         assert_eq!(xhttp.summary.address.as_ref(), "xhttp.example.com");
-        assert_eq!(xhttp.summary.required_backend, RequiredBackend::Xray);
+        assert_eq!(xhttp.summary.required_backend, RequiredBackend::SingBoxLx);
 
         let active = document
             .plan
