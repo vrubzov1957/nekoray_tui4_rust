@@ -35,6 +35,14 @@ pub struct ServerPatch {
     /// probe restoring a previous verdict must not erase the mark a real measurement left.
     #[serde(default)]
     pub measured_via_chain: Option<bool>,
+    /// The per-service degree a WARP node's own tunnel produced (`ADR-0215`).
+    ///
+    /// `None` is "this write is not a service measurement, leave the badge alone"; `Some(None)`
+    /// clears it. A cancelled or failed suite must write `None` here rather than an empty degree:
+    /// "not measured" and "nothing answered" are different claims and the table renders them
+    /// differently.
+    #[serde(default)]
+    pub test_degree: Option<Option<ZapretTestDegree>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

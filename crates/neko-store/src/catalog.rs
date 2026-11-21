@@ -56,6 +56,7 @@ impl StoredServer {
                 update_rev: 1,
                 measured_via_chain: false,
                 unencrypted,
+                test_degree: None,
             },
             spec: draft.spec,
             compatibility: draft.compatibility,

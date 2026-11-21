@@ -56,6 +56,44 @@ pub fn aux_matches_primary_text(chain_intent: bool) -> &'static str {
     }
 }
 
+/// Whether turning chain mode **off** also releases every AUX channel.
+///
+/// # This is a product decision, and it is not settled
+///
+/// Chain mode is a promise about *where traffic goes* (`R2`): an AUX that exists to run behind the
+/// hop has no business dialling out on its own the moment the hop is removed. Turning the mode off
+/// used to leave the AUX listeners running with no chain in their config, so they silently became
+/// direct channels — the exact outcome the mode exists to prevent, arrived at by *leaving* it.
+///
+/// The opposite reading is defensible: a user who disables the chain may still want the channels
+/// they had, now direct, rather than losing them. That is a decision for the product owner, not for
+/// the call site, so it lives here as a named constant. `true` (today) releases every non-Primary
+/// connection when chain mode is turned off; `false` keeps them and lets them come up independently.
+///
+/// The constant is read in exactly one place, [`connections_after_chain_off`], so flipping it is one
+/// edit and the two behaviours are pinned by the same test.
+pub const RELEASE_AUX_ON_CHAIN_OFF: bool = true;
+
+/// The connections that survive chain mode being turned off.
+///
+/// A pure function over the plan's member list rather than an expression at the call site, because
+/// the decision above is the kind that must be testable without a runtime, a database or a Key of
+/// its own. The Primary is kept in both readings: chain mode is a property of the *AUX* channels, and
+/// dropping the connection the user pressed `Enter` on would be a second, unasked-for action.
+#[must_use]
+pub fn connections_after_chain_off(
+    connections: Vec<neko_domain::RuntimeConnection>,
+) -> Vec<neko_domain::RuntimeConnection> {
+    if RELEASE_AUX_ON_CHAIN_OFF {
+        connections
+            .into_iter()
+            .filter(|connection| connection.primary)
+            .collect()
+    } else {
+        connections
+    }
+}
+
 /// Check every AUX member against [`chain_support`] (`CD-12`, `§5.2` step 1).
 ///
 /// `primary` is the spec of the node that would carry the chain, or `None` when no Primary is
@@ -445,5 +483,96 @@ mod tests {
                 assert!(!text.contains(term), "{term} reached the interface: {text}");
             }
         }
+    }
+
+    // ── turning chain mode off (RELEASE_AUX_ON_CHAIN_OFF) ───────────────────────────────────────
+
+    fn connection(server: neko_domain::ServerId, primary: bool) -> neko_domain::RuntimeConnection {
+        neko_domain::RuntimeConnection {
+            group_id: neko_domain::GroupId::new(),
+            server_id: server,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_port: Some(if primary { 2080 } else { 2081 }),
+            primary,
+            share_lan: false,
+        }
+    }
+
+    /// The constant is the whole policy, and its two readings are both pinned here so that flipping
+    /// it cannot silently change which connections survive.
+    ///
+    /// With `RELEASE_AUX_ON_CHAIN_OFF` true — today's value — chain mode off leaves exactly the
+    /// Primary: an AUX that existed to run behind the hop must not survive as a direct channel. The
+    /// Primary is kept in both readings, because chain mode is a statement about the AUX channels and
+    /// removing the connection the user chose would be a second action.
+    #[test]
+    fn chain_off_releases_every_aux_but_keeps_the_primary() {
+        let primary = neko_domain::ServerId::new();
+        let plan = vec![
+            connection(primary, true),
+            connection(neko_domain::ServerId::new(), false),
+            connection(neko_domain::ServerId::new(), false),
+        ];
+        let kept = connections_after_chain_off(plan);
+        if RELEASE_AUX_ON_CHAIN_OFF {
+            assert_eq!(kept.len(), 1, "only the Primary survives: {kept:?}");
+            assert!(kept[0].primary);
+            assert_eq!(kept[0].server_id, primary);
+        } else {
+            assert_eq!(
+                kept.len(),
+                3,
+                "the other reading keeps every channel: {kept:?}"
+            );
+        }
+    }
+
+    /// The boundary the release must not cross: an **AUX-only** plan has no member to keep, and the
+    /// function must say so rather than inventing one. The caller reads this emptiness as "nothing to
+    /// show", which is why `socks_enabled` is recomputed from the result.
+    #[test]
+    fn chain_off_over_an_aux_only_plan_releases_everything() {
+        let plan = vec![
+            connection(neko_domain::ServerId::new(), false),
+            connection(neko_domain::ServerId::new(), false),
+        ];
+        let kept = connections_after_chain_off(plan);
+        if RELEASE_AUX_ON_CHAIN_OFF {
+            assert!(
+                kept.is_empty(),
+                "an AUX-only plan has no Primary to keep: {kept:?}"
+            );
+        } else {
+            assert_eq!(kept.len(), 2);
+        }
+    }
+
+    /// The release reaches the TUN too, through the model's own rule rather than a second copy of it:
+    /// a TUN that exits through the released AUX has no channel left, so `normalize` takes it down.
+    /// The composition is asserted here because the call site relies on it without restating it.
+    #[test]
+    fn chain_off_takes_down_a_tun_that_exited_through_an_aux() {
+        if !RELEASE_AUX_ON_CHAIN_OFF {
+            return;
+        }
+        let mut aux = connection(neko_domain::ServerId::new(), false);
+        aux.socks_port = Some(2081);
+        let desired = neko_domain::DesiredRuntime {
+            generation: 1,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(2081),
+            connections: vec![connection(neko_domain::ServerId::new(), true), aux],
+            chain: None,
+        };
+        let mut next = desired;
+        next.connections = connections_after_chain_off(std::mem::take(&mut next.connections));
+        let normalized = next.normalize().expect("the Primary is still a connection");
+        assert!(
+            !normalized.tun_enabled,
+            "the TUN's channel was released, so the TUN comes down with it"
+        );
+        assert_eq!(normalized.tun_aux_port, None);
     }
 }

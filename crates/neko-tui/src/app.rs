@@ -7901,6 +7901,7 @@ mod connect_intent_tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 
@@ -7992,6 +7993,7 @@ mod chain_intercept_tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 

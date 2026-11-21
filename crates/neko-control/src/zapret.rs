@@ -1956,6 +1956,24 @@ impl ZapretService {
         Ok(snapshot)
     }
 
+    /// Measure what a **WARP node's own tunnel** carries, with the zapret tester's target set.
+    ///
+    /// This is not `test`: there is no strategy to enable, no engine to place and no verdict to
+    /// record. A WARP row's question is narrower — "does this endpoint reach Cloudflare, Google,
+    /// Discord and YouTube right now" — and the answer is the same degree the strategy table renders
+    /// (`ADR-0215`). The route is the caller's, because the caller is the one that started the
+    /// sidecar the probes must go through.
+    ///
+    /// `None` means the pass was cancelled or probed nothing, and must be written as "no
+    /// observation": [`neko_domain::ServerPatch::test_degree`]'s outer `None` is exactly that.
+    pub async fn service_suite(
+        &self,
+        route: ProbeRoute,
+        cancellation: &CancellationToken,
+    ) -> Option<ZapretTestDegree> {
+        self.tester.service_suite(route, cancellation).await
+    }
+
     /// Probe `selector`'s strategy against §9.4's endpoint set and record the outcome.
     ///
     /// `refresh` bypasses the rate-limit. Without it, a test inside

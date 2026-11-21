@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — iteration 80
+
+### A WARP row says what its tunnel carries
+
+- **The WARP group has a `svc` column.** It shows which services the row's **own tunnel** carried on
+  the last speed test, as letters: uppercase for a service that answered every endpoint, lowercase
+  for one that answered partly (`D+G+C+y`). It is measured through the node's WARP sidecar and runs
+  during <kbd>s</kbd>, not during latency — a latency sweep still costs one probe per row.
+- **It is the strategy tester's target set and classification.** `ZapretTester::service_suite` runs
+  one h1 pass over `MVP_TARGETS`, and `degree_from_probes` is the shared classifier, so a WARP badge
+  and a zapret badge cannot disagree. The strategy verdict, its cache, the h2 demotion pass and the
+  direct baseline are deliberately not part of it: a WARP node asks what its endpoint carries, not
+  whether a strategy works on this machine.
+- **The degree survives a restart.** Schema 28 adds the four `test_*` columns to `servers` — the same
+  shape `zapret_strategies` has used since migrations 6 and 13. `test_total = 0` is "never
+  measured", rendered as an empty cell, while a measured suite that answered nothing renders `0/9`.
+- **Only in the WARP group.** Ordinary groups keep the exact layout they had; the column is a fact
+  about the group the user is standing on.
+
+### Turning chain mode off releases its AUX channels
+
+- **The policy is one named constant.** `chain::RELEASE_AUX_ON_CHAIN_OFF = true` reads as: an AUX
+  channel that existed to run behind the hop must not survive the hop's removal as a silently direct
+  listener. The opposite reading — keep the channels and let them come up independently — is one edit
+  away and is documented beside the constant.
+- **The decision is a pure function.** `connections_after_chain_off` keeps only the Primary when the
+  constant is true and returns the plan untouched otherwise; both readings are pinned by the same
+  test. `set_chain(false)` applies it once, logs the number of released channels on the single
+  `chain.intent_changed` line, and recomputes `socks_enabled` from what is left.
+- **A TUN that exited through a released AUX comes down with it** through the model's existing
+  `normalize` rule, not through a second copy of it.
+
 ## Unreleased — iteration 79
 
 ### XHTTP has an engine that can start it

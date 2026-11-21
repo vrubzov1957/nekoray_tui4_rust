@@ -708,58 +708,76 @@ impl ZapretTestReport {
                 partial_groups: Vec::new(),
             };
         }
-        let mut groups: Vec<&str> = Vec::new();
-        for probe in &self.probes {
-            if !groups.contains(&probe.target.group) {
-                groups.push(probe.target.group);
+        degree_from_probes(&self.probes, &self.http2)
+    }
+}
+
+/// The per-service breakdown of one probe pass, from the probes alone.
+///
+/// Extracted from [`ZapretTestReport::degree`] because the same question is asked by a second
+/// consumer: a WARP node is measured with the same target set through its own tunnel, has no
+/// strategy verdict, no second pass and no baseline, and still has to render the same badge. A second
+/// copy of this classification would be a second answer to "which groups came back whole", and the
+/// two would drift the moment the target set changed — so the rule lives here, once, and both callers
+/// read it.
+///
+/// `second_pass` is the h2 pass a strategy report may carry. It can only ever **demote**: a group
+/// that answered every endpoint over h1 and lost one over h2 is not clear, because the browser speaks
+/// h2. An empty second pass means "not measured" and demotes nothing.
+#[must_use]
+pub fn degree_from_probes(probes: &[TargetProbe], second_pass: &[TargetProbe]) -> ZapretTestDegree {
+    let mut groups: Vec<&str> = Vec::new();
+    for probe in probes {
+        if !groups.contains(&probe.target.group) {
+            groups.push(probe.target.group);
+        }
+    }
+    let mut clear_groups: Vec<String> = Vec::new();
+    let mut partial_groups: Vec<String> = Vec::new();
+    for group in groups {
+        let answered = probes
+            .iter()
+            .filter(|probe| probe.target.group == group)
+            .filter(|probe| probe.outcome == ProbeOutcome::Answered)
+            .count();
+        let total = probes
+            .iter()
+            .filter(|probe| probe.target.group == group)
+            .count();
+        // The second pass, for this group. `total` is zero when it did not run, which is the
+        // "not measured" state and must not be read as a disagreement.
+        let second: Vec<&TargetProbe> = second_pass
+            .iter()
+            .filter(|probe| probe.target.group == group)
+            .collect();
+        let second_answered = second
+            .iter()
+            .filter(|probe| probe.outcome == ProbeOutcome::Answered)
+            .count();
+        let second_agrees = second.is_empty() || second_answered == second.len();
+        match (answered, total) {
+            // A group with no probe at all cannot happen — `groups` was built from the probes —
+            // so the arm is unreachable rather than defensive, and classifying it as neither
+            // clear nor partial is the only reading that invents nothing.
+            (0, _) => {}
+            // Clear means "answered in full **and** the extra measurement did not disagree".
+            (answered, total) if answered == total && second_agrees => {
+                clear_groups.push(group.to_owned());
             }
+            _ => partial_groups.push(group.to_owned()),
         }
-        let mut clear_groups: Vec<String> = Vec::new();
-        let mut partial_groups: Vec<String> = Vec::new();
-        for group in groups {
-            let answered = self
-                .probes
-                .iter()
-                .filter(|probe| probe.target.group == group)
-                .filter(|probe| probe.outcome == ProbeOutcome::Answered)
-                .count();
-            let total = self
-                .probes
-                .iter()
-                .filter(|probe| probe.target.group == group)
-                .count();
-            // The second pass, for this group. `total` is zero when it did not run, which is the
-            // "not measured" state and must not be read as a disagreement.
-            let second: Vec<&TargetProbe> = self
-                .http2
-                .iter()
-                .filter(|probe| probe.target.group == group)
-                .collect();
-            let second_answered = second
+    }
+    ZapretTestDegree {
+        answered: u32::try_from(
+            probes
                 .iter()
                 .filter(|probe| probe.outcome == ProbeOutcome::Answered)
-                .count();
-            let second_agrees = second.is_empty() || second_answered == second.len();
-            match (answered, total) {
-                // A group with no probe at all cannot happen — `groups` was built from the probes —
-                // so the arm is unreachable rather than defensive, and classifying it as neither
-                // clear nor partial is the only reading that invents nothing.
-                (0, _) => {}
-                // Clear means "answered in full **and** the extra measurement did not disagree".
-                // A group that answered every endpoint over h1 and lost one over h2 is not clear:
-                // the browser speaks h2, so that is the group the user's video breaks in.
-                (answered, total) if answered == total && second_agrees => {
-                    clear_groups.push(group.to_owned());
-                }
-                _ => partial_groups.push(group.to_owned()),
-            }
-        }
-        ZapretTestDegree {
-            answered: u32::try_from(self.answered()).unwrap_or(u32::MAX),
-            total: u32::try_from(self.probes.len()).unwrap_or(u32::MAX),
-            clear_groups,
-            partial_groups,
-        }
+                .count(),
+        )
+        .unwrap_or(u32::MAX),
+        total: u32::try_from(probes.len()).unwrap_or(u32::MAX),
+        clear_groups,
+        partial_groups,
     }
 }
 
@@ -1119,6 +1137,35 @@ impl<P: ZapretProbe> ZapretTester<P> {
             // constructor.
             reason,
         }
+    }
+
+    /// Run the service suite once through `route`, for a consumer that is **not** a strategy.
+    ///
+    /// The zapret tester asks "does this strategy unblock what the corpus exists for", and answers it
+    /// with a verdict, a cache, a rate limit and a second pass that can demote a group. A WARP node
+    /// asks a narrower question — "what does this endpoint carry right now" — and has no strategy
+    /// verdict to compute, no `ZapretStrategyId` to key a cache on and no baseline to compare against
+    /// (the tunnel *is* the path; there is no direct reference to subtract).
+    ///
+    /// So this runs exactly the h1 pass of the same target set over the same probe implementation and
+    /// returns the same degree a strategy report would. Nothing about it is cached: the answer is
+    /// about a live tunnel, and a WARP endpoint's routing can differ between two connections.
+    ///
+    /// `None` means no measurement happened — cancelled before or during the pass — and a caller must
+    /// read it as "no observation", not as "nothing answered": the two are different claims and only
+    /// the second belongs in a row.
+    pub async fn service_suite(
+        &self,
+        route: ProbeRoute,
+        cancellation: &CancellationToken,
+    ) -> Option<ZapretTestDegree> {
+        let probes = self
+            .probe_all(route, Negotiation::Http1, cancellation)
+            .await;
+        if probes.is_empty() || cancellation.is_cancelled() {
+            return None;
+        }
+        Some(degree_from_probes(&probes, &[]))
     }
 
     /// Measure the reference the control endpoints stand for, when it could change the verdict.
@@ -3086,6 +3133,63 @@ mod tests {
             "and retracting it from `clear` must move it to `partial`, not lose it"
         );
         assert_eq!(degree.ratio(), "8/9");
+    }
+
+    /// The service suite a WARP node is measured with: one h1 pass, on the caller's route, and the
+    /// same degree a strategy report would produce from the same probes.
+    ///
+    /// Three claims, and each is the reason the entry point exists rather than being a thin wrapper
+    /// around `test()`: it performs **no** strategy work (no cache, no reference, no second pass —
+    /// the call count and the recorded negotiations are the evidence), it measures **through the
+    /// route it was given** (a WARP node's whole point is that its traffic leaves by that endpoint),
+    /// and a cancelled run returns `None` instead of an empty `0/0` that a row could store as a
+    /// measurement.
+    #[tokio::test]
+    async fn the_service_suite_measures_once_on_the_given_route_and_reports_no_observation_when_cancelled()
+     {
+        let probe = ScriptedProbe::new(vec![answered(); MVP_TARGETS.len()]);
+        let tester = ZapretTester::new(probe, config(MVP_TARGETS.len()));
+        let route = ProbeRoute::socks(20_813);
+        let token = CancellationToken::new();
+
+        let degree = tester
+            .service_suite(route, &token)
+            .await
+            .expect("a completed pass is an observation");
+        assert_eq!(degree.ratio(), "9/9");
+        assert_eq!(degree.total, 9);
+        assert!(
+            degree.partial_groups.is_empty(),
+            "everything answered, nothing is partial: {:?}",
+            degree.partial_groups
+        );
+
+        // One request per endpoint, all of them through the tunnel — no reference pass, because
+        // there is no direct path to compare a tunnel against.
+        assert_eq!(tester.probe.calls(), MVP_TARGETS.len());
+        assert!(
+            tester.probe.routes().iter().all(|seen| *seen == route),
+            "every probe went through the WARP sidecar: {:?}",
+            tester.probe.routes()
+        );
+        assert!(
+            tester
+                .probe
+                .negotiations()
+                .iter()
+                .all(|seen| *seen == Negotiation::Http1),
+            "the suite is a single h1 pass: {:?}",
+            tester.probe.negotiations()
+        );
+
+        // Cancelled before the pass: `None`, which the caller writes as "no observation" and not as
+        // `0/9`. The probe is untouched — a cancelled suite does no I/O.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let probe = ScriptedProbe::new(vec![answered(); MVP_TARGETS.len()]);
+        let tester = ZapretTester::new(probe, config(MVP_TARGETS.len()));
+        assert_eq!(tester.service_suite(route, &cancelled).await, None);
+        assert_eq!(tester.probe.calls(), 0);
     }
 
     /// A run that never reached the engine has no degree, where a run that reached every endpoint and

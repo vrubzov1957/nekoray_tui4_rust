@@ -20,6 +20,7 @@ pub(crate) fn visible_projection_range(
 
 #[must_use]
 pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
+    let show_badge = state.in_warp_group();
     let visible = visible_projection_range(
         state.catalog.projection.len(),
         state.viewport_start,
@@ -62,6 +63,10 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         };
         let (result, result_style) = test_result_display(s);
         let result = chain_marker(s, result);
+        // A WARP group's rows carry a second measurement: what the row's **own tunnel** carried on its
+        // last speed test (`ADR-0215`). It is rendered only in that group — an ordinary node's
+        // `test result` is the whole story, and a second empty column would be a column of blanks.
+        let badge = show_badge.then(|| service_badge_display(s.test_degree.as_ref()));
         let traffic = if s.traffic_up_total + s.traffic_down_total > 0 {
             format!(
                 "↑{} ↓{}",
@@ -78,39 +83,35 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         } else {
             Style::default().fg(theme::TEXT)
         };
-        rows.push(
-            Row::new(vec![
-                Cell::from(cursor_mark),
-                Cell::from(selected_mark),
-                Cell::from(marker),
-                Cell::from(format!("{:>4}", projected + 1)),
-                Cell::from(Line::from(Span::styled(protocol_badge(s), proto_style))),
-                Cell::from(format!("{}:{}", s.address, s.port)),
-                Cell::from(stable_table_display_name(
-                    s.name.as_ref(),
-                    s.geo_country_code.as_deref(),
-                    s.geo_city.as_deref(),
-                )),
-                Cell::from(Line::from(Span::styled(result, result_style))),
-                Cell::from(traffic),
-            ])
-            .style(style),
-        );
+        let mut cells = vec![
+            Cell::from(cursor_mark),
+            Cell::from(selected_mark),
+            Cell::from(marker),
+            Cell::from(format!("{:>4}", projected + 1)),
+            Cell::from(Line::from(Span::styled(protocol_badge(s), proto_style))),
+            Cell::from(format!("{}:{}", s.address, s.port)),
+            Cell::from(stable_table_display_name(
+                s.name.as_ref(),
+                s.geo_country_code.as_deref(),
+                s.geo_city.as_deref(),
+            )),
+        ];
+        if let Some((badge, badge_style)) = badge {
+            cells.push(Cell::from(Line::from(Span::styled(badge, badge_style))));
+        }
+        cells.push(Cell::from(Line::from(Span::styled(result, result_style))));
+        cells.push(Cell::from(traffic));
+        rows.push(Row::new(cells).style(style));
     }
     let formatted = rows.len();
-    let widths = responsive_widths(area.width);
-    let header = Row::new(vec![
-        "",
-        "s",
-        "c",
-        "#",
-        "proto",
-        "address",
-        "name",
-        "test result",
-        "traffic",
-    ])
-    .style(
+    let widths = responsive_widths(area.width, show_badge);
+    let mut header_cells = vec!["", "s", "c", "#", "proto", "address", "name"];
+    if show_badge {
+        header_cells.push("svc");
+    }
+    header_cells.push("test result");
+    header_cells.push("traffic");
+    let header = Row::new(header_cells).style(
         Style::default()
             .fg(theme::MUTED)
             .add_modifier(Modifier::BOLD),
@@ -364,6 +365,28 @@ fn group_badge(clear: &[String], partial: &[String]) -> String {
     badge
 }
 
+/// The badge a WARP row shows in the narrow column: the services its own tunnel carried on the last
+/// speed test, letters only (`D+Y+g+c`).
+///
+/// The counts belong to the main `test result` column, which already prints the speed verdict; this
+/// cell answers one question and answers it in one glance. `0/9` is the one number that stays, because
+/// a tunnel that answered **nothing** has no groups to initialise and an empty cell would read as
+/// "never measured" — the distinction `ServerSummary::test_degree`'s `Option` exists to keep.
+///
+/// A row that has never been measured, or a node in the WARP group that is not a WARP node, renders
+/// nothing: there is no observation to show, and a placeholder would be one.
+fn service_badge_display(degree: Option<&neko_domain::ZapretTestDegree>) -> (String, Style) {
+    let Some(degree) = degree else {
+        return (String::new(), Style::default());
+    };
+    let style = Style::default().fg(zapret_degree_color(degree));
+    let badge = group_badge(&degree.clear_groups, &degree.partial_groups);
+    if badge.is_empty() && degree.total > 0 && degree.answered == 0 {
+        return (degree.ratio(), style);
+    }
+    (badge, style)
+}
+
 fn test_outcome_display(outcome: Option<neko_domain::TestOutcome>) -> (String, Style) {
     match outcome {
         None => (String::new(), Style::default()),
@@ -594,56 +617,75 @@ fn append_space(out: &mut String, space: &mut bool) {
     *space = false;
 }
 
-fn responsive_widths(width: u16) -> Vec<Constraint> {
-    if width < 78 {
-        vec![
-            Constraint::Length(1),
-            Constraint::Length(0),
-            Constraint::Length(1),
-            Constraint::Length(4),
-            Constraint::Length(9),
-            Constraint::Length(15),
-            Constraint::Min(6),
-            Constraint::Length(0),
-            Constraint::Length(0),
-        ]
+fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
+    // The extra `svc` cell sits between `name` and `test result`, so its constraint is inserted at
+    // index 7. Every other breakpoint keeps exactly the widths it had: the badge is a WARP-group
+    // column, not a re-layout of the table.
+    let (mut widths, badge_width) = if width < 78 {
+        (
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(0),
+                Constraint::Length(1),
+                Constraint::Length(4),
+                Constraint::Length(9),
+                Constraint::Length(15),
+                Constraint::Min(6),
+                Constraint::Length(0),
+                Constraint::Length(0),
+            ],
+            7,
+        )
     } else if width < 96 {
-        vec![
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(4),
-            Constraint::Length(9),
-            Constraint::Length(17),
-            Constraint::Min(6),
-            Constraint::Length(12),
-            Constraint::Length(0),
-        ]
+        (
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(4),
+                Constraint::Length(9),
+                Constraint::Length(17),
+                Constraint::Min(6),
+                Constraint::Length(12),
+                Constraint::Length(0),
+            ],
+            7,
+        )
     } else if width < 120 {
-        vec![
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(4),
-            Constraint::Length(9),
-            Constraint::Length(20),
-            Constraint::Min(8),
-            Constraint::Length(14),
-            Constraint::Length(12),
-        ]
+        (
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(4),
+                Constraint::Length(9),
+                Constraint::Length(20),
+                Constraint::Min(8),
+                Constraint::Length(14),
+                Constraint::Length(12),
+            ],
+            7,
+        )
     } else {
-        vec![
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(4),
-            Constraint::Length(9),
-            Constraint::Length(24),
-            Constraint::Min(12),
-            Constraint::Length(18),
-            Constraint::Length(18),
-        ]
+        (
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(4),
+                Constraint::Length(9),
+                Constraint::Length(24),
+                Constraint::Min(12),
+                Constraint::Length(18),
+                Constraint::Length(18),
+            ],
+            7,
+        )
+    };
+    if show_badge {
+        widths.insert(7, Constraint::Length(badge_width));
     }
+    widths
 }
 fn human_bytes(v: u64) -> String {
     if v >= 1_073_741_824 {
@@ -660,11 +702,13 @@ fn human_bytes(v: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        chain_marker, protocol_badge, stable_table_display_name, stable_table_name,
-        test_result_display, visible_projection_range,
+        chain_marker, protocol_badge, responsive_widths, service_badge_display,
+        stable_table_display_name, stable_table_name, test_result_display,
+        visible_projection_range,
     };
     use neko_domain::{
         GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
+        ZapretTestDegree,
     };
     use std::sync::Arc;
 
@@ -675,6 +719,43 @@ mod tests {
         assert_eq!(at_10k.len(), 80);
         assert_eq!(at_100k.len(), 80);
         assert_eq!(at_100k.start, 50_000);
+    }
+
+    /// The badge is letters only, and the one thing it cannot say with a letter — "measured, nothing
+    /// answered" — stays a count. The three states must be distinguishable, because an empty cell
+    /// already means "never measured".
+    #[test]
+    fn the_service_badge_separates_whole_partial_zero_and_unmeasured() {
+        let degree = ZapretTestDegree {
+            answered: 8,
+            total: 9,
+            clear_groups: vec!["Discord".into(), "Google".into(), "Cloudflare".into()],
+            partial_groups: vec!["YouTube".into()],
+        };
+        assert_eq!(service_badge_display(Some(&degree)).0, "D+G+C+y");
+
+        let nothing = ZapretTestDegree {
+            answered: 0,
+            total: 9,
+            clear_groups: Vec::new(),
+            partial_groups: Vec::new(),
+        };
+        assert_eq!(service_badge_display(Some(&nothing)).0, "0/9");
+
+        assert_eq!(service_badge_display(None).0, "");
+    }
+
+    /// The `svc` column is inserted, not swapped in: every other width is what it was, and an
+    /// ordinary group's table is unchanged down to the constraint list.
+    #[test]
+    fn the_service_column_exists_only_when_the_group_asks_for_it() {
+        assert_eq!(responsive_widths(120, false).len(), 9);
+        assert_eq!(responsive_widths(120, true).len(), 10);
+        assert_eq!(
+            responsive_widths(120, true)[7],
+            ratatui::layout::Constraint::Length(7),
+            "the badge sits between `name` (6) and `test result` (8)"
+        );
     }
 
     #[test]
@@ -732,6 +813,7 @@ mod tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 
@@ -821,6 +903,7 @@ mod tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: true,
+            test_degree: None,
         };
         assert_eq!(protocol_badge(&summary), "SOCKS!");
         summary.protocol = ProtocolKind::Vless;
@@ -863,6 +946,7 @@ mod tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         };
         let (direct, _) = test_result_display(&server);
         assert_eq!(chain_marker(&server, direct.clone()), direct);
@@ -899,6 +983,7 @@ mod tests {
             update_rev: 1,
             measured_via_chain: true,
             unencrypted: false,
+            test_degree: None,
         };
         let (blank, _) = test_result_display(&server);
         assert_eq!(blank, "");

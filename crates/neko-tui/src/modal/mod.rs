@@ -1314,6 +1314,7 @@ mod tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 
@@ -2204,6 +2205,7 @@ mod chain_map_render_tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         };
         let mut state = test_state();
         state.catalog.replace(

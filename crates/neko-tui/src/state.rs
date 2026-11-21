@@ -5164,6 +5164,7 @@ mod warp_group_tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 
@@ -5374,6 +5375,7 @@ mod endpoint_cache_tests {
             update_rev: 1,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 

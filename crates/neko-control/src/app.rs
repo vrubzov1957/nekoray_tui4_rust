@@ -3968,11 +3968,94 @@ impl AppService {
             },
         )
         .await?;
+        // A WARP row's badge is about the **tunnel**, not about the speed sample, so it is measured
+        // after the verdict is written and against the sidecar this function just started. A node
+        // whose endpoint answers Discord but not YouTube is exactly the row the badge exists for, and
+        // that observation is as true of a failed speed test as of a fast one — hence the separate
+        // write rather than folding it into the sample (`ADR-0215`).
+        //
+        // Nothing is written when the suite was cancelled or probed nothing: the previous badge stays,
+        // because "not measured" is not "nothing answered".
+        #[cfg(feature = "warp")]
+        if let Some(port) = warp_port {
+            self.record_service_suite(server_id, port, &cancellation)
+                .await;
+        }
         // The sidecar this measurement needed goes with it (`ADR-0118`), unless the node is in the
         // plan — in which case `keep` names it and the connect's own tunnel survives the test.
         #[cfg(feature = "warp")]
         self.retain_warp_sidecars(&self.plan_sidecar_keys()).await;
         Ok(Some(result_status))
+    }
+
+    /// Measure a WARP node's service suite through `port` and publish the result.
+    ///
+    /// Best effort by design: the speed verdict has already been written and is the measurement the
+    /// user asked for by pressing `s`. A suite that could not run (no TLS backend, a cancelled probe)
+    /// leaves the previous badge alone and logs — failing the speed test over the badge would throw
+    /// away a real observation for an auxiliary one.
+    #[cfg(feature = "warp")]
+    async fn record_service_suite(
+        &self,
+        server_id: ServerId,
+        port: u16,
+        cancellation: &CancellationToken,
+    ) {
+        let suite = match self.zapret_service() {
+            Ok(service) => {
+                service
+                    .service_suite(neko_runtime::zapret::ProbeRoute::socks(port), cancellation)
+                    .await
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "service suite for {server_id} could not start: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+                None
+            }
+        };
+        let Some(degree) = suite else {
+            return;
+        };
+        let patch = ServerPatch {
+            test_degree: Some(Some(degree.clone())),
+            ..ServerPatch::default()
+        };
+        match self.inner.db.patch_test_degree(server_id, degree).await {
+            Ok(rev) => {
+                self.inner
+                    .catalog
+                    .patch(server_id, rev, patch.clone())
+                    .await;
+                self.inner
+                    .events
+                    .emit(Event::ServerPatched {
+                        id: server_id,
+                        update_rev: rev,
+                        patch,
+                    })
+                    .await;
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "service suite for {server_id} was not stored: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn patch_speed_result(
@@ -4432,26 +4515,15 @@ impl AppService {
         }
         // `S-A`/M-1: chain may be turned on with **nothing connected**, and that is the case the
         // handbook's first modal exists for. `DesiredRuntime::normalize` refuses `socks_enabled`
-        // together with an empty connection list, so the flag is derived from the plan instead of
-        // carried over: with nothing connected there is no local listener to enable, and the intent
-        // is the only thing this apply has to publish. Without this the enable fails with
-        // `InvalidArgument` on an idle machine — the one state M-1 describes.
-        //
-        // With a connection present the flag is unchanged, so this is not a second rule about
-        // `socks_enabled`: it is the empty case, which the model already says cannot have SOCKS on.
-        desired.socks_enabled = !desired.connections.is_empty();
+        // together with an empty connection list, so the flag is derived from the plan at the end of
+        // this method rather than carried over: with nothing connected there is no local listener to
+        // enable, and the intent is the only thing this apply has to publish. Without that the enable
+        // fails with `InvalidArgument` on an idle machine — the one state M-1 describes.
         desired.generation = current.applied.generation.saturating_add(1);
-        // §9's `chain.intent_changed`, emitted only when the intent **actually** changes: the no-op
-        // shortcut above returns before this line, so "the user pressed shift+c and nothing happened"
-        // is not recorded as a change. `generation` is the plan's new generation, which is the number
-        // every later `chain.applied` line quotes — so the two records join on it.
-        tracing::info!(
-            target: neko_domain::CHAIN_LOG_TARGET,
-            event = neko_domain::CHAIN_LOG_INTENT_CHANGED,
-            enabled,
-            generation = desired.generation,
-            "the chain intent changed"
-        );
+        // How many AUX channels this gesture released. Zero in the enable branch by construction;
+        // carried into the one `chain.intent_changed` line below so the log says both what the
+        // intent became and what it cost (`RELEASE_AUX_ON_CHAIN_OFF`).
+        let mut released = 0_usize;
         if enabled {
             self.chain_preflight(&desired).await?;
             // `§5.2` step 5, `§15.1`, `R7`: zapret never runs through a chain, so enabling the mode
@@ -4469,8 +4541,34 @@ impl AppService {
             }
             desired.chain = Some(self.new_chain_session(&desired)?);
         } else {
+            // Turning the mode off removes the hop. An AUX channel that existed to run behind it has
+            // no hop to run behind now, and leaving its listener up would silently turn it into a
+            // direct channel — the outcome chain mode exists to prevent (`R2`). Whether to keep them
+            // as independent channels is a product decision, not a property of this call site, so it
+            // is [`crate::chain::RELEASE_AUX_ON_CHAIN_OFF`] that answers it. `normalize` clears a TUN
+            // target whose channel no longer exists, so nothing here has to know about ports.
+            let before = desired.connections.len();
+            desired.connections =
+                crate::chain::connections_after_chain_off(std::mem::take(&mut desired.connections));
+            released = before - desired.connections.len();
             desired.chain = None;
         }
+        // Derived from what is left rather than carried over: with every channel released there is no
+        // listener, and `normalize` refuses `socks_enabled` next to an empty connection list.
+        desired.socks_enabled = !desired.connections.is_empty();
+        // §9's `chain.intent_changed`, emitted only when the intent **actually** changes: the no-op
+        // shortcut above returns before this point, and a failed pre-flight or a port refusal returns
+        // from the branches above — so a line here is a change that is about to be applied.
+        // `generation` is the plan's new generation, which is the number every later `chain.applied`
+        // line quotes, so the two records join on it.
+        tracing::info!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            event = neko_domain::CHAIN_LOG_INTENT_CHANGED,
+            enabled,
+            released,
+            generation = desired.generation,
+            "the chain intent changed"
+        );
         self.apply_runtime(desired, profile).await
     }
 
@@ -8590,6 +8688,7 @@ mod tests {
             update_rev: 0,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 

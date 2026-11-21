@@ -13,8 +13,8 @@ use crate::{
     },
     zapret::{
         ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, engine_family_to_db,
-        engine_status_to_db, engine_to_db, group_list_to_db, row_engine_state, row_zapret_summary,
-        search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
+        engine_status_to_db, engine_to_db, group_list_from_db, group_list_to_db, row_engine_state,
+        row_zapret_summary, search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
     },
 };
 // The WARP row's writer, imported separately from the group above because an attribute on a nested
@@ -270,6 +270,11 @@ enum DbMsg {
     PatchSpeed {
         server_id: ServerId,
         sample: SpeedSample,
+        reply: Reply<u64>,
+    },
+    PatchTestDegree {
+        server_id: ServerId,
+        degree: ZapretTestDegree,
         reply: Reply<u64>,
     },
     AddTraffic {
@@ -1010,6 +1015,21 @@ impl DbHandle {
         recv(rx).await
     }
 
+    pub async fn patch_test_degree(
+        &self,
+        server_id: ServerId,
+        degree: ZapretTestDegree,
+    ) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::PatchTestDegree {
+            server_id,
+            degree,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     pub async fn add_traffic(
         &self,
         server_id: ServerId,
@@ -1664,6 +1684,11 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             sample,
             reply,
         } => send_reply(reply, patch_speed(conn, server_id, sample)),
+        DbMsg::PatchTestDegree {
+            server_id,
+            degree,
+            reply,
+        } => send_reply(reply, patch_test_degree(conn, server_id, &degree)),
         DbMsg::AddTraffic {
             server_id,
             up_delta,
@@ -2411,10 +2436,32 @@ fn row_summary(row: &Row<'_>) -> rusqlite::Result<ServerSummary> {
         update_rev: u64::try_from(row.get::<_, i64>(17)?).unwrap_or_default(),
         measured_via_chain: row.get::<_, i64>(18)? != 0,
         unencrypted: row.get::<_, i64>(19)? != 0,
+        test_degree: row_test_degree(row)?,
     })
 }
 
-const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain,unencrypted";
+/// The four degree columns of a `servers` row, or `None` when the row has never been measured.
+///
+/// `test_total = 0` is the "never probed" state (`0028`), and it is why this returns an `Option`
+/// rather than a zeroed degree: a suite that was cancelled or never ran must read as "no
+/// observation", which the table renders differently from a measured `0/9`.
+fn row_test_degree(row: &Row<'_>) -> rusqlite::Result<Option<ZapretTestDegree>> {
+    let answered: i64 = row.get(20)?;
+    let total: i64 = row.get(21)?;
+    let clear: String = row.get(22)?;
+    let partial: String = row.get(23)?;
+    if total == 0 {
+        return Ok(None);
+    }
+    Ok(Some(ZapretTestDegree {
+        answered: u32::try_from(answered).unwrap_or_default(),
+        total: u32::try_from(total).unwrap_or_default(),
+        clear_groups: group_list_from_db(&clear),
+        partial_groups: group_list_from_db(&partial),
+    }))
+}
+
+const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain,unencrypted,test_answered,test_total,test_clear_groups,test_partial_groups";
 
 fn list_summaries(
     conn: &Connection,
@@ -2441,16 +2488,17 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     );
     conn.query_row(&sql, [server_id.to_string()], |row| {
         let summary = row_summary(row)?;
-        // The summary now ends at `unencrypted` (index 19), so the spec and the three trailing
-        // columns start after it. They are deliberately not in `SUMMARY_COLUMNS` (`DB-perf`), which
-        // is why this is the only query that reads them and the only one that has to count past it.
-        let spec_json: String = row.get(20)?;
+        // The summary now ends at `test_partial_groups` (index 23), so the spec and the three
+        // trailing columns start after it. They are deliberately not in `SUMMARY_COLUMNS`
+        // (`DB-perf`), which is why this is the only query that reads them and the only one that has
+        // to count past it.
+        let spec_json: String = row.get(24)?;
         let spec: ServerSpec = serde_json::from_str(&spec_json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(20, Type::Text, Box::new(err))
+            rusqlite::Error::FromSqlConversionFailure(24, Type::Text, Box::new(err))
         })?;
-        let canonical_uri: Option<String> = row.get(21)?;
-        let dedupe_key: String = row.get(22)?;
-        let meta: Option<String> = row.get(23)?;
+        let canonical_uri: Option<String> = row.get(25)?;
+        let dedupe_key: String = row.get(26)?;
+        let meta: Option<String> = row.get(27)?;
         let compatibility = meta
             .as_deref()
             .and_then(read_compatibility)
@@ -3726,6 +3774,43 @@ fn patch_speed(
                 now_ms(),
                 server_id.to_string(),
                 measured_via_chain.map(i64::from)
+            ],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
+    }
+    let rev: i64 = conn
+        .query_row(
+            "SELECT update_rev FROM servers WHERE id=?1",
+            [server_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    Ok(u64::try_from(rev).unwrap_or_default())
+}
+
+/// Record a WARP node's service suite (`ADR-0215`).
+///
+/// All four columns are written together, for the reason `zapret_record_test` writes its four
+/// together: a row that carried a count without the group lists would render a badge that does not
+/// match the numbers beside it. There is no `CASE WHEN` here — unlike latency, a degree has no
+/// "restore the previous verdict" call: a caller with no observation does not call this at all.
+fn patch_test_degree(
+    conn: &Connection,
+    server_id: ServerId,
+    degree: &ZapretTestDegree,
+) -> Result<u64, PublicError> {
+    let changed = conn
+        .execute(
+            "UPDATE servers SET test_answered=?1,test_total=?2,test_clear_groups=?3,test_partial_groups=?4,update_rev=update_rev+1,updated_at=?5 WHERE id=?6",
+            params![
+                i64::from(degree.answered),
+                i64::from(degree.total),
+                group_list_to_db(&degree.clear_groups),
+                group_list_to_db(&degree.partial_groups),
+                now_ms(),
+                server_id.to_string()
             ],
         )
         .map_err(db_error)?;
@@ -5063,6 +5148,53 @@ mod tests {
             marked(&rows, server_id),
             "a speed write with `None` preserves the mark as well"
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0028` (`ADR-0215`): a service degree survives a round trip through the summary query, and a
+    /// row that was never measured stays `None` rather than becoming `0/0`.
+    ///
+    /// The second half is the one worth a test: a zeroed degree and "never measured" are the same
+    /// four default columns, and only `test_total = 0` separates them. If this ever wrote a degree for
+    /// an unmeasured row, the table would show `0/9` beside every new WARP node — a claim that nine
+    /// endpoints were exercised and none answered.
+    #[tokio::test]
+    async fn a_service_degree_round_trips_and_never_measured_stays_none() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-test-degree-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+        let server = test_stored_server(group.id, 1085);
+        let server_id = server.summary.id;
+        db.apply_import(group.id, group.revision, vec![server])
+            .await
+            .expect("seed server");
+
+        let degree_of = |rows: &[ServerSummary]| {
+            rows.iter()
+                .find(|row| row.id == server_id)
+                .expect("the row exists")
+                .test_degree
+                .clone()
+        };
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert_eq!(degree_of(&rows), None, "a fresh row has no observation");
+
+        let degree = ZapretTestDegree {
+            answered: 4,
+            total: 9,
+            clear_groups: vec!["Discord".to_owned()],
+            partial_groups: vec!["YouTube".to_owned()],
+        };
+        db.patch_test_degree(server_id, degree.clone())
+            .await
+            .expect("record the suite");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert_eq!(degree_of(&rows), Some(degree));
 
         drop(db);
         let _ = std::fs::remove_file(path);

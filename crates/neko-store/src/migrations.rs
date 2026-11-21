@@ -33,12 +33,13 @@ const MIGRATION_25: &str = include_str!("../migrations/0025_sing_box_lx_backend.
 /// drift apart (`verify-static.py`'s `schema_step_is_current`). See the file's own header.
 const MIGRATION_26: &str = include_str!("../migrations/0026_xhttp_backend_repair.sql");
 const MIGRATION_27: &str = include_str!("../migrations/0027_server_unencrypted.sql");
+const MIGRATION_28: &str = include_str!("../migrations/0028_server_test_degree.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
 /// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
 /// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 27;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 28;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -545,6 +546,19 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         // defaults to 0 (no warning); the Rust half backfills it from `spec_json`, because the
         // predicate is `ServerSpec::is_encrypted()` and a second copy in SQL would drift.
         apply_encryption_flag_migration(conn)?;
+    }
+    if current < 28 {
+        // `0028` — the per-service degree a WARP node's own tunnel produced (`ADR-0215`). Four
+        // additive columns, the same shape `0006`/`0013` gave `zapret_strategies`; no row is
+        // backfilled, because a node measured before this iteration has no suite to reconstruct and
+        // `test_total = 0` already reads as "never measured".
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_28)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(28, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
     }
     ensure_seed_data(conn)?;
     Ok(())
@@ -2585,8 +2599,17 @@ mod tests {
         // not exist yet, so `migrate` executes both of them in order rather than skipping ahead.
         conn.execute("DELETE FROM schema_migrations WHERE version >= 26", [])
             .expect("present the v25 state to the data step");
-        conn.execute_batch("ALTER TABLE servers DROP COLUMN unencrypted;")
-            .expect("drop the column `0027` adds");
+        // The columns `0027` and `0028` add are re-created by their own steps, so a test that
+        // pretends to be v25 must not already have them. Without the `0028` drops its
+        // `ALTER TABLE ... ADD COLUMN` would fail on a duplicate.
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN unencrypted;\
+             ALTER TABLE servers DROP COLUMN test_answered;\
+             ALTER TABLE servers DROP COLUMN test_total;\
+             ALTER TABLE servers DROP COLUMN test_clear_groups;\
+             ALTER TABLE servers DROP COLUMN test_partial_groups;",
+        )
+        .expect("drop the columns `0027` and `0028` add");
         let group: String = conn
             .query_row("SELECT id FROM groups LIMIT 1", [], |row| row.get(0))
             .expect("the seeded default group");

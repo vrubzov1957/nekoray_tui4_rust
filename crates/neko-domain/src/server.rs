@@ -158,6 +158,18 @@ pub struct ServerSummary {
     /// warning it cannot justify.
     #[serde(default)]
     pub unencrypted: bool,
+    /// What the node's **own tunnel** carried on its last speed test (`ADR-0215`).
+    ///
+    /// The same degree the zapret strategy table renders (`D+G+y+c`), measured through this row's
+    /// WARP sidecar rather than through a DPI strategy. It answers "can this endpoint reach the
+    /// services the product exists for", which is not the same question as `test_status`: a WARP
+    /// node can be reachable and still be pinned to a colo that cuts `YouTube`.
+    ///
+    /// `None` means never measured, and is kept apart from a `0/9` degree, which is a measurement
+    /// that says nothing answered. `serde(default)` keeps every snapshot written before the column
+    /// existed readable.
+    #[serde(default)]
+    pub test_degree: Option<crate::ZapretTestDegree>,
 }
 
 impl ServerSummary {
@@ -215,6 +227,9 @@ impl ServerSummary {
         }
         if let Some(value) = patch.measured_via_chain {
             self.measured_via_chain = value;
+        }
+        if let Some(value) = patch.test_degree.as_ref() {
+            self.test_degree.clone_from(value);
         }
         self.update_rev = update_rev;
         true
@@ -1547,6 +1562,7 @@ mod server_patch_tests {
             update_rev,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 
@@ -1643,5 +1659,51 @@ mod server_patch_tests {
         );
         assert!(row.geo_country_code.is_none());
         assert!(row.geo_city.is_none());
+    }
+
+    /// The degree is the same tri-state as the geo fields, and it needs it for a different reason:
+    /// a patch that is not a service measurement (every speed/latency write) must leave the badge
+    /// alone, and a deliberate clear must be expressible. `Some(None)` is that clear, `None` is
+    /// "leave it", and the badge the table shows comes from this mapping, not from the store.
+    #[test]
+    fn the_service_degree_carries_all_three_states() {
+        let mut row = row(0);
+        let degree = crate::ZapretTestDegree {
+            answered: 4,
+            total: 9,
+            clear_groups: vec!["Discord".to_owned()],
+            partial_groups: vec!["YouTube".to_owned()],
+        };
+        let _ = row.apply_patch(
+            1,
+            &ServerPatch {
+                test_degree: Some(Some(degree.clone())),
+                ..ServerPatch::default()
+            },
+        );
+        assert_eq!(row.test_degree, Some(degree));
+
+        // Absent: untouched — this is every speed/latency patch, which carries no degree.
+        let _ = row.apply_patch(
+            2,
+            &ServerPatch {
+                test_status: Some(TestStatus::Available),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(
+            row.test_degree.is_some(),
+            "a speed verdict leaves the badge alone"
+        );
+
+        // `Some(None)`: cleared.
+        let _ = row.apply_patch(
+            3,
+            &ServerPatch {
+                test_degree: Some(None),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(row.test_degree.is_none());
     }
 }

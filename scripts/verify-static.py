@@ -4179,6 +4179,75 @@ def check_unencrypted_mark() -> None:
     )
 
 
+def check_warp_service_badge() -> None:
+    """A WARP row's service badge is measured through its tunnel, stored, and shown only in that group
+    (ADR-0215).
+
+    The failure mode is a second summary implementation: a WARP badge that re-derives "which groups
+    answered" somewhere else would drift from the strategy table's badge the first time `MVP_TARGETS`
+    changes. The check names the one classifier, the one entry point, the persistence and the group
+    gate, so all four have to stay in step.
+    """
+    server = read("crates/neko-domain/src/server.rs")
+    tester = read("crates/neko-runtime/src/zapret/tester.rs")
+    app = read("crates/neko-control/src/app.rs")
+    actor = read("crates/neko-store/src/actor.rs")
+    migration = read("crates/neko-store/migrations/0028_server_test_degree.sql")
+    table = read("crates/neko-tui/src/table.rs")
+    adr = read("docs/adr/ADR-0215-a-warp-row-shows-what-its-tunnel-carries.md")
+    require(
+        "warp badge: one classifier and one entry point feed both tables (ADR-0215)",
+        "pub fn degree_from_probes(" in tester
+        and "pub async fn service_suite(" in tester
+        and "degree_from_probes(&self.probes, &self.http2)" in tester,
+        "the strategy report and the WARP suite no longer share `degree_from_probes`",
+    )
+    require(
+        "warp badge: the degree is stored on the row and written only by a real suite",
+        "pub test_degree: Option<crate::ZapretTestDegree>," in server
+        and "fn patch_test_degree(" in actor
+        and "test_total" in migration
+        and "async fn record_service_suite(" in app
+        and "neko_runtime::zapret::ProbeRoute::socks(port)" in app,
+        "the service degree is not measured through the sidecar, stored and published",
+    )
+    require(
+        "warp badge: the column exists only in the WARP group and is letters only",
+        "let show_badge = state.in_warp_group();" in table
+        and "fn service_badge_display(" in table
+        and "fn responsive_widths(width: u16, show_badge: bool)" in table
+        and "exists only in the WARP group" in adr,
+        "the `svc` column is not gated on the WARP group or does not use the shared badge",
+    )
+
+
+def check_chain_off_release() -> None:
+    """Turning chain mode off releases its AUX channels, and the policy is one constant (ADR-0216).
+
+    The call site must not restate the decision: the constant and the pure function are the only
+    places it lives, so flipping the product answer cannot leave a second copy behind.
+    """
+    chain = read("crates/neko-control/src/chain.rs")
+    app = read("crates/neko-control/src/app.rs")
+    adr = read(
+        "docs/adr/ADR-0216-chain-off-releases-its-aux-and-the-policy-is-one-constant.md"
+    )
+    require(
+        "chain off: the policy is a constant read by one pure function (ADR-0216)",
+        "pub const RELEASE_AUX_ON_CHAIN_OFF: bool = true;" in chain
+        and "pub fn connections_after_chain_off(" in chain
+        and "if RELEASE_AUX_ON_CHAIN_OFF {" in chain,
+        "`RELEASE_AUX_ON_CHAIN_OFF` is missing or no longer owns the decision",
+    )
+    require(
+        "chain off: `set_chain(false)` applies the release and re-derives SOCKS",
+        "crate::chain::connections_after_chain_off(std::mem::take(&mut desired.connections))"
+        in app
+        and "desired.socks_enabled = !desired.connections.is_empty();" in app,
+        "`set_chain` no longer releases AUX or no longer derives `socks_enabled` from the result",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -4200,6 +4269,8 @@ def main() -> int:
     check_sidecar_engines()
     check_lx_ordinary_nodes()
     check_unencrypted_mark()
+    check_warp_service_badge()
+    check_chain_off_release()
     summary = f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed"
     if WARNINGS:
         summary += f", {len(WARNINGS)} warned"

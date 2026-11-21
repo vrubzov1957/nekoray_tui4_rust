@@ -172,6 +172,7 @@ mod tests {
             update_rev,
             measured_via_chain: false,
             unencrypted: false,
+            test_degree: None,
         }
     }
 
