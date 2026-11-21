@@ -56,6 +56,17 @@ for a dedicated iteration rather than folded in here.
   sidecar and bridges it through `synthetic_socks_spec`, so a direct measurement and the application
   path end at the same listener.
 
+### A sidecar that loses its port is restarted, not failed
+
+- **A live report:** a stored-Xray XHTTP node read `error` on its first chained latency test while
+  most of its neighbours passed, and a later test of the same node worked. The file log showed the
+  sidecar `starting` with no `up` line and no engine output at all, which is the signature of
+  `PortBusy`: the port is chosen with `bind(0)` and released, and a 32-wide sweep reserves its own
+  loopback ports in that window. `up_single` now retries a start that lost its port on a fresh one
+  (three attempts, each at `debug`); every other failure — a rejected config, a missing binary, a
+  start that exits — is reported exactly as before and is not retried. The retry's policy is one
+  function with a unit test, so a future change cannot make it swallow a real failure.
+
 ### The `!` mark (`ADR-0214`)
 
 - **One predicate.** `ServerSpec::is_encrypted()` answers the wire question, not the authentication
@@ -89,7 +100,7 @@ for a dedicated iteration rather than folded in here.
 | `crates/neko-runtime/src/tester.rs` | `sing_box_lx`, `run_lx`, engine chosen from the stored backend |
 | `crates/neko-runtime/src/coordinator.rs` | `RuntimeManager::spawn` takes the lx sidecar info |
 | `crates/neko-control/src/app.rs` | stored-backend plumbing through `ensure_sidecar_for`/`ensure_node_sidecar`; `up_single` admits `Xray | Lx` |
-| `crates/neko-control/src/warp.rs` | job selection by stored backend, lx bridge for a Primary |
+| `crates/neko-control/src/warp.rs` | job selection by stored backend, lx bridge for a Primary, retry of a sidecar start that lost its port |
 | `crates/neko-store/src/migrations.rs` | schema 26 data repair + schema 27 backfill and their test |
 | `crates/neko-store/migrations/0026_xhttp_backend_repair.sql` | **new** — records the data step |
 | `crates/neko-store/migrations/0027_server_unencrypted.sql` | **new** — the derived bit |
@@ -142,9 +153,11 @@ for a dedicated iteration rather than folded in here.
   no-TLS TCP→sing-box, stale sing-box→lx, `vision-udp443` stays xray; idempotent on a second run.
 - **Domain tests cover every `is_encrypted` arm**, including VMess `none` with and without TLS, and
   a SOCKS row with credentials that must still be marked.
+- **A lost port is retried and nothing else is:** `only_a_lost_port_is_retried_and_only_while_attempts_remain`
+  covers `PortBusy` at every attempt plus four non-port failures that must not retry.
 - **The badge tests pin the mapping:** `VLESSx`, `VLESSlx`, `VLESS`, `SOCKS!`, `VLESSlx!`, `AWGlx`,
   `TROJANlx!`, and `WGx`/`Mx`/`Mu` remaining the WireGuard/MASQUE-over-Xray pairs.
-- **Static checks pass:** 270 checks, 0 failed, plus the one known hygiene warning about build caches.
+- **Static checks pass:** 271 checks, 0 failed, plus the one known hygiene warning about build caches.
 - **The workspace test suite has only the four known failures:** `zapret::lan_relay` binds
   `127.0.0.2`, which this machine refuses (`Can't assign requested address`, os error 49).
 

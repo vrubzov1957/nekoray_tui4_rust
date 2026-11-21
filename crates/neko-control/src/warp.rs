@@ -77,6 +77,15 @@ const COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Handbook §7.2: the whole budget for trying variants, across every one of them.
 const UP_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
 
+/// How many ports one sidecar start may try before the node is reported failed.
+///
+/// A port is chosen with `bind(0)` and released before the engine can bind it; a latency sweep runs
+/// 32 measurements that reserve their own loopback ports at the same moment, so losing that race is
+/// `PortBusy` — a fact about this machine, not about the node. Each retry costs a fresh ephemeral
+/// port and a re-render, which is microseconds, and three attempts make the race unobservable
+/// without hiding a real one: nothing on a normal machine holds three ephemeral ports at once.
+const SIDECAR_PORT_ATTEMPTS: usize = 3;
+
 /// A boxed future, because the handle's spec-driven methods are used behind `dyn` in tests.
 ///
 /// `async fn` in a trait is not dyn-compatible, and adding `async-trait` for it would be a new
@@ -543,6 +552,15 @@ struct Actor {
     last_ok_sni: std::collections::HashMap<String, String>,
 }
 
+/// Whether a failed start lost its port to someone else and may try again on a fresh one.
+///
+/// Only `PortBusy` is retryable: a config the engine rejected, a missing binary or a bind the OS
+/// refuses for another reason fails the same way on every port. And only while attempts remain, so a
+/// machine whose ephemeral range is genuinely exhausted still reports the failure instead of looping.
+fn is_retryable_port_collision(error: &PublicError, attempt: usize) -> bool {
+    error.code == ErrorCode::PortBusy && attempt + 1 < SIDECAR_PORT_ATTEMPTS
+}
+
 impl Actor {
     fn new(ctx: Arc<WarpEngineContext>) -> Self {
         match startup_reconcile(&ctx.paths) {
@@ -801,28 +819,51 @@ impl Actor {
     ) -> Result<u16, PublicError> {
         let wanted = spec_digest(job, hop, "");
         let kind = job.label();
-        let port = match self.prepare_slot(key, &wanted, hop, &kind).await? {
+        let mut port = match self.prepare_slot(key, &wanted, hop, &kind).await? {
             SlotStart::Reuse(port) => return Ok(port),
             SlotStart::Start(port) => port,
         };
         let engine = self.engine_for(job.engine())?;
         let paths = self.paths_for(key);
-        let launch = render_sidecar(job, None, port, &paths.config, hop, "")?;
-        tracing::debug!(
-            target: "warp",
-            node = %key,
-            engine = %format!("{} {}", engine.engine.binary_name(), engine.version),
-            port,
-            "starting the sidecar"
-        );
-        let running = RunningSidecar::start(
-            &engine.path,
-            &launch,
-            port,
-            paths.clone(),
-            CancellationToken::new(),
-        )
-        .await?;
+        // The port was chosen with a `bind(0)` and released before the engine could take it. A
+        // latency sweep runs 32 measurements that reserve their own loopback ports at the same
+        // moment, so another process can take this one in that window. `PortBusy` is that case and
+        // says nothing about the node: a fresh port is the whole cure, and without the retry a
+        // perfectly good row reads `error` because an idle ephemeral port was busy for a moment.
+        let mut port_attempts = 0;
+        let (running, label) = loop {
+            let launch = render_sidecar(job, None, port, &paths.config, hop, "")?;
+            tracing::debug!(
+                target: "warp",
+                node = %key,
+                engine = %format!("{} {}", engine.engine.binary_name(), engine.version),
+                port,
+                "starting the sidecar"
+            );
+            match RunningSidecar::start(
+                &engine.path,
+                &launch,
+                port,
+                paths.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(running) => break (running, launch.label),
+                Err(error) if is_retryable_port_collision(&error, port_attempts) => {
+                    port_attempts += 1;
+                    port = neko_runtime::sidecar::process::ephemeral_loopback_port()?;
+                    tracing::debug!(
+                        target: "warp",
+                        node = %key,
+                        port,
+                        "the selected port was taken before the sidecar could bind; trying another"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         // An ordinary node's sidecar is a **proxy process this product owns**, not a tunnel whose
         // reachability is the product's to claim. `RunningSidecar::start` has already proved the
         // engine accepted the config and bound its listener; whether the node itself answers is
@@ -845,14 +886,14 @@ impl Actor {
                 key.to_owned(),
                 Live {
                     process: running,
-                    variant: launch.label.clone(),
+                    variant: label.clone(),
                     port,
                     spec: wanted,
                     epoch: hop.map(|hop| hop.epoch),
                     requires_warp_probe: false,
                 },
             );
-            tracing::info!(target: "warp", node = %key, variant = %launch.label, port, "the sidecar is up");
+            tracing::info!(target: "warp", node = %key, variant = %label, port, "the sidecar is up");
             return Ok(port);
         }
         let socks = Self::probe_address(port);
@@ -862,14 +903,14 @@ impl Actor {
                 key.to_owned(),
                 Live {
                     process: running,
-                    variant: launch.label.clone(),
+                    variant: label.clone(),
                     port,
                     spec: wanted,
                     epoch: hop.map(|hop| hop.epoch),
                     requires_warp_probe: false,
                 },
             );
-            tracing::info!(target: "warp", node = %key, variant = %launch.label, port, "the sidecar is up");
+            tracing::info!(target: "warp", node = %key, variant = %label, port, "the sidecar is up");
             return Ok(port);
         }
         let detail = report
@@ -2268,5 +2309,34 @@ Endpoint = 198.51.100.9:37330
             sidecar_job_for(&stock, stock.required_backend(), false).is_none(),
             "a stock node is compiled into the plan"
         );
+    }
+
+    /// A port lost to another process is the one start failure worth retrying: it says nothing about
+    /// the node, and a fresh port costs microseconds. Everything else fails the same way on every
+    /// port, so a retry would only delay the same answer.
+    #[test]
+    fn only_a_lost_port_is_retried_and_only_while_attempts_remain() {
+        let busy = PublicError::new(ErrorCode::PortBusy, "the port is taken");
+        for attempt in 0..SIDECAR_PORT_ATTEMPTS - 1 {
+            assert!(
+                is_retryable_port_collision(&busy, attempt),
+                "attempt {attempt} still has a fresh port to try"
+            );
+        }
+        assert!(
+            !is_retryable_port_collision(&busy, SIDECAR_PORT_ATTEMPTS - 1),
+            "the last attempt reports the collision instead of looping"
+        );
+        for code in [
+            ErrorCode::ExternalProcessFailed,
+            ErrorCode::SidecarEngineUnavailable,
+            ErrorCode::SidecarUnreachable,
+            ErrorCode::Internal,
+        ] {
+            assert!(
+                !is_retryable_port_collision(&PublicError::new(code, "no"), 0),
+                "{code:?} is not a port collision"
+            );
+        }
     }
 }

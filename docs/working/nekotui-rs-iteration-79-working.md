@@ -129,7 +129,7 @@ and fetched `https://www.gstatic.com/generate_204` through each SOCKS listener.
 | X5 | Migration | schema 26 data step flips only Xray-unrenderable rows and stale `sing_box`+lx rows; idempotent | [x] — `0026_*.sql`, `apply_xhttp_backend_migration`; live: 281 moved, 745 kept |
 | X6 | Tester | chooses lx for a `SingBoxLx` spec when no sidecar port is supplied | [x] — `run_lx`, `ServerTester::new(sing_box_lx)` |
 | X7 | Live proof | the 281-row class renders, starts and measures on lx; TLS/REALITY parity stays on Xray | [x] — 244 ms through the product path, chain 204 |
-| X8 | Docs/gates | ADR-0213, ADR-0212 accepted, ADR-0023 addendum, ADR-0214, CHANGELOG, README, report, static checks | [x] — version 0.1.79; 270 static checks |
+| X8 | Docs/gates | ADR-0213, ADR-0212 accepted, ADR-0023 addendum, ADR-0214, CHANGELOG, README, report, static checks | [x] — version 0.1.79; 271 static checks |
 | W1 | WARP assessment | source review + live comparison of `WGx`/`Mx`/`Mu` on both engines | [x] — §4; not implemented |
 | E1 | Encryption predicate | `ServerSpec::is_encrypted()` is the one answer; VLESS-no-TLS, SOCKS, VMess `none`/`zero`, SS `none`, TLS-less Trojan/Hy2/TUIC/Naive/AnyTLS are unencrypted | [x] — `neko-domain/src/server.rs` + 1 test covering every arm |
 | E2 | Derived bit | schema 27 `servers.unencrypted`, backfilled from `spec_json` in Rust; every spec-writing path keeps it in step; `SUMMARY_COLUMNS` grows by one integer | [x] — `0027_*.sql`, `apply_encryption_flag_migration`, insert/update + WARP upserts |
@@ -176,8 +176,9 @@ and fetched `https://www.gstatic.com/generate_204` through each SOCKS listener.
 | 2026-11-21 | lx sidecar with `detour` → stock sing-box `chain-in` → XHTTP node | passed | `204`, 0.22 s |
 | 2026-11-21 | `cargo test -p neko-domain --lib only_a_node_with_no_encryption_is_marked` | passed | plain VLESS, VMess auto/`none`+TLS, SS `none`, SOCKS auth, WGx/`Mx`/`Mu` |
 | 2026-11-21 | migration on the live copy (`tmp/iter79/db-schema27.sqlite3`, 1 729 rows, schema 24 → 27) | passed | backends `sing_box` 572 / `sing_box_lx` 281 / `xray` 876; `unencrypted` 1 = **312**, all VLESS (281 lx + 31 stock); zero VLESS-no-TLS left on Xray |
+| 2026-11-21 | `cargo test -p neko-control --lib warp` | passed | a lost port is retried while attempts remain, every other failure is not |
 | 2026-11-21 | `cargo test --workspace` | 4 known failures | only `zapret::lan_relay` (`127.0.0.2: Can't assign requested address`); the `ports::tests::a_reserved_port_is_skipped` parallel flake appeared once and passes alone |
-| 2026-11-21 | `python3 scripts/verify-static.py` | passed | 270 checks, 0 failed (adds the ADR-0214 trio) |
+| 2026-11-21 | `python3 scripts/verify-static.py` | passed | 271 checks, 0 failed (adds the ADR-0214 trio and the WARP-pair badge rule) |
 
 ## 9. Step log
 
@@ -187,6 +188,11 @@ and fetched `https://www.gstatic.com/generate_204` through each SOCKS listener.
   tester path, tests, live proof, docs and static checks.
 - 2026-11-21 — the `!` mark (predicate, schema 27, badge, tests, ADR-0214); `get_server`'s trailing
   column indices follow the summary's new length.
+- 2026-11-21 — live report: a stored-Xray XHTTP node read `error` on its first chained latency test
+  and passed a later one. The logs show its sidecar `starting` with no `up` line and no engine
+  stderr: the port was taken between the sweep's `bind(0)` and the sidecar's own bind (`PortBusy`).
+  `up_single` now retries that one case on a fresh port; the sweep's own test-proxy path already
+  retried readiness. Next: iteration report.
 - 2026-11-21 — live report: chain-mode sweeps filled the log with `chain-in` per-connection lines.
   A `warn` level for chained plans was tried and reverted at the maintainer's request: the panel
   went quiet and looked broken, so the Primary/AUX slots keep the rich `info` log. Next: iteration

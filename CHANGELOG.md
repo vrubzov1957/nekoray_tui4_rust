@@ -31,6 +31,16 @@
   variant/SNI/probe machine is built around the current engine; the mapping and the live table are
   recorded for a dedicated iteration.
 
+### A sidecar that loses its port is restarted, not failed
+
+- **A latency sweep can no longer turn a working node red by taking its sidecar's port.** The
+  sidecar's loopback port is chosen with `bind(0)` and released before the engine binds it, while a
+  32-wide sweep reserves its own loopback ports at the same moment; a start that lost that race
+  returned `PortBusy` and the row read `error` until the next test. `up_single` now retries such a
+  start on a fresh port (three attempts) and reports every other start failure exactly as before.
+  A retry is logged at `debug`, so the file log still says what happened without adding noise to the
+  panel.
+
 ### The table says when a node has no encryption at all
 
 - **`!` at the end of the badge.** Plain VLESS, a bare SOCKS proxy, a VMess/Shadowsocks row with its
