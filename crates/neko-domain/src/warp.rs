@@ -37,6 +37,19 @@ use serde::{Deserialize, Serialize};
 /// predates the `WireGuard` branch (`ADR-0078` decision 2, supplement C6).
 pub const WARP_LEGACY_PROFILE_NAME: &str = "WARP (MASQUE)";
 
+/// Whether the WARP group's per-service availability tester is compiled in (`ADR-0223`).
+///
+/// That tester is the narrow `svc` column and the nine-probe suite a speed test runs after the
+/// verdict: `D+Y+G+C` for Discord, YouTube, Google and Cloudflare. It is **off by default** because
+/// the colo column answers the question this group is actually read for, and the suite adds nine
+/// TLS handshakes to every WARP speed test.
+///
+/// This is a compile-time switch on purpose: with `false` the compiler removes the call and the
+/// column, and no runtime configuration can turn measurement back on. Flipping it to `true` is the
+/// whole of the future mode — the schema, the summary fields and the classifier stay in place, so no
+/// migration is needed. The persisted degree is still read; it is simply not displayed.
+pub const WARP_SERVICE_SUITE_ENABLED: bool = false;
+
 /// What one probe of one variant concluded.
 ///
 /// `Off` is a successful answer and a negative one: the request completed and Cloudflare said the

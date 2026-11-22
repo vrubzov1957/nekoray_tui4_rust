@@ -140,6 +140,26 @@ impl WarpSecrets {
         }
     }
 
+    /// Whether these secrets are a Cloudflare WARP registration, as opposed to a plain WireGuard
+    /// link to a server the user named.
+    ///
+    /// This is **not** the liveness question: a registration pinned to one endpoint may answer
+    /// `warp=off` (measured on port 854, `ADR-0108`), so asking it `warp=on` would break a working
+    /// tunnel. It is the **colo** question. A registered account carries Cloudflare's device id and
+    /// access token; the `wireguard://` importer leaves both empty. A one-port registration is
+    /// therefore still observed for its edge even while it is kept alive by the generic probe
+    /// (`ADR-0224`).
+    #[must_use]
+    pub fn is_warp_registration(&self) -> bool {
+        match self {
+            Self::Masque(_) => true,
+            Self::WireGuard(material) => {
+                !material.account.device_id.is_empty()
+                    || !material.account.access_token.expose().is_empty()
+            }
+        }
+    }
+
     /// Why these secrets cannot be launched, in a sentence, or `None`.
     ///
     /// The checks are the ones each renderer performs anyway, lifted to where a caller can ask
@@ -570,6 +590,18 @@ mod tests {
         })
     }
 
+    /// A plain `wireguard://` link: the importer leaves the Cloudflare identity empty and pins one
+    /// port (`neko-import/src/protocols/uri.rs`). This is the shape that must keep the generic
+    /// liveness question.
+    fn plain_wg(ports: Vec<u16>) -> WarpSecrets {
+        let WarpSecrets::WireGuard(mut material) = wg(ports, "162.159.195.6") else {
+            unreachable!("the helper builds a WireGuard profile")
+        };
+        material.account.device_id.clear();
+        material.account.access_token = SecretString::new("");
+        WarpSecrets::WireGuard(material)
+    }
+
     /// The engine is derived from the transport and the two are never out of step — which is what
     /// makes "a profile whose engine cannot speak its transport" unrepresentable rather than a
     /// connect-time failure.
@@ -595,12 +627,43 @@ mod tests {
 
     /// A plain `WireGuard` link has no `warp=on` to return. Its one pinned port is what selects the
     /// generic liveness question; a WARP profile keeps the Cloudflare one.
+    ///
+    /// The account identity is a **separate** question (`ADR-0224`): a registered device pinned to
+    /// one endpoint keeps the generic liveness probe — port 854 measured `warp=off` — but is still
+    /// observed for its colo.
     #[test]
     fn a_pinned_plain_wireguard_profile_does_not_require_a_warp_trace() {
-        assert!(!wg(vec![908], "162.159.195.6").requires_warp_probe());
+        assert!(
+            !plain_wg(vec![908]).requires_warp_probe(),
+            "a plain wireguard:// link keeps the generic question"
+        );
+        assert!(
+            plain_wg(Vec::new()).requires_warp_probe(),
+            "an imported .conf sweeps the pool, which is the WARP question"
+        );
+        assert!(
+            !wg(vec![854], "188.114.97.196").requires_warp_probe(),
+            "a one-port registration keeps the generic liveness question: port 854 measured warp=off"
+        );
         assert!(wg(Vec::new(), "162.159.195.6").requires_warp_probe());
         assert!(wg(vec![2408, 500, 1701, 4500], "162.159.195.6").requires_warp_probe());
         assert!(WarpSecrets::Masque(masque_account()).requires_warp_probe());
+    }
+
+    /// The colo observation is about the account, not the liveness question: a one-port registration
+    /// is still a Cloudflare device, while a plain link and an imported `.conf` without an identity
+    /// are not. The imported `.conf` is already covered by `requires_warp_probe`, so `observe_colo`
+    /// is the union of the two.
+    #[test]
+    fn a_one_port_registration_is_still_observed_for_its_colo() {
+        assert!(wg(vec![854], "188.114.97.196").is_warp_registration());
+        assert!(wg(Vec::new(), "162.159.195.6").is_warp_registration());
+        assert!(WarpSecrets::Masque(masque_account()).is_warp_registration());
+        assert!(
+            !plain_wg(vec![908]).is_warp_registration(),
+            "the importer leaves the Cloudflare identity empty"
+        );
+        assert!(!plain_wg(Vec::new()).is_warp_registration());
     }
 
     /// A MASQUE attempt's label is the variant id, unchanged — so a `warp_state.last_ok_variant`

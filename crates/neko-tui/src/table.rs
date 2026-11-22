@@ -20,7 +20,11 @@ pub(crate) fn visible_projection_range(
 
 #[must_use]
 pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
-    let show_badge = state.in_warp_group();
+    // Two separate WARP-group extras: `colo` belongs to the group, the service-suite badge is a
+    // compile-time mode that is off by default (`ADR-0223`). Keeping them apart is what lets the
+    // useful column survive while the suite is compiled out.
+    let in_warp = state.in_warp_group();
+    let show_svc = in_warp && neko_domain::WARP_SERVICE_SUITE_ENABLED;
     let visible = visible_projection_range(
         state.catalog.projection.len(),
         state.viewport_start,
@@ -63,10 +67,11 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         };
         let (result, result_style) = test_result_display(s);
         let result = chain_marker(s, result);
-        // A WARP group's rows carry a second measurement: what the row's **own tunnel** carried on its
-        // last speed test (`ADR-0215`). It is rendered only in that group — an ordinary node's
-        // `test result` is the whole story, and a second empty column would be a column of blanks.
-        let badge = show_badge.then(|| service_badge_display(s.test_degree.as_ref()));
+        // A WARP group's rows can carry a second measurement: what the row's **own tunnel** carried
+        // on its last speed test (`ADR-0215`). It is compiled out by default (`ADR-0223`) and, even
+        // when enabled, rendered only in that group — an ordinary node's `test result` is the whole
+        // story, and a second empty column would be a column of blanks.
+        let badge = show_svc.then(|| service_badge_display(s.test_degree.as_ref()));
         let traffic = if s.traffic_up_total + s.traffic_down_total > 0 {
             format!(
                 "↑{} ↓{}",
@@ -99,7 +104,7 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         if let Some((badge, badge_style)) = badge {
             cells.push(Cell::from(Line::from(Span::styled(badge, badge_style))));
         }
-        if show_badge {
+        if in_warp {
             // A connected session outranks the row's last measurement: the cell is about **this**
             // tunnel, and the saved code can name a different edge (`ADR-0219`). Bold is the whole
             // "live" marker — the column is four cells wide and a second glyph would cost a code.
@@ -118,10 +123,12 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         rows.push(Row::new(cells).style(style));
     }
     let formatted = rows.len();
-    let widths = responsive_widths(area.width, show_badge);
+    let widths = responsive_widths(area.width, in_warp, show_svc);
     let mut header_cells = vec!["", "s", "c", "#", "proto", "address", "name"];
-    if show_badge {
+    if show_svc {
         header_cells.push("svc");
+    }
+    if in_warp {
         header_cells.push("colo");
     }
     header_cells.push("test result");
@@ -632,10 +639,11 @@ fn append_space(out: &mut String, space: &mut bool) {
     *space = false;
 }
 
-fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
-    // The extra `svc` cell sits between `name` and `test result`, so its constraint is inserted at
-    // index 7. Every other breakpoint keeps exactly the widths it had: the badge is a WARP-group
-    // column, not a re-layout of the table.
+fn responsive_widths(width: u16, show_colo: bool, show_svc: bool) -> Vec<Constraint> {
+    // The WARP group's extras are inserted between `name` and `test result`, so their constraints go
+    // at index 7 (and 8 when both are present). Every other breakpoint keeps exactly the widths it
+    // had: these are WARP-group columns, not a re-layout of the table. `colo` is independent of the
+    // compile-time service suite (`ADR-0223`), so the two flags are separate.
     let (mut widths, badge_width) = if width < 78 {
         (
             vec![
@@ -697,11 +705,14 @@ fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
             7,
         )
     };
-    if show_badge {
+    if show_svc {
         widths.insert(7, Constraint::Length(badge_width));
-        // `colo` is one short code (`ARN`, `DME`); `—` is "measured, no answer". It sits right after
-        // `svc` and before the tester's columns, which is the order the row reads in (`ADR-0217`).
-        widths.insert(8, Constraint::Length(4));
+    }
+    if show_colo {
+        // `colo` is one short code (`ARN`, `DME`); `—` is "measured, no answer". It sits after
+        // `svc` when that column is compiled in, otherwise in the slot `svc` would have taken
+        // (`ADR-0217`, `ADR-0223`).
+        widths.insert(if show_svc { 8 } else { 7 }, Constraint::Length(4));
     }
     widths
 }
@@ -815,19 +826,31 @@ mod tests {
         assert_eq!(service_badge_display(None).0, "");
     }
 
-    /// The `svc` and `colo` columns are inserted, not swapped in: every other width is what it was,
-    /// and an ordinary group's table is unchanged down to the constraint list.
+    /// The `colo` column belongs to the WARP group; the `svc` column is a separate compile-time
+    /// mode, off in this build. Turning the mode on inserts the badge without disturbing `colo`, and
+    /// an ordinary group's table is unchanged down to the constraint list (`ADR-0223`).
     #[test]
     fn the_service_and_colo_columns_exist_only_when_the_group_asks_for_them() {
-        assert_eq!(responsive_widths(120, false).len(), 9);
-        assert_eq!(responsive_widths(120, true).len(), 11);
+        assert!(
+            !neko_domain::WARP_SERVICE_SUITE_ENABLED,
+            "the service suite is compiled out in this build"
+        );
+        assert_eq!(responsive_widths(120, false, false).len(), 9);
+        assert_eq!(responsive_widths(120, true, false).len(), 10);
         assert_eq!(
-            responsive_widths(120, true)[7],
+            responsive_widths(120, true, false)[7],
+            ratatui::layout::Constraint::Length(4),
+            "with the suite compiled out, `colo` takes the slot it used to follow"
+        );
+        // The enabled shape stays testable even though this build does not use it.
+        assert_eq!(responsive_widths(120, true, true).len(), 11);
+        assert_eq!(
+            responsive_widths(120, true, true)[7],
             ratatui::layout::Constraint::Length(7),
             "the badge sits between `name` (6) and `colo` (8)"
         );
         assert_eq!(
-            responsive_widths(120, true)[8],
+            responsive_widths(120, true, true)[8],
             ratatui::layout::Constraint::Length(4),
             "`colo` sits between `svc` (7) and `test result` (9)"
         );
@@ -838,7 +861,7 @@ mod tests {
     #[test]
     fn the_row_number_column_fits_five_digits() {
         assert_eq!(
-            responsive_widths(120, false)[3],
+            responsive_widths(120, false, false)[3],
             ratatui::layout::Constraint::Length(5),
             "the server table's `#` column"
         );

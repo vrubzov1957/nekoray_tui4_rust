@@ -4212,6 +4212,7 @@ def check_warp_service_badge() -> None:
     migration = read("crates/neko-store/migrations/0028_server_test_degree.sql")
     table = read("crates/neko-tui/src/table.rs")
     adr = read("docs/adr/ADR-0215-a-warp-row-shows-what-its-tunnel-carries.md")
+    domain_warp = read("crates/neko-domain/src/warp.rs")
     require(
         "warp badge: one classifier and one entry point feed both tables (ADR-0215)",
         "pub fn degree_from_probes(" in tester
@@ -4230,11 +4231,19 @@ def check_warp_service_badge() -> None:
     )
     require(
         "warp badge: the column exists only in the WARP group and is letters only",
-        "let show_badge = state.in_warp_group();" in table
+        "let in_warp = state.in_warp_group();" in table
+        and "let show_svc = in_warp && neko_domain::WARP_SERVICE_SUITE_ENABLED;" in table
         and "fn service_badge_display(" in table
-        and "fn responsive_widths(width: u16, show_badge: bool)" in table
+        and "fn responsive_widths(width: u16, show_colo: bool, show_svc: bool)" in table
         and "exists only in the WARP group" in adr,
         "the `svc` column is not gated on the WARP group or does not use the shared badge",
+    )
+    require(
+        "warp badge: the service suite is compiled out by default and both call sites obey the constant (ADR-0223)",
+        "pub const WARP_SERVICE_SUITE_ENABLED: bool = false;" in domain_warp
+        and "let show_svc = in_warp && neko_domain::WARP_SERVICE_SUITE_ENABLED;" in table
+        and "if neko_domain::WARP_SERVICE_SUITE_ENABLED {" in app,
+        "the WARP service suite is not compiled out at both the display and the speed-test call site",
     )
 
 
@@ -4310,7 +4319,7 @@ def check_warp_catalogues() -> None:
         and app.count("is_warp_spec(&stored.spec)") == 2
         and "fn colo_cell(" in table
         and "colo_is_unwanted" in state
-        and "show_badge" in table
+        and "let in_warp = state.in_warp_group();" in table
         and "fn warp_bottom_next_row(" in tui_app
         and "picking" in tui_app
         and "[s] Select node" in read("crates/neko-tui/src/modal/mod.rs")
@@ -4320,6 +4329,16 @@ def check_warp_catalogues() -> None:
         in read("crates/neko-tui/src/modal/mod.rs"),
         "a tester no longer measures the colo, the column is not gated on the WARP group, or the "
         "acquire panel lost its Scan/Create rows",
+    )
+    require(
+        "WARP colo: the live code is refreshed for every WARP registration, including a one-port pin (ADR-0224)",
+        "pub fn is_warp_registration(&self) -> bool"
+        in read("crates/neko-runtime/src/warp/profile.rs")
+        and "observe_colo" in control
+        and "SetColos" in control
+        and "self.inner.warp.set_colos(observed)" in app,
+        "a one-port registration is not observed for its edge, or the supervisor no longer records "
+        "the colo its trace observed",
     )
 
 

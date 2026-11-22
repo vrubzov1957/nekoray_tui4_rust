@@ -1,6 +1,7 @@
 # ADR-0154 — a `WGx` sidecar is asked the question **its own link** can answer, and that question is decided once
 
-**Status:** Accepted (iteration 56).
+**Status:** Accepted (iteration 56). **Amended by `ADR-0224`:** a registered device pinned to one
+endpoint is observed for its colo without changing this ADR's generic liveness question.
 **Date:** 2026-10-21
 **Related:** `ADR-0151` (the applied plan's own upstream), `ADR-0144` (a live sidecar is asked whether
 it is still a tunnel), `ADR-0134`, `ADR-0117`/`ADR-0113` (a WARP node is an ordinary row; only
@@ -98,3 +99,10 @@ registration that advertised exactly one port would be read as a plain WireGuard
 generic question. The registered pool is empty or multi-port in every profile in the corpus; the
 field's own semantics ("empty means sweep") is what makes a length test the only available one
 without adding a flag that would then have to be kept in step with the renderer.
+
+**Amended by `ADR-0224` (iteration 84).** The hypothetical case is real: a registered device pinned
+to one endpoint was found in the live database. It is answered **without changing this
+discriminator**: the account identity now enables a separate colo observation (the trace runs beside
+the generic probe and only its `colo` is used), while the generic liveness question stays exactly as
+this ADR decided. Asking that tunnel `warp=on` would still be the restart loop the port-length rule
+avoids.

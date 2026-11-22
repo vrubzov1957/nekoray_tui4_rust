@@ -148,6 +148,9 @@ pub struct LiveSidecar {
     pub key: String,
     pub port: u16,
     pub requires_warp_probe: bool,
+    /// Whether the supervisor should read the edge even when liveness is the generic probe
+    /// (`ADR-0224`).
+    pub observe_colo: bool,
     /// The attempt that admitted this sidecar — `wg:<address>:<port>`, `h2` or `h3`.
     pub via: String,
     /// `colo=` from the admission trace, when Cloudflare answered one.
@@ -208,6 +211,16 @@ enum Command {
     LivePorts {
         keys: Vec<String>,
         reply: oneshot::Sender<Result<LiveSidecarPorts, PublicError>>,
+    },
+    /// Record a colo the supervisor has just observed on these live sidecars (`ADR-0224`).
+    ///
+    /// The 20 s probe already fetched the trace; without this command the record kept the admission
+    /// code forever, and `sync_live_sidecars` re-published that stale value. A key with no live
+    /// record is ignored: a sidecar that stopped between the probe and this command is not a session
+    /// to annotate.
+    SetColos {
+        entries: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<(), PublicError>>,
     },
 }
 
@@ -280,6 +293,14 @@ impl WarpEngineHandle {
                         let result: LiveSidecarPorts = actor.live_ports(&keys);
                         let _ = reply.send(Ok(result));
                     }
+                    Command::SetColos { entries, reply } => {
+                        for (key, colo) in entries {
+                            if let Some(live) = actor.running.get_mut(&key) {
+                                live.colo = Some(colo);
+                            }
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
                 }
             }
             // §12.3: the config outlives nothing. `RunningSidecar`'s `Drop` cannot kill a child — it is
@@ -351,6 +372,24 @@ impl WarpEngineHandle {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             self.send(Command::LivePorts { keys, reply })?;
+            answer.await.map_err(|_| actor_gone())?
+        })
+    }
+
+    /// Record the colo the supervisor's trace just observed on the live sidecars (`ADR-0224`).
+    ///
+    /// One batch rather than one command per node: a plan can carry several WARP rows, and the
+    /// command queue is deliberately small. The batch is sent with [`Self::send_waiting`] because
+    /// dropping an observed code would let the next republish revert the row to its admission value.
+    /// Entries for keys that are no longer live are ignored by the actor.
+    pub fn set_colos(
+        &self,
+        entries: Vec<(String, String)>,
+    ) -> BoxFuture<'_, Result<(), PublicError>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            self.send_waiting(Command::SetColos { entries, reply })
+                .await?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -464,12 +503,17 @@ struct Live {
     /// Whether this sidecar must answer Cloudflare's `warp=on|plus` question. A plain `WireGuard`
     /// link is only asked whether traffic still passes (`ADR-0154`).
     requires_warp_probe: bool,
+    /// Whether this sidecar's edge should be read from the Cloudflare trace even when liveness is
+    /// the generic question (`ADR-0224`). True for a WARP registration pinned to one port, false
+    /// for a plain `wireguard://` link.
+    observe_colo: bool,
     /// The attempt that admitted this sidecar, kept for the live overlay (`ADR-0219`).
     ///
     /// It is the answer to "through which endpoint is this session working", which the saved row
     /// cannot give: the start loop may have fallen back past the saved endpoint.
     via: String,
-    /// `colo=` from the admission trace, when the body carried one. The supervisor refreshes it.
+    /// `colo=` from the last trace Cloudflare answered for this sidecar. The admission probe writes
+    /// it; the supervisor's 20 s probe replaces it through `SetColos` (`ADR-0224`).
     colo: Option<String>,
 }
 
@@ -910,6 +954,7 @@ impl Actor {
                     spec: wanted,
                     epoch: hop.map(|hop| hop.epoch),
                     requires_warp_probe: false,
+                    observe_colo: false,
                     via: label.clone(),
                     colo: None,
                 },
@@ -929,6 +974,7 @@ impl Actor {
                     spec: wanted,
                     epoch: hop.map(|hop| hop.epoch),
                     requires_warp_probe: false,
+                    observe_colo: false,
                     via: label.clone(),
                     colo: None,
                 },
@@ -1085,6 +1131,10 @@ impl Actor {
         // supervisor later asks that same sidecar have to be the same question, and asking
         // `secrets` twice is how they could come to disagree. See `ADR-0154`.
         let requires_warp_probe = secrets.requires_warp_probe();
+        // The liveness answer stays the link's (`ADR-0154`). A registered device pinned to one port
+        // is still a Cloudflare edge to observe, so its trace runs as an auxiliary observation and
+        // only the colo is used (`ADR-0224`).
+        let observe_colo = requires_warp_probe || secrets.is_warp_registration();
         // A restart is a replacement, not an addition: the old process holds this node's port, so it
         // has to be gone before the new one can bind it.
         self.stop_running(Some(key)).await?;
@@ -1145,13 +1195,25 @@ impl Actor {
                                 report.colo,
                             )
                         } else {
-                            let report = neko_runtime::upstream::probe(socks).await;
+                            // Liveness is the generic question a plain `WireGuard` link can answer
+                            // (`ADR-0154`). A registered device pinned to one port is still a
+                            // Cloudflare edge, so its trace runs beside the liveness probe and only
+                            // its `colo` is used — a `warp=off` answer here is not a dead tunnel
+                            // (`ADR-0224`).
+                            let (liveness, trace) =
+                                tokio::join!(neko_runtime::upstream::probe(socks), async {
+                                    if observe_colo {
+                                        Some(probe(&label, socks, now_ms()).await)
+                                    } else {
+                                        None
+                                    }
+                                });
                             (
-                                report.is_reachable(),
-                                report
+                                liveness.is_reachable(),
+                                liveness
                                     .detail
                                     .unwrap_or_else(|| "the upstream did not answer".to_owned()),
-                                None,
+                                trace.and_then(|report| report.colo),
                             )
                         };
                         if carrying {
@@ -1170,6 +1232,7 @@ impl Actor {
                                     spec: wanted.to_owned(),
                                     epoch: hop.map(|hop| hop.epoch),
                                     requires_warp_probe,
+                                    observe_colo,
                                     via: label,
                                     colo,
                                 },
@@ -1244,6 +1307,7 @@ impl Actor {
                     key: key.clone(),
                     port: running.port,
                     requires_warp_probe: running.requires_warp_probe,
+                    observe_colo: running.observe_colo,
                     via: running.via.clone(),
                     colo: running.colo.clone(),
                 });

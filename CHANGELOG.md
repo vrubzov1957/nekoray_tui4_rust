@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — iteration 84
+
+### The WARP service suite is compiled out, and every WARP registration shows its live colo
+
+- **The `svc` badge and its nine-probe suite are off by default.** The WARP group no longer shows the
+  `D+Y+G+C` service-availability column, and a WARP speed test no longer runs the nine-endpoint suite
+  after its verdict. The mode is a compile-time constant,
+  `neko_domain::WARP_SERVICE_SUITE_ENABLED = false`; flipping it to `true` restores both without a
+  migration or a configuration key, because the schema, the summary fields and the classifier stay.
+  `ADR-0223`.
+- **A one-port WARP registration still shows its live colo.** Liveness stays the link's own question:
+  a registration pinned to one endpoint is still probed with the generic HTTPS check, because port
+  854 measured `warp=off` and asking it `warp=on` would restart a working tunnel. Its Cloudflare
+  account is now recognised separately, so an auxiliary `cdn-cgi/trace` runs beside the liveness
+  probe and supplies the edge without owning the verdict. A plain `wireguard://` link gains no
+  request. `ADR-0224`.
+- **The live colo actually refreshes.** The 20 s supervisor trace already read `colo` and discarded
+  it; it now records the code through one batch command before republishing the live set. The row's
+  bold code follows the session's edge, and the persisted code is written once when it changes.
+  No new request, column or schema change. `ADR-0224`.
+
 ## Unreleased — iteration 83
 
 ### The resolver names its blocker, a group row names its tester, and `Shift+C` never holds the keys

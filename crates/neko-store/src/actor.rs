@@ -6835,6 +6835,56 @@ mod tests {
         (db, path)
     }
 
+    /// A code observed by a live session replaces the one a tester measured (`ADR-0219`,
+    /// `ADR-0224`).
+    ///
+    /// The two callers share one writer, so this is the store half of the guarantee the supervisor
+    /// relies on: `persist_live_colo` decides *whether* to write, and the write it makes must
+    /// overwrite a different, already-persisted code rather than being ignored as "not new". The
+    /// revision bump is what tells the interface the row changed.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn a_live_colo_replaces_the_code_a_tester_measured() {
+        let (db, path) = warp_db("colo-replace");
+        let default_group = db.list_groups().await.expect("groups").remove(0);
+        let import = db
+            .apply_source_import(
+                "sub.txt".into(),
+                "https://example.com/sub.txt".into(),
+                "http".into(),
+                vec![test_stored_server(default_group.id, 1080)],
+            )
+            .await
+            .expect("import");
+        let (_, rows) = db.list_summaries(import.group_id).await.expect("summaries");
+        let server_id = rows[0].id;
+
+        let measured_rev = db
+            .patch_colo(server_id, Some("ARN".to_owned()))
+            .await
+            .expect("tester colo");
+        let (_, rows) = db.list_summaries(import.group_id).await.expect("summaries");
+        assert_eq!(rows[0].colo.as_deref(), Some("ARN"));
+
+        let live_rev = db
+            .patch_colo(server_id, Some("DME".to_owned()))
+            .await
+            .expect("live colo");
+        assert!(
+            live_rev > measured_rev,
+            "a different live code bumps the revision the interface watches"
+        );
+        let (_, rows) = db.list_summaries(import.group_id).await.expect("summaries");
+        assert_eq!(
+            rows[0].colo.as_deref(),
+            Some("DME"),
+            "the live observation wins over the tester's code"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// The group is found by its **label**, not its name, and created exactly once — which is what
     /// keeps two `a` presses, or two clients, from making two groups.
     #[cfg(feature = "warp")]

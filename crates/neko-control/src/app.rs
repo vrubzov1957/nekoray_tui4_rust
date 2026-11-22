@@ -121,6 +121,16 @@ fn live_colo_changed(known: Option<&str>, observed: &str) -> bool {
     known != Some(observed)
 }
 
+/// The colo a supervisor report may publish (`ADR-0224`).
+///
+/// Only a trace that says the request came through the tunnel names the tunnel's egress. A
+/// `warp=off` body is a good HTTP answer from some other path, and publishing its edge would put a
+/// code on the row that the tunnel never exited through — the same rule `record_warp_colo` applies.
+#[cfg(feature = "warp")]
+fn observed_colo(report: &neko_domain::WarpProbeReport) -> Option<String> {
+    report.is_success().then(|| report.colo.clone()).flatten()
+}
+
 /// The scope a zapret sweep is busy on, for [`OperationRegistry::begin_test`]'s mutual exclusion.
 ///
 /// One scope for the whole machine rather than one per group, because the raw tier is one per
@@ -4026,13 +4036,19 @@ impl AppService {
         // that observation is as true of a failed speed test as of a fast one — hence the separate
         // write rather than folding it into the sample (`ADR-0215`).
         //
+        // The badge is a compile-time mode, off by default (`ADR-0223`): with it off this branch
+        // makes no service requests at all. The colo probe is not part of that mode — it is the one
+        // fact this group is read for and it keeps running.
+        //
         // Nothing is written when the suite was cancelled or probed nothing: the previous badge stays,
         // because "not measured" is not "nothing answered".
         #[cfg(feature = "warp")]
         if let Some(port) = warp_port.filter(|_| is_warp_spec(&stored.spec)) {
             self.record_warp_colo(server_id, port).await;
-            self.record_service_suite(server_id, port, &cancellation)
-                .await;
+            if neko_domain::WARP_SERVICE_SUITE_ENABLED {
+                self.record_service_suite(server_id, port, &cancellation)
+                    .await;
+            }
         }
         // The sidecar this measurement needed goes with it (`ADR-0118`), unless the node is in the
         // plan — in which case `keep` names it and the connect's own tunnel survives the test.
@@ -4137,6 +4153,9 @@ impl AppService {
     }
 
     /// Measure a WARP node's service suite through `port` and publish the result.
+    ///
+    /// Only reachable when `neko_domain::WARP_SERVICE_SUITE_ENABLED` is `true` (`ADR-0223`); in the
+    /// default build the caller's branch is compiled away and this probe never runs.
     ///
     /// Best effort by design: the speed verdict has already been written and is the measurement the
     /// user asked for by pressing `s`. A suite that could not run (no TLS backend, a cancelled probe)
@@ -5708,25 +5727,44 @@ impl AppService {
                 key,
                 port,
                 requires_warp_probe,
+                observe_colo,
                 ..
             } = sidecar;
             let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-            let (carrying, verdict) = if requires_warp_probe {
+            let (carrying, verdict, colo) = if requires_warp_probe {
                 let report = neko_runtime::warp::probe::probe(&key, socks, at_ms).await;
-                (report.is_success(), report.verdict.as_str().to_owned())
-            } else {
-                let report = neko_runtime::upstream::probe(socks).await;
                 (
-                    report.is_reachable(),
-                    report
+                    report.is_success(),
+                    report.verdict.as_str().to_owned(),
+                    observed_colo(&report),
+                )
+            } else {
+                // The generic liveness question (`ADR-0154`), with the edge trace beside it for a
+                // registration whose port list was pinned to one (`ADR-0224`). A `warp=off` answer
+                // to the trace is not a dead tunnel here; only its `colo` is read.
+                let (liveness, trace) = tokio::join!(neko_runtime::upstream::probe(socks), async {
+                    if observe_colo {
+                        Some(neko_runtime::warp::probe::probe(&key, socks, at_ms).await)
+                    } else {
+                        None
+                    }
+                });
+                (
+                    liveness.is_reachable(),
+                    liveness
                         .detail
                         .unwrap_or_else(|| "the upstream did not answer".to_owned()),
+                    trace.and_then(|report| report.colo),
                 )
             };
-            (key, carrying, verdict)
+            (key, carrying, verdict, colo)
         }))
         .await;
-        for (key, carrying, verdict) in reports {
+        let mut observed: Vec<(String, String)> = Vec::new();
+        for (key, carrying, verdict, colo) in reports {
+            if let Some(colo) = colo {
+                observed.push((key.clone(), colo));
+            }
             if carrying {
                 strikes.remove(&key);
                 continue;
@@ -5760,12 +5798,29 @@ impl AppService {
             dead.push(key.clone());
             silent.push(key);
         }
-        // The probes just read `colo` from each trace; publish the complete set now rather than
-        // storing it per key (`ADR-0219`). `set_live` is a comparison, so an edge that keeps answering
-        // the same code wakes nobody. The set is re-read from the actor instead of assembled from the
-        // reports because a sidecar that was not due still owns a valid entry. The keys come from the
-        // **current** plan rather than the pass's applied list: a connect that landed while the probes
-        // ran must not have its fresh entry replaced by an older set.
+        // The probes just read `colo` from each trace. Record those codes on the actor **before**
+        // publishing: `sync_live_sidecars` reads the live records, so without this write it would
+        // re-publish the admission code and every pass would revert the row (`ADR-0224`). Then
+        // publish the complete set rather than storing it per key (`ADR-0219`). `set_live` is a
+        // comparison, so an edge that keeps answering the same code wakes nobody. The set is re-read
+        // from the actor instead of assembled from the reports because a sidecar that was not due
+        // still owns a valid entry. The keys come from the **current** plan rather than the pass's
+        // applied list: a connect that landed while the probes ran must not have its fresh entry
+        // replaced by an older set.
+        if !observed.is_empty()
+            && let Err(error) = self.inner.warp.set_colos(observed).await
+        {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!(
+                        "the observed live colo could not be recorded: {}",
+                        error.message
+                    ),
+                )
+                .await;
+        }
         let plan_keys = self.plan_sidecar_keys();
         self.sync_live_sidecars(&plan_keys).await;
     }
@@ -8917,6 +8972,41 @@ mod tests {
         assert!(!live_colo_changed(Some("DME"), "DME"));
         assert!(live_colo_changed(Some("DME"), "ARN"));
         assert!(live_colo_changed(Some("ARN"), "DME"));
+    }
+
+    /// A supervisor trace may publish its colo only when it says the request came through the
+    /// tunnel. `warp=off` is an edge of some other path, and a plain WireGuard link never reaches
+    /// this helper at all (`ADR-0224`).
+    #[cfg(feature = "warp")]
+    #[test]
+    fn only_a_tunnelled_trace_names_the_tunnels_colo() {
+        let report = |verdict| neko_domain::WarpProbeReport {
+            variant: "wg:188.114.97.196:854".to_owned(),
+            at_ms: 0,
+            verdict,
+            latency_ms: None,
+            colo: Some("ARN".to_owned()),
+            loc: None,
+            ip: None,
+            detail: None,
+        };
+        assert_eq!(
+            observed_colo(&report(neko_domain::WarpVerdict::On)),
+            Some("ARN".to_owned())
+        );
+        assert_eq!(
+            observed_colo(&report(neko_domain::WarpVerdict::Plus)),
+            Some("ARN".to_owned())
+        );
+        assert_eq!(
+            observed_colo(&report(neko_domain::WarpVerdict::Off)),
+            None,
+            "a reachable edge that is not the tunnel must not name it"
+        );
+        assert_eq!(
+            observed_colo(&report(neko_domain::WarpVerdict::Unreachable)),
+            None
+        );
     }
 
     fn runtime_conn(server_id: ServerId, primary: bool) -> RuntimeConnection {

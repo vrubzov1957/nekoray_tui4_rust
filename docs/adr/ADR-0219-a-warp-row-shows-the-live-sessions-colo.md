@@ -1,6 +1,8 @@
 # ADR-0219 — A WARP row shows the live session's own colo and endpoint
 
-**Status:** Accepted (iteration 82).
+**Status:** Accepted (iteration 82). **Amended by `ADR-0224`:** the supervisor now writes the code
+its 20 s trace observes back to the live record, and a one-port WARP registration is asked that trace
+at all.
 **Date:** 2026-11-21
 **Related:** `ADR-0113` (the node is its tunnel), `ADR-0118` (the sidecar owns its port), `ADR-0154`
 (the sidecar is asked the WARP question), `ADR-0217` (device and endpoint catalogues), `ADR-0218`

@@ -1,6 +1,8 @@
 # ADR-0215 — A WARP row shows what its own tunnel carries, measured once per speed test
 
-**Status:** Accepted (iteration 80).
+**Status:** Accepted (iteration 80). **Amended by `ADR-0223`:** the display and the measurement are
+compiled out by default (`WARP_SERVICE_SUITE_ENABLED = false`); the persistence, the summary fields
+and the classifier remain for the future mode.
 **Date:** 2026-11-21
 **Related:** `ADR-0092` (the strategy test cell), `ADR-0095` (the reference and `harmful`), `ADR-0117`
 (the WARP group), `ADR-0133` (`measured_via_chain`), `ADR-0198` (`DB-perf` §"summary columns"),
