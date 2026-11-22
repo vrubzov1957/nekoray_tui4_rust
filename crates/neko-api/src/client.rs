@@ -1682,14 +1682,9 @@ impl Client {
         let (tx, rx) = mpsc::channel(512);
         match self {
             Self::Embedded(app) => {
-                let mut sub = app.events().subscribe().await.receiver;
-                tokio::spawn(async move {
-                    while let Ok(env) = sub.recv().await {
-                        if tx.send(env).await.is_err() {
-                            break;
-                        }
-                    }
-                });
+                let instance_id = app.info().instance_id;
+                let sub = app.events().subscribe().await.receiver;
+                tokio::spawn(forward_embedded_events(sub, tx, instance_id));
             }
             Self::Remote(remote) => {
                 let remote = remote.clone();
@@ -1767,6 +1762,48 @@ impl Client {
             }
         }
         Ok(EventStream { rx })
+    }
+}
+
+/// Forward the **embedded** backend's event subscription into the client's own channel.
+///
+/// `broadcast::Receiver::recv` answers a consumer that has fallen behind with `Lagged`, not with a
+/// closed stream. Treating that error as "the backend has nothing more to say" is what detaches the
+/// interface from the database for the rest of the process: rows never turn yellow, a test's results
+/// never arrive, and a subscription refresh only appears after a group switch reloads the catalogue
+/// directly. A chain sweep is exactly the burst that causes it — two `ServerPatched` events per row
+/// plus log batches, against a 512-message ring.
+///
+/// The remote SSE arm already turns a lag into `ResyncRequired` (`neko-api/src/server.rs`); the
+/// embedded arm owes the same answer, so the interface reloads from the backend instead of silently
+/// going stale. The subscription continues after the resync, so the next event is delivered normally.
+async fn forward_embedded_events(
+    mut sub: tokio::sync::broadcast::Receiver<EventEnvelope>,
+    tx: mpsc::Sender<EventEnvelope>,
+    instance_id: neko_domain::InstanceId,
+) {
+    loop {
+        match sub.recv().await {
+            Ok(event) => {
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                let resync = EventEnvelope {
+                    instance_id,
+                    seq: 0,
+                    at_ms: 0,
+                    event: Event::ResyncRequired {
+                        reason: format!("the local event stream lagged by {skipped} events"),
+                    },
+                };
+                if tx.send(resync).await.is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
     }
 }
 
@@ -1869,5 +1906,41 @@ mod tests {
             source.contains("&TunAuxAction { server_id }"),
             "the remote arm must send the server it acts on"
         );
+    }
+
+    /// A burst larger than the event ring must ask the interface to reload, not end its stream.
+    ///
+    /// This is the difference between a stale screen and a correct one: a chain sweep emits two
+    /// `ServerPatched` events per row, the `broadcast` ring is 512, and `recv` answers the reader
+    /// that fell behind with `Lagged`. The old loop treated that as `Closed`, dropped its sender, and
+    /// left the process with no events until a group switch rebuilt the catalogue by hand.
+    #[tokio::test]
+    async fn an_embedded_event_lag_resyncs_instead_of_ending_the_stream() {
+        use neko_domain::{Event, EventEnvelope, InstanceId};
+
+        let instance = InstanceId::new();
+        let (backend, sub) = tokio::sync::broadcast::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        for seq in 1..=3 {
+            backend
+                .send(EventEnvelope {
+                    instance_id: instance,
+                    seq,
+                    at_ms: 0,
+                    event: Event::GroupsChanged { revision: seq },
+                })
+                .expect("the burst is larger than the ring capacity");
+        }
+        let forwarder = tokio::spawn(super::forward_embedded_events(sub, tx, instance));
+
+        let first = rx.recv().await.expect("a lag must not end the stream");
+        assert!(
+            matches!(first.event, Event::ResyncRequired { .. }),
+            "the interface must be told to reload, got {:?}",
+            first.event
+        );
+        let second = rx.recv().await.expect("the oldest retained event follows");
+        assert_eq!(second.seq, 3, "the subscription resumes after the resync");
+        forwarder.abort();
     }
 }

@@ -35,8 +35,14 @@ question. It says `false` — the row is marked — for:
 | VLESS with `TlsMode::Disabled` | VLESS has no cipher of its own; the pinned model keeps no `encryption` field, so TLS/REALITY is the only layer |
 | SOCKS, always | the model has no TLS, and SOCKS5 username/password is cleartext authentication, not encryption |
 | VMess with `security = none`/`zero` **and** no TLS | the header is authenticated, the payload is not |
-| Shadowsocks with method `none` | the AEAD **is** the encryption; `none` removes it |
+| Shadowsocks with method `none` **and no TLS-providing plugin** | the AEAD **is** the encryption; `none` removes it |
 | Trojan / Hysteria2 / TUIC / Naive / AnyTLS with TLS disabled | no second cipher exists behind the TLS layer |
+
+One plugin is the exception on the Shadowsocks row: `v2ray-plugin` with its `tls` flag wraps the
+Shadowsocks stream in TLS (`plugin_opts` carries a bare `tls`, or `tls=true`/`tls=1`). Such a node is
+encrypted on the wire even with method `none`, so it does **not** get the mark; `obfs-local` only XORs
+the stream and does not change the answer. `plugin_provides_tls` is the one helper that reads that
+distinction, and it sits beside `is_encrypted` rather than inside a renderer.
 
 WireGuard and AmneziaWG (Noise), MASQUE (TLS), Shadowsocks AEAD, VMess default crypto and any node
 with TLS/REALITY never carry the mark. The predicate is about the wire; authentication never counts.

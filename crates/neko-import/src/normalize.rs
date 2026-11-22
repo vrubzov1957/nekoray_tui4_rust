@@ -1,5 +1,5 @@
 use neko_domain::{
-    ImportWarning, RuntimeCompatibility, ServerDraft, ServerSpec, SocksVersion, TlsMode,
+    ImportWarning, RuntimeCompatibility, ServerDraft, ServerSpec, SocksVersion, TlsMode, Transport,
 };
 use std::collections::HashSet;
 
@@ -136,6 +136,9 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 ) {
                     return Err(format!("unsupported VLESS flow: {flow}"));
                 }
+            }
+            if let Some(flow) = v.flow.as_deref() {
+                validate_vless_flow_transport(flow, &v.transport, &v.tls)?;
             }
             if let Some(packet) = v.packet_encoding.clone() {
                 match packet.trim().to_ascii_lowercase().as_str() {
@@ -458,6 +461,49 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
         compatibility,
         warnings,
     })
+}
+
+/// A VLESS `flow` is meaningful only for raw TCP with TLS or REALITY directly beneath it.
+///
+/// `xtls-rprx-vision` is not a transport feature: both engines hand the dialed connection to
+/// Vision, and Vision finds the TLS conn in a private registry of concrete types (`crypto/tls`,
+/// uTLS, and — in `sing-box-lx` only — the fork's own encryption layer). A WebSocket, gRPC, HTTP,
+/// HTTPUpgrade or XHTTP connection is a transport wrapper, not the TLS conn, so the lookup fails:
+/// upstream sing-box reports `not a valid supported TLS connection`, and Xray reports `XTLS only
+/// supports TLS and REALITY directly for now`. A link carrying the flow on such a transport cannot
+/// ever connect, and storing it would make a row that fails with a message about a field the user
+/// never chose.
+///
+/// The importer is the right place for the refusal: it skips the entry and reports why, instead of
+/// writing a row that only fails when someone tries to use it.
+fn validate_vless_flow_transport(
+    flow: &str,
+    transport: &Transport,
+    tls: &neko_domain::TlsOptions,
+) -> Result<(), String> {
+    if !matches!(transport, Transport::Tcp) {
+        return Err(format!(
+            "VLESS flow '{flow}' requires the tcp transport, but this link uses {}",
+            transport_label(transport)
+        ));
+    }
+    if tls.mode == TlsMode::Disabled {
+        return Err(format!(
+            "VLESS flow '{flow}' requires TLS or REALITY, but this link has encryption disabled"
+        ));
+    }
+    Ok(())
+}
+
+fn transport_label(transport: &Transport) -> &'static str {
+    match transport {
+        Transport::Tcp => "tcp",
+        Transport::WebSocket { .. } => "websocket",
+        Transport::Grpc { .. } => "grpc",
+        Transport::Http { .. } => "http",
+        Transport::HttpUpgrade { .. } => "httpupgrade",
+        Transport::Xhttp { .. } => "xhttp",
+    }
 }
 
 pub fn finish_draft(
@@ -1231,5 +1277,93 @@ mod tests {
             v.endpoint.host.clear();
         }
         assert!(normalize_for_sing_box("x", spec).is_err());
+    }
+
+    fn vless_spec(flow: Option<&str>, transport: Transport, tls: TlsMode) -> ServerSpec {
+        ServerSpec::Vless(neko_domain::VlessSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: neko_domain::SecretString::new("00000000-0000-0000-0000-000000000001"),
+            flow: flow.map(str::to_owned),
+            transport,
+            tls: neko_domain::TlsOptions {
+                mode: tls,
+                reality: (tls == TlsMode::Reality).then_some(neko_domain::RealityOptions {
+                    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    short_id: None,
+                }),
+                ..neko_domain::TlsOptions::default()
+            },
+            packet_encoding: None,
+            source: neko_domain::SourceMeta {
+                source_kind: neko_domain::SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: neko_domain::ImportFormat::Uri,
+            },
+        })
+    }
+
+    /// Vision needs the TLS conn itself, not a transport wrapper. Both engines reject the
+    /// combination at dial time, so the importer refuses the link instead of writing a row that can
+    /// never connect (`ADR-0226`).
+    #[test]
+    fn a_vision_flow_is_refused_on_a_transport_it_cannot_use() {
+        let xhttp = vless_spec(
+            Some("xtls-rprx-vision"),
+            Transport::Xhttp {
+                path: "/".into(),
+                host: None,
+                mode: neko_domain::XhttpMode::default(),
+            },
+            TlsMode::Tls,
+        );
+        let error =
+            normalize_for_sing_box("x", xhttp).expect_err("vision over xhttp cannot connect");
+        assert!(error.contains("xhttp"), "{error}");
+
+        let grpc = vless_spec(
+            Some("xtls-rprx-vision"),
+            Transport::Grpc {
+                service_name: String::new(),
+            },
+            TlsMode::Reality,
+        );
+        let error = normalize_for_sing_box("x", grpc).expect_err("vision over gRPC cannot connect");
+        assert!(error.contains("grpc"), "{error}");
+
+        let http = vless_spec(
+            Some("xtls-rprx-vision"),
+            Transport::Http {
+                path: Some("/".into()),
+                host: None,
+            },
+            TlsMode::Disabled,
+        );
+        let error = normalize_for_sing_box("x", http).expect_err("vision over HTTP cannot connect");
+        assert!(error.contains("http"), "{error}");
+    }
+
+    #[test]
+    fn a_vision_flow_also_needs_tls_or_reality_even_on_tcp() {
+        let plain = vless_spec(Some("xtls-rprx-vision"), Transport::Tcp, TlsMode::Disabled);
+        let error = normalize_for_sing_box("x", plain).expect_err("vision needs encryption");
+        assert!(error.contains("TLS or REALITY"), "{error}");
+    }
+
+    #[test]
+    fn a_vision_flow_stays_on_tcp_with_tls_or_reality() {
+        for mode in [TlsMode::Tls, TlsMode::Reality] {
+            let mapped = normalize_for_sing_box(
+                "x",
+                vless_spec(Some("xtls-rprx-vision"), Transport::Tcp, mode),
+            )
+            .expect("vision over raw TLS is valid");
+            assert!(
+                matches!(&mapped.spec, ServerSpec::Vless(v) if v.flow.as_deref() == Some("xtls-rprx-vision"))
+            );
+        }
     }
 }

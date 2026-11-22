@@ -1616,11 +1616,16 @@ impl AppService {
                 .await
                 .map(|(body, _, _, _, _)| (body, None, None))
         } else {
+            // A deliberate refresh asks for the source as it is now. The stored validators are not
+            // sent: a `304` from an intermediary would be indistinguishable from "the source did not
+            // change", and the five-minute freshness window on GitHub's raw endpoint is long enough
+            // for a user to press `U` and see nothing. `Cache-Control: no-cache` in the request makes
+            // the intermediaries revalidate too.
             subscription_service::fetch_cancellable(
                 &self.inner.http,
                 &sub.url,
-                sub.etag.as_deref(),
-                sub.last_modified.as_deref(),
+                None,
+                None,
                 cancellation,
             )
             .await
@@ -1657,7 +1662,21 @@ impl AppService {
             imported_at_ms: now_ms(),
             original_format: neko_domain::ImportFormat::Mixed,
         };
-        let preview = self.parse_import_body(body, meta).await?;
+        let preview = match self.parse_import_body(body, meta).await {
+            Ok(preview) => preview,
+            Err(error) => {
+                // A parse failure is an answer about this source, so it belongs on the
+                // subscription row. Without this the operation fails and the row keeps the previous
+                // `last_error`: the user sees a flash and a collection that never changes, with no
+                // record of why.
+                let _ = self
+                    .inner
+                    .db
+                    .mark_subscription_result(group_id, None, None, Some(error.message.clone()))
+                    .await;
+                return Err(error);
+            }
+        };
         if preview.servers.is_empty() {
             let message = format!(
                 "subscription parsed no valid servers ({} invalid)",
@@ -1682,15 +1701,40 @@ impl AppService {
                 )
             })
             .collect();
-        let result = self
+        let result = match self
             .inner
             .db
             .replace_subscription(group_id, sub.source_rev, servers, etag, last_modified)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // A lost race means another refresh replaced the same group and the data is fresh;
+                // writing this one's conflict as `last_error` would leave a stale failure over a
+                // successful result. Every other refusal is the source's or the database's.
+                if error.code != ErrorCode::Conflict {
+                    let _ = self
+                        .inner
+                        .db
+                        .mark_subscription_result(group_id, None, None, Some(error.message.clone()))
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        // The catalogue is reloaded for **this** group, not only when the persisted current group
+        // happens to match. The interface decides whether the event concerns the table it is
+        // painting (`CatalogInvalidated` carries the group id), and a refresh is a deliberate
+        // request for this group's rows. Gating on a second, database-side selection made a
+        // successful replacement invisible until the next group switch.
+        self.reload_catalog(group_id, CatalogReason::SubscriptionRefresh)
             .await?;
-        if self.inner.db.current_group().await? == Some(group_id) {
-            self.reload_catalog(group_id, CatalogReason::SubscriptionRefresh)
-                .await?;
-        }
+        self.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: revision_ms(),
+            })
+            .await;
         self.inner
             .events
             .log(
@@ -3241,8 +3285,10 @@ impl AppService {
                     .log(
                         "debug",
                         format!(
-                            "the sidecar for {} did not start: {}",
-                            row.id, error.message
+                            "the sidecar for {} did not start: {} ({})",
+                            row.id,
+                            error.message,
+                            error.detail.as_deref().unwrap_or("no detail")
                         ),
                     )
                     .await;
@@ -3436,6 +3482,22 @@ impl AppService {
             .await;
     }
 
+    /// What the footer says when a single-group refresh completes.
+    ///
+    /// The counts are the useful half: "refreshed" alone cannot distinguish a source that changed
+    /// from one that answered identically, and the previous one-word message made both look the
+    /// same for the one second the operation was visible.
+    fn subscription_refresh_message(result: &neko_store::SubscriptionReplaceResult) -> String {
+        if result.inserted == 0 && result.updated == 0 && result.removed == 0 {
+            "subscription unchanged".to_owned()
+        } else {
+            format!(
+                "subscription refreshed: +{} ~{} -{}",
+                result.inserted, result.updated, result.removed
+            )
+        }
+    }
+
     pub async fn start_refresh_subscription(
         &self,
         group_id: GroupId,
@@ -3465,13 +3527,9 @@ impl AppService {
                 .refresh_subscription_inner(group_id, Some(&cancellation))
                 .await
             {
-                Ok(_) if !cancellation.is_cancelled() => {
-                    if let Ok(done) = this
-                        .inner
-                        .operations
-                        .finish(id, Some("subscription refreshed".into()))
-                        .await
-                    {
+                Ok(result) if !cancellation.is_cancelled() => {
+                    let message = Self::subscription_refresh_message(&result);
+                    if let Ok(done) = this.inner.operations.finish(id, Some(message)).await {
                         this.inner
                             .events
                             .emit(Event::OperationFinished { snapshot: done })
@@ -8961,6 +9019,32 @@ fn wgx_import_destination_refusal(carries_wgx: bool, group: &GroupSummary) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The completion message names what changed, so a manual refresh that found a newer source does
+    /// not read like one that received the same body.
+    #[test]
+    fn a_refresh_message_names_what_changed() {
+        let changed = neko_store::SubscriptionReplaceResult {
+            inserted: 12,
+            updated: 3,
+            removed: 4,
+            revision: 9,
+        };
+        assert_eq!(
+            AppService::subscription_refresh_message(&changed),
+            "subscription refreshed: +12 ~3 -4"
+        );
+        let unchanged = neko_store::SubscriptionReplaceResult {
+            inserted: 0,
+            updated: 0,
+            removed: 0,
+            revision: 9,
+        };
+        assert_eq!(
+            AppService::subscription_refresh_message(&unchanged),
+            "subscription unchanged"
+        );
+    }
 
     /// The live-colo persistence gate: the first observation and a real change are written; a repeat
     /// of what this process already stored is not. That is what keeps an unchanged 20 s supervisor

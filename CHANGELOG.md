@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased — iteration 86
+
+### A manual subscription refresh asks the source and repaints the table
+
+- **`U` no longer accepts a cached answer.** A deliberate refresh sends no validators and asks every
+  intermediary to revalidate (`Cache-Control: no-cache`). GitHub's raw endpoint advertises a
+  five-minute freshness window; a `304` from it left the rows untouched while the source had already
+  changed. `ADR-0227`.
+- **A successful refresh always reloads its group.** The catalogue reload was gated on the
+  *persisted* current group, which can differ from the group the table is showing; when it differed,
+  the rows were replaced and no event was emitted. The reload and `GroupsChanged` now happen for
+  every replacement, and `CatalogInvalidated` carries the group id for the interface to filter.
+- **A failed refresh leaves a reason.** A parse or database refusal is written to
+  `subscriptions.last_error` instead of ending the operation silently. The completion line reports
+  `+N ~M -K`, so "refreshed" and "changed" are no longer the same flash.
+- **A lost sidecar port is not a node error.** A 32-wide latency sweep can lose an ephemeral port
+  between reservation and bind; a child that exits during startup is now retried on a fresh port,
+  the same as `PortBusy`. The 35 red XHTTP rows on `converted.txt` were this shape. `ADR-0211`.
+
+## Unreleased — iteration 85
+
+### An event-stream lag resyncs instead of detaching the interface
+
+- **The embedded event bridge survives a slow consumer.** `Client::events` treated
+  `broadcast::RecvError::Lagged` — what a consumer gets when it falls behind the event ring — as a
+  closed stream, so after one burst the TUI received no events at all: a chain test showed "started"
+  in the footer but no row turned yellow, and a subscription refresh only appeared after a group
+  switch. A lag now sends `ResyncRequired` and keeps the subscription, which is what the remote SSE
+  arm already did. `ADR-0225`.
+
+### A VLESS `flow` the transport cannot carry is refused at import
+
+- **An unusable Vision link is refused where the user can see why.** `xtls-rprx-vision` and
+  `xtls-rprx-vision-udp443` need the TLS connection itself, and only raw TCP with TLS or REALITY
+  provides it; over WebSocket, gRPC, HTTP, HTTPUpgrade or XHTTP both `sing-box`/`sing-box-lx` and
+  `xray-core` refuse at dial time. The importer now rejects the link with a one-sentence reason and
+  counts it as skipped, instead of storing a row that can never connect. `ADR-0226`.
+
+### The `!` mark was audited across every protocol and combination
+
+- **One predicate, checked against all 4,521 stored rows.** Every `unencrypted` bit matched
+  `ServerSpec::is_encrypted()`: VLESS without TLS (751 rows), SOCKS (15), and no other protocol
+  loses the mark. The only uncovered case was Shadowsocks method `none` behind `v2ray-plugin;tls`:
+  the plugin adds a real TLS layer, so an otherwise-plain node is encrypted on the wire and must not
+  be marked. `plugin_provides_tls` now reads that flag (bare `tls`, `tls=true`, `tls=1`), while
+  `obfs-local` — obfuscation only — and an explicit `tls=false` change nothing. `ADR-0214`.
+
 ## Unreleased — iteration 84
 
 ### The WARP service suite is compiled out, and every WARP registration shows its live colo

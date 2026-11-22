@@ -74,6 +74,15 @@ not the admission step — decides whether the node answers. `AmneziaWG` keeps t
 because there the sidecar **is** the tunnel and a process that carries nothing is a rendering
 failure, not a remote node's state. WARP keeps its variant/SNI probe for the same reason.
 
+**5. A port lost between reservation and bind is retried (iteration 86).** The port is chosen with
+`bind(0)` and released before the child spawns. When another socket takes it, the loss arrives either
+as `PortBusy` (the reservation observed it) or as a child that exits during startup. The engine
+usually writes `bind: address already in use` to stderr, which is streamed to the log panel rather
+than kept in the file `wait_ready` tails, so the retry recognises the **shape** ("the child exited
+during startup") and, when available, the bind line in `detail`. A refused config has the same shape;
+it is retried a bounded three times and still ends as `error` with its own detail, so the retry costs
+time and never hides the refusal. A spawn failure (missing or non-executable binary) is not retried.
+
 ## Consequences
 
 - The 17-row chained sweep after the fix: **0 errors**, 7 reachable, 10 genuinely unreachable,
@@ -85,6 +94,10 @@ failure, not a remote node's state. WARP keeps its variant/SNI probe for the sam
   every other class did not; the asymmetry is gone.
 - A sidecar that fails to start for a real reason (missing engine, refused config, timeout) still
   produces `error`, and the message names the reason.
+- An XHTTP latency sweep on the 2,156-row `converted.txt` produced 35 red `error` rows, all XHTTP,
+  all with a sidecar that logged `starting` and never `up`. They were lost-port starts, not dead
+  nodes: the second shape above is now retried, and a genuine start failure logs its `detail` so a
+  later report can tell the two apart.
 - The actor is still serial. With the probe removed from the ordinary-node path a start is
   ~50–100 ms, so a 173-row group fits in the queue's wait without a second concurrency mechanism.
   A future engine whose start is slow would need the actor to process independent keys concurrently;

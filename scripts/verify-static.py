@@ -678,6 +678,13 @@ def check_architecture_constants() -> None:
             and "let event_seq = seq.saturating_add(1)" in event,
         ),
         (
+            "a lagging embedded event consumer resyncs instead of detaching (ADR-0225)",
+            "fn forward_embedded_events(" in client
+            and "RecvError::Lagged(skipped)" in client
+            and "the local event stream lagged by" in client
+            and "Event::ResyncRequired" in client,
+        ),
+        (
             "embedded startup separates selection from runtime recovery",
             "mode == BackendMode::Embedded" in control
             and "clear_runtime_desired" in control
@@ -707,6 +714,19 @@ def check_architecture_constants() -> None:
             "file-backed subscription groups can refresh",
             'sub.source_type == "file"' in control
             and 'load_import_source(&sub.url, SourceKind::File' in control,
+        ),
+        (
+            "a manual subscription refresh asks for the current source and reloads the table (ADR-0227)",
+            "CACHE_CONTROL, \"no-cache\"" in read("crates/neko-control/src/subscription_service.rs")
+            and "sub.etag.as_deref()" not in control
+            and "reload_catalog(group_id, CatalogReason::SubscriptionRefresh)" in control
+            and "current_group().await? == Some(group_id)" not in control
+            and "mark_subscription_result(group_id, None, None, Some(error.message.clone()))" in control,
+        ),
+        (
+            "a sidecar port lost before bind is retried, not reported as a node error (ADR-0211)",
+            "detail.contains(\"address already in use\")" in read("crates/neko-control/src/warp.rs")
+            and "detail.contains(\"bind:\")" in read("crates/neko-control/src/warp.rs"),
         ),
         (
             "source re-import updates imported shape without losing observed telemetry",
@@ -819,6 +839,10 @@ def check_architecture_constants() -> None:
             and '"obfs-local" | "simple-obfs" | "obfs" => Some("obfs-local")' in domain_server
             and '"v2ray-plugin" => Some("v2ray-plugin")' in domain_server
             and "neko_domain::canonical_sip003_plugin" in normalize
+            # A VLESS `flow` is only defined over raw TCP with TLS/REALITY (`ADR-0226`).
+            and "fn validate_vless_flow_transport(" in normalize
+            and "requires the tcp transport" in normalize
+            and 'requires TLS or REALITY' in normalize
             and "neko_domain::canonical_sip003_plugin" in compiler
             and 'reason_code: "shadowsocks_sip003_plugin"' in normalize
             # Iteration 78 retired the one conflict this arm used to report: chacha aliases are the
@@ -4180,6 +4204,12 @@ def check_unencrypted_mark() -> None:
         "`ServerSpec::is_encrypted` is missing or no longer treats SOCKS as unencrypted",
     )
     require(
+        "encryption: a plugin that supplies TLS keeps the `!` off a plain Shadowsocks row",
+        "fn plugin_provides_tls(plugin: Option<&str>, opts: Option<&str>) -> bool" in server
+        and "plugin_provides_tls(v.plugin.as_deref(), v.plugin_opts.as_deref())" in server,
+        "the Shadowsocks TLS-plugin exception is missing from `is_encrypted`",
+    )
+    require(
         "encryption: the summary carries the derived bit and no query reads a spec for it",
         "pub unencrypted: bool," in server
         and "unencrypted" in actor
@@ -4191,8 +4221,8 @@ def check_unencrypted_mark() -> None:
     )
     require(
         "encryption: the ADR records why the bit is stored and where it is ordered",
-        "ADR-0214" in adr and "after the engine suffix" in adr,
-        "ADR-0214 is missing or does not record the badge order",
+        "ADR-0214" in adr and "after the engine suffix" in adr and "v2ray-plugin" in adr,
+        "ADR-0214 is missing or does not record the badge order and the plugin exception",
     )
 
 

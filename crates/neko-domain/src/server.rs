@@ -586,6 +586,39 @@ pub fn sing_box_shadowsocks_method(method: &str) -> Option<std::borrow::Cow<'_, 
         _ => None,
     }
 }
+
+/// Whether a Shadowsocks SIP003 plugin puts its own TLS layer beneath the cipher.
+///
+/// The plugin, not the cipher, decides this: `v2ray-plugin` can wrap the Shadowsocks stream in TLS,
+/// while `obfs-local` only XORs it. That distinction matters for [`ServerSpec::is_encrypted`]: a
+/// Shadowsocks node with method `none` is normally plaintext, but behind `v2ray-plugin;tls` the wire
+/// is TLS and the row has no business wearing the `!` (`ADR-0214`).
+///
+/// `plugin_opts` is the SIP003 `;`-separated option list. The flag may be a bare `tls` token or an
+/// explicit `tls=true`/`tls=1`; `tls=false` is an explicit refusal and is not counted. Unknown
+/// plugins, and a missing plugin, add nothing.
+#[must_use]
+fn plugin_provides_tls(plugin: Option<&str>, opts: Option<&str>) -> bool {
+    let Some(plugin) = plugin else {
+        return false;
+    };
+    if !plugin.trim().eq_ignore_ascii_case("v2ray-plugin") {
+        return false;
+    }
+    opts.unwrap_or_default().split(';').any(|option| {
+        let option = option.trim();
+        match option.split_once('=') {
+            Some((key, value)) => {
+                key.trim().eq_ignore_ascii_case("tls")
+                    && matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes"
+                    )
+            }
+            None => option.eq_ignore_ascii_case("tls"),
+        }
+    })
+}
 impl fmt::Debug for ShadowsocksSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShadowsocksSpec")
@@ -973,6 +1006,7 @@ impl ServerSpec {
     /// * **VMess with `security = none`/`zero` and no TLS.** Its header is authenticated but the
     ///   payload is not encrypted, which is exactly the "no encryption at all" case.
     /// * **Shadowsocks with method `none` and no TLS.** The AEAD is the encryption; `none` removes it.
+    ///   The exception is a SIP003 plugin that supplies TLS itself, such as `v2ray-plugin;tls`.
     /// * **Trojan/Hysteria2/TUIC/Naive/AnyTLS with TLS disabled.** None of them has a second cipher;
     ///   such a row is also one the engine will refuse, but the badge should not claim protection.
     ///
@@ -994,7 +1028,14 @@ impl ServerSpec {
                     .to_ascii_lowercase();
                 tls(&v.tls) || !matches!(security.as_str(), "none" | "zero")
             }
-            Self::Shadowsocks(v) => !v.method.trim().eq_ignore_ascii_case("none"),
+            // The AEAD *is* the encryption. A SIP003 plugin can add one more layer on top, and the
+            // one plugin in the catalogue that can do so is `v2ray-plugin` with its `tls` flag; a
+            // Shadowsocks-`none` row behind that plugin is encrypted on the wire and must not wear
+            // the `!` (`ADR-0214`).
+            Self::Shadowsocks(v) => {
+                !v.method.trim().eq_ignore_ascii_case("none")
+                    || plugin_provides_tls(v.plugin.as_deref(), v.plugin_opts.as_deref())
+            }
             Self::Trojan(v) => tls(&v.tls),
             Self::Hysteria2(v) => tls(&v.tls),
             Self::Tuic(v) => tls(&v.tls),
@@ -1286,11 +1327,13 @@ mod test_status_tests {
 #[cfg(test)]
 mod warp_node_tests {
     use super::{
-        Endpoint, ImportFormat, MasqueWarpSpec, ProtocolKind, RequiredBackend, SecretString,
-        ServerSpec, ShadowsocksSpec, SocksSpec, SocksVersion, SourceKind, SourceMeta, TlsMode,
-        TlsOptions, Transport, VlessSpec, VmessSpec, WgWarpSpec,
+        AnyTlsSpec, AwgSpec, Endpoint, Hysteria2Spec, ImportFormat, MasqueWarpSpec, NaiveSpec,
+        ProtocolKind, RequiredBackend, SecretString, ServerSpec, ShadowsocksSpec, SocksSpec,
+        SocksVersion, SourceKind, SourceMeta, TlsMode, TlsOptions, Transport, TrojanSpec, TuicSpec,
+        VlessSpec, VmessSpec, WgWarpSpec,
     };
     use crate::WarpDecoy;
+    use crate::awg::{AwgObfuscation, WgRange};
     use crate::warp_node::{MasqueAccount, WgAccount};
 
     fn source() -> SourceMeta {
@@ -1328,6 +1371,33 @@ mod warp_node_tests {
                 created_at_ms: 0,
             },
             decoy: WarpDecoy::default_quic(),
+            source: source(),
+        }
+    }
+
+    fn awg_node() -> AwgSpec {
+        AwgSpec {
+            tunnel: tunnel(),
+            account: WgAccount {
+                private_key: super::SecretString::new("c2VjcmV0LWF3Zy1rZXk="),
+                address_v4: "10.8.1.7".into(),
+                address_v6: String::new(),
+                peer_public_key: "cGVlci1rZXk=".into(),
+                mtu: 1420,
+                reserved: None,
+                pre_shared_key: None,
+                keepalive: Some(25),
+                device_id: String::new(),
+                access_token: super::SecretString::new(""),
+                endpoint_ports: Vec::new(),
+                created_at_ms: 0,
+            },
+            keepalive: Some(WgRange::parse("25-35").expect("range")),
+            allowed_ips: vec!["0.0.0.0/0".into()],
+            obfuscation: AwgObfuscation {
+                jc: Some(4),
+                ..AwgObfuscation::default()
+            },
             source: source(),
         }
     }
@@ -1475,7 +1545,7 @@ mod warp_node_tests {
         assert!(!vmess(Some("none"), TlsMode::Disabled).is_encrypted());
         assert!(vmess(Some("none"), TlsMode::Tls).is_encrypted());
 
-        let ss = |method: &str| {
+        let ss = |method: &str, plugin: Option<&str>, plugin_opts: Option<&str>| {
             ServerSpec::Shadowsocks(ShadowsocksSpec {
                 endpoint: Endpoint {
                     host: "example.com".into(),
@@ -1483,13 +1553,106 @@ mod warp_node_tests {
                 },
                 method: method.into(),
                 password: SecretString::new("secret"),
-                plugin: None,
-                plugin_opts: None,
+                plugin: plugin.map(str::to_owned),
+                plugin_opts: plugin_opts.map(str::to_owned),
                 source: source(),
             })
         };
-        assert!(ss("chacha20-poly1305").is_encrypted());
-        assert!(!ss("none").is_encrypted());
+        assert!(ss("chacha20-poly1305", None, None).is_encrypted());
+        assert!(!ss("none", None, None).is_encrypted());
+        // `v2ray-plugin;tls` is a real TLS layer, so an otherwise-plain Shadowsocks node is
+        // protected on the wire and must not wear the `!`. The flag can be bare or explicit.
+        for opts in [
+            "tls",
+            "tls;host=example.com",
+            "mode=websocket;tls",
+            "tls=true",
+            "tls=1",
+        ] {
+            assert!(
+                ss("none", Some("v2ray-plugin"), Some(opts)).is_encrypted(),
+                "{opts}"
+            );
+        }
+        // Obfuscation is not encryption, and an explicit `tls=false` claims nothing.
+        assert!(!ss("none", Some("obfs-local"), Some("obfs=http")).is_encrypted());
+        assert!(!ss("none", Some("v2ray-plugin"), Some("tls=false")).is_encrypted());
+        // A plugin can never subtract the cipher: a normal method stays encrypted.
+        assert!(ss("aes-256-gcm", Some("obfs-local"), Some("obfs=http")).is_encrypted());
+
+        // None of these five has a second cipher, so disabling TLS leaves the payload bare. TLS and
+        // REALITY both protect it. The importer repairs some of these, but the predicate must not
+        // assume it did: a stored row is what the table renders.
+        let troop = |mode: TlsMode| {
+            let tls = TlsOptions {
+                mode,
+                ..TlsOptions::default()
+            };
+            let endpoint = Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            };
+            let password = SecretString::new("secret");
+            [
+                ServerSpec::Trojan(TrojanSpec {
+                    endpoint: endpoint.clone(),
+                    password: password.clone(),
+                    transport: Transport::Tcp,
+                    tls: tls.clone(),
+                    source: source(),
+                }),
+                ServerSpec::Hysteria2(Hysteria2Spec {
+                    endpoint: endpoint.clone(),
+                    password: password.clone(),
+                    tls: tls.clone(),
+                    obfs: Some("salamander".into()),
+                    obfs_password: Some(password.clone()),
+                    up_mbps: None,
+                    down_mbps: None,
+                    source: source(),
+                }),
+                ServerSpec::Tuic(TuicSpec {
+                    endpoint: endpoint.clone(),
+                    uuid: SecretString::new("00000000-0000-0000-0000-000000000003"),
+                    password: password.clone(),
+                    tls: tls.clone(),
+                    congestion_control: None,
+                    udp_relay_mode: None,
+                    udp_over_stream: false,
+                    source: source(),
+                }),
+                ServerSpec::Naive(NaiveSpec {
+                    endpoint: endpoint.clone(),
+                    username: Some(SecretString::new("user")),
+                    password: Some(password.clone()),
+                    quic: false,
+                    tls: tls.clone(),
+                    source: source(),
+                }),
+                ServerSpec::AnyTls(AnyTlsSpec {
+                    endpoint,
+                    password,
+                    tls,
+                    source: source(),
+                }),
+            ]
+        };
+        for spec in troop(TlsMode::Disabled) {
+            assert!(
+                !spec.is_encrypted(),
+                "{:?} without TLS is unencrypted",
+                spec.protocol()
+            );
+        }
+        for mode in [TlsMode::Tls, TlsMode::Reality] {
+            for spec in troop(mode) {
+                assert!(
+                    spec.is_encrypted(),
+                    "{:?} with {mode:?} is encrypted",
+                    spec.protocol()
+                );
+            }
+        }
 
         let socks = ServerSpec::Socks(SocksSpec {
             endpoint: Endpoint {
@@ -1506,10 +1669,11 @@ mod warp_node_tests {
         // A tunnel's own handshake is the encryption; it never carries the mark.
         for spec in [
             ServerSpec::Wgx(wg_node()),
+            ServerSpec::Awg(Box::new(awg_node())),
             ServerSpec::Mx(masque_node()),
             ServerSpec::Mu(masque_node()),
         ] {
-            assert!(spec.is_encrypted());
+            assert!(spec.is_encrypted(), "{:?}", spec.protocol());
         }
     }
 

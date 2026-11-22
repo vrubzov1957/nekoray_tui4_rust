@@ -33,6 +33,11 @@ pub async fn fetch(
 /// operation cancellation token. Reqwest transparently decodes gzip/brotli/deflate, so the
 /// content-length guard bounds the wire body when advertised and the streamed accumulator
 /// independently caps decoded content at 64 MiB.
+///
+/// `Cache-Control: no-cache` asks every intermediary to revalidate rather than answer from a
+/// five-minute freshness window. GitHub's raw endpoint advertises `max-age=300`, and a cached
+/// response can otherwise answer a deliberate refresh with the previous body while the source has
+/// already changed — the user sees "refreshed" and an unchanged catalogue.
 pub async fn fetch_cancellable(
     client: &reqwest::Client,
     url: &str,
@@ -51,7 +56,9 @@ pub async fn fetch_cancellable(
         ));
     }
 
-    let mut req = client.get(parsed);
+    let mut req = client
+        .get(parsed)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache");
     if let Some(value) = etag {
         req = req.header(reqwest::header::IF_NONE_MATCH, value);
     }
@@ -165,4 +172,81 @@ fn log_decode_stage(decoded: &DecodedText) {
 
 fn cancelled() -> PublicError {
     PublicError::new(ErrorCode::Cancelled, "subscription fetch cancelled")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serve exactly one request and hand the caller its raw text. `Content-Length` is written from
+    /// the body, so a test only has to say what the status and body are.
+    fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let status = status.to_owned();
+        let body = body.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).expect("read");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (format!("http://{addr}/sub"), handle)
+    }
+
+    /// A deliberate refresh must not be answered from an intermediary's freshness window. The raw
+    /// body is returned and the request carries the revalidation header.
+    #[tokio::test]
+    async fn a_refresh_asks_intermediaries_to_revalidate() {
+        let (url, handle) = serve_once("200 OK", "hello");
+        let client = client().expect("client");
+        let (body, _, _) = fetch_cancellable(&client, &url, None, None, None)
+            .await
+            .expect("fetch");
+        assert_eq!(body, "hello");
+        let request = handle.join().expect("server thread");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("cache-control: no-cache"), "{request}");
+        assert!(!lower.contains("if-none-match:"), "{request}");
+    }
+
+    /// The conditional path stays available for callers that have validators: a `304` is a no-op
+    /// with the stored metadata, not an empty subscription error.
+    #[tokio::test]
+    async fn a_conditional_fetch_keeps_the_stored_validators_on_304() {
+        let (url, handle) = serve_once("304 Not Modified", "");
+        let client = client().expect("client");
+        let (body, etag, _) = fetch_cancellable(
+            &client,
+            &url,
+            Some("\"v1\""),
+            Some("Sun, 22 Nov 2026 19:00:00 GMT"),
+            None,
+        )
+        .await
+        .expect("fetch");
+        assert!(body.is_empty());
+        assert_eq!(etag.as_deref(), Some("\"v1\""));
+        let request = handle.join().expect("server thread");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("if-none-match: \"v1\""), "{request}");
+        assert!(lower.contains("if-modified-since:"), "{request}");
+    }
 }

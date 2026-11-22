@@ -617,11 +617,33 @@ struct Actor {
 
 /// Whether a failed start lost its port to someone else and may try again on a fresh one.
 ///
-/// Only `PortBusy` is retryable: a config the engine rejected, a missing binary or a bind the OS
-/// refuses for another reason fails the same way on every port. And only while attempts remain, so a
-/// machine whose ephemeral range is genuinely exhausted still reports the failure instead of looping.
+/// Two shapes are the same fact. `PortBusy` is the reservation observing the loss directly. The
+/// reservation is released before spawn, so a process that loses the race instead exits with the
+/// engine's own `bind: address already in use` line. [`RunningSidecar::start`] reports that as
+/// `ExternalProcessFailed`; the line may be in `detail` when the engine wrote it to stdout, but the
+/// engine commonly writes it to stderr, which is streamed to the log panel rather than to the file
+/// `tail` reads. The reliable shape is therefore "the child exited during startup", and a refused
+/// config has the same shape — it is retried a bounded number of times and still ends as `error`
+/// with its own detail, so the retry costs time and never hides the refusal.
+///
+/// Nothing else is retryable: a missing binary fails at spawn, and a bind the OS refuses for another
+/// reason fails the same way on every port. Attempts remain bounded so a machine whose ephemeral
+/// range is genuinely exhausted still reports the failure instead of looping.
 fn is_retryable_port_collision(error: &PublicError, attempt: usize) -> bool {
-    error.code == ErrorCode::PortBusy && attempt + 1 < SIDECAR_PORT_ATTEMPTS
+    if attempt + 1 >= SIDECAR_PORT_ATTEMPTS {
+        return false;
+    }
+    match error.code {
+        ErrorCode::PortBusy => true,
+        ErrorCode::ExternalProcessFailed => {
+            error.message.contains("exited during startup")
+                || error.detail.as_deref().is_some_and(|detail| {
+                    let detail = detail.to_ascii_lowercase();
+                    detail.contains("address already in use") || detail.contains("bind:")
+                })
+        }
+        _ => false,
+    }
 }
 
 impl Actor {
@@ -2805,8 +2827,8 @@ Endpoint = 198.51.100.9:37330
     }
 
     /// A port lost to another process is the one start failure worth retrying: it says nothing about
-    /// the node, and a fresh port costs microseconds. Everything else fails the same way on every
-    /// port, so a retry would only delay the same answer.
+    /// the node, and a fresh port costs microseconds. The loss reaches this function in two shapes,
+    /// and both are retried; everything else fails the same way on every port.
     #[test]
     fn only_a_lost_port_is_retried_and_only_while_attempts_remain() {
         let busy = PublicError::new(ErrorCode::PortBusy, "the port is taken");
@@ -2820,8 +2842,28 @@ Endpoint = 198.51.100.9:37330
             !is_retryable_port_collision(&busy, SIDECAR_PORT_ATTEMPTS - 1),
             "the last attempt reports the collision instead of looping"
         );
-        for code in [
+        // The child lost the race after the reservation was released, so the engine's own line is
+        // the evidence when it reached the file log. Under a 32-wide sweep this is the shape the
+        // failure usually takes.
+        let bind_failure = PublicError::new(
             ErrorCode::ExternalProcessFailed,
+            "the sidecar exited during startup",
+        )
+        .detail("2026-11-22T21:39:55Z listen tcp 127.0.0.1:55217: bind: address already in use");
+        assert!(is_retryable_port_collision(&bind_failure, 0));
+        assert!(!is_retryable_port_collision(
+            &bind_failure,
+            SIDECAR_PORT_ATTEMPTS - 1
+        ));
+        // The engine usually writes the bind failure to stderr, which is streamed rather than kept
+        // in the file `tail` reads. The shape alone must still be retried, or the common case is
+        // missed.
+        let exited_without_detail = PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "the WARP sidecar exited during startup: exit status: 1",
+        );
+        assert!(is_retryable_port_collision(&exited_without_detail, 0));
+        for code in [
             ErrorCode::SidecarEngineUnavailable,
             ErrorCode::SidecarUnreachable,
             ErrorCode::Internal,
@@ -2831,5 +2873,11 @@ Endpoint = 198.51.100.9:37330
                 "{code:?} is not a port collision"
             );
         }
+        // An engine rejection is not a collision even though it is the same code.
+        assert!(!is_retryable_port_collision(
+            &PublicError::new(ErrorCode::ExternalProcessFailed, "invalid config")
+                .detail("decode config: unknown field \"mode\""),
+            0
+        ));
     }
 }
