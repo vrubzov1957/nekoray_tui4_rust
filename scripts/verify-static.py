@@ -844,7 +844,8 @@ def check_architecture_constants() -> None:
             and "async fn require_user_group(&self, group_id: GroupId)" in control
             and "fn not_a_user_group() -> PublicError" in control
             and "self.groups = neko_control::user_groups(groups);" in tui
-            and "{} srv · rev {}" in tui_modal
+            and 'row.push(" srv · ", muted);' in tui_modal
+            and 'row.push(format!("rev {}", g.revision), muted);' in tui_modal
             and 'format!("{} strategies", g.zapret_strategy_count)' not in tui_modal,
         ),
         (

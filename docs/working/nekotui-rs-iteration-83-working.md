@@ -55,8 +55,14 @@ Six points from the maintainer, measured on macOS 27 (Colima) and on the live 0.
 * Active testers are **not** persisted: they are read from `UiState.status.operations` with the same
   `scope`/`kind` predicate the cancel keys already use, so a running sweep costs one existing Vec
   scan per draw and disappears with the operation.
-* Row suffix: ` · ⏱ latency` / ` · ⇅ speed` while running, otherwise ` · lat 2h ago` /
-  ` · spd 3d ago` (or ` · test 2h ago` for a pre-migration measurement with no kind).
+* Row suffix: the tester icon is always present. While running it is ` · ⏱ testing...` /
+  ` · ⇅ testing...` in yellow; otherwise ` · ⏱ 2026-11-22 18:04` / ` · ⇅ …` (muted), or
+  ` · ⏱ never` when no measurement exists. A pre-migration measurement with no kind keeps the clock
+  as the neutral default rather than claiming a speed run.
+* The row is styled, not plain: the name is white, the server count itself is yellow, and the
+  position/kind/`srv`/`rev`/tester state are muted. The cursor is a full-width `SELECTION`
+  background (the WARP panel's idiom), padded to whole viewport lines so a wrapped name stays inside
+  the highlight.
 
 ### 3. Five cells for the row number
 
@@ -94,9 +100,17 @@ Add a short "how a WARP node is born" flow with the two-account rule and the reu
 2. **Group test metadata — done.** `0030` adds `groups.last_test_at/last_test_kind`; `patch_latency`
    and `patch_speed` update them in the same transaction for terminal verdicts only; `GroupSummary`
    carries both; `group_manager_rows` adds `⏱ latency`/`⇅ speed` for a running operation and
-   `lat/spd/test <age>` for the last one. Tests: `a_group_records_the_last_tester_and_its_kind`,
+   `lat/spd/test <age>` for the last one. **Follow-up (same iteration):** the row was restyled per
+   the maintainer's viewer note — name white, metadata muted, server count yellow, full-width
+   highlight instead of `>`, and the tester mark is now an always-present icon followed by yellow
+   `testing...`, the local absolute `YYYY-MM-DD HH:MM`, or `never`. Tests:
+   `a_group_records_the_last_tester_and_its_kind`,
    `a_running_tester_marks_its_group_and_is_not_persisted`,
-   `a_group_row_says_when_its_last_tester_ran_and_which_one`.
+   `a_group_row_says_when_its_last_tester_ran_and_which_one`,
+   `a_group_row_colours_only_its_name_and_its_server_count`,
+   `the_cursor_is_a_full_width_background`,
+   `the_selected_row_is_a_full_width_highlight_with_a_white_name_and_yellow_count`,
+   `a_datetime_is_the_local_wall_clock_at_that_instant`.
 3. **Five-cell numbering — done.** Both tables and their width functions; test
    `the_row_number_column_fits_five_digits`.
 4/5. **`Shift+C` no longer blocks — done.** `PendingChain` + `apply_pending_chain`, refusal while in
@@ -105,12 +119,40 @@ Add a short "how a WARP node is born" flow with the two-account rule and the reu
    `a_chain_change_in_flight_refuses_another_move`.
 6. **README — done.** WARP section now has the node-birth flow and the two-account reuse rule.
 
+## Tester speed re-check (maintainer's suspicion)
+
+The report was that, after iteration 83, a chained speed sweep over Xray-backed nodes (`VMESSx`)
+appeared to make all three rows wait, where some used to resolve sooner.
+
+- **The batch is three by construction.** `SPEED_TEST_PARALLELISM = 3`
+  (`crates/neko-control/src/app.rs:110`) is unchanged since the initial commit. A speed sweep runs
+  `buffer_unordered(3)`, so the first three rows are all *Running* until each measurement returns;
+  "all three still waiting" is the batch's shape, not a stall. Latency uses 32.
+- **Iteration 83 touched no measurement code.** The commit's changes to the test path are two
+  database fields: `touch_group_test` (one indexed `UPDATE groups … WHERE id=(SELECT group_id FROM
+  servers WHERE id=?)`) runs only for a terminal verdict, not for the `Running` mark, inside the
+  same serialized store actor as the measurement write. `crates/neko-runtime/src/tester.rs`, the
+  Xray/sing-box-lx sidecar start and the timeouts are byte-identical to iteration 82. The cost here
+  is one indexed single-row write per completed server, not seconds.
+- **The chained Xray path is genuinely longer.** A `VMESSx` speed probe starts a per-test Xray
+  sidecar (`RunningXray::start`: config validate + process ready `READY_TIMEOUT = 2 s`, up to three
+  attempts), then a sing-box test proxy, then runs an 8–16 MiB download and an 8 MiB upload through
+  the chain. `SPEED_TIMEOUT = 12 s` bounds one attempt. Through a chain that is expected to be slower
+  than a direct probe and can end in a real verdict instead of the quick refusal an absent sidecar
+  produced; a fast `Unavailable` is not evidence of a faster tester.
+- **No global lock serializes probes.** `Coordinator::test_server` calls the shared `ServerTester`
+  directly; `RunningXray::start` binds its own ephemeral port and starts its own child, so three
+  probes make progress concurrently. The DB actor serializes the short writes, not the transfers.
+- **Verdict:** no regression attributable to iteration 83. A group sweep of three chained Xray nodes
+  taking tens of seconds is the expected shape; if a single row exceeds the timeout the result is a
+  verdict, and `debug` log lines name the probe/sidecar failure.
+
 ## Verification
 
 * `cargo fmt --all --check` — passed.
 * `cargo check --workspace --all-targets` — passed (only the workspace's pre-existing manifest
   warnings).
-* `cargo test -p neko-domain -p neko-store -p neko-tui` — passed (169 + 57 + 399 tests).
+* `cargo test -p neko-domain -p neko-store -p neko-tui` — passed (169 + 57 + 403 tests).
 * `cargo test -p neko-control --lib` — passed (192 tests, 1 ignored).
 * `cargo test -p neko-runtime dns::` — passed (all DNS tests).
 * `cargo test -p neko-runtime --lib` — 4 pre-existing `zapret::lan_relay` failures: the test binds a

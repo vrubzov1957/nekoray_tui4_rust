@@ -23,10 +23,16 @@ refresh — unacceptable for the 50 000-server catalogue the product advertises.
 2. **A running tester is read from operations and never persisted.** The group row asks the existing
    in-memory operation list for `LatencyTest`/`SpeedTest` with scope `group:<id>` or `all-groups`;
    the mark disappears with the operation, on the same event that updates the list.
-3. **The row says the kind and an age.** `⏱ latency` / `⇅ speed` while running; otherwise
-   `lat 2h ago` / `spd 3d ago`, or `test 3d ago` for a pre-migration time whose kind the old schema
-   did not record.
-4. **The backfill is the time only.** `0030` copies `MAX(last_test_at)` from servers and leaves the
+3. **The row always carries the type icon, then the state.** `⏱` (latency) or `⇅` (speed) is drawn
+   on every row. While an operation holds the group it is followed by yellow `testing...`; otherwise
+   by the local wall-clock time of the last measurement (`YYYY-MM-DD HH:MM`), or `never` when there
+   is none. The clock is the neutral default for a pre-migration time whose kind the old schema did
+   not record, so the icon never claims a speed run that was not recorded.
+4. **The row's colours are information.** Only the name is white; the position, kind, `srv`, `rev`
+   and tester state are muted; the server **count** itself is yellow. The cursor is a full-width
+   `SELECTION` background (the WARP panel's idiom) rather than a `>` glyph, and a selected row is
+   padded to a whole number of viewport lines so a wrapped name stays inside the highlight.
+5. **The backfill is the time only.** `0030` copies `MAX(last_test_at)` from servers and leaves the
    kind `NULL`; inventing a type would be a claim the database cannot support.
 
 ## Consequences

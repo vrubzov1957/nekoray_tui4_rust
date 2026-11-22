@@ -32,12 +32,19 @@ described.
 2. **Group list tester marks — done.** Migration `0030` adds `groups.last_test_at/last_test_kind`;
    the latency and speed writes update them in the same transaction and skip `Running`. The running
    mark comes from the in-memory operation list (`scope = group:<id>`/`all-groups`), so it disappears
-   with the operation. Rows end with `⏱ latency`, `⇅ speed`, or `lat/spd/test <age>`. Evidence:
+   with the operation. The follow-up restyled the viewer: the icon (`⏱`/`⇅`) is always drawn and is
+   followed by yellow `testing...`, the local absolute `YYYY-MM-DD HH:MM` of the last run, or
+   `never`; only the name is white, the server count is yellow, the rest is muted, and the cursor is
+   a full-width highlight. Evidence:
    `crates/neko-store/src/actor.rs::touch_group_test`,
-   `crates/neko-tui/src/modal/mod.rs::group_manager_rows`, tests
+   `crates/neko-tui/src/modal/mod.rs::group_manager_rows`,
+   `crates/neko-tui/src/local_time.rs::format_local_datetime`, tests
    `a_group_records_the_last_tester_and_its_kind`,
    `a_running_tester_marks_its_group_and_is_not_persisted`,
-   `a_group_row_says_when_its_last_tester_ran_and_which_one`.
+   `a_group_row_says_when_its_last_tester_ran_and_which_one`,
+   `a_group_row_colours_only_its_name_and_its_server_count`,
+   `the_cursor_is_a_full_width_background`,
+   `a_datetime_is_the_local_wall_clock_at_that_instant`.
 3. **Five-cell row number — done.** `{:>5}` and `Constraint::Length(5)` in both tables. Evidence:
    `crates/neko-tui/src/table.rs`; test `the_row_number_column_fits_five_digits`.
 4. **`Shift+C` freeze — done.** The confirmation spawns `PendingChain`, sets a notice and returns;
@@ -55,6 +62,25 @@ described.
    the two-account rule with reusable/combinable devices and endpoints. Evidence: `README.md`, WARP
    section.
 
+## Follow-up: group viewer styling and tester re-check
+
+Within the same iteration the maintainer asked for the viewer's final shape and for a check that the
+tester had not slowed down.
+
+- **Viewer.** The name is the only white value; the position, kind, `srv`, `rev` and tester state are
+  muted; the server **count** itself is yellow. The cursor is a full-width `SELECTION` background
+  like the WARP panel, not `>`, padded to whole viewport lines so a wrapped name stays highlighted.
+  The tester icon is always drawn: yellow `testing...` while an operation holds the group, otherwise
+  the last run's local `YYYY-MM-DD HH:MM`, or `never` (clock as the neutral default when the kind
+  predates `0030`).
+- **Tester speed.** `SPEED_TEST_PARALLELISM = 3` is unchanged, so a three-row batch is all *Running*
+  until each probe returns; `SPEED_TIMEOUT = 12 s` bounds one attempt. Iteration 83 added one indexed
+  group `UPDATE` per terminal verdict inside the serialized store actor — microseconds beside the
+  process start and transfers, and skipped for `Running`. `tester.rs`, the Xray/sing-box-lx start and
+  the timeouts are unchanged. Three chained Xray probes each start their own sidecar and run an
+  8–16 MiB down / 8 MiB up sample through the chain, so tens of seconds is expected; no global lock
+  serializes them. No regression attributable to iteration 83.
+
 ## Changed and new files
 
 | Path | Type | What changed and why |
@@ -69,8 +95,10 @@ described.
 | `crates/neko-store/src/layer.rs` | modified | Rewind `0030` in the additivity tests; allow `groups` as a later-changed table |
 | `crates/neko-tui/src/app.rs` | modified | `PendingChain`, polling, refusal, bounded shutdown, tests; five-cell literal |
 | `crates/neko-tui/src/table.rs` | modified | Five-cell number column in server and zapret tables; test |
-| `crates/neko-tui/src/modal/mod.rs` | modified | Tester suffix on group rows; tests |
+| `crates/neko-tui/src/modal/mod.rs` | modified | Styled group rows, full-width cursor, always-present tester icon and absolute time; tests |
+| `crates/neko-tui/src/local_time.rs` | modified | `format_local_datetime` for the absolute group-row time |
 | `crates/neko-tui/src/{state,render,reducer}.rs`, `crates/neko-control/src/{app,groups}.rs` | modified | New `GroupSummary` fields in fixtures/literals |
+| `scripts/verify-static.py` | modified | The group-row invariant follows the split-span `srv`/`rev` shape |
 | `README.md` | modified | WARP node flow, colo marking, two-account rule |
 | `CHANGELOG.md` | modified | Iteration 83 entry |
 | `docs/adr/ADR-0220-…`, `ADR-0221-…`, `ADR-0222-…` | new | Move is a task; group tester aggregate; port-conflict diagnosis |
@@ -90,7 +118,7 @@ described.
 |---|---|---|
 | `cargo fmt --all --check` | passed | — |
 | `cargo check --workspace --all-targets` | passed | Only pre-existing manifest warnings (`tokio-stream`, `authors`, `repository`, unused deps) |
-| `cargo test -p neko-domain -p neko-store -p neko-tui` | passed | 169 + 57 + 399 tests, 0 failures |
+| `cargo test -p neko-domain -p neko-store -p neko-tui` | passed | 169 + 57 + 403 tests, 0 failures |
 | `cargo test -p neko-control --lib` | passed | 192 tests, 1 ignored, 0 failures |
 | `cargo test -p neko-runtime dns::` | passed | 46 DNS tests, including the diagnostics and the `colima list` fallback |
 | `cargo test -p neko-runtime --lib` | failed (pre-existing) | 4 `zapret::lan_relay` tests bind a LAN address this machine does not have (`AddrNotAvailable`) |
@@ -108,7 +136,11 @@ described.
 - A group list had no tester metadata — tests
   `a_group_records_the_last_tester_and_its_kind`,
   `a_running_tester_marks_its_group_and_is_not_persisted`,
-  `a_group_row_says_when_its_last_tester_ran_and_which_one`.
+  `a_group_row_says_when_its_last_tester_ran_and_which_one`,
+  `a_group_row_colours_only_its_name_and_its_server_count`,
+  `the_cursor_is_a_full_width_background`,
+  `the_selected_row_is_a_full_width_highlight_with_a_white_name_and_yellow_count`,
+  `a_datetime_is_the_local_wall_clock_at_that_instant`.
 - `Shift+C` blocked the event thread — tests
   `the_chain_confirmation_returns_before_the_backend_answers`,
   `a_chain_change_in_flight_refuses_another_move`.

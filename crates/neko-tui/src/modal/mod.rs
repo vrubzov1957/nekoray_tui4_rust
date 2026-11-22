@@ -36,6 +36,88 @@ fn fill_row(text: String, width: usize) -> String {
     row
 }
 
+/// One row of the `Groups` modal: the plain text the wrapping/scroll arithmetic measures, and the
+/// styled spans the draw uses.
+///
+/// The text is stored rather than re-derived because two callers need bytes, not style: the modal
+/// counts wrapped rows from it, and the tests read the sentence without caring which span says it.
+/// `Deref<Target = str>` keeps `contains`/`starts_with` on the row itself.
+#[derive(Debug)]
+pub(crate) struct GroupRow {
+    pub(crate) text: String,
+    spans: Vec<Span<'static>>,
+    pub(crate) selected: bool,
+}
+
+impl GroupRow {
+    /// The row as ratatui draws it.
+    ///
+    /// A selected row gets [`theme::SELECTION`] behind **every** span and is padded to a whole
+    /// number of viewport lines. Padding to a multiple of the width rather than to one width is what
+    /// makes a wrapped cursor cover its continuation too, instead of a background that stops in the
+    /// middle of a name. The foregrounds stay: the yellow count and the white name are information,
+    /// and a selection that repainted them all one colour would hide what the row is saying.
+    pub(crate) fn line(&self, width: u16) -> Line<'static> {
+        let selected_style =
+            |span: &Span<'static>| span.style.bg(theme::SELECTION).add_modifier(Modifier::BOLD);
+        let mut spans: Vec<Span<'static>> = self
+            .spans
+            .iter()
+            .map(|span| {
+                let style = if self.selected {
+                    selected_style(span)
+                } else {
+                    span.style
+                };
+                Span::styled(span.content.to_string(), style)
+            })
+            .collect();
+        if self.selected {
+            let width = usize::from(width).max(1);
+            let length = unicode_width::UnicodeWidthStr::width(self.text.as_str());
+            let target = length.div_ceil(width).max(1) * width;
+            let pad = target.saturating_sub(length);
+            if pad > 0 {
+                spans.push(Span::styled(
+                    " ".repeat(pad),
+                    Style::default().bg(theme::SELECTION),
+                ));
+            }
+        }
+        Line::from(spans)
+    }
+}
+
+impl std::ops::Deref for GroupRow {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for GroupRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Accumulates a row's plain text and styled spans in one pass, so the two cannot disagree about
+/// what the row says.
+#[derive(Default)]
+struct RowText {
+    text: String,
+    spans: Vec<Span<'static>>,
+}
+
+impl RowText {
+    fn push(&mut self, value: impl Into<String>, style: Style) {
+        let value = value.into();
+        self.text.push_str(&value);
+        self.spans.push(Span::styled(value, style));
+    }
+}
+
 /// The rows of the `Groups` modal, in the order `[`/`]` walks: the virtual `Zapret` entry first,
 /// while the raw tier is enabled, then every group the user manages in the order `state.group_sort`
 /// asks for.
@@ -44,11 +126,21 @@ fn fill_row(text: String, width: usize) -> String {
 /// with the input handler (`app.rs`, `ModalState::GroupManager`): that handler moves `index` over the
 /// SAME range this renders, so position 0 means one thing in both files — the virtual entry when it
 /// is present, the first managed group otherwise. A row list computed here and a cursor computed
-/// there is exactly the kind of drift that makes `>` point at one row while Enter acts on another.
+/// there is exactly the kind of drift that makes the highlight sit on one row while Enter acts on
+/// another.
 ///
 /// The order is `state.group_order()`'s, which is also `group_ref_at`'s and the group bar's: the
 /// sort is a property of the *view*, so every surface that numbers or walks the list has to read the
 /// same permutation or the modal would list rows the `]` key does not visit.
+///
+/// # What a row says, and in which colour
+///
+/// The cursor is the background of the selected row (`GroupRow::line`), so there is no `>` glyph.
+/// `*` still marks what the main table is showing right now — `status.current_group_id` for a
+/// managed group, `zapret_view` for the virtual one — in green. Everything else except the name and
+/// the count is muted: the position, the kind (`Manual`/`Subscription`), `srv`, `rev`, and the
+/// tester mark. The name is the one white value, and the server **count** is yellow, because it is
+/// the number the eye scans for.
 ///
 /// # There is exactly one `Zapret` row, and it is the virtual one
 ///
@@ -59,54 +151,94 @@ fn fill_row(text: String, width: usize) -> String {
 /// the fix for the reported defect, where the same catalog appeared twice and the manageable-looking
 /// half of it read as empty because it counted servers.
 ///
-/// Two markers per row: `>` is the cursor, `*` is what the main table is showing right now —
-/// `status.current_group_id` for a managed group, `zapret_view` for the virtual one. The virtual row
-/// carries the type `Zapret` (where a managed row prints `Manual`/`Subscription`) because the modal's
-/// job is to say what kind of entry each line is.
-pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
+/// The virtual row carries the type `Zapret` (where a managed row prints `Manual`/`Subscription`)
+/// because the modal's job is to say what kind of entry each line is.
+pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow> {
+    let muted = Style::default().fg(theme::MUTED);
+    let name = Style::default().fg(theme::TEXT);
+    let count = Style::default().fg(theme::YELLOW);
+    let current = Style::default()
+        .fg(theme::GREEN)
+        .add_modifier(Modifier::BOLD);
     let mut rows = Vec::new();
     let offset = usize::from(state.zapret_entry_present());
     if offset > 0 {
-        let selected = if index == 0 { ">" } else { " " };
-        let current = if state.zapret_view { "*" } else { " " };
-        rows.push(format!(
-            "{selected}{current} {:>2}. Zapret · Zapret · {} strategies · virtual",
-            1,
-            state.zapret_strategies().len()
-        ));
+        let mut row = RowText::default();
+        // The `*` is a fact about the table, not about the cursor; the cursor is the background.
+        row.push(
+            if state.zapret_view { "*" } else { " " },
+            if state.zapret_view { current } else { muted },
+        );
+        row.push(format!(" {:>2}. ", 1), muted);
+        row.push("Zapret", name);
+        row.push(
+            format!(
+                " · Zapret · {} strategies · virtual",
+                state.zapret_strategies().len()
+            ),
+            muted,
+        );
+        rows.push(GroupRow {
+            text: row.text,
+            spans: row.spans,
+            selected: index == 0,
+        });
     }
     let current_id = state.status.current_group_id;
-    let now = unix_now_ms();
     rows.extend(state.group_order().iter().enumerate().map(|(i, &group)| {
         let position = i + offset;
         let g = &state.groups[group];
-        let selected = if position == index { ">" } else { " " };
-        let current = if Some(g.id) == current_id { "*" } else { " " };
-        format!(
-            "{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}{}",
-            position + 1,
-            g.name,
-            g.kind,
-            g.server_count,
-            g.revision,
-            group_test_suffix(state, g.id, g.last_test_at_ms, g.last_test_kind, now)
-        )
+        let is_current = Some(g.id) == current_id;
+        let mut row = RowText::default();
+        row.push(
+            if is_current { "*" } else { " " },
+            if is_current { current } else { muted },
+        );
+        row.push(format!(" {:>2}. ", position + 1), muted);
+        row.push(g.name.clone(), name);
+        row.push(" · ", muted);
+        row.push(format!("{:?}", g.kind), muted);
+        row.push(" · ", muted);
+        row.push(g.server_count.to_string(), count);
+        row.push(" srv · ", muted);
+        row.push(format!("rev {}", g.revision), muted);
+        push_test_mark(
+            &mut row,
+            state,
+            g.id,
+            g.last_test_at_ms,
+            g.last_test_kind,
+            muted,
+            count,
+        );
+        GroupRow {
+            text: row.text,
+            spans: row.spans,
+            selected: position == index,
+        }
     }));
     rows
 }
 
-/// The tester mark on a group row: who is running now, else when the last one finished.
+/// The tester mark on a group row: the type icon, then either the run in flight or the last run's
+/// absolute local time.
 ///
-/// The running half is read from the operations the state already holds — never persisted, and it
-/// disappears with the operation. The finished half is the aggregate the measurement write keeps on
-/// the group row ([`neko_domain::GroupSummary::last_test_at_ms`]). Both are O(operations) / O(1).
-fn group_test_suffix(
+/// The icon is **always** drawn, so a row never has to be read twice to know which tester it is
+/// talking about. While an operation holds the group, the icon is that operation's kind followed by
+/// yellow `testing...`; the running half is read from `state.status.operations` and disappears with
+/// the operation, never persisted. Otherwise the icon is the last measurement's kind (the clock as
+/// the neutral default when the database predates kinds) followed by either `never` or the local
+/// wall-clock time of that measurement — `YYYY-MM-DD HH:MM`, not an age, so it lines up with the
+/// user's other records rather than with the instant they happened to open the modal.
+fn push_test_mark(
+    row: &mut RowText,
     state: &UiState,
     group_id: neko_domain::GroupId,
     last_at_ms: Option<i64>,
     last_kind: Option<neko_domain::GroupTestKind>,
-    now_ms: i64,
-) -> String {
+    muted: Style,
+    active: Style,
+) {
     use neko_domain::{GroupTestKind, OperationKind, OperationState};
 
     let scope = format!("group:{group_id}");
@@ -131,45 +263,31 @@ fn group_test_suffix(
             OperationKind::SpeedTest => Some(GroupTestKind::Speed),
             _ => None,
         });
-    if let Some(kind) = running {
-        return match kind {
-            GroupTestKind::Latency => " · ⏱ latency".to_owned(),
-            GroupTestKind::Speed => " · ⇅ speed".to_owned(),
-        };
-    }
-    let Some(at) = last_at_ms else {
-        return String::new();
-    };
-    let age = relative_age(now_ms, at);
-    match last_kind {
-        Some(GroupTestKind::Latency) => format!(" · lat {age}"),
-        Some(GroupTestKind::Speed) => format!(" · spd {age}"),
-        // A measurement from before the kind was recorded: saying "lat" or "spd" would invent it.
-        None => format!(" · test {age}"),
-    }
-}
-
-/// How long ago a measurement ran, in the one unit a row has space for.
-fn relative_age(now_ms: i64, at_ms: i64) -> String {
-    let seconds = now_ms.saturating_sub(at_ms).max(0) / 1000;
-    if seconds < 60 {
-        "just now".to_owned()
-    } else if seconds < 3_600 {
-        format!("{}m ago", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("{}h ago", seconds / 3_600)
+    let kind = running.or(last_kind).unwrap_or(GroupTestKind::Latency);
+    row.push(" · ", muted);
+    row.push(
+        test_icon(kind),
+        if running.is_some() { active } else { muted },
+    );
+    if running.is_some() {
+        row.push(" testing...", active);
+    } else if let Some(at) = last_at_ms {
+        row.push(
+            format!(" {}", crate::local_time::format_local_datetime(at)),
+            muted,
+        );
     } else {
-        format!("{}d ago", seconds / 86_400)
+        row.push(" never", muted);
     }
 }
 
-fn unix_now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-        })
+/// The glyph the interface already uses for each tester: a clock for latency, up/down arrows for
+/// speed.
+fn test_icon(kind: neko_domain::GroupTestKind) -> &'static str {
+    match kind {
+        neko_domain::GroupTestKind::Latency => "⏱",
+        neko_domain::GroupTestKind::Speed => "⇅",
+    }
 }
 
 /// Draw the modal, if one is open.
@@ -366,7 +484,6 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         ),
         ModalState::GroupManager { index, error } => {
             let rows = group_manager_rows(state, *index);
-            let body = if rows.is_empty() { "(no groups)".to_string() } else { rows.join("\n") };
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
             let hint = format!("* current · ↑↓ select (wraps) · s sort · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
             // The hotkey hint has to stay pinned to the bottom of the modal. Folding it into the
@@ -403,10 +520,22 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 block.title(format!(" Groups · sort: {} ", state.group_sort.label())),
                 area,
             );
-            frame.render_widget(
-                Paragraph::new(body).wrap(Wrap { trim: false }).scroll((offset, 0)),
-                list,
-            );
+            if rows.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("(no groups)").wrap(Wrap { trim: false }),
+                    list,
+                );
+            } else {
+                // The selected row carries its own background (see `GroupRow::line`), so there is no
+                // `>` glyph to draw and no separate highlight pass to disagree with the content.
+                let lines: Vec<Line> = rows.iter().map(|row| row.line(list.width)).collect();
+                frame.render_widget(
+                    Paragraph::new(Text::from(lines))
+                        .wrap(Wrap { trim: false })
+                        .scroll((offset, 0)),
+                    list,
+                );
+            }
             frame.render_widget(
                 Paragraph::new(footer).wrap(Wrap { trim: false }),
                 chunks[1],
@@ -2166,15 +2295,15 @@ mod tests {
             "{}",
             rows[0]
         );
-        assert!(rows[0].starts_with('>'), "the cursor sits on it at index 0");
+        assert!(rows[0].selected, "the cursor sits on it at index 0");
         // The stored group keeps its own row, shifted down and renumbered — nothing was displaced.
         assert!(rows[1].contains(" 2. g0 · Manual"), "{}", rows[1]);
         assert!(!rows[1].contains("Zapret"));
 
         // The cursor moves off the virtual row without the row leaving: `index` covers both.
         let rows = group_manager_rows(&state, 1);
-        assert!(rows[0].starts_with(' '), "{}", rows[0]);
-        assert!(rows[1].starts_with('>'), "{}", rows[1]);
+        assert!(!rows[0].selected, "{}", rows[0]);
+        assert!(rows[1].selected, "{}", rows[1]);
     }
 
     /// With the tier off the modal is exactly what it was: stored groups only, numbered from 1.
@@ -2282,10 +2411,10 @@ mod tests {
         assert!(rows[2].contains(" 3. alpha · Manual"), "{}", rows[2]);
         assert!(rows[3].contains(" 4. Zeta · Manual"), "{}", rows[3]);
 
-        // The cursor addresses position 1, which is the second row — the numbering and the `>`
-        // marker come from one list, so they cannot disagree.
-        assert!(rows[0].starts_with(' '), "{}", rows[0]);
-        assert!(rows[1].starts_with('>'), "{}", rows[1]);
+        // The cursor addresses position 1, which is the second row — the numbering and the
+        // highlight come from one list, so they cannot disagree.
+        assert!(!rows[0].selected, "{}", rows[0]);
+        assert!(rows[1].selected, "{}", rows[1]);
     }
 
     /// `G` lists the same numbered walk the bar and `[`/`]` use (`ADR-0114`): Zapret, the WARP
@@ -2322,20 +2451,21 @@ mod tests {
         let mut state = armed(with_group());
         state.zapret_view = true;
         let rows = group_manager_rows(&state, 1);
-        // `>` (cursor) is on the stored group, `*` (what the table shows) on the virtual one — the
-        // two markers are independent, which is what lets a user tell "where I am" from "what is
-        // open".
-        assert!(rows[0].starts_with(" *"), "{}", rows[0]);
+        // The highlight is the cursor, `*` is what the table shows; the two are independent, which
+        // is what lets a user tell "where I am" from "what is open".
+        assert!(rows[0].starts_with('*'), "{}", rows[0]);
+        assert!(!rows[0].selected, "{}", rows[0]);
         assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
         // The stored group is still `current_group_id`, and the marker says so independently.
-        assert!(rows[1].starts_with(">*"), "{}", rows[1]);
+        assert!(rows[1].starts_with('*'), "{}", rows[1]);
+        assert!(rows[1].selected, "{}", rows[1]);
         assert!(rows[1].contains("2. g0"), "{}", rows[1]);
 
         state.zapret_view = false;
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].starts_with('>'), "{}", rows[0]);
+        assert!(rows[0].selected, "{}", rows[0]);
         assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
-        assert!(!rows[0].contains('*'), "{}", rows[0]);
+        assert!(!rows[0].starts_with('*'), "{}", rows[0]);
     }
 
     /// A running tester is a mark on the group it is walking, read from the operation rather than
@@ -2356,40 +2486,201 @@ mod tests {
             test_progress: None,
         }];
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].contains(" · ⏱ latency"), "{}", rows[0]);
+        assert!(rows[0].contains(" · ⏱ testing..."), "{}", rows[0]);
 
         state.status.operations[0].kind = neko_domain::OperationKind::SpeedTest;
         state.status.operations[0].scope = Some("all-groups".to_owned());
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].contains(" · ⇅ speed"), "{}", rows[0]);
+        assert!(rows[0].contains(" · ⇅ testing..."), "{}", rows[0]);
 
         // A finished operation is not "running now"; the row falls back to the last measurement.
         state.status.operations[0].state = neko_domain::OperationState::Finished;
         let rows = group_manager_rows(&state, 0);
-        assert!(!rows[0].contains("running"), "{}", rows[0]);
+        assert!(!rows[0].contains("testing..."), "{}", rows[0]);
         assert!(!rows[0].contains("⇅"), "{}", rows[0]);
+        assert!(rows[0].contains(" · ⏱ never"), "{}", rows[0]);
     }
 
-    /// The last measurement is the group's own aggregate, with its kind and an age a row fits.
+    /// The last measurement is the group's own aggregate, printed as an absolute local time under
+    /// the icon of the tester that produced it.
     #[test]
     fn a_group_row_says_when_its_last_tester_ran_and_which_one() {
         let mut state = with_group();
-        let now = super::unix_now_ms();
-        state.groups[0].last_test_at_ms = Some(now - 2 * 3_600_000);
+        // A fixed instant: the assertion is the formatter's output, not the wall clock's.
+        let at = 1_700_000_000_000i64;
+        let when = crate::local_time::format_local_datetime(at);
+        state.groups[0].last_test_at_ms = Some(at);
         state.groups[0].last_test_kind = Some(neko_domain::GroupTestKind::Latency);
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].contains(" · lat 2h ago"), "{}", rows[0]);
+        assert!(rows[0].contains(&format!(" · ⏱ {when}")), "{}", rows[0]);
 
-        state.groups[0].last_test_at_ms = Some(now - 3 * 86_400_000);
         state.groups[0].last_test_kind = Some(neko_domain::GroupTestKind::Speed);
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].contains(" · spd 3d ago"), "{}", rows[0]);
+        assert!(rows[0].contains(&format!(" · ⇅ {when}")), "{}", rows[0]);
 
-        // A pre-migration measurement has a time but no kind; inventing one would be a claim the
-        // database cannot support.
+        // A pre-migration measurement has a time but no kind; the clock is the neutral default
+        // rather than claiming the speed tester ran.
         state.groups[0].last_test_kind = None;
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].contains(" · test 3d ago"), "{}", rows[0]);
+        assert!(rows[0].contains(&format!(" · ⏱ {when}")), "{}", rows[0]);
+
+        // Never tested: the clock and the word, never an empty tail.
+        state.groups[0].last_test_at_ms = None;
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · ⏱ never"), "{}", rows[0]);
+    }
+
+    /// The row's colours are the request: only the name is white, the metadata is muted, and the
+    /// server count itself is yellow.
+    #[test]
+    fn a_group_row_colours_only_its_name_and_its_server_count() {
+        let mut state = with_group();
+        state.groups[0].name = "Tokyo".to_owned();
+        state.groups[0].server_count = 12;
+        let rows = group_manager_rows(&state, 0);
+        let line = rows[0].line(120);
+        let span = |text: &str| {
+            line.spans
+                .iter()
+                .find(|span| span.content == text)
+                .unwrap_or_else(|| panic!("{text} in {line:?}"))
+        };
+        assert_eq!(span("Tokyo").style.fg, Some(crate::theme::TEXT));
+        assert_eq!(span("12").style.fg, Some(crate::theme::YELLOW));
+        assert_eq!(span("  1. ").style.fg, Some(crate::theme::MUTED));
+        assert_eq!(span("Manual").style.fg, Some(crate::theme::MUTED));
+        assert_eq!(span("rev 0").style.fg, Some(crate::theme::MUTED));
+        assert_eq!(span(" never").style.fg, Some(crate::theme::MUTED));
+    }
+
+    /// The cursor is a full-width background, and it stays full-width when a name wraps: padding to
+    /// a multiple of the viewport width is what covers the continuation line too.
+    #[test]
+    fn the_cursor_is_a_full_width_background() {
+        let mut state = with_group();
+        state.groups[0].name = "a name long enough to wrap past twenty cells".to_owned();
+        let rows = group_manager_rows(&state, 0);
+        let line = rows[0].line(20);
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(crate::theme::SELECTION)),
+            "every span carries the selection background: {line:?}"
+        );
+        let width: usize = line
+            .spans
+            .iter()
+            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        assert_eq!(width % 20, 0, "the highlight ends on a row boundary");
+
+        // An unselected row is not padded and carries no background.
+        let rows = group_manager_rows(&state, 1);
+        let line = rows[0].line(20);
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg != Some(crate::theme::SELECTION)),
+            "{line:?}"
+        );
+    }
+}
+
+/// The `Groups` modal, asserted on a rendered buffer: the full-width cursor and the three colours
+/// are draw-time facts, and a span-level test cannot prove that the padding reached the panel edge
+/// or that the terminal received the intended foregrounds.
+#[cfg(test)]
+mod group_modal_render_tests {
+    use super::render;
+    use crate::state::{ModalState, test_state};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 40;
+
+    #[test]
+    fn the_selected_row_is_a_full_width_highlight_with_a_white_name_and_yellow_count() {
+        let mut state = test_state();
+        state.groups = vec![neko_domain::GroupSummary {
+            id: neko_domain::GroupId::new(),
+            name: "cursor-group".to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count: 7,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+            warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
+        }];
+        state.modal = Some(ModalState::GroupManager {
+            index: 0,
+            error: None,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        let row_text = |y: u16| {
+            (0..WIDTH)
+                .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                .collect::<String>()
+        };
+        let y = (0..HEIGHT)
+            .find(|&y| row_text(y).contains("cursor-group"))
+            .expect("the group row is drawn");
+        let text = row_text(y);
+        // `find` answers a byte offset; the border glyph `│` is multi-byte, so the terminal column
+        // is the number of characters before the match, not the byte index.
+        let column = |needle: &str| -> u16 {
+            let byte = text.find(needle).unwrap_or_else(|| panic!("{needle}"));
+            u16::try_from(text[..byte].chars().count()).expect("fits")
+        };
+        let name_x = column("cursor-group");
+        let count_x = column("7 srv");
+        let kind_x = column("Manual");
+
+        assert_eq!(
+            buffer.cell((name_x, y)).map(|cell| cell.fg),
+            Some(crate::theme::TEXT),
+            "the name is the one white value"
+        );
+        assert_eq!(
+            buffer.cell((count_x, y)).map(|cell| cell.fg),
+            Some(crate::theme::YELLOW),
+            "the server count itself is yellow"
+        );
+        assert_eq!(
+            buffer.cell((kind_x, y)).map(|cell| cell.fg),
+            Some(crate::theme::MUTED),
+            "the kind is muted"
+        );
+
+        // The selection starts just inside the left border and runs to just inside the right one.
+        let left = u16::try_from(
+            text[..text.find('│').expect("the left border")]
+                .chars()
+                .count(),
+        )
+        .expect("fits");
+        let right = u16::try_from(
+            text[..text.rfind('│').expect("the right border")]
+                .chars()
+                .count(),
+        )
+        .expect("fits");
+        assert!(right > left);
+        for x in left + 1..right {
+            assert_eq!(
+                buffer.cell((x, y)).map(|cell| cell.bg),
+                Some(crate::theme::SELECTION),
+                "cell {x} of the selected row is inside the highlight: {text}"
+            );
+        }
     }
 }
 

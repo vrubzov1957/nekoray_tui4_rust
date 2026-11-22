@@ -44,6 +44,27 @@ pub(crate) fn local_offset_seconds() -> i64 {
     *OFFSET.get_or_init(|| i64::from(chrono::Local::now().offset().local_minus_utc()))
 }
 
+/// An epoch instant as the machine's wall-clock date and time, `YYYY-MM-DD HH:MM`.
+///
+/// A group row has one unit of space for "when the tester last ran", and a date is what lets the
+/// reader place it against everything else they did that day. `format` builds the string from the
+/// same fixed offset [`local_offset_seconds`] already read, so the draw path does not look the zone
+/// up per row. An unrepresentable instant degrades to `—` rather than panicking or inventing a
+/// date.
+pub(crate) fn format_local_datetime(at_ms: i64) -> String {
+    let offset = i32::try_from(local_offset_seconds()).unwrap_or(0);
+    let Some(offset) = chrono::FixedOffset::east_opt(offset) else {
+        return "—".to_owned();
+    };
+    let Some(instant) = chrono::DateTime::from_timestamp_millis(at_ms) else {
+        return "—".to_owned();
+    };
+    instant
+        .with_timezone(&offset)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
 /// Reads the offset before the first frame, so that no frame is the first to touch the platform
 /// (`R-05`).
 pub(crate) fn warm() {
@@ -71,5 +92,23 @@ mod tests {
     #[test]
     fn the_offset_is_read_once() {
         assert_eq!(local_offset_seconds(), local_offset_seconds());
+    }
+
+    /// The date is the machine's, not `UTC`, and the epoch is the known instant every zone agrees
+    /// on modulo its offset. The assertion pins the shape rather than the zone, for the reason the
+    /// offset test does.
+    #[test]
+    fn a_datetime_is_the_local_wall_clock_at_that_instant() {
+        let text = format_local_datetime(0);
+        assert_eq!(text.len(), 16, "{text}");
+        assert_eq!(&text[4..5], "-", "{text}");
+        assert_eq!(&text[7..8], "-", "{text}");
+        assert_eq!(&text[10..11], " ", "{text}");
+        assert_eq!(&text[13..14], ":", "{text}");
+
+        // `UTC+0` is the one zone where the epoch's clock is pinned.
+        if local_offset_seconds() == 0 {
+            assert_eq!(text, "1970-01-01 00:00");
+        }
     }
 }

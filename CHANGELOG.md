@@ -15,8 +15,10 @@
   operation already carries its `group:<id>`/`all-groups` scope, so the running mark is read from the
   in-memory operation list and disappears with it. The finished fact is an aggregate on `groups`
   (`last_test_at`, `last_test_kind`) written in the same transaction as the server measurement and
-  skipped for the non-terminal `Running` status: `0030`, no join and no scan on the list read.
-  `ADR-0221`.
+  skipped for the non-terminal `Running` status: `0030`, no join and no scan on the list read. The
+  row always draws the tester's icon (`⏱`/`⇅`) and then either yellow `testing...`, the local
+  `YYYY-MM-DD HH:MM` of the last run, or `never`; only the name is white, the server count is yellow,
+  and the cursor is a full-width highlight rather than a `>` marker. `ADR-0221`.
 - **The row number column is five cells**, so a catalogue larger than 9 999 no longer truncates.
 - **`Shift+C` is a task, not a blocking call.** The chain confirmation fills `PendingChain` and
   returns; the event loop polls it like the plane/connect/WARP slots. The reported `l` → `l` →
