@@ -639,6 +639,13 @@ pub enum ModalState {
     },
     GroupManager {
         index: usize,
+        /// The first visible line of the row list, clamped and written back by the draw.
+        ///
+        /// Stored rather than derived from `index`, because a derived bottom-anchored offset glues
+        /// the highlight to the last visible line: every `↑` would scroll the list under a cursor
+        /// that never moves. The draw follows the cursor only when it would leave the window, the
+        /// behaviour every other list in the interface has.
+        scroll: u16,
         error: Option<String>,
     },
     ProfileManager {

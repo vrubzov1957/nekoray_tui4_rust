@@ -158,6 +158,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             // the table is showing, which is the first thing the user would press Enter on.
             state.modal = Some(ModalState::GroupManager {
                 index: state.current_group_position().unwrap_or(0),
+                scroll: 0,
                 error: None,
             });
         }

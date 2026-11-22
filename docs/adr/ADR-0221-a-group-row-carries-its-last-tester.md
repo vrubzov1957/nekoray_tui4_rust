@@ -1,6 +1,6 @@
 # ADR-0221 — A group row carries its last tester, and a running tester is not stored
 
-**Status:** Accepted (iteration 83).
+**Status:** Accepted (iteration 83; decision 6 added in iteration 87).
 **Date:** 2026-11-22
 **Related:** `ADR-0049` (the group list is a sorted view), `ADR-0198` (`DB-perf`),
 `crates/neko-tui/src/modal/mod.rs::group_manager_rows`.
@@ -34,6 +34,13 @@ refresh — unacceptable for the 50 000-server catalogue the product advertises.
    padded to a whole number of viewport lines so a wrapped name stays inside the highlight.
 5. **The backfill is the time only.** `0030` copies `MAX(last_test_at)` from servers and leaves the
    kind `NULL`; inventing a type would be a claim the database cannot support.
+6. **A running tester shows the operation's own progress (iteration 87).** The mark is
+   `⏱ testing... (42/324)`, where the pair is the same `completed`/`total` an
+   `OperationSnapshot` carries and the footer already prints (`latency 42/324`). No
+   extra event, query or persisted column is added: the row reads the operation list it already
+   walks. The pair is omitted when `total` is `None`, so a sweep that does not know its size keeps
+   the plain `testing...`. A group row therefore says how far a long sweep has got instead of only
+   that one is running.
 
 ## Consequences
 

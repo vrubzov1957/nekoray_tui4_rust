@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — iteration 87
+
+### The group list moves the cursor before it scrolls, and a tester shows its progress
+
+- **`↑`/`↓` inside a scrolled `G` list move the highlight, not the list.** The window was anchored
+  to the cursor's bottom line (`cursor_end - height`), so every press scrolled the whole list and
+  left the highlight on the last visible line. The modal now carries its own scroll offset and
+  follows the cursor only when it reaches the top or bottom edge, the same rule the server table and
+  the other scrolling windows use. Wrapping still jumps to the first/last page. `ADR-0228`.
+- **A running group tester says how far it has got.** The yellow mark reads
+  `⏱ testing... (42/324)` instead of only `testing...`, using the operation's own
+  `completed`/`total` — the pair the footer already prints. It is omitted when the sweep does not
+  know its size. `ADR-0221` (decision 6).
+
 ## Unreleased — iteration 86
 
 ### A manual subscription refresh asks the source and repaints the table

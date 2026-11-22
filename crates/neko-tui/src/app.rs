@@ -5278,6 +5278,7 @@ fn handle_modal_key(
             } => {
                 state.modal = Some(ModalState::GroupManager {
                     index: clamp_group_position(state, *index),
+                    scroll: 0,
                     error: None,
                 });
             }
@@ -5285,6 +5286,7 @@ fn handle_modal_key(
             | ModalState::GroupDeleteRefused { manager_index, .. } => {
                 state.modal = Some(ModalState::GroupManager {
                     index: clamp_group_position(state, *manager_index),
+                    scroll: 0,
                     error: None,
                 });
             }
@@ -5433,6 +5435,7 @@ fn handle_modal_key(
                         if manager_index.is_some() {
                             state.modal = Some(ModalState::GroupManager {
                                 index: group_manager_position(state, new_index),
+                                scroll: 0,
                                 error: refresh_error,
                             });
                         } else if let Some(message) = refresh_error {
@@ -5819,6 +5822,7 @@ fn handle_modal_key(
                         if manager_index.is_some() {
                             state.modal = Some(ModalState::GroupManager {
                                 index: group_manager_position(state, updated_index),
+                                scroll: 0,
                                 error: refresh_error,
                             });
                         } else if let Some(message) = refresh_error {
@@ -6274,6 +6278,7 @@ fn handle_modal_key(
         {
             state.modal = Some(ModalState::GroupManager {
                 index: clamp_group_position(state, *manager_index),
+                scroll: 0,
                 error: None,
             });
             return Ok(true);
@@ -6295,6 +6300,7 @@ fn handle_modal_key(
                         state.set_flash(format!("group deleted: {name}"));
                         state.modal = Some(ModalState::GroupManager {
                             index: next_index,
+                            scroll: 0,
                             error: refresh_error,
                         });
                         return Ok(true);
@@ -6306,7 +6312,11 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
-        ModalState::GroupManager { index, error } => {
+        ModalState::GroupManager {
+            index,
+            error,
+            scroll: _,
+        } => {
             // The row order is `group_manager_rows`'s — the virtual `Zapret` entry first while the
             // raw tier is enabled, then the stored groups in `state.group_order()`'s order — so
             // `index` is a POSITION in that order, exactly what it is for `[`/`]`

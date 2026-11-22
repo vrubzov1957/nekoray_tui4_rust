@@ -225,11 +225,14 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow>
 ///
 /// The icon is **always** drawn, so a row never has to be read twice to know which tester it is
 /// talking about. While an operation holds the group, the icon is that operation's kind followed by
-/// yellow `testing...`; the running half is read from `state.status.operations` and disappears with
-/// the operation, never persisted. Otherwise the icon is the last measurement's kind (the clock as
-/// the neutral default when the database predates kinds) followed by either `never` or the local
-/// wall-clock time of that measurement — `YYYY-MM-DD HH:MM`, not an age, so it lines up with the
-/// user's other records rather than with the instant they happened to open the modal.
+/// yellow `testing...` and the operation's own progress `(done/total)`; the running half is read
+/// from `state.status.operations` and disappears with the operation, never persisted. The counts
+/// are the same snapshot the footer prints (`latency 42/324`): a sweep over thousands of nodes owes
+/// the user how far it has got, not only that it is still running. Otherwise the icon is the last
+/// measurement's kind (the clock as the neutral default when the database predates kinds) followed
+/// by either `never` or the local wall-clock time of that measurement — `YYYY-MM-DD HH:MM`, not an
+/// age, so it lines up with the user's other records rather than with the instant they happened to
+/// open the modal.
 fn push_test_mark(
     row: &mut RowText,
     state: &UiState,
@@ -242,35 +245,35 @@ fn push_test_mark(
     use neko_domain::{GroupTestKind, OperationKind, OperationState};
 
     let scope = format!("group:{group_id}");
-    let running = state
-        .status
-        .operations
-        .iter()
-        .filter(|operation| {
-            matches!(
-                operation.state,
-                OperationState::Pending | OperationState::Running
-            ) && matches!(
-                operation.kind,
-                OperationKind::LatencyTest | OperationKind::SpeedTest
-            ) && operation
-                .scope
-                .as_deref()
-                .is_some_and(|value| value == scope || value == "all-groups")
+    let running = state.status.operations.iter().find(|operation| {
+        matches!(
+            operation.state,
+            OperationState::Pending | OperationState::Running
+        ) && matches!(
+            operation.kind,
+            OperationKind::LatencyTest | OperationKind::SpeedTest
+        ) && operation
+            .scope
+            .as_deref()
+            .is_some_and(|value| value == scope || value == "all-groups")
+    });
+    let kind = running
+        .map(|operation| match operation.kind {
+            OperationKind::SpeedTest => GroupTestKind::Speed,
+            _ => GroupTestKind::Latency,
         })
-        .find_map(|operation| match operation.kind {
-            OperationKind::LatencyTest => Some(GroupTestKind::Latency),
-            OperationKind::SpeedTest => Some(GroupTestKind::Speed),
-            _ => None,
-        });
-    let kind = running.or(last_kind).unwrap_or(GroupTestKind::Latency);
+        .or(last_kind)
+        .unwrap_or(GroupTestKind::Latency);
     row.push(" · ", muted);
     row.push(
         test_icon(kind),
         if running.is_some() { active } else { muted },
     );
-    if running.is_some() {
+    if let Some(operation) = running {
         row.push(" testing...", active);
+        if let Some(total) = operation.total {
+            row.push(format!(" ({}/{})", operation.completed, total), active);
+        }
     } else if let Some(at) = last_at_ms {
         row.push(
             format!(" {}", crate::local_time::format_local_datetime(at)),
@@ -290,14 +293,50 @@ fn test_icon(kind: neko_domain::GroupTestKind) -> &'static str {
     }
 }
 
+/// The first visible line of the `G` list.
+///
+/// The cursor is followed only when it would leave the window: `↑` inside an already-scrolled list
+/// moves the highlight, not the rows. The previous rule anchored the window to the cursor's bottom
+/// (`cursor_end - height`), which glued the highlight to the last visible line — every press
+/// scrolled the whole list under a cursor that appeared not to move, the opposite of the server
+/// table and of every other list in the interface. Wrapping still works because the visibility rule
+/// runs against the wrapped position: a jump from the first row to the last lands on the last page,
+/// and the presses after it move the cursor up through it.
+///
+/// `stored` is what the previous draw wrote back; the draw is the only place that knows
+/// `view_height`. `total_lines` bounds the offset so the list cannot scroll past its end.
+fn group_list_offset(
+    stored: u16,
+    cursor_start: u16,
+    cursor_height: u16,
+    view_height: u16,
+    total_lines: u16,
+) -> u16 {
+    let max_offset = total_lines.saturating_sub(view_height);
+    let mut offset = stored.min(max_offset);
+    let cursor_end = cursor_start.saturating_add(cursor_height);
+    // Down past the bottom edge: bring the cursor's last line into view.
+    if cursor_end > offset.saturating_add(view_height) {
+        offset = cursor_end.saturating_sub(view_height);
+    }
+    // Up past the top edge: the cursor becomes the first visible line.
+    if offset > cursor_start {
+        offset = cursor_start;
+    }
+    offset.min(max_offset)
+}
+
 /// Draw the modal, if one is open.
 ///
 /// Takes `&mut UiState` for exactly one reason, and it is worth stating because every other arm
-/// ignores it: the `m` window's scroll offset is **clamped here and written back**. The render is the
-/// only place that knows how tall the view is, and the alternative — clamping only for display while
-/// the stored value stays beyond the end — would make the first several `↑` presses look dead after the
-/// flow list shrank. This is the same shape as `rows_formatted_this_frame`: a measurement only the draw
-/// can make, recorded for the code that has to act on it.
+/// ignores it: the scroll offset of the `m` window, the help screen and the group manager is
+/// **clamped here and written back**. The render is the only place that knows how tall the view is,
+/// and the alternative — clamping only for display while the stored value stays beyond the end —
+/// would make the first several `↑` presses look dead after a list shrank. For the group manager
+/// the same write-back is what lets the cursor move inside a scrolled window instead of the list
+/// scrolling under it (`group_list_offset`). This is the same shape as
+/// `rows_formatted_this_frame`: a measurement only the draw can make, recorded for the code that has
+/// to act on it.
 ///
 /// `share_pending` is the origin of the runtime move in flight, or `None`. It is passed rather than
 /// stored: the Share modal's stage is computed from it (`HB` §6.5, `D-06`), and the pending slot lives
@@ -342,7 +381,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::BLUE))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT));
-    // Set by the one arm whose content scrolls; consumed after the match, once the borrow of
+    // Set by the arms whose content scrolls; consumed after the match, once the borrow of
     // `state.modal` this match holds has ended.
     let mut clamped_scroll: Option<u16> = None;
     match modal {
@@ -482,7 +521,11 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 .wrap(Wrap { trim: false }),
             area,
         ),
-        ModalState::GroupManager { index, error } => {
+        ModalState::GroupManager {
+            index,
+            scroll,
+            error,
+        } => {
             let rows = group_manager_rows(state, *index);
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
             let hint = format!("* current · ↑↓ select (wraps) · s sort · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
@@ -509,9 +552,14 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
             let cursor_start = line_counts.iter().take(*index).fold(0u16, |acc, &n| acc.saturating_add(n));
             let cursor_height = line_counts.get(*index).copied().unwrap_or(1);
             let total_lines = line_counts.iter().fold(0u16, |acc, &n| acc.saturating_add(n));
-            let max_offset = total_lines.saturating_sub(list.height);
-            let cursor_end = cursor_start.saturating_add(cursor_height);
-            let offset = cursor_end.saturating_sub(list.height).min(max_offset);
+            let offset = group_list_offset(
+                *scroll,
+                cursor_start,
+                cursor_height,
+                list.height,
+                total_lines,
+            );
+            clamped_scroll = Some(offset);
             // The active sort is in the *title* rather than only in the flash: the flash expires, and
             // a list that is visibly in an order the user did not arrange needs to keep saying so.
             // `added` is the name for `GroupSort::Original` — "the order they were added in", which
@@ -1387,12 +1435,17 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         ModalState::Share(share) => share::render(frame, area, block, state, share, share_pending),
     }
     // The one piece of state a draw is allowed to write back. `clamped_scroll` is `Some` only from the
-    // two scrolling arms (`m` and the help screen), and the borrow of `state.modal` the match held has
-    // ended by here. One pattern for both because the two variants carry the offset under the same
-    // name: a second copy of `*scroll = offset` would be the same statement written twice.
+    // three scrolling arms (`m`, the help screen and the group manager), and the borrow of
+    // `state.modal` the match held has ended by here. One pattern for all of them because the
+    // variants carry the offset under the same name: a second copy of `*scroll = offset` would be the
+    // same statement written twice.
     if let (
         Some(offset),
-        Some(ModalState::Connections { scroll, .. } | ModalState::Help { scroll }),
+        Some(
+            ModalState::Connections { scroll, .. }
+            | ModalState::Help { scroll }
+            | ModalState::GroupManager { scroll, .. },
+        ),
     ) = (clamped_scroll, state.modal.as_mut())
     {
         *scroll = offset;
@@ -1709,7 +1762,8 @@ fn dialable(addr: &std::net::SocketAddr, lan_ip: Option<Ipv4Addr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        connection_rows, group_manager_rows, router_note, wrapped_line_count, zapret_exit_rows,
+        connection_rows, group_list_offset, group_manager_rows, router_note, wrapped_line_count,
+        zapret_exit_rows,
     };
     use crate::state::{ROUTER_UNAVAILABLE_STRIKES, RouterProbe, test_state, test_zapret_catalog};
     use std::net::Ipv4Addr;
@@ -2486,12 +2540,24 @@ mod tests {
             test_progress: None,
         }];
         let rows = group_manager_rows(&state, 0);
-        assert!(rows[0].contains(" · ⏱ testing..."), "{}", rows[0]);
+        assert!(rows[0].contains(" · ⏱ testing... (0/3)"), "{}", rows[0]);
+
+        // The counts are the operation's own `completed`/`total`, the pair the footer prints: a
+        // sweep over thousands of nodes has to say how far it has got, not only that it is running.
+        state.status.operations[0].completed = 2;
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · ⏱ testing... (2/3)"), "{}", rows[0]);
 
         state.status.operations[0].kind = neko_domain::OperationKind::SpeedTest;
         state.status.operations[0].scope = Some("all-groups".to_owned());
         let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · ⇅ testing... (2/3)"), "{}", rows[0]);
+
+        // A sweep that does not know its size has no pair to show; the mark stays readable.
+        state.status.operations[0].total = None;
+        let rows = group_manager_rows(&state, 0);
         assert!(rows[0].contains(" · ⇅ testing..."), "{}", rows[0]);
+        assert!(!rows[0].contains('('), "{}", rows[0]);
 
         // A finished operation is not "running now"; the row falls back to the last measurement.
         state.status.operations[0].state = neko_domain::OperationState::Finished;
@@ -2499,6 +2565,28 @@ mod tests {
         assert!(!rows[0].contains("testing..."), "{}", rows[0]);
         assert!(!rows[0].contains("⇅"), "{}", rows[0]);
         assert!(rows[0].contains(" · ⏱ never"), "{}", rows[0]);
+    }
+
+    /// The list's window follows the cursor only at its edges, so `↑` inside a scrolled list moves
+    /// the highlight rather than the rows.
+    ///
+    /// This is the arithmetic behind the `G` fix: a bottom-anchored `cursor_end - height` kept the
+    /// cursor on the last visible line, so every press scrolled the list under a highlight that
+    /// appeared not to move.
+    #[test]
+    fn the_group_window_keeps_a_moving_cursor_until_an_edge() {
+        // View height 5, total 20 lines (its last page starts at 15).
+        // Cursor lines 12..13 are inside a window that starts at 10: nothing moves.
+        assert_eq!(group_list_offset(10, 12, 1, 5, 20), 10);
+        // Cursor at the top visible line (10) still fits; one line above pulls the window up.
+        assert_eq!(group_list_offset(10, 10, 1, 5, 20), 10);
+        assert_eq!(group_list_offset(10, 9, 1, 5, 20), 9);
+        // Down past the bottom: the window moves just enough to keep the cursor's last line.
+        assert_eq!(group_list_offset(10, 15, 1, 5, 20), 11);
+        // A stored overrun lands on the last page instead of scrolling past the end.
+        assert_eq!(group_list_offset(u16::MAX, 19, 1, 5, 20), 15);
+        // A wrapped cursor row taller than the window is top-aligned, not pushed off the bottom.
+        assert_eq!(group_list_offset(0, 3, 8, 5, 20), 3);
     }
 
     /// The last measurement is the group's own aggregate, printed as an absolute local time under
@@ -2592,11 +2680,66 @@ mod tests {
 #[cfg(test)]
 mod group_modal_render_tests {
     use super::render;
-    use crate::state::{ModalState, test_state};
+    use crate::state::{ModalState, UiState, test_state};
     use ratatui::{Terminal, backend::TestBackend};
 
     const WIDTH: u16 = 120;
     const HEIGHT: u16 = 40;
+
+    /// A list of `count` groups named `row00`, `row01`, … so a drawn row identifies its position.
+    fn long_group_list(count: usize) -> UiState {
+        let mut state = test_state();
+        state.groups = (0..count)
+            .map(|i| neko_domain::GroupSummary {
+                id: neko_domain::GroupId::new(),
+                name: format!("row{i:02}"),
+                kind: neko_domain::GroupKind::Manual,
+                revision: 0,
+                server_count: 0,
+                zapret_strategy_count: 0,
+                traffic_up_total: 0,
+                traffic_down_total: 0,
+                last_update_at_ms: None,
+                last_error: None,
+                warp_label: false,
+                last_test_at_ms: None,
+                last_test_kind: None,
+            })
+            .collect();
+        state
+    }
+
+    fn set_cursor(state: &mut UiState, index: usize) {
+        match &mut state.modal {
+            Some(ModalState::GroupManager { index: cursor, .. }) => *cursor = index,
+            other => panic!("the group manager is open: {other:?}"),
+        }
+    }
+
+    fn stored_scroll(state: &UiState) -> u16 {
+        match &state.modal {
+            Some(ModalState::GroupManager { scroll, .. }) => *scroll,
+            other => panic!("the group manager is open: {other:?}"),
+        }
+    }
+
+    /// Draw the modal and answer the whole window as text; the draw also writes the clamped offset
+    /// back into the modal, which is what the next press operates on.
+    fn draw_group_manager(state: &mut UiState) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, state, None))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
     fn the_selected_row_is_a_full_width_highlight_with_a_white_name_and_yellow_count() {
@@ -2618,6 +2761,7 @@ mod group_modal_render_tests {
         }];
         state.modal = Some(ModalState::GroupManager {
             index: 0,
+            scroll: 0,
             error: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
@@ -2681,6 +2825,75 @@ mod group_modal_render_tests {
                 "cell {x} of the selected row is inside the highlight: {text}"
             );
         }
+    }
+
+    /// `↑` inside an already-scrolled `G` list moves the cursor, not the list.
+    ///
+    /// The report: with the cursor at the bottom and the window scrolled, pressing `↑` scrolled the
+    /// whole list and left the highlight on the last line. The stored offset is what lets the
+    /// highlight walk up inside the window; the draw only follows it when it reaches an edge.
+    /// Wrapping is part of the same contract: a jump from the first row to the last lands on the
+    /// last page, and the presses after it move the cursor up through that page normally.
+    #[test]
+    fn the_group_list_window_follows_the_cursor_only_at_its_edges() {
+        // 60 rows in a ~23-line view: `scroll: 20` is a legal window that leaves rows below it.
+        let mut state = long_group_list(60);
+        state.modal = Some(ModalState::GroupManager {
+            index: 25,
+            scroll: 20,
+            error: None,
+        });
+
+        let bottom = draw_group_manager(&mut state);
+        assert!(
+            bottom.contains("row20"),
+            "the stored window still starts at row20: {bottom}"
+        );
+        assert!(
+            !bottom.contains("row19"),
+            "the row above the window is folded away: {bottom}"
+        );
+
+        // One `↑` from the bottom: the highlight moves up a row, the window does not move.
+        set_cursor(&mut state, 24);
+        let one_up = draw_group_manager(&mut state);
+        assert!(
+            one_up.contains("row20"),
+            "the window did not scroll under the cursor: {one_up}"
+        );
+        assert!(
+            !one_up.contains("row19"),
+            "no row entered from the top edge: {one_up}"
+        );
+        assert_eq!(stored_scroll(&state), 20, "the stored offset is unchanged");
+
+        // The cursor reaches the top visible row; the next `↑` scrolls by exactly one line.
+        set_cursor(&mut state, 19);
+        let two_up = draw_group_manager(&mut state);
+        assert!(
+            two_up.contains("row19"),
+            "the cursor brought its own row into view: {two_up}"
+        );
+        assert_eq!(
+            stored_scroll(&state),
+            19,
+            "the offset followed the cursor at the top edge"
+        );
+
+        // Wrapping from the first row to the last lands on the last page, not on an empty window.
+        set_cursor(&mut state, 0);
+        draw_group_manager(&mut state);
+        assert_eq!(stored_scroll(&state), 0, "the first page is at zero");
+        set_cursor(&mut state, 59);
+        let wrapped = draw_group_manager(&mut state);
+        assert!(
+            wrapped.contains("row59"),
+            "the last group is visible after the wrap: {wrapped}"
+        );
+        assert!(
+            !wrapped.contains("row00"),
+            "a wrap to the last row shows the last page: {wrapped}"
+        );
     }
 }
 

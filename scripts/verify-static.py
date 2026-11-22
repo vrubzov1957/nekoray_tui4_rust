@@ -685,6 +685,14 @@ def check_architecture_constants() -> None:
             and "Event::ResyncRequired" in client,
         ),
         (
+            "the group list moves the cursor before it scrolls, and a tester shows its progress (ADR-0228)",
+            "GroupManager {\n        index: usize," in tui
+            and "scroll: u16" in tui
+            and "fn group_list_offset(" in tui_modal
+            and "ModalState::GroupManager { scroll, .. }" in tui_modal
+            and "operation.completed, total" in tui_modal,
+        ),
+        (
             "embedded startup separates selection from runtime recovery",
             "mode == BackendMode::Embedded" in control
             and "clear_runtime_desired" in control
@@ -787,7 +795,7 @@ def check_architecture_constants() -> None:
         ),
         (
             "group manager is a complete persistent create/switch/edit/reorder/delete workflow",
-            "ModalState::GroupManager { index, error }" in tui
+            "ModalState::GroupManager {" in tui
             and "ModalState::GroupDeleteConfirm" in tui
             and "manager_index: Some(*index)" in tui
             and "move_group_transactional" in tui
