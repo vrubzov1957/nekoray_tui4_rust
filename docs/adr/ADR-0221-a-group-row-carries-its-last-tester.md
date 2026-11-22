@@ -1,0 +1,37 @@
+# ADR-0221 — A group row carries its last tester, and a running tester is not stored
+
+**Status:** Accepted (iteration 83).
+**Date:** 2026-11-22
+**Related:** `ADR-0049` (the group list is a sorted view), `ADR-0198` (`DB-perf`),
+`crates/neko-tui/src/modal/mod.rs::group_manager_rows`.
+
+---
+
+## Context
+
+The group manager lists one row per group with name, kind, server count and revision. A user could
+not tell which groups had a latency or speed sweep running, nor when the group was last measured. The
+temptation is a `MAX(servers.last_test_at)` per row, which puts a scan of every server behind every
+refresh — unacceptable for the 50 000-server catalogue the product advertises.
+
+## Decision
+
+1. **The last measurement is an aggregate on `groups`.** Migration `0030` adds
+   `last_test_at`/`last_test_kind`. The write that records a server measurement also updates its
+   group in the same transaction, and only for a terminal status: the `Running` status a sweep writes
+   on the way in is not a measurement. A group list read is therefore still one row per group.
+2. **A running tester is read from operations and never persisted.** The group row asks the existing
+   in-memory operation list for `LatencyTest`/`SpeedTest` with scope `group:<id>` or `all-groups`;
+   the mark disappears with the operation, on the same event that updates the list.
+3. **The row says the kind and an age.** `⏱ latency` / `⇅ speed` while running; otherwise
+   `lat 2h ago` / `spd 3d ago`, or `test 3d ago` for a pre-migration time whose kind the old schema
+   did not record.
+4. **The backfill is the time only.** `0030` copies `MAX(last_test_at)` from servers and leaves the
+   kind `NULL`; inventing a type would be a claim the database cannot support.
+
+## Consequences
+
+- Two extra columns and one small `UPDATE` per completed measurement; no join, no scan, no new
+  network call and no event was added.
+- `GroupSummary` grows two serde-default fields, so an older client still decodes a newer snapshot.
+- The virtual `Zapret` row is a view over a different table and shows no tester mark.

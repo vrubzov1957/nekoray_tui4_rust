@@ -33,6 +33,15 @@ impl GroupKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTestKind {
+    /// A latency sweep (`l`).
+    Latency,
+    /// A speed sweep (`s`).
+    Speed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupSummary {
     pub id: GroupId,
@@ -58,6 +67,16 @@ pub struct GroupSummary {
     pub traffic_down_total: u64,
     pub last_update_at_ms: Option<i64>,
     pub last_error: Option<String>,
+    /// When a tester last completed a measurement in this group, and which tester it was.
+    ///
+    /// The group's own columns rather than an aggregate over `servers`: the group list is drawn
+    /// from this row alone, and a `MAX(last_test_at)` per group would put a scan of every server
+    /// behind every refresh. `None` means no measurement has been recorded since the columns were
+    /// introduced (or ever), and a pre-migration measurement has the time but no kind.
+    #[serde(default)]
+    pub last_test_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_kind: Option<GroupTestKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

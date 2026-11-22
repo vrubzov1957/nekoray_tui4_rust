@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — iteration 83
+
+### The resolver names its blocker, a group row names its tester, and `Shift+C` never holds the keys
+
+- **Port 53 on macOS/Colima is diagnosed, not repeated.** A refused publish is classified as
+  `PortBusy`; the engine asks the runtime (`colima ssh -- sudo ss -lntup`) who holds the port and the
+  error modal names the holder (usually Lima's `dnsmasq` on `0.0.0.0:53`), says why no container can
+  publish there, and gives the `bind-interfaces`/`listen-address=127.0.0.1` command plus the undo.
+  A loopback refusal instead points at Colima discovery, and discovery now falls back to
+  `colima list --json` before it ever chooses loopback. It is stated rather than executed: the
+  product does not edit a system resolver behind the user. `ADR-0222`.
+- **A group row says which tester is running, and when the last one finished.** A latency or speed
+  operation already carries its `group:<id>`/`all-groups` scope, so the running mark is read from the
+  in-memory operation list and disappears with it. The finished fact is an aggregate on `groups`
+  (`last_test_at`, `last_test_kind`) written in the same transaction as the server measurement and
+  skipped for the non-terminal `Running` status: `0030`, no join and no scan on the list read.
+  `ADR-0221`.
+- **The row number column is five cells**, so a catalogue larger than 9 999 no longer truncates.
+- **`Shift+C` is a task, not a blocking call.** The chain confirmation fills `PendingChain` and
+  returns; the event loop polls it like the plane/connect/WARP slots. The reported `l` → `l` →
+  `Shift+C` freeze is gone, and a second move is refused with a sentence instead of racing the plan.
+  On an embedded exit the pending chain task is aborted and `stop_runtime` is bounded at ten seconds,
+  so `q` and `Ctrl+C` leave. `ADR-0220`.
+- **README's WARP section now describes the birth of a node** — device + endpoint → WARP node, the
+  `a` panel flow, detected/marked colo, and the two-account rule: WireGuard and MASQUE each need their
+  own device, and both devices and endpoints are reusable and freely combinable.
+
 ## Unreleased — iteration 82
 
 ### A WARP row says which colo the live session exits, not only what was measured

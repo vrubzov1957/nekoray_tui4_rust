@@ -2179,6 +2179,8 @@ mod zapret_group_bar_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }];
         with_groups.status.current_group_id = with_groups.groups.first().map(|group| group.id);
         with_groups.zapret_view = true;
@@ -2260,6 +2262,8 @@ mod zapret_group_bar_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         };
         state.groups = vec![group.clone()];
         state.status.current_group_id = Some(group.id);

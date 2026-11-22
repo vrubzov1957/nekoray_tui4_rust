@@ -76,21 +76,100 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
         ));
     }
     let current_id = state.status.current_group_id;
+    let now = unix_now_ms();
     rows.extend(state.group_order().iter().enumerate().map(|(i, &group)| {
         let position = i + offset;
         let g = &state.groups[group];
         let selected = if position == index { ">" } else { " " };
         let current = if Some(g.id) == current_id { "*" } else { " " };
         format!(
-            "{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}",
+            "{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}{}",
             position + 1,
             g.name,
             g.kind,
             g.server_count,
-            g.revision
+            g.revision,
+            group_test_suffix(state, g.id, g.last_test_at_ms, g.last_test_kind, now)
         )
     }));
     rows
+}
+
+/// The tester mark on a group row: who is running now, else when the last one finished.
+///
+/// The running half is read from the operations the state already holds — never persisted, and it
+/// disappears with the operation. The finished half is the aggregate the measurement write keeps on
+/// the group row ([`neko_domain::GroupSummary::last_test_at_ms`]). Both are O(operations) / O(1).
+fn group_test_suffix(
+    state: &UiState,
+    group_id: neko_domain::GroupId,
+    last_at_ms: Option<i64>,
+    last_kind: Option<neko_domain::GroupTestKind>,
+    now_ms: i64,
+) -> String {
+    use neko_domain::{GroupTestKind, OperationKind, OperationState};
+
+    let scope = format!("group:{group_id}");
+    let running = state
+        .status
+        .operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation.state,
+                OperationState::Pending | OperationState::Running
+            ) && matches!(
+                operation.kind,
+                OperationKind::LatencyTest | OperationKind::SpeedTest
+            ) && operation
+                .scope
+                .as_deref()
+                .is_some_and(|value| value == scope || value == "all-groups")
+        })
+        .find_map(|operation| match operation.kind {
+            OperationKind::LatencyTest => Some(GroupTestKind::Latency),
+            OperationKind::SpeedTest => Some(GroupTestKind::Speed),
+            _ => None,
+        });
+    if let Some(kind) = running {
+        return match kind {
+            GroupTestKind::Latency => " · ⏱ latency".to_owned(),
+            GroupTestKind::Speed => " · ⇅ speed".to_owned(),
+        };
+    }
+    let Some(at) = last_at_ms else {
+        return String::new();
+    };
+    let age = relative_age(now_ms, at);
+    match last_kind {
+        Some(GroupTestKind::Latency) => format!(" · lat {age}"),
+        Some(GroupTestKind::Speed) => format!(" · spd {age}"),
+        // A measurement from before the kind was recorded: saying "lat" or "spd" would invent it.
+        None => format!(" · test {age}"),
+    }
+}
+
+/// How long ago a measurement ran, in the one unit a row has space for.
+fn relative_age(now_ms: i64, at_ms: i64) -> String {
+    let seconds = now_ms.saturating_sub(at_ms).max(0) / 1000;
+    if seconds < 60 {
+        "just now".to_owned()
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// Draw the modal, if one is open.
@@ -1646,6 +1725,8 @@ mod tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }];
         state.catalog.summaries = vec![
             summary(primary, group, "edge.example.com", "PL", Some("Warsaw")),
@@ -2056,6 +2137,8 @@ mod tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }];
         state.status.current_group_id = state.groups.first().map(|group| group.id);
         state
@@ -2117,6 +2200,8 @@ mod tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 
@@ -2136,6 +2221,8 @@ mod tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 
@@ -2249,6 +2336,60 @@ mod tests {
         assert!(rows[0].starts_with('>'), "{}", rows[0]);
         assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
         assert!(!rows[0].contains('*'), "{}", rows[0]);
+    }
+
+    /// A running tester is a mark on the group it is walking, read from the operation rather than
+    /// stored — and `all-groups` marks every group it is actually testing.
+    #[test]
+    fn a_running_tester_marks_its_group_and_is_not_persisted() {
+        let mut state = with_group();
+        let group = state.groups[0].id;
+        state.status.operations = vec![neko_domain::OperationSnapshot {
+            id: neko_domain::OperationId::new(),
+            kind: neko_domain::OperationKind::LatencyTest,
+            state: neko_domain::OperationState::Running,
+            scope: Some(format!("group:{group}")),
+            completed: 0,
+            total: Some(3),
+            message: None,
+            error: None,
+            test_progress: None,
+        }];
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · ⏱ latency"), "{}", rows[0]);
+
+        state.status.operations[0].kind = neko_domain::OperationKind::SpeedTest;
+        state.status.operations[0].scope = Some("all-groups".to_owned());
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · ⇅ speed"), "{}", rows[0]);
+
+        // A finished operation is not "running now"; the row falls back to the last measurement.
+        state.status.operations[0].state = neko_domain::OperationState::Finished;
+        let rows = group_manager_rows(&state, 0);
+        assert!(!rows[0].contains("running"), "{}", rows[0]);
+        assert!(!rows[0].contains("⇅"), "{}", rows[0]);
+    }
+
+    /// The last measurement is the group's own aggregate, with its kind and an age a row fits.
+    #[test]
+    fn a_group_row_says_when_its_last_tester_ran_and_which_one() {
+        let mut state = with_group();
+        let now = super::unix_now_ms();
+        state.groups[0].last_test_at_ms = Some(now - 2 * 3_600_000);
+        state.groups[0].last_test_kind = Some(neko_domain::GroupTestKind::Latency);
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · lat 2h ago"), "{}", rows[0]);
+
+        state.groups[0].last_test_at_ms = Some(now - 3 * 86_400_000);
+        state.groups[0].last_test_kind = Some(neko_domain::GroupTestKind::Speed);
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · spd 3d ago"), "{}", rows[0]);
+
+        // A pre-migration measurement has a time but no kind; inventing one would be a claim the
+        // database cannot support.
+        state.groups[0].last_test_kind = None;
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains(" · test 3d ago"), "{}", rows[0]);
     }
 }
 

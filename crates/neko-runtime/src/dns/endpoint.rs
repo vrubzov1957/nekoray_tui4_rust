@@ -138,14 +138,46 @@ async fn macos_runtime_address() -> Option<IpAddr> {
         else {
             continue;
         };
-        if !output.status.success() {
-            continue;
+        if output.status.success()
+            && let Some(address) = parse_colima_status(&String::from_utf8_lossy(&output.stdout))
+        {
+            return Some(address);
         }
-        if let Some(address) = parse_colima_status(&String::from_utf8_lossy(&output.stdout)) {
+        // `status` is profile-aware and can refuse while the profile is still coming up, while
+        // `list` already knows the running VM's address. The second question is what keeps a booting
+        // Colima from being read as "no VM" and the resolver from falling back to loopback — the
+        // fallback that the macOS port conflict then makes impossible to publish (ADR-0071/0222).
+        let Ok(output) = tokio::process::Command::new(program)
+            .args(["list", "--json"])
+            .output()
+            .await
+        else {
+            continue;
+        };
+        if output.status.success()
+            && let Some(address) = parse_colima_list(&String::from_utf8_lossy(&output.stdout))
+        {
             return Some(address);
         }
     }
     None
+}
+
+/// The first running profile's `address` from `colima list --json`, when it is usable.
+///
+/// `colima list --json` prints one object per profile (newline-delimited), not an array, and a
+/// stopped profile carries no address. The first running entry is the one a bare `colima status`
+/// would name on a machine with one profile; with several, any running VM address that is reachable
+/// is a better answer than loopback, which cannot publish on macOS (ADR-0071).
+#[must_use]
+pub fn parse_colima_list(json: &str) -> Option<IpAddr> {
+    json.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter(|value| value.get("status").and_then(|s| s.as_str()) == Some("Running"))
+        .find_map(|value| {
+            let address: IpAddr = value.get("address")?.as_str()?.trim().parse().ok()?;
+            neko_domain::is_publishable_endpoint(address).then_some(address)
+        })
 }
 
 /// The `ip_address` field of `colima status --json`, when it names a usable address.
@@ -176,6 +208,33 @@ mod tests {
         assert_eq!(
             parse_colima_status(observed),
             Some("192.168.64.2".parse().expect("an address"))
+        );
+    }
+
+    /// `colima list --json` is newline-delimited and names `address`, not `ip_address`. A stopped
+    /// profile has no address; a running one must survive the fallback, because loopback cannot
+    /// publish the resolver on macOS.
+    #[test]
+    fn the_list_fallback_finds_a_running_profile_and_skips_a_stopped_one() {
+        let observed = concat!(
+            r#"{"name":"other","status":"Stopped","arch":"aarch64","cpus":2,"memory":2147483648,"disk":107374182400,"address":"192.168.64.9","runtime":"docker"}"#,
+            "\n",
+            r#"{"name":"default","status":"Running","arch":"aarch64","cpus":4,"memory":4294967296,"disk":107374182400,"address":"192.168.64.2","runtime":"docker"}"#,
+            "\n"
+        );
+        assert_eq!(
+            parse_colima_list(observed),
+            Some("192.168.64.2".parse().expect("an address"))
+        );
+        assert_eq!(
+            parse_colima_list(r#"{"status":"Stopped","address":"192.168.64.2"}"#),
+            None,
+            "a stopped VM has no address to publish on"
+        );
+        assert_eq!(
+            parse_colima_list(r#"{"status":"Running","address":"0.0.0.0"}"#),
+            None,
+            "a wildcard is never a reachable VM address"
         );
     }
 

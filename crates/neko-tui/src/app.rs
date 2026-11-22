@@ -73,6 +73,19 @@ struct PendingPlane {
     handle: tokio::task::JoinHandle<Result<PlaneOutcome, neko_domain::PublicError>>,
 }
 
+/// A confirmed chain toggle, running on the Tokio runtime instead of the render thread.
+///
+/// The last move that still called `rt.block_on` where the user pressed Enter. Turning the chain off
+/// releases its AUX channels and restarts the Primary; turning it on runs a pre-flight and may stop
+/// the raw tier — and either direction waits on the runtime's move gate, which a WARP speed/latency
+/// sweep can hold for minutes. Awaiting it on the render thread is the reported freeze: no frame, no
+/// `q`, no `Ctrl+C` until the backend answered. The shape is [`PendingPlane`]'s.
+struct PendingChain {
+    handle: tokio::task::JoinHandle<Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>>,
+    /// Which way the toggle asked, so the flash names what actually happened.
+    enable: bool,
+}
+
 /// A runtime move — a Primary connect, an AUX toggle, or a LAN share — running on the Tokio runtime
 /// instead of the render thread.
 ///
@@ -326,6 +339,10 @@ enum LayerOutcome {
 struct PendingWork {
     import: Option<PendingImport>,
     plane: Option<PendingPlane>,
+    /// The chain toggle. Its own slot rather than the plane slot: it replaces the runtime snapshot
+    /// and the plane slot carries a whole [`PlaneOutcome`], so sharing one would make the chain's
+    /// result look like a plane transition that moved something it did not.
+    chain: Option<PendingChain>,
     /// The runtime-move slot. Not gated, unlike [`Self::warp`]: the keys that fill it exist on every
     /// build, and a `WGx`/`Mu` node is an ordinary catalogue row rather than a subsystem's private
     /// state.
@@ -355,6 +372,15 @@ impl PendingWork {
     /// cancel it out. The refusal is announced rather than silent.
     fn plane_in_flight(&self) -> bool {
         self.plane.is_some()
+    }
+
+    /// Whether a confirmed chain toggle is in flight.
+    ///
+    /// The same correctness reason as [`Self::plane_in_flight`]: `set_chain` is a read-modify-write
+    /// of the plan, and a second move issued into it would be applied against the snapshot this one
+    /// is about to replace.
+    fn chain_in_flight(&self) -> bool {
+        self.chain.is_some()
     }
 
     /// Whether an exit operation is in flight.
@@ -688,12 +714,27 @@ fn run_blocking(
             // their ports go with it; a daemon owner is **not told anything** — it outlives this
             // process by design, and the reported failure was a TUI taking its backend down.
             if termination_exit(state.mode) == TerminationExit::StopThenQuit {
-                match rt.block_on(client.stop_runtime()) {
-                    Ok(runtime) => state.replace_runtime(runtime),
-                    Err(error) => tracing::warn!(
+                // A confirmed move may still be waiting on the same gate the stop is about to take.
+                // Abort it first: at shutdown the user asked to leave, not to finish the change, and
+                // the journal is what the next start reconciles from.
+                if let Some(chain) = pending.chain.take() {
+                    chain.handle.abort();
+                }
+                // Bounded: `stop_runtime` restores the proxy and stops every plane, and a backend
+                // busy with a sweep must not make `q` wait forever. Ten seconds is enough for every
+                // ordinary stop and short enough that a wedged one is reported rather than suffered.
+                match rt.block_on(tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.stop_runtime(),
+                )) {
+                    Ok(Ok(runtime)) => state.replace_runtime(runtime),
+                    Ok(Err(error)) => tracing::warn!(
                         message = %error.message,
                         detail = ?error.detail,
                         "the embedded runtime could not be stopped on the way out"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "the embedded runtime did not stop within 10 s; leaving it to the next start"
                     ),
                 }
             }
@@ -724,6 +765,17 @@ fn run_blocking(
         if plane_finished {
             let finished = pending.plane.take().expect("checked finished above");
             apply_pending_plane(&mut state, rt.block_on(finished.handle));
+            dirty = true;
+        }
+        // The chain toggle, polled like the plane slot above. This is the move that used to hold
+        // the event thread for a minute after a WARP sweep; it now only lands here once it is done.
+        let chain_finished = pending
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.handle.is_finished());
+        if chain_finished {
+            let finished = pending.chain.take().expect("checked finished above");
+            apply_pending_chain(&mut state, rt.block_on(finished.handle), finished.enable);
             dirty = true;
         }
         // The runtime move, polled the same way and for the same reason. Its constant is not fixed:
@@ -2009,6 +2061,36 @@ fn apply_pending_plane(
     state.set_flash(flash);
 }
 
+/// Apply the result of a finished [`PendingChain`], polled from the event loop.
+///
+/// A success replaces the snapshot and names the direction; a failure goes through the one error
+/// funnel every other move uses, so a refused chain change reads exactly like a refused connect.
+fn apply_pending_chain(
+    state: &mut UiState,
+    joined: Result<
+        Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>,
+        tokio::task::JoinError,
+    >,
+    enable: bool,
+) {
+    match joined {
+        Ok(Ok(runtime)) => {
+            state.replace_runtime(runtime);
+            state.set_flash(if enable {
+                "chain mode on · the primary is the entry point for every aux".to_owned()
+            } else {
+                "chain mode off".to_owned()
+            });
+        }
+        Ok(Err(error)) => show_error(state, error),
+        Err(join_error) => show_error(
+            state,
+            neko_domain::PublicError::new(ErrorCode::Internal, "chain change task failed")
+                .detail(join_error.to_string()),
+        ),
+    }
+}
+
 /// How often the container router is probed while the tier is on or the strategy list is open.
 ///
 /// Five seconds is about how long it takes a user to act on a screen they just opened, so a change
@@ -3159,6 +3241,10 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
     }
     if pending.plane_in_flight() {
         state.set_notice("a plane switch is already in progress…".to_owned());
+        return true;
+    }
+    if pending.chain_in_flight() {
+        state.set_notice("a chain change is already in progress…".to_owned());
         return true;
     }
     if pending.exit_in_flight() {
@@ -6087,12 +6173,17 @@ fn handle_modal_key(
             }
             let generation = crate::chain_view::plan_generation(&state.runtime);
             let enable = prompt.enable;
-            let runtime = rt.block_on(client.set_chain(enable, Some(generation)))?;
-            state.replace_runtime(runtime);
-            state.set_flash(if enable {
-                "chain mode on · the primary is the entry point for every aux".to_owned()
+            // Hand the transaction to the runtime and return to the keys. `set_chain` may wait on
+            // the move gate for as long as a WARP sweep holds it; awaiting that here was the
+            // reported minute-long freeze, including `q` and `Ctrl+C`. The flash is written when the
+            // task lands (`apply_pending_chain`), not here, so it describes the result.
+            let client = client.clone();
+            let handle = rt.spawn(async move { client.set_chain(enable, Some(generation)).await });
+            pending.chain = Some(PendingChain { handle, enable });
+            state.set_notice(if enable {
+                "enabling chain mode…".to_owned()
             } else {
-                "chain mode off".to_owned()
+                "disabling chain mode…".to_owned()
             });
             return Ok(true);
         }
@@ -9153,6 +9244,8 @@ mod group_manager_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 
@@ -9457,6 +9550,58 @@ mod share_gesture_tests {
         };
         assert_eq!(share.selected, None);
         assert!(!pending.connect_in_flight());
+    }
+
+    /// A chain change in flight is one of the moves the plane keys refuse, and the refusal names it
+    /// rather than saying "busy" without a subject.
+    #[tokio::test]
+    async fn a_chain_change_in_flight_refuses_another_move() {
+        let rt = tokio::runtime::Handle::current();
+        let mut state = crate::state::test_state();
+        let pending = PendingWork {
+            chain: Some(PendingChain {
+                handle: rt.spawn(async { unreachable!("the refusal must not poll this") }),
+                enable: false,
+            }),
+            ..PendingWork::default()
+        };
+        assert!(refuse_while_switching(&mut state, &pending));
+        assert!(
+            state
+                .flash
+                .as_deref()
+                .is_some_and(|flash| flash.contains("chain change is already in progress")),
+            "{:?}",
+            state.flash
+        );
+    }
+
+    /// The chain confirmation hands the transaction to the runtime and returns to the keys; it does
+    /// not await the backend on the event thread. This is the reported freeze, as a test: the slot is
+    /// filled before anything has answered.
+    #[tokio::test]
+    async fn the_chain_confirmation_returns_before_the_backend_answers() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let mut state = crate::state::test_state();
+        reduce_local(
+            &mut state,
+            Action::Chain,
+            crate::layout::NavigationRows { servers: 5, log: 5 },
+        );
+        assert!(matches!(state.modal, Some(ModalState::Chain(_))));
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
+            .expect("the confirmation is handled");
+        assert!(
+            pending.chain_in_flight(),
+            "the confirmation spawned the move instead of awaiting it"
+        );
+        assert_eq!(
+            state.flash.as_deref(),
+            Some("enabling chain mode…"),
+            "the notice names what is running before the answer arrives"
+        );
     }
 
     /// A busy runtime refuses the modal's `Enter` with a sentence, and stays on Pick (`HB` §10.2, C3).

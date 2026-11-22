@@ -35,12 +35,13 @@ const MIGRATION_26: &str = include_str!("../migrations/0026_xhttp_backend_repair
 const MIGRATION_27: &str = include_str!("../migrations/0027_server_unencrypted.sql");
 const MIGRATION_28: &str = include_str!("../migrations/0028_server_test_degree.sql");
 const MIGRATION_29: &str = include_str!("../migrations/0029_warp_devices_endpoints.sql");
+const MIGRATION_30: &str = include_str!("../migrations/0030_group_last_test.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
 /// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
 /// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 29;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 30;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -569,6 +570,18 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_29)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(29, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 30 {
+        // `0030` — the group's last tester and its kind. Two additive columns plus a one-time
+        // backfill of the time from the servers already measured; the kind is not recoverable and
+        // stays NULL for those rows.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_30)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(30, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -2622,6 +2635,8 @@ mod tests {
              ALTER TABLE servers DROP COLUMN test_clear_groups;\
              ALTER TABLE servers DROP COLUMN test_partial_groups;\
              ALTER TABLE servers DROP COLUMN colo;\
+             ALTER TABLE groups DROP COLUMN last_test_kind;\
+             ALTER TABLE groups DROP COLUMN last_test_at;\
              DROP TABLE IF EXISTS warp_devices; DROP TABLE IF EXISTS warp_endpoints;",
         )
         .expect("drop the columns `0027` and `0028` add, and the tables `0029` adds");

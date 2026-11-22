@@ -355,7 +355,11 @@ impl DnsEngine for ContainerDnsEngine {
             }
             ContainerState::Absent => {}
         }
-        self.carrier.run_container(&spec).await?;
+        if let Err(error) = self.carrier.run_container(&spec).await {
+            // A port someone else owns is a diagnosis, not a Docker sentence: the raw text names no
+            // port a user can act on and reads as a broken resolver. See [`publish_failure`].
+            return Err(publish_failure(self.endpoint(), error).await);
+        }
         self.wait_until_ready().await
     }
 
@@ -395,6 +399,128 @@ impl DnsEngine for ContainerDnsEngine {
 
     async fn stats(&self) -> Option<AghStats> {
         self.api().stats().await.ok()
+    }
+}
+
+/// Turn a refused `docker run` into the answer a user can act on.
+///
+/// The raw sentence is "failed to set up container networking: driver failed programming external
+/// connectivity on endpoint nekotui-dns (…): failed to bind host port 127.0.0.1:53/tcp: address
+/// already in use" — true, and useless: it names Docker's internals rather than the program holding
+/// the port or the command that frees it.
+///
+/// Measured on macOS/Colima: the VM's Ubuntu `dnsmasq` listens on `0.0.0.0:53`, so Docker cannot
+/// publish AdGuard on *either* `127.0.0.1:53` or the VM's own `192.168.64.x:53`. Moving that
+/// listener to loopback frees the VM address without touching the guest's resolver (it resolves
+/// through the gateway). The command is stated rather than executed: it changes a system service,
+/// and the guard that owns the machine's DNS must not do that behind the user's back.
+async fn publish_failure(endpoint: SocketAddr, error: PublicError) -> PublicError {
+    let docker_text = error
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.trim().is_empty())
+        .unwrap_or(&error.message);
+    let looks_like_port_conflict = docker_text.contains("address already in use")
+        || docker_text.contains("port is already allocated")
+        || docker_text.contains("failed to bind host port");
+    if !looks_like_port_conflict {
+        return error;
+    }
+    // The resolver publishes DNS and a UI port; only the privileged one has a platform story. A UI
+    // port collision keeps the generic classification without pretending it is about port 53.
+    if endpoint.port() != spec::DNS_PORT || !docker_text.contains(":53") {
+        return PublicError::new(
+            ErrorCode::PortBusy,
+            format!("a port the resolver needs is already in use ({endpoint})"),
+        )
+        .detail(format!(
+            "Docker refused the container: {docker_text}. Free the port, then press Shift+H again."
+        ));
+    }
+
+    let holder = port_53_holder().await;
+    let holder_sentence = holder.as_deref().map_or_else(
+        || "The holder was not named by this build's probe.".to_owned(),
+        |line| format!("Holder seen in the container runtime: {line}."),
+    );
+    let fix = if cfg!(target_os = "macos") {
+        if endpoint.ip().is_loopback() {
+            "The resolver was published on loopback, so this build did not discover Colima's VM \
+             address. On macOS the resolver must be published on the VM's own address (ADR-0071): \
+             loopback cannot bind a privileged port through the forwarder, and macOS's own resolver \
+             already uses port 53. Start Colima and check that `colima status --json` (or \
+             `colima list --json`) names an address, then press Shift+H again. If Colima is running \
+             and the address is still `127.0.0.1`, the runtime this build is using is not the Colima \
+             profile that is up — `docker context show` must name `colima`. If the next attempt uses \
+             the VM address and still refuses, the holder is Lima's dnsmasq; this modal will then give \
+             the command that moves it."
+        } else {
+            "On macOS/Colima the VM's own resolver (Lima's dnsmasq) listens on 0.0.0.0:53, so no \
+             container can publish port 53 in that VM — not even on the VM's own address, and macOS \
+             cannot be pointed at another port. Move that listener to loopback:\n\n  \
+             colima ssh -- sudo sh -c 'printf \"bind-interfaces\\nlisten-address=127.0.0.1\\n\" > \
+             /etc/dnsmasq.d/nekotui-dns.conf && systemctl restart dnsmasq'\n\nthen press Shift+H \
+             again. The guest keeps resolving through the VM gateway, not through this listener, so \
+             its DNS is unaffected; to undo, remove /etc/dnsmasq.d/nekotui-dns.conf and restart \
+             dnsmasq."
+        }
+    } else {
+        "Find the listener on the machine that runs the container runtime \
+         (`ss -lntup | grep :53`) and stop it, then press Shift+H again. Docker Desktop is not a \
+         carrier for zapret, but it may still host this resolver where macOS/Windows needs \
+         loopback publishing."
+    };
+    PublicError::new(
+        ErrorCode::PortBusy,
+        format!("the resolver's port 53 is already in use ({endpoint})"),
+    )
+    .detail(format!(
+        "Docker could not publish the resolver on {endpoint}.\n\nDocker said: {docker_text}\n\n\
+         {holder_sentence}\n\n{fix}"
+    ))
+}
+
+/// The program holding port 53 inside the container runtime, on the one platform where the runtime
+/// is a VM this build can ask.
+///
+/// Best effort and time-bounded: a runtime that is not Colima, a Colima that is not running, or a
+/// `ss` that cannot read process names all answer `None`, and the caller falls back to the platform
+/// paragraph. It never fails the transaction — the transaction has already failed; this is the
+/// explanation.
+async fn port_53_holder() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        for program in [
+            "colima",
+            "/opt/homebrew/bin/colima",
+            "/usr/local/bin/colima",
+        ] {
+            let Ok(Ok(output)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::process::Command::new(program)
+                    .args(["ssh", "--", "sudo", "ss", "-lntup"])
+                    .output(),
+            )
+            .await
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            let line = text
+                .lines()
+                .find(|line| line.contains(":53 ") && line.contains("users:"));
+            if let Some(line) = line {
+                return Some(line.trim().to_owned());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -566,6 +692,63 @@ async fn reachable(endpoint: SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused publish is reported as a port conflict with the platform repair, not as the raw
+    /// Docker sentence. The raw text is still quoted, because it is the only evidence of what the
+    /// runtime actually saw.
+    #[tokio::test]
+    async fn a_refused_port_53_names_the_port_and_the_repair() {
+        let endpoint: SocketAddr = "192.168.64.2:53".parse().expect("an address");
+        let raw = PublicError::new(ErrorCode::ExternalProcessFailed, "docker run failed").detail(
+            "docker: Error response from daemon: driver failed programming external connectivity: \
+             failed to bind host port 192.168.64.2:53/tcp: address already in use",
+        );
+        let refused = publish_failure(endpoint, raw).await;
+        assert_eq!(refused.code, ErrorCode::PortBusy);
+        let detail = refused.detail.unwrap_or_default();
+        assert!(refused.message.contains("port 53"), "{}", refused.message);
+        assert!(detail.contains("192.168.64.2:53"), "{detail}");
+        assert!(detail.contains("address already in use"), "{detail}");
+        #[cfg(target_os = "macos")]
+        assert!(
+            detail.contains("colima ssh") && detail.contains("dnsmasq"),
+            "the macOS repair must name the holder and the command: {detail}"
+        );
+    }
+
+    /// A loopback publish on macOS is the discovery fallback (ADR-0071), not the dnsmasq story: the
+    /// advice must send the user to Colima first.
+    #[tokio::test]
+    async fn a_loopback_refusal_points_at_colima_discovery() {
+        let endpoint: SocketAddr = "127.0.0.1:53".parse().expect("an address");
+        let raw = PublicError::new(ErrorCode::ExternalProcessFailed, "docker run failed")
+            .detail("failed to bind host port 127.0.0.1:53/tcp: address already in use");
+        let refused = publish_failure(endpoint, raw).await;
+        assert_eq!(refused.code, ErrorCode::PortBusy);
+        let detail = refused.detail.unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        assert!(
+            detail.contains("did not discover Colima") && detail.contains("docker context show"),
+            "{detail}"
+        );
+    }
+
+    /// A failure that is not about a busy port keeps its own sentence: rewriting every `docker run`
+    /// error into a port story would send a user to the wrong repair.
+    #[tokio::test]
+    async fn another_runtime_failure_is_not_relabelled() {
+        let endpoint: SocketAddr = "127.0.0.1:53".parse().expect("an address");
+        let raw = PublicError::new(ErrorCode::ExternalProcessFailed, "docker run failed")
+            .detail("no such image: adguard/adguardhome");
+        let untouched = publish_failure(endpoint, raw).await;
+        assert_eq!(untouched.code, ErrorCode::ExternalProcessFailed);
+        assert!(
+            untouched
+                .detail
+                .unwrap_or_default()
+                .contains("no such image")
+        );
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]

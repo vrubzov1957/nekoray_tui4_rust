@@ -87,7 +87,7 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             Cell::from(cursor_mark),
             Cell::from(selected_mark),
             Cell::from(marker),
-            Cell::from(format!("{:>4}", projected + 1)),
+            Cell::from(format!("{:>5}", projected + 1)),
             Cell::from(Line::from(Span::styled(protocol_badge(s), proto_style))),
             Cell::from(address_cell(s, state.live.get(&s.id))),
             Cell::from(stable_table_display_name(
@@ -176,7 +176,7 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             Row::new(vec![
                 Cell::from(if on_cursor { ">" } else { " " }),
                 Cell::from(marker),
-                Cell::from(format!("{:>4}", position + 1)),
+                Cell::from(format!("{:>5}", position + 1)),
                 Cell::from(strategy_name_cell(strategy)),
                 // No `platforms` column: since ADR-0044 the strategy runs in a Linux container on
                 // **every** host, so the mask is no longer a fact about where this row can run — it
@@ -212,7 +212,7 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Min(6),
             Constraint::Length(0),
             Constraint::Length(0),
@@ -221,7 +221,7 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Min(10),
             Constraint::Length(0),
             Constraint::Length(12),
@@ -230,7 +230,7 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Min(16),
             Constraint::Length(7),
             Constraint::Length(14),
@@ -642,7 +642,7 @@ fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
                 Constraint::Length(1),
                 Constraint::Length(0),
                 Constraint::Length(1),
-                Constraint::Length(4),
+                Constraint::Length(5),
                 Constraint::Length(9),
                 Constraint::Length(15),
                 Constraint::Min(6),
@@ -657,7 +657,7 @@ fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
-                Constraint::Length(4),
+                Constraint::Length(5),
                 Constraint::Length(9),
                 Constraint::Length(17),
                 Constraint::Min(6),
@@ -672,7 +672,7 @@ fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
-                Constraint::Length(4),
+                Constraint::Length(5),
                 Constraint::Length(9),
                 Constraint::Length(20),
                 Constraint::Min(8),
@@ -687,7 +687,7 @@ fn responsive_widths(width: u16, show_badge: bool) -> Vec<Constraint> {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
-                Constraint::Length(4),
+                Constraint::Length(5),
                 Constraint::Length(9),
                 Constraint::Length(24),
                 Constraint::Min(12),
@@ -773,7 +773,7 @@ mod tests {
     use super::{
         address_cell, chain_marker, colo_cell, protocol_badge, responsive_widths,
         service_badge_display, session_colo, stable_table_display_name, stable_table_name,
-        test_result_display, visible_projection_range,
+        test_result_display, visible_projection_range, zapret_widths,
     };
     use crate::theme;
     use neko_domain::{
@@ -830,6 +830,22 @@ mod tests {
             responsive_widths(120, true)[8],
             ratatui::layout::Constraint::Length(4),
             "`colo` sits between `svc` (7) and `test result` (9)"
+        );
+    }
+
+    /// A row number is allowed five cells, because the catalogue is documented to hold 50 000+
+    /// servers and a four-cell column truncated every number above 9 999.
+    #[test]
+    fn the_row_number_column_fits_five_digits() {
+        assert_eq!(
+            responsive_widths(120, false)[3],
+            ratatui::layout::Constraint::Length(5),
+            "the server table's `#` column"
+        );
+        assert_eq!(
+            zapret_widths(120)[2],
+            ratatui::layout::Constraint::Length(5),
+            "the zapret table's `#` column"
         );
     }
 

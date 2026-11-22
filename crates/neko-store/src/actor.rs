@@ -27,10 +27,11 @@ use crate::warp::{
 };
 use neko_domain::{
     AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
-    Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
-    RuntimeCompatibility, ServerId, ServerSpec, ServerSummary, SplitRule, StrategyProvenance,
-    Subscription, SubscriptionId, TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
-    ZapretStrategySpec, ZapretStrategySummary, ZapretTestDegree,
+    GroupTestKind, Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction,
+    RuleId, RuntimeCompatibility, ServerId, ServerSpec, ServerSummary, SplitRule,
+    StrategyProvenance, Subscription, SubscriptionId, TestOutcome, TestStatus,
+    ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySpec, ZapretStrategySummary,
+    ZapretTestDegree,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use std::{
@@ -2189,13 +2190,33 @@ fn row_group(row: &Row<'_>) -> rusqlite::Result<GroupSummary> {
         last_update_at_ms: row.get(8)?,
         last_error: row.get(9)?,
         warp_label: row.get::<_, i64>(10)? != 0,
+        last_test_at_ms: row.get(11)?,
+        last_test_kind: row
+            .get::<_, Option<String>>(12)?
+            .as_deref()
+            .and_then(group_test_kind_from_db),
     })
+}
+
+fn group_test_kind_from_db(value: &str) -> Option<GroupTestKind> {
+    match value {
+        "latency" => Some(GroupTestKind::Latency),
+        "speed" => Some(GroupTestKind::Speed),
+        _ => None,
+    }
+}
+
+fn group_test_kind_to_db(kind: GroupTestKind) -> &'static str {
+    match kind {
+        GroupTestKind::Latency => "latency",
+        GroupTestKind::Speed => "speed",
+    }
 }
 
 // `zapret_strategy_count` is a correlated subquery rather than another join: joining both `servers`
 // and `zapret_strategies` would multiply the counts of whichever side had more rows, and the two
 // sides are mutually exclusive by the group-kind invariant anyway.
-const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),(SELECT COUNT(1) FROM zapret_strategies zs WHERE zs.group_id=g.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.warp_label FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at,g.warp_label";
+const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),(SELECT COUNT(1) FROM zapret_strategies zs WHERE zs.group_id=g.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.warp_label,g.last_test_at,g.last_test_kind FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at,g.warp_label,g.last_test_at,g.last_test_kind";
 
 fn list_groups(conn: &Connection) -> Result<Vec<GroupSummary>, PublicError> {
     let mut stmt = conn
@@ -3937,9 +3958,15 @@ fn patch_latency(
     // means this write is not a measurement — a `Running` status, or a cancelled probe restoring the
     // previous verdict — and must not erase the mark a real measurement left. The same `CASE WHEN ?
     // IS NULL` shape `patch_speed` already uses for `latency_ms`.
-    let changed = conn.execute("UPDATE servers SET test_status=?1,latency_ms=?2,last_test_at=?3,update_rev=update_rev+1,updated_at=?3,measured_via_chain=CASE WHEN ?5 IS NULL THEN measured_via_chain ELSE ?5 END WHERE id=?4", params![test_status_to_db(status),latency_ms.map(i64::from),now_ms(),server_id.to_string(),measured_via_chain.map(i64::from)]).map_err(db_error)?;
+    let at = now_ms();
+    let changed = conn.execute("UPDATE servers SET test_status=?1,latency_ms=?2,last_test_at=?3,update_rev=update_rev+1,updated_at=?3,measured_via_chain=CASE WHEN ?5 IS NULL THEN measured_via_chain ELSE ?5 END WHERE id=?4", params![test_status_to_db(status),latency_ms.map(i64::from),at,server_id.to_string(),measured_via_chain.map(i64::from)]).map_err(db_error)?;
     if changed == 0 {
         return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
+    }
+    // A group row says when its last tester finished, not when the next one started: `Running` is
+    // the only status a sweep writes on the way in, and it is not a measurement.
+    if status != TestStatus::Running {
+        touch_group_test(conn, server_id, GroupTestKind::Latency, at)?;
     }
     let rev: i64 = conn
         .query_row(
@@ -3971,6 +3998,7 @@ fn patch_speed(
     // supplies geo_country_code; failures pass None and preserve both existing geo fields.
     // `measured_via_chain` follows the same rule as latency: `None` is not a measurement, so it
     // preserves the mark rather than clearing it (`ADR-0133`).
+    let at = now_ms();
     let changed = conn
         .execute(
             "UPDATE servers SET test_status=?1,latency_ms=CASE WHEN ?2 IS NULL THEN latency_ms ELSE ?2 END,speed_down_mbps=?3,speed_up_mbps=?4,geo_country_code=CASE WHEN ?5 IS NULL THEN geo_country_code ELSE ?5 END,geo_city=CASE WHEN ?5 IS NULL THEN geo_city ELSE ?6 END,last_test_at=?7,update_rev=update_rev+1,updated_at=?7,measured_via_chain=CASE WHEN ?9 IS NULL THEN measured_via_chain ELSE ?9 END WHERE id=?8",
@@ -3981,7 +4009,7 @@ fn patch_speed(
                 up_mbps,
                 geo_country_code,
                 geo_city,
-                now_ms(),
+                at,
                 server_id.to_string(),
                 measured_via_chain.map(i64::from)
             ],
@@ -3989,6 +4017,9 @@ fn patch_speed(
         .map_err(db_error)?;
     if changed == 0 {
         return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
+    }
+    if status != TestStatus::Running {
+        touch_group_test(conn, server_id, GroupTestKind::Speed, at)?;
     }
     let rev: i64 = conn
         .query_row(
@@ -3998,6 +4029,29 @@ fn patch_speed(
         )
         .map_err(db_error)?;
     Ok(u64::try_from(rev).unwrap_or_default())
+}
+
+/// Keep the group's own "last tester" aggregate beside the server measurement it describes.
+///
+/// The group list reads one row per group and must not aggregate over `servers` on every refresh, so
+/// the write is moved here: one small `UPDATE` in the same transaction as the measurement it
+/// belongs to. The `<=` guard makes a late write for an older measurement (a sweep that finished out
+/// of order) unable to move the group backwards, and the subquery keeps the caller from having to
+/// look the group up first.
+fn touch_group_test(
+    conn: &Connection,
+    server_id: ServerId,
+    kind: GroupTestKind,
+    at: i64,
+) -> Result<(), PublicError> {
+    conn.execute(
+        "UPDATE groups SET last_test_at=?1,last_test_kind=?2 \
+         WHERE id=(SELECT group_id FROM servers WHERE id=?3) \
+           AND (last_test_at IS NULL OR last_test_at<=?1)",
+        params![at, group_test_kind_to_db(kind), server_id.to_string()],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 /// Record a WARP node's service suite (`ADR-0215`).
@@ -5284,6 +5338,70 @@ mod tests {
         assert_eq!(row.latency_ms, Some(33));
         assert_eq!(row.geo_country_code.as_deref(), Some("JP"));
         assert_eq!(row.geo_city.as_deref(), Some("Tokyo"));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A group's last-tester aggregate is written by the same transaction as the measurement, and a
+    /// `Running` status — the only non-measurement the sweep writes — does not move it.
+    #[tokio::test]
+    async fn a_group_records_the_last_tester_and_its_kind() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-group-test-kind-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+        assert_eq!(group.last_test_at_ms, None);
+        assert_eq!(group.last_test_kind, None);
+
+        let server = test_stored_server(group.id, 1084);
+        let server_id = server.summary.id;
+        db.apply_import(group.id, group.revision, vec![server])
+            .await
+            .expect("seed server");
+
+        db.patch_latency(server_id, TestStatus::Running, None, None)
+            .await
+            .expect("start a latency probe");
+        let after_running = db.list_groups().await.expect("groups").remove(0);
+        assert_eq!(
+            after_running.last_test_at_ms, None,
+            "starting a sweep is not a measurement"
+        );
+
+        db.patch_latency(server_id, TestStatus::Available, Some(12), None)
+            .await
+            .expect("finish a latency probe");
+        let after_latency = db.list_groups().await.expect("groups").remove(0);
+        assert!(after_latency.last_test_at_ms.is_some());
+        assert_eq!(
+            after_latency.last_test_kind,
+            Some(GroupTestKind::Latency),
+            "the row says which tester ran, not merely that one did"
+        );
+
+        db.patch_speed(
+            server_id,
+            SpeedSample {
+                status: TestStatus::Available,
+                latency_ms: Some(11),
+                down_mbps: Some(42.0),
+                up_mbps: Some(5.0),
+                geo_country_code: None,
+                geo_city: None,
+                measured_via_chain: None,
+            },
+        )
+        .await
+        .expect("finish a speed probe");
+        let after_speed = db.list_groups().await.expect("groups").remove(0);
+        assert!(
+            after_speed.last_test_at_ms >= after_latency.last_test_at_ms,
+            "the newer test is the one the row names"
+        );
+        assert_eq!(after_speed.last_test_kind, Some(GroupTestKind::Speed));
 
         drop(db);
         let _ = std::fs::remove_file(path);

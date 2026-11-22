@@ -8939,6 +8939,8 @@ mod tests {
             server_count: 0,
             zapret_strategy_count: 0,
             warp_label,
+            last_test_at_ms: None,
+            last_test_kind: None,
             traffic_up_total: 0,
             traffic_down_total: 0,
             last_update_at_ms: None,

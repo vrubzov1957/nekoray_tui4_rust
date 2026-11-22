@@ -136,6 +136,8 @@ mod tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 

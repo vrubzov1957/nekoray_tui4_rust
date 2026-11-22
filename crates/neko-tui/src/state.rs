@@ -4154,6 +4154,8 @@ mod group_sort_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 
@@ -4340,6 +4342,8 @@ mod group_sort_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: true,
+            last_test_at_ms: None,
+            last_test_kind: None,
         };
         let warp_id = warp.id;
         state.groups.push(warp);
@@ -4390,6 +4394,8 @@ mod group_partition_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 
@@ -4514,6 +4520,8 @@ mod group_view_tests {
                 last_update_at_ms: None,
                 last_error: None,
                 warp_label: false,
+                last_test_at_ms: None,
+                last_test_kind: None,
             })
             .collect();
         state.status.current_group_id = state.groups.first().map(|group| group.id);
@@ -5029,6 +5037,8 @@ mod warp_group_tests {
                 last_update_at_ms: None,
                 last_error: None,
                 warp_label: warp_at == Some(index),
+                last_test_at_ms: None,
+                last_test_kind: None,
             })
             .collect();
         state.status.current_group_id = state.groups.first().map(|group| group.id);
@@ -5179,6 +5189,8 @@ mod warp_group_tests {
                 last_update_at_ms: None,
                 last_error: None,
                 warp_label: index == 1,
+                last_test_at_ms: None,
+                last_test_kind: None,
             })
             .collect();
         state.set_groups(refreshed);
@@ -5634,6 +5646,8 @@ mod endpoint_cache_tests {
             last_update_at_ms: None,
             last_error: None,
             warp_label: false,
+            last_test_at_ms: None,
+            last_test_kind: None,
         }
     }
 

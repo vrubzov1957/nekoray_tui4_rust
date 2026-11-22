@@ -300,7 +300,14 @@ pub async fn enable<E: DnsEffects>(
     // 3. The engine. From here on a container may exist, so a failure is recorded: a container nobody
     //    can explain is one `nekotui dns doctor` has to be able to talk about.
     if let Err(error) = effects.engine_start(&upstreams).await {
-        let incident = incident_of(&error, DnsIncidentReason::EngineDown);
+        // A busy port is a runtime condition with its own repair, not "the engine is down"; the
+        // incident is what a later `dns status`/`doctor` reads, so the code must survive into it.
+        let reason = if error.code == ErrorCode::PortBusy {
+            DnsIncidentReason::PortLost
+        } else {
+            DnsIncidentReason::EngineDown
+        };
+        let incident = incident_of(&error, reason);
         return Err(record_and_refuse(effects, journal, incident, error).await);
     }
 
