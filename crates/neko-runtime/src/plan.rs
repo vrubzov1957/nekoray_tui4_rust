@@ -17,4 +17,12 @@ pub struct RuntimePlan {
     pub primary: Option<SlotPlan>,
     pub tun: Option<SlotPlan>,
     pub aux: Option<SlotPlan>,
+    /// One plan per **third-level** chain (`Primary → AUX → AUXM`, `ADR-0240`).
+    ///
+    /// A `Vec` rather than an `Option` because several chains may run at once, each with its own
+    /// public listener, controller and exit node. The order is the plan's member order, so a slot is
+    /// identified by the port it listens on — the same identity `parent_port` uses one level up
+    /// (`ADR-0239`).
+    #[serde(default)]
+    pub mega: Vec<SlotPlan>,
 }

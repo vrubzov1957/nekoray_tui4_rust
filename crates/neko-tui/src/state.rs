@@ -3106,6 +3106,9 @@ pub(crate) fn runtime_slot_ready(runtime: &RuntimeSnapshot, slot: RuntimeSlot) -
         RuntimeSlot::Primary => runtime.applied.slots.primary,
         RuntimeSlot::Tun => runtime.applied.slots.tun,
         RuntimeSlot::Aux => runtime.applied.slots.aux,
+        // The third-level plane is an aggregate: ready only when every planned chain is running and
+        // at least one is observed. Which chains those are is `ChainSnapshot.mega`, not this helper.
+        RuntimeSlot::Mega => runtime.applied.slots.mega,
         // The raw-tier plane never reports `Running` without a live observation, for the same reason
         // the others do not: `nfqws` can exit between two health polls and the applied status alone
         // would keep the badge green.

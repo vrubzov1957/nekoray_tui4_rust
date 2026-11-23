@@ -5207,6 +5207,10 @@ impl AppService {
                             RuntimeSlot::Primary => "",
                             RuntimeSlot::Tun => "[TUN] ",
                             RuntimeSlot::Aux => "[AUX] ",
+                            // A third-level process has its own log stream; the badge is what tells a
+                            // reader that a line about a listener on `308n` came from the chain one
+                            // level down rather than from the AUX.
+                            RuntimeSlot::Mega => "[MEGA] ",
                             // The fifth plane needs a badge for the same reason the other two do: the
                             // badge is what tells the reader which plane a line came from, and
                             // `nfqws` output is the least likely to be recognisable on its own.
@@ -8570,6 +8574,9 @@ pub(crate) fn runtime_slot_is_ready(snapshot: &RuntimeSnapshot, slot: RuntimeSlo
         RuntimeSlot::Primary => snapshot.applied.slots.primary,
         RuntimeSlot::Tun => snapshot.applied.slots.tun,
         RuntimeSlot::Aux => snapshot.applied.slots.aux,
+        // The third level may hold several chains; this helper answers for the aggregate, and the
+        // per-chain fact is `ChainSnapshot.mega`.
+        RuntimeSlot::Mega => snapshot.applied.slots.mega,
         // The zapret plane is observed exactly like the others: a slot is only "ready" when the
         // applied status says Running *and* the supervisor's own observation agrees. Reporting it as
         // ready from the applied status alone is what would let a crashed packet engine look healthy.

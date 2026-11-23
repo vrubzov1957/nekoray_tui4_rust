@@ -4183,6 +4183,7 @@ fn runtime_slot_from_db(value: &str) -> Result<neko_domain::RuntimeSlot, PublicE
         "primary" => Ok(neko_domain::RuntimeSlot::Primary),
         "tun" => Ok(neko_domain::RuntimeSlot::Tun),
         "aux" => Ok(neko_domain::RuntimeSlot::Aux),
+        "mega" => Ok(neko_domain::RuntimeSlot::Mega),
         "zapret" => Ok(neko_domain::RuntimeSlot::Zapret),
         _ => Err(PublicError::new(
             ErrorCode::DatabaseError,
@@ -4196,6 +4197,7 @@ fn runtime_slot_to_db(value: neko_domain::RuntimeSlot) -> &'static str {
         neko_domain::RuntimeSlot::Primary => "primary",
         neko_domain::RuntimeSlot::Tun => "tun",
         neko_domain::RuntimeSlot::Aux => "aux",
+        neko_domain::RuntimeSlot::Mega => "mega",
         neko_domain::RuntimeSlot::Zapret => "zapret",
     }
 }
@@ -4207,7 +4209,7 @@ fn load_runtime_journal(conn: &Connection) -> Result<Vec<RuntimeSlotPersistedSta
     // `0005_runtime_journal_zapret_slot.sql` bounds the column) and exists only so a row written by
     // a *newer* build sorts last instead of being dropped; `runtime_slot_from_db` still refuses it.
     let mut stmt = conn.prepare(
-        "SELECT slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status FROM runtime_journal ORDER BY CASE slot WHEN 'primary' THEN 0 WHEN 'tun' THEN 1 WHEN 'aux' THEN 2 WHEN 'zapret' THEN 3 ELSE 99 END"
+        "SELECT slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status FROM runtime_journal ORDER BY CASE slot WHEN 'primary' THEN 0 WHEN 'tun' THEN 1 WHEN 'aux' THEN 2 WHEN 'mega' THEN 3 WHEN 'zapret' THEN 4 ELSE 99 END"
     ).map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;
     let mut out = Vec::new();
@@ -7039,6 +7041,48 @@ mod tests {
 
         db.warp_delete_device(device.id).await.expect("delete");
         assert!(db.warp_list_devices().await.expect("list").is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The journal holds **several** third-level rows (`ADR-0240`): they share the `mega` slot name,
+    /// so the composite `(slot, plan_hash)` key is what keeps them apart. Without it the second chain
+    /// would overwrite the first and its process would never be reaped after a crash.
+    #[tokio::test]
+    async fn the_runtime_journal_holds_several_third_level_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-journal-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let row = |slot: neko_domain::RuntimeSlot, hash: &str| RuntimeSlotPersistedState {
+            slot,
+            generation: 1,
+            plan_hash: hash.to_owned(),
+            owner_instance_id: "instance".to_owned(),
+            pid: None,
+            process_start_id: None,
+            config_path: None,
+            privileged: false,
+            status: "running".to_owned(),
+        };
+        db.replace_runtime_journal(vec![
+            row(neko_domain::RuntimeSlot::Primary, "primary"),
+            row(neko_domain::RuntimeSlot::Aux, "aux"),
+            row(neko_domain::RuntimeSlot::Mega, "mega-3081"),
+            row(neko_domain::RuntimeSlot::Mega, "mega-3082"),
+        ])
+        .await
+        .expect("two third-level rows are stored");
+        let loaded = db.load_runtime_journal().await.expect("journal loads");
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(
+            loaded
+                .iter()
+                .filter(|row| row.slot == neko_domain::RuntimeSlot::Mega)
+                .count(),
+            2
+        );
         drop(db);
         let _ = std::fs::remove_file(path);
     }

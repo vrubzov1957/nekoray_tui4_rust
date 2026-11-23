@@ -17,9 +17,9 @@
 //! happening to lack the word `chain`.
 
 use neko_domain::{
-    ChainRoute, DesiredRuntime, Endpoint, GroupId, ImportFormat, Profile, ProfileId, ProfileMode,
-    RuleAction, RuntimeConnection, SecretString, ServerId, ServerSpec, SourceKind, SourceMeta,
-    TlsMode, TlsOptions, Transport, VlessSpec,
+    CHAIN_USER, ChainRoute, ChainSession, DesiredRuntime, Endpoint, GroupId, ImportFormat, Profile,
+    ProfileId, ProfileMode, RuleAction, RuntimeConnection, RuntimeSlot, SecretString, ServerId,
+    ServerSpec, SourceKind, SourceMeta, TlsMode, TlsOptions, Transport, VlessSpec,
 };
 use neko_runtime::singbox::{CompileInput, compile_plan, compile_test_config};
 use std::collections::HashMap;
@@ -126,6 +126,7 @@ fn input(chain: Option<ChainRoute>, aux_is_sidecar: bool) -> CompileInput {
         } else {
             Vec::new()
         },
+        mega_in_ports: HashMap::new(),
     }
 }
 
@@ -441,4 +442,185 @@ fn a_route_does_not_move_the_test_listener_or_its_route() {
         compile_test_config(&vless("aux.example"), 18_080, Some(&route())).expect("a test config");
     assert_eq!(chained["inbounds"], plain["inbounds"]);
     assert_eq!(chained["route"], plain["route"]);
+}
+
+// ── the third level (`ADR-0240`) ────────────────────────────────────────────────────────────────
+
+/// The session the plan is compiled under. `normalize` reads intent from `desired.chain`, not from
+/// the route: a third level without it is not a plan, and is dropped before compilation.
+fn session() -> ChainSession {
+    ChainSession {
+        port: 20_417,
+        password: SecretString::new("session-secret"),
+        generation: 1,
+    }
+}
+
+/// A third-level member: one server, its own public channel, and the AUX channel it enters through.
+fn mega_connection(server_id: ServerId, port: u16, parent_port: u16) -> RuntimeConnection {
+    RuntimeConnection {
+        parent_port: Some(parent_port),
+        ..connection(server_id, port, false)
+    }
+}
+
+/// Primary `2080`, AUX `2081`, and one third level on `3081` through it. The internal `mega-in` port
+/// is given rather than probed — the coordinator chooses it, and this is the value it would pass.
+fn mega_input() -> CompileInput {
+    let primary_id = ServerId::new();
+    let aux_id = ServerId::new();
+    let exit_id = ServerId::new();
+    let mut specs = HashMap::new();
+    specs.insert(primary_id, vless("primary.example"));
+    specs.insert(aux_id, vless("aux.example"));
+    specs.insert(exit_id, vless("exit.example"));
+    CompileInput {
+        desired: DesiredRuntime {
+            generation: 7,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![
+                connection(primary_id, 2080, true),
+                connection(aux_id, 2081, false),
+                mega_connection(exit_id, 3081, 2081),
+            ],
+            chain: Some(session()),
+        },
+        specs,
+        profile: global_profile(),
+        split_rules: Vec::new(),
+        primary_preferred_port: 2080,
+        controller_port: 9090,
+        linux_auto_redirect: false,
+        runtime_process_paths: Vec::new(),
+        tun_exclude_interfaces: Vec::new(),
+        tun_route_exclude_endpoints: Vec::new(),
+        chain: Some(route()),
+        sidecar_nodes: Vec::new(),
+        mega_in_ports: HashMap::from([(3081, 20_017)]),
+    }
+}
+
+/// The parent AUX carries one `mega-in` per child, with the session credentials, and routes it into
+/// its **own** outbound — the one that already hops into the Primary.
+#[test]
+fn a_third_level_adds_a_mega_in_to_the_parent_aux() {
+    let plan = compile_plan(&mega_input()).expect("a chained plan with a third level");
+    let aux = plan.aux.as_ref().expect("the AUX slot");
+    let inbound = aux.config["inbounds"]
+        .as_array()
+        .expect("inbounds")
+        .iter()
+        .find(|inbound| inbound["tag"] == "mega-in-3081")
+        .expect("the parent's mega-in");
+    assert_eq!(inbound["type"], "socks");
+    assert_eq!(inbound["listen"], "127.0.0.1");
+    assert_eq!(inbound["listen_port"], 20_017);
+    assert_eq!(inbound["users"][0]["username"], CHAIN_USER);
+    assert_eq!(inbound["users"][0]["password"], "session-secret");
+    let rule = aux.config["route"]["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .find(|rule| rule["inbound"][0] == "mega-in-3081")
+        .expect("the rule for the child");
+    assert_eq!(
+        rule["outbound"], "aux-proxy-1",
+        "the child leaves through the AUX's own outbound, not through the hop again"
+    );
+    assert!(
+        aux.expected_listeners
+            .contains(&"127.0.0.1:20017".parse().expect("an address")),
+        "a readiness probe must cover the entry the child dials"
+    );
+}
+
+/// The third level is its own process: a public listener on `3081`, the node's outbound with a
+/// `detour`, and a hop aimed at the parent's **internal** port.
+#[test]
+fn the_third_level_is_a_process_that_dials_through_its_parent() {
+    let plan = compile_plan(&mega_input()).expect("a chained plan with a third level");
+    assert_eq!(plan.mega.len(), 1);
+    let mega = &plan.mega[0];
+    assert_eq!(mega.slot, RuntimeSlot::Mega);
+    let inbound = &mega.config["inbounds"][0];
+    assert_eq!(inbound["tag"], "auxm-in");
+    assert_eq!(inbound["listen"], "127.0.0.1");
+    assert_eq!(inbound["listen_port"], 3081);
+    let proxy = outbound(&mega.config, "proxy");
+    assert_eq!(proxy["detour"], "chain-hop");
+    assert_eq!(proxy["server"], "exit.example");
+    let hop = outbound(&mega.config, "chain-hop");
+    assert_eq!(hop["type"], "socks");
+    assert_eq!(hop["server_port"], 20_017);
+    assert_eq!(hop["username"], CHAIN_USER);
+    assert_eq!(hop["password"], "session-secret");
+    assert_eq!(
+        mega.config["route"]["rules"][0]["outbound"], "proxy",
+        "the only route is the public listener into the node"
+    );
+    assert_eq!(
+        mega.expected_listeners,
+        vec!["127.0.0.1:3081".parse().expect("an address")]
+    );
+}
+
+/// No session, no third level — twice: `normalize` removes the member, and the compiler emits no
+/// slot. The AUX keeps no `mega-in` either, so a restart cannot resurrect a direct listener.
+#[test]
+fn a_third_level_without_chain_intent_compiles_to_nothing() {
+    let mut input = mega_input();
+    input.desired.chain = None;
+    let plan = compile_plan(&input).expect("the two-level plan is valid");
+    assert!(plan.mega.is_empty());
+    let aux = plan.aux.as_ref().expect("the AUX slot");
+    assert!(
+        !config_text(&aux.config).contains("mega-in"),
+        "no entry may be bound for a chain that does not exist"
+    );
+}
+
+/// A child carried by a sidecar would dial its node directly, because its sidecar does not know the
+/// parent's internal port yet. Refusing is the only answer that cannot leak.
+#[test]
+fn a_sidecar_backed_third_level_is_refused() {
+    let mut input = mega_input();
+    let exit = input
+        .desired
+        .mega()
+        .next()
+        .expect("one third level")
+        .server_id;
+    input.sidecar_nodes.push(exit);
+    let error = compile_plan(&input).expect_err("a sidecar exit needs the hop");
+    assert!(error.contains("sidecar"), "{error}");
+    assert!(
+        error.contains("3081"),
+        "the refusal names the channel: {error}"
+    );
+}
+
+/// The internal port is the coordinator's answer; a plan that names a child without one is a defect
+/// in the caller, not something to guess around.
+#[test]
+fn a_third_level_without_an_internal_port_is_refused() {
+    let mut input = mega_input();
+    input.mega_in_ports.clear();
+    let error = compile_plan(&input).expect_err("the entry has no port");
+    assert!(error.contains("mega-in"), "{error}");
+}
+
+/// A TUN attached to a third-level channel dials that channel's public port, exactly as it dials an
+/// AUX port. Nothing about the capture depends on which level the channel belongs to.
+#[test]
+fn a_tun_can_exit_through_a_third_level_channel() {
+    let mut input = mega_input();
+    input.desired.tun_enabled = true;
+    input.desired.tun_aux_port = Some(3081);
+    let plan = compile_plan(&input).expect("a TUN on a third-level channel");
+    let tun = plan.tun.as_ref().expect("the TUN slot");
+    assert_eq!(outbound(&tun.config, "proxy")["server_port"], 3081);
+    assert_eq!(plan.mega.len(), 1, "the chain is untouched by the capture");
 }

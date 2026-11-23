@@ -586,3 +586,138 @@ fn curl_through_socks(port: u16, credentials: Option<&str>, target: &str) -> (bo
     );
     (output.status.success(), text)
 }
+
+/// S6, the config half: the shapes **the product emits** for a third level are accepted by the pinned
+/// engine, and a misspelling in the parent's entry is refused — so a pass here is evidence about the
+/// field names and not about tolerance.
+///
+/// The shape under test comes from [`compile_plan`], not from a hand-written document: an AUX with a
+/// `mega-in` per child and a child process with its own listener and hop. The network half (a real
+/// three-node path) stays in the iteration report's live check.
+#[test]
+#[ignore = "gate: needs the pinned sing-box; run `just chain-spikes`"]
+fn s6_the_pinned_sing_box_accepts_the_third_level_shapes() {
+    use neko_domain::{
+        ChainRoute, ChainSession, DesiredRuntime, Endpoint, GroupId, ImportFormat, Profile,
+        ProfileId, ProfileMode, RuleAction, RuntimeConnection, SecretString, ServerId, ServerSpec,
+        SocksSpec, SocksVersion, SourceKind, SourceMeta,
+    };
+    use neko_runtime::singbox::{CompileInput, compile_plan};
+    use std::collections::HashMap;
+
+    fn socks(host: &str, port: u16) -> ServerSpec {
+        ServerSpec::Socks(SocksSpec {
+            endpoint: Endpoint {
+                host: host.into(),
+                port,
+            },
+            version: SocksVersion::V5,
+            username: None,
+            password: None,
+            source: SourceMeta {
+                source_kind: SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: ImportFormat::Uri,
+            },
+        })
+    }
+
+    fn connection(server_id: ServerId, port: u16, primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: Some(port),
+            primary,
+            share_lan: false,
+            parent_port: None,
+        }
+    }
+
+    let primary = ServerId::new();
+    let aux = ServerId::new();
+    let exit = ServerId::new();
+    let mut specs = HashMap::new();
+    specs.insert(primary, socks("primary.example", 1080));
+    specs.insert(aux, socks("aux.example", 1080));
+    specs.insert(exit, socks("exit.example", 1080));
+    let mut child = connection(exit, 3081, false);
+    child.parent_port = Some(2081);
+    let input = CompileInput {
+        desired: DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![
+                connection(primary, 2080, true),
+                connection(aux, 2081, false),
+                child,
+            ],
+            chain: Some(ChainSession {
+                port: CHAIN_IN_PORT,
+                password: SecretString::new(SESSION_PASSWORD),
+                generation: 1,
+            }),
+        },
+        specs,
+        profile: Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            mode: ProfileMode::GlobalProxy,
+            selected_group_id: None,
+            selected_server_id: None,
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        },
+        split_rules: Vec::new(),
+        primary_preferred_port: PRIMARY_SOCKS_PORT,
+        controller_port: 9090,
+        linux_auto_redirect: false,
+        runtime_process_paths: Vec::new(),
+        tun_exclude_interfaces: Vec::new(),
+        tun_route_exclude_endpoints: Vec::new(),
+        chain: Some(ChainRoute {
+            port: CHAIN_IN_PORT,
+            password: SecretString::new(SESSION_PASSWORD),
+        }),
+        sidecar_nodes: Vec::new(),
+        mega_in_ports: HashMap::from([(3081, 20_017)]),
+    };
+    let plan = compile_plan(&input).expect("the third-level plan compiles");
+    let binary = engine("sing-box");
+    let scratch = Scratch::new("s6");
+
+    let aux_config = plan.aux.as_ref().expect("the parent AUX").config.clone();
+    let path = scratch.write("aux.json", &aux_config);
+    let (accepted, log) = sing_box_check(&binary, &path);
+    assert!(
+        accepted,
+        "the AUX config with `mega-in` was refused:\n{log}"
+    );
+
+    let mega_config = plan.mega.first().expect("the child process").config.clone();
+    let path = scratch.write("mega.json", &mega_config);
+    let (accepted, log) = sing_box_check(&binary, &path);
+    assert!(
+        accepted,
+        "the third-level process config was refused:\n{log}"
+    );
+
+    let mut broken = aux_config;
+    let inbound = broken["inbounds"]
+        .as_array_mut()
+        .expect("inbounds")
+        .iter_mut()
+        .find(|inbound| inbound["tag"] == "mega-in-3081")
+        .expect("the parent's entry");
+    inbound["userz"] = inbound["users"].take();
+    let path = scratch.write("aux-misspelled.json", &broken);
+    let (accepted, log) = sing_box_check(&binary, &path);
+    assert!(
+        !accepted,
+        "a misspelled `users` in `mega-in` was accepted, so this gate proves nothing:\n{log}"
+    );
+}

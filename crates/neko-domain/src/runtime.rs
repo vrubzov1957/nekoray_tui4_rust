@@ -530,6 +530,18 @@ pub struct SlotStates {
     pub primary: RuntimeStatus,
     pub tun: RuntimeStatus,
     pub aux: RuntimeStatus,
+    /// The **third-level** planes (`Primary → AUX → AUXM`, `ADR-0240`).
+    ///
+    /// One aggregate rather than a status per chain: the chains are processes, and a caller that
+    /// needs to know *which* one is up reads [`crate::ChainSnapshot::mega`], which names each applied
+    /// chain by its channels. The aggregate is `Running` when every planned chain is running,
+    /// `Degraded` when some are, and `Failed` when none is — the footer's `(N+M)` counts members, not
+    /// this field.
+    ///
+    /// `#[serde(default)]` because the field is newer than the snapshots that carry it; an older
+    /// daemon has no third level and its absence means `Stopped`.
+    #[serde(default)]
+    pub mega: RuntimeStatus,
     /// The zapret raw-tier plane (§11.1). It is `Stopped` whenever no strategy is active, which is
     /// the normal state of an installation that never used the zapret track.
     pub zapret: RuntimeStatus,
@@ -595,12 +607,17 @@ impl Default for ObservedRuntime {
 /// and `pf` operate below the layer at which "a proxy port" exists. Its only interaction with the
 /// other planes is mutual exclusion against TUN (§1 п.11), and that is deliberately *not* expressed
 /// here — this type names the slot, not the conflict.
+///
+/// `Mega` is the **third-level** plane (`ADR-0240`): one process per chain. Unlike the other
+/// variants it can hold several live slots at once, so a reader that needs to tell them apart must
+/// use the plan's or the snapshot's channel ports rather than the slot alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSlot {
     Primary,
     Tun,
     Aux,
+    Mega,
     Zapret,
 }
 
@@ -1289,5 +1306,26 @@ mod tests {
             desired.mega_occupant(3081).map(|conn| conn.server_id),
             Some(other)
         );
+    }
+
+    // ── the third-level plane's status (`ADR-0240`) ─────────────────────────────────────────────
+
+    /// A snapshot written before the third level existed has no `mega` slot state, and its absence
+    /// means "no chains", not a missing field.
+    #[test]
+    fn an_older_slot_states_reads_as_no_third_level() {
+        let json = r#"{"primary":"running","tun":"stopped","aux":"running","zapret":"stopped"}"#;
+        let slots: SlotStates = serde_json::from_str(json).expect("an older snapshot reads");
+        assert_eq!(slots.mega, RuntimeStatus::Stopped);
+        assert_eq!(slots.aux, RuntimeStatus::Running);
+    }
+
+    /// The slot is part of the journal and the snapshot, so its wire spelling is a contract.
+    #[test]
+    fn the_third_level_slot_is_spelled_mega() {
+        let json = serde_json::to_string(&RuntimeSlot::Mega).expect("serialise");
+        assert_eq!(json, "\"mega\"");
+        let restored: RuntimeSlot = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(restored, RuntimeSlot::Mega);
     }
 }

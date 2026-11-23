@@ -1,5 +1,6 @@
 use crate::chain::{
-    chain_hop_socks, chain_in_inbound, chain_in_rule, set_detour, strip_domain_resolver,
+    chain_hop_socks, chain_in_inbound, chain_in_rule, mega_in_inbound, mega_in_rule, mega_in_tag,
+    set_detour, strip_domain_resolver,
 };
 use crate::plan::{RuntimePlan, SlotPlan};
 use neko_domain::{
@@ -15,6 +16,12 @@ use std::{
 
 pub const TUN_CONTROLLER_OFFSET: u16 = 1;
 pub const AUX_CONTROLLER_OFFSET: u16 = 2;
+/// The clash controller of the **first** third-level process; each further chain adds one.
+///
+/// Every process needs its own controller, and the three offsets are distinct so the TUN, the AUX and
+/// the first child never collide. The third level may hold several chains, so the offset is a base
+/// and the index is added to it.
+pub const MEGA_CONTROLLER_OFFSET: u16 = 3;
 
 /// The tag of the encrypted resolver `compile_dns` emits, riding the tunnel's own outbound.
 ///
@@ -91,6 +98,13 @@ pub struct CompileInput {
     /// knows a spec was replaced with a synthetic SOCKS dial. Empty is a normal value and reproduces
     /// the ordinary configuration exactly.
     pub sidecar_nodes: Vec<ServerId>,
+    /// The **internal** loopback port each third-level child enters its parent AUX through
+    /// (`ADR-0240`), keyed by the child's public `308n` port.
+    ///
+    /// Allocated by the coordinator rather than here: the choice needs a liveness probe and has to
+    /// survive across applies (a different number would restart the parent), and this module is a
+    /// pure function. Empty is a normal value — an ordinary plan has no third level.
+    pub mega_in_ports: HashMap<u16, u16>,
 }
 
 pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
@@ -193,6 +207,18 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         input.controller_port.saturating_add(AUX_CONTROLLER_OFFSET),
         chain,
         &input.sidecar_nodes,
+        &input.mega_in_ports,
+    )?;
+    // The third level is compiled only with a route: without a session there is no `chain-in` for the
+    // AUX to hop through, and `normalize` has already removed every child. The two barriers are
+    // deliberate (`ADR-0240`): a child that survived here would start as a direct listener.
+    let mega = compile_mega(
+        &desired,
+        &input.specs,
+        input.controller_port,
+        chain,
+        &input.sidecar_nodes,
+        &input.mega_in_ports,
     )?;
     let tun = if desired.tun_enabled {
         // The one listener the TUN's outbound dials: the Primary's bridge, or the AUX channel's own
@@ -229,6 +255,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         primary,
         tun,
         aux,
+        mega,
     })
 }
 
@@ -398,6 +425,7 @@ fn compile_aux(
     controller_port: u16,
     chain: Option<&ChainRoute>,
     sidecar_nodes: &[ServerId],
+    mega_in_ports: &HashMap<u16, u16>,
 ) -> Result<Option<SlotPlan>, String> {
     // The AUX channels are the non-Primary members, read by role rather than by position: with the
     // Primary held zero or one times, `.skip(1)` would drop a real AUX channel on an AUX-only set.
@@ -461,6 +489,28 @@ fn compile_aux(
             }));
         }
         outbounds.push(out);
+        // `ADR-0240`: every child of **this** channel enters through its own `mega-in` on loopback
+        // and leaves through this AUX's own outbound — the one that already carries the hop into the
+        // Primary. One inbound and one rule per child, before the AUX's own rule so the chain rules
+        // stay together (`CD-06`).
+        let mut children = desired
+            .mega()
+            .filter(|child| child.parent_port == Some(port))
+            .collect::<Vec<_>>();
+        children.sort_by_key(|child| child.socks_port);
+        for child in children {
+            let route = chain.ok_or("a third-level member requires chain intent")?;
+            let child_port = child
+                .socks_port
+                .ok_or("third-level SOCKS port was not allocated")?;
+            let mega_in = *mega_in_ports
+                .get(&child_port)
+                .ok_or("the mega-in port was not allocated")?;
+            let tag = mega_in_tag(child_port);
+            inbounds.push(mega_in_inbound(&tag, mega_in, route.password.expose()));
+            rules.push(mega_in_rule(&tag, &out_tag));
+            listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mega_in));
+        }
         rules.push(json!({"inbound":[in_tag],"outbound":out_tag}));
         listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
@@ -494,6 +544,99 @@ fn compile_aux(
         config,
         listeners,
     )))
+}
+
+/// One process per **third-level** chain (`ADR-0240`).
+///
+/// The shape is `compile_aux`'s for a single member, one level down: a SOCKS listener on the child's
+/// public port, the node's own outbound carrying a `detour` to a `chain-hop`, and that hop aimed at
+/// the **parent AUX's** `mega-in`. The only differences are the hop's target and the fact that this
+/// process carries exactly one chain — which is why a failure here can be reported without touching
+/// the two-level chain.
+///
+/// # Why a sidecar-backed child is refused
+///
+/// An Xray/`sing-box-lx`/WARP exit is bridged by the control layer to a loopback SOCKS sidecar, and
+/// that sidecar is what dials the node. For a third level the sidecar's dial has to pass through the
+/// parent's `mega-in` too, which means the control layer has to know the internal port — the same
+/// handoff an AUX sidecar already gets for `chain-in`. Until that is wired (iteration 91), such a
+/// child would dial its node **directly**, outside the chain. Refusing is the only answer that cannot
+/// leak traffic.
+fn compile_mega(
+    desired: &DesiredRuntime,
+    specs: &HashMap<ServerId, ServerSpec>,
+    controller_port: u16,
+    chain: Option<&ChainRoute>,
+    sidecar_nodes: &[ServerId],
+    mega_in_ports: &HashMap<u16, u16>,
+) -> Result<Vec<SlotPlan>, String> {
+    let Some(route) = chain else {
+        // No session, no third level (`R2`). `normalize` has removed the members already; returning
+        // empty here is the second barrier, for a caller that compiled a plan without normalising.
+        return Ok(Vec::new());
+    };
+    let mut slots = Vec::new();
+    for (index, child) in desired.mega().enumerate() {
+        let child_port = child
+            .socks_port
+            .ok_or("third-level SOCKS port was not allocated")?;
+        if sidecar_nodes.contains(&child.server_id) {
+            return Err(format!(
+                "the third-level node on port {child_port} is carried by a sidecar; its hop into \
+                 the parent AUX is not wired yet (ADR-0240)"
+            ));
+        }
+        let mega_in = *mega_in_ports
+            .get(&child_port)
+            .ok_or("the mega-in port was not allocated")?;
+        let spec = specs
+            .get(&child.server_id)
+            .ok_or("third-level server spec is missing")?;
+        let mut proxy = outbound(spec)?;
+        proxy["tag"] = json!("proxy");
+        // `CD-08`'s reason, one level down: the child's node name is dialled through the parent's
+        // `mega-in`, so asking the local resolver for it first would take the lookup outside the
+        // chain.
+        strip_domain_resolver(&mut proxy);
+        set_detour(&mut proxy).map_err(str::to_owned)?;
+        let listen = if child.share_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let child_controller = controller_port
+            .saturating_add(MEGA_CONTROLLER_OFFSET)
+            .saturating_add(u16::try_from(index).unwrap_or(0));
+        let config = json!({
+            "log":{"level":"info","timestamp":true},
+            // The child's own destination names are resolved the way an AUX resolves them (`local`):
+            // the chain carries the **connection**, and matching an existing shape is what keeps the
+            // measured path the measured path.
+            "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local","cache_capacity":DNS_CACHE_CAPACITY},
+            "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{child_controller}")}},
+            "inbounds":[{"type":"socks","tag":"auxm-in","listen":listen,"listen_port":child_port}],
+            "outbounds":[
+                proxy,
+                chain_hop_socks(mega_in, route.password.expose()),
+                {"type":"direct","tag":"direct"},
+                {"type":"block","tag":"block"}
+            ],
+            "route":{
+                "auto_detect_interface":true,
+                "rules":[{"inbound":["auxm-in"],"outbound":"proxy"}],
+                "final":"direct",
+                "default_domain_resolver":domain_resolver("local")
+            }
+        });
+        slots.push(slot(
+            RuntimeSlot::Mega,
+            desired.generation,
+            false,
+            config,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), child_port)],
+        ));
+    }
+    Ok(slots)
 }
 
 /// What the TUN must **not** capture, in the two vocabularies sing-box accepts for it.
@@ -1506,6 +1649,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes,
+            mega_in_ports: HashMap::new(),
         })
         .expect("a plan")
     }
@@ -2489,6 +2633,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: Vec::new(),
+            mega_in_ports: HashMap::new(),
         })
         .expect("a plan")
     }
@@ -2603,6 +2748,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: Some(route),
             sidecar_nodes: Vec::new(),
+            mega_in_ports: HashMap::new(),
         })
         .expect("a chained plan with an AUX TUN");
 
@@ -2677,6 +2823,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: Vec::new(),
+            mega_in_ports: HashMap::new(),
         };
         let error = compile_plan(&input).expect_err("a Primary TUN needs a Primary");
         assert!(

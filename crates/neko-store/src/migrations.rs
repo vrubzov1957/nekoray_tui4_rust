@@ -36,12 +36,13 @@ const MIGRATION_27: &str = include_str!("../migrations/0027_server_unencrypted.s
 const MIGRATION_28: &str = include_str!("../migrations/0028_server_test_degree.sql");
 const MIGRATION_29: &str = include_str!("../migrations/0029_warp_devices_endpoints.sql");
 const MIGRATION_30: &str = include_str!("../migrations/0030_group_last_test.sql");
+const MIGRATION_31: &str = include_str!("../migrations/0031_runtime_journal_mega_slot.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
 /// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
 /// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 30;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 31;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -582,6 +583,18 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_30)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(30, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 31 {
+        // `0031` — the third-level plane. `0005`'s rebuild pattern, again: no table references the
+        // journal, so the implicit delete a `DROP TABLE` performs has nothing to cascade into, and
+        // enforcement stays on.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_31)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(31, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

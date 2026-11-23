@@ -1,5 +1,6 @@
 use crate::{
-    plan::RuntimePlan,
+    chain::choose_mega_in_ports,
+    plan::{RuntimePlan, SlotPlan},
     recovery::RuntimeJournalRecord,
     runtime_log::RuntimeLogLine,
     sidecar::SidecarInfo,
@@ -13,10 +14,11 @@ use crate::{
     },
 };
 use neko_domain::{
-    AppliedChain, AppliedConnection, AppliedRuntime, ChainRoute, ChainSnapshot, DesiredRuntime,
-    Endpoint, ErrorCode, InstanceId, ObservedRuntime, ObservedSlot, Profile, PublicError,
-    RequiredBackend, RuntimeOwner, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerId,
-    ServerSpec, SlotStates, SplitRule, ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
+    AppliedChain, AppliedConnection, AppliedRuntime, ChainMegaMember, ChainRoute, ChainSnapshot,
+    DesiredRuntime, Endpoint, ErrorCode, InstanceId, ObservedRuntime, ObservedSlot, Profile,
+    PublicError, RequiredBackend, RuntimeOwner, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
+    ServerId, ServerSpec, SlotStates, SplitRule, ZapretEngineSnapshot, ZapretEngineStatus,
+    ZapretStrategyId,
 };
 use neko_platform::{AppPaths, elevation};
 use std::{
@@ -151,6 +153,13 @@ impl RuntimeManager {
             let mut primary_xray: Option<RunningXray> = None;
             let mut tun: Option<RunningSlot> = None;
             let mut aux: Option<RunningSlot> = None;
+            // One process per third-level chain (`ADR-0240`). The order follows the plan, and a slot
+            // is identified by the public port it listens on.
+            let mut mega: Vec<RunningSlot> = Vec::new();
+            // The internal `mega-in` port each child was given, keyed by `(parent port, child port)`.
+            // Kept across applies because the number is part of the parent AUX's config: choosing a
+            // new one would restart the AUX — and every child — for no visible reason.
+            let mut mega_ins: HashMap<(u16, u16), u16> = HashMap::new();
             // Counts `chain-in` (re)starts for the life of the actor (`CD-09`). It survives applies
             // that do not restart the Primary, because `apply_slot` reuses a slot whose semantic
             // hash is unchanged.
@@ -182,6 +191,8 @@ impl RuntimeManager {
                                     &mut primary_xray,
                                     &mut tun,
                                     &mut aux,
+                                    &mut mega,
+                                    &mut mega_ins,
                                     &mut chain_epoch,
                                     &current,
                                     desired,
@@ -208,7 +219,7 @@ impl RuntimeManager {
                                     }
                                 };
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                                 let _ = reply.send(reply_result);
                             }
                             Command::Stop { reply } => {
@@ -219,6 +230,7 @@ impl RuntimeManager {
                                         &mut primary_xray,
                                         &mut tun,
                                         &mut aux,
+                                        &mut mega,
                                         &mut zapret,
                                         &current,
                                         &paths,
@@ -230,7 +242,7 @@ impl RuntimeManager {
                                 plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
                                 let _ = zapret_wtx.send(plane.snapshot.clone());
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                                 let _ = reply.send(result);
                             }
                             Command::ZapretApply { strategy_id, config, reply } => {
@@ -257,10 +269,10 @@ impl RuntimeManager {
                                         Err(failure.error)
                                     }
                                 };
-                                refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                                refresh_zapret(&mut current, &primary, &tun, &aux, &mega, &plane);
                                 let _ = zapret_wtx.send(plane.snapshot.clone());
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                                 let _ = reply.send(reply_result);
                             }
                             Command::ZapretStop { reply } => {
@@ -283,10 +295,10 @@ impl RuntimeManager {
                                         ZapretEngineHealth::Failed { error: error.clone() },
                                     );
                                 }
-                                refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                                refresh_zapret(&mut current, &primary, &tun, &aux, &mega, &plane);
                                 let _ = zapret_wtx.send(plane.snapshot.clone());
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                                 let _ = reply.send(outcome.map(|()| plane.snapshot.clone()));
                             }
                             Command::ZapretTeardown { reply } => {
@@ -301,10 +313,10 @@ impl RuntimeManager {
                                         ZapretEngineHealth::Failed { error: error.clone() },
                                     );
                                 }
-                                refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                                refresh_zapret(&mut current, &primary, &tun, &aux, &mega, &plane);
                                 let _ = zapret_wtx.send(plane.snapshot.clone());
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                                 let _ = reply.send(outcome.map(|()| plane.snapshot.clone()));
                             }
                             Command::ZapretInstallJobs { reply } => {
@@ -337,10 +349,10 @@ impl RuntimeManager {
                                 Some(observed) => plane_after(zapret.as_ref(), observed),
                                 None => ZapretPlane::idle(),
                             };
-                            refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                            refresh_zapret(&mut current, &primary, &tun, &aux, &mega, &plane);
                             let _ = zapret_wtx.send(plane.snapshot.clone());
                             let _ = wtx.send(current.clone());
-                            let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                            let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                         }
                         match detect_runtime_exit(
                             owner,
@@ -348,13 +360,14 @@ impl RuntimeManager {
                             &mut primary_xray,
                             &mut tun,
                             &mut aux,
+                            &mut mega,
                             &current,
                             &plane,
                         ).await {
                             Ok(Some(snapshot)) => {
                                 current = snapshot;
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                             }
                             Ok(None) => {}
                             Err(error) => {
@@ -384,6 +397,7 @@ impl RuntimeManager {
                 &mut primary_xray,
                 &mut tun,
                 &mut aux,
+                &mut mega,
                 &mut zapret,
                 &current,
                 &paths,
@@ -627,6 +641,7 @@ fn refresh_zapret(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    mega: &[RunningSlot],
     plane: &ZapretPlane,
 ) {
     // Derived from the *health*, not from the snapshot's status. The snapshot's status answers "what
@@ -638,6 +653,7 @@ fn refresh_zapret(
         primary,
         tun,
         aux,
+        mega,
         plane,
         &current.applied.connections,
     );
@@ -1044,6 +1060,7 @@ fn apply_failure(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    mega: &[RunningSlot],
     plane: &ZapretPlane,
 ) -> ApplyFailure {
     let mut snapshot = current.clone();
@@ -1057,11 +1074,25 @@ fn apply_failure(
         RuntimeStatus::Degraded
     };
     snapshot.applied.last_error = Some(error.clone());
+    // The third level is a fact about processes, not about the plan that failed: a child that this
+    // apply stopped must not stay in the snapshot, and a child that was left alone stays.
+    let running = mega
+        .iter()
+        .filter_map(|slot| mega_key(&slot.plan))
+        .collect::<Vec<_>>();
+    snapshot
+        .chain
+        .mega
+        .retain(|member| running.contains(&member.port));
+    if mega.is_empty() {
+        snapshot.applied.slots.mega = RuntimeStatus::Stopped;
+    }
     snapshot.observed = observed(
         snapshot.observed.owner,
         primary,
         tun,
         aux,
+        mega,
         plane,
         &snapshot.applied.connections,
     );
@@ -1077,6 +1108,8 @@ async fn apply(
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
+    mega: &mut Vec<RunningSlot>,
+    mega_ins: &mut HashMap<(u16, u16), u16>,
     chain_epoch: &mut u64,
     current: &RuntimeSnapshot,
     desired: DesiredRuntime,
@@ -1110,6 +1143,7 @@ async fn apply(
             primary,
             tun,
             aux,
+            mega,
             plane,
         ));
     }
@@ -1123,6 +1157,7 @@ async fn apply(
                 primary,
                 tun,
                 aux,
+                mega,
                 plane,
             ));
         }
@@ -1145,20 +1180,49 @@ async fn apply(
         raw_tier_live,
     ) {
         return Err(apply_failure(
-            current, desired, error, primary, tun, aux, plane,
+            current, desired, error, primary, tun, aux, mega, plane,
         ));
     }
     preserve_role_ports(&mut desired, current);
-    if let Err(error) = assign_missing_ports(&mut desired, current, socks_port) {
+    if let Err(error) = assign_missing_ports(&mut desired, current, mega, socks_port) {
         return Err(apply_failure(
-            current, desired, error, primary, tun, aux, plane,
+            current, desired, error, primary, tun, aux, mega, plane,
         ));
     }
-    if let Err(error) = validate_requested_ports(&desired, current) {
+    // The parent check `normalize` had to defer (`ADR-0237`). It runs before port assignment, so a
+    // child whose AUX had no port yet was accepted; now every first-level channel has one, and a
+    // child pointing at something that is not an AUX channel is refused instead of compiled into a
+    // chain with no hop.
+    desired = match desired.clone().normalize() {
+        Ok(value) => value,
+        Err(message) => {
+            return Err(apply_failure(
+                current,
+                desired,
+                PublicError::new(ErrorCode::InvalidArgument, message),
+                primary,
+                tun,
+                aux,
+                mega,
+                plane,
+            ));
+        }
+    };
+    if let Err(error) = validate_requested_ports(&desired, current, mega) {
         return Err(apply_failure(
-            current, desired, error, primary, tun, aux, plane,
+            current, desired, error, primary, tun, aux, mega, plane,
         ));
     }
+    // The internal ports each child enters its parent through (`ADR-0240`). Chosen here, before the
+    // configs are built, and remembered between applies.
+    let mega_in = match assign_mega_in_ports(&desired, current, mega, mega_ins, socks_port) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(apply_failure(
+                current, desired, error, primary, tun, aux, mega, plane,
+            ));
+        }
+    };
 
     // Xray is an auxiliary egress backend only. sing-box keeps ownership of user-facing SOCKS,
     // routing, TUN and accounting. Only a canonical server whose semantics explicitly require
@@ -1190,6 +1254,7 @@ async fn apply(
             primary,
             tun,
             aux,
+            mega,
             plane,
         ));
     }
@@ -1218,6 +1283,7 @@ async fn apply(
                     primary,
                     tun,
                     aux,
+                    mega,
                     plane,
                 ));
             };
@@ -1237,7 +1303,7 @@ async fn apply(
                 }
                 Err(error) => {
                     return Err(apply_failure(
-                        current, desired, error, primary, tun, aux, plane,
+                        current, desired, error, primary, tun, aux, mega, plane,
                     ));
                 }
             }
@@ -1281,6 +1347,7 @@ async fn apply(
         tun_route_exclude_endpoints,
         chain: chain_route,
         sidecar_nodes,
+        mega_in_ports: mega_in,
     }) {
         Ok(plan) => plan,
         Err(message) => {
@@ -1295,6 +1362,7 @@ async fn apply(
                 primary,
                 tun,
                 aux,
+                mega,
                 plane,
             ));
         }
@@ -1338,7 +1406,7 @@ async fn apply(
                 let _ = running.stop().await;
             }
             return Err(apply_failure(
-                current, desired, error, primary, tun, aux, plane,
+                current, desired, error, primary, tun, aux, mega, plane,
             ));
         }
     }
@@ -1362,7 +1430,7 @@ async fn apply(
             let _ = running.stop().await;
         }
         return Err(apply_failure(
-            current, desired, error, primary, tun, aux, plane,
+            current, desired, error, primary, tun, aux, mega, plane,
         ));
     }
 
@@ -1447,25 +1515,90 @@ async fn apply(
     )
     .await
     {
+        // The children dial `mega-in` listeners that live in the AUX process. With the AUX down they
+        // have nowhere to enter, so they go with it rather than keep a public port open for a chain
+        // that cannot work.
+        stop_mega(mega).await;
         return Err(apply_failure(
-            current, desired, error, primary, tun, aux, plane,
+            current, desired, error, primary, tun, aux, mega, plane,
         ));
     }
+
+    // `ADR-0240`: the third level comes after the AUX (its listeners are the hop) and before the TUN
+    // (which may exit through a child's public channel). A failure here is reported, not fatal: the
+    // two-level chain the user already had keeps working.
+    //
+    // No applied chain means no `chain-in` for the AUX to hop through, so the children cannot work
+    // either (`S-A`): a child is stopped rather than started into a chain that is not there.
+    let (mega_outcome, mega_planned) = if applied_chain.is_some() {
+        (
+            apply_mega(mega, &plan.mega, &sing.path, &paths.runtime_dir, log_tx).await,
+            plan.mega.len(),
+        )
+    } else {
+        stop_mega(mega).await;
+        (
+            MegaOutcome {
+                applied: Vec::new(),
+                error: None,
+            },
+            0,
+        )
+    };
+    if let Some(error) = mega_outcome.error.as_ref() {
+        tracing::warn!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            event = "chain.mega_failed",
+            code = ?error.code,
+            message = %error.message,
+            applied = mega_outcome.applied.len(),
+            planned = plan.mega.len(),
+            "a third-level chain did not start"
+        );
+    }
+
     tracing::info!(
         target: "nekoray_diag",
         desired_tun = desired.tun_enabled,
         has_tun_plan = plan.tun.is_some(),
         "about to apply the TUN slot"
     );
-    let tun_error = apply_slot(
-        tun,
-        plan.tun.as_ref(),
-        &sing.path,
-        &paths.runtime_dir.join("tun"),
-        log_tx,
-    )
-    .await
-    .err();
+    // A TUN whose exit is a third-level channel must not be started when that channel is not
+    // running: its config would be valid and its exit dead — the "green badge, no traffic" state the
+    // product refuses to report.
+    let tun_target_failed = desired.tun_aux_target().is_some_and(|port| {
+        desired.mega().any(|child| child.socks_port == Some(port))
+            && !mega_outcome.applied.contains(&port)
+    });
+    let tun_error = if tun_target_failed {
+        let stopped = apply_slot(
+            tun,
+            None,
+            &sing.path,
+            &paths.runtime_dir.join("tun"),
+            log_tx,
+        )
+        .await;
+        stopped.err().or_else(|| {
+            Some(
+                PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "the third-level chain the TUN was to exit through is not running",
+                )
+                .detail("the TUN was not started; fix the mega-chain failure and apply again"),
+            )
+        })
+    } else {
+        apply_slot(
+            tun,
+            plan.tun.as_ref(),
+            &sing.path,
+            &paths.runtime_dir.join("tun"),
+            log_tx,
+        )
+        .await
+        .err()
+    };
     tracing::info!(
         target: "nekoray_diag",
         tun_up = tun.is_some(),
@@ -1514,7 +1647,8 @@ async fn apply(
     // What the UI reads (`§4.2`): intent and applied as separate facts, no password, no `epoch`.
     // `members` is non-empty only while applied, because only then does an AUX go through the chain.
     // Each member carries its channel port so the `m` window can label a route without reconstructing
-    // the plan; the third level is filled in by the mega slots (iteration 90), so it stays empty here.
+    // the plan. `mega` names only the chains that actually started: a child that failed is absent,
+    // which is what lets the footer count applied chains rather than intended ones (`ADR-0241`).
     let chain_snapshot = ChainSnapshot {
         intent: desired.chain.is_some(),
         applied: applied_chain.is_some(),
@@ -1532,14 +1666,38 @@ async fn apply(
         } else {
             Vec::new()
         },
-        mega: Vec::new(),
+        mega: if applied_chain.is_some() {
+            desired
+                .mega()
+                .filter_map(|child| {
+                    let child_port = child.socks_port?;
+                    if !mega_outcome.applied.contains(&child_port) {
+                        return None;
+                    }
+                    let parent_port = child.parent_port?;
+                    let parent = desired
+                        .aux()
+                        .find(|parent| parent.socks_port == Some(parent_port))?
+                        .server_id;
+                    Some(ChainMegaMember {
+                        parent,
+                        parent_port,
+                        server: child.server_id,
+                        port: child_port,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
+    let mega_error = mega_outcome.error.clone();
     let applied = AppliedRuntime {
         generation: desired.generation,
         plan_hash: Some(plan_hash(&plan)),
         status: if desired.connections.is_empty() {
             RuntimeStatus::Stopped
-        } else if tun_error.is_some() {
+        } else if tun_error.is_some() || mega_error.is_some() {
             RuntimeStatus::Degraded
         } else {
             RuntimeStatus::Running
@@ -1561,6 +1719,7 @@ async fn apply(
             } else {
                 RuntimeStatus::Stopped
             },
+            mega: mega_status(mega_planned, mega_outcome.applied.len()),
             // A `sing-box` apply never starts or stops the raw-tier engine: the two planes are
             // independent (§11.1) and the only link between them is the §1 п.11 refusal above, which
             // happens *before* any slot is touched. So this carries the plane's current status
@@ -1574,7 +1733,7 @@ async fn apply(
             // really do contend for the host's packet path.
             zapret: runtime_status_for(engine_status_for_health(&plane.health)),
         },
-        last_error: tun_error.clone(),
+        last_error: tun_error.clone().or(mega_error),
         chain: applied_chain,
     };
     let observed = observed(
@@ -1582,6 +1741,7 @@ async fn apply(
         primary,
         tun,
         aux,
+        mega,
         plane,
         &applied.connections,
     );
@@ -1602,11 +1762,13 @@ fn runtime_journal(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    mega: &[RunningSlot],
     zapret: Option<&ZapretEngineSlot<HostEngine>>,
 ) -> Vec<RuntimeJournalRecord> {
     let mut records: Vec<RuntimeJournalRecord> = [primary.as_ref(), tun.as_ref(), aux.as_ref()]
         .into_iter()
         .flatten()
+        .chain(mega.iter())
         .map(|slot| slot.journal_record(instance_id))
         .collect();
     // The raw-tier engine is not a `RunningSlot` — it owns no port and its configuration is an argv
@@ -1620,6 +1782,7 @@ fn observed(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    mega: &[RunningSlot],
     plane: &ZapretPlane,
     connections: &[AppliedConnection],
 ) -> ObservedRuntime {
@@ -1632,6 +1795,14 @@ fn observed(
             ready: true,
         })
         .collect();
+    // Each third-level chain is its own process, so each gets its own observation. They share the
+    // `Mega` slot name; a reader that needs to tell them apart reads `ChainSnapshot.mega`, which
+    // names each chain by its channels.
+    slots.extend(mega.iter().map(|slot| ObservedSlot {
+        slot: RuntimeSlot::Mega,
+        pid: Some(slot.pid),
+        ready: true,
+    }));
     // The raw-tier engine has no port to probe, so its readiness comes from the supervisor's own
     // observation rather than from a connection test. `is_ready()` is false for `Degraded`, which is
     // the point: an engine that is alive but not capturing must not make the slot look ready, so
@@ -1710,20 +1881,36 @@ const AUX_POOL_SPAN: u16 = crate::zapret::exit::HOST_PORT_SPAN;
 /// it stays wide.
 const PRIMARY_PORT_SPAN: u16 = 128;
 
+/// Every port the current runtime already binds: the applied channels plus every listener of a
+/// running third-level slot (`mega-in` included).
+///
+/// A port in this set is not "busy" for this plan — the process that holds it is ours and about to be
+/// replaced by this very apply. Without it a mega port would be refused on the second apply that
+/// keeps the same chain, which is the common case.
+fn owned_ports(current: &RuntimeSnapshot, mega: &[RunningSlot]) -> HashSet<u16> {
+    current
+        .applied
+        .connections
+        .iter()
+        .map(|c| c.socks_addr.port())
+        .chain(
+            mega.iter()
+                .flat_map(|slot| slot.plan.expected_listeners.iter())
+                .map(SocketAddr::port),
+        )
+        .collect()
+}
+
 fn assign_missing_ports(
     desired: &mut DesiredRuntime,
     current: &RuntimeSnapshot,
+    mega: &[RunningSlot],
     preferred: u16,
 ) -> Result<(), PublicError> {
     if desired.connections.is_empty() {
         return Ok(());
     }
-    let owned = current
-        .applied
-        .connections
-        .iter()
-        .map(|c| c.socks_addr.port())
-        .collect::<HashSet<_>>();
+    let owned = owned_ports(current, mega);
     let mut used = desired
         .connections
         .iter()
@@ -1746,7 +1933,11 @@ fn assign_missing_ports(
         .find(|c| c.primary)
         .and_then(|c| c.socks_port)
         .unwrap_or(preferred);
-    for conn in desired.connections.iter_mut().filter(|c| !c.primary) {
+    for conn in desired
+        .connections
+        .iter_mut()
+        .filter(|c| !c.primary && c.parent_port.is_none())
+    {
         if conn.socks_port.is_some() {
             continue;
         }
@@ -1754,7 +1945,80 @@ fn assign_missing_ports(
         conn.socks_port = Some(port);
         used.insert(port);
     }
+    // Third-level members take their **own** run (`base + 1000`, `ADR-0238`), never an AUX port.
+    // The slot is the first one the block has free, so a child that arrived without a number still
+    // lands on a channel the UI and `shift+<n>` can name. The base is the configured one, not the
+    // Primary's possibly-shifted port: the third-level run belongs to the installation.
+    for conn in desired
+        .connections
+        .iter_mut()
+        .filter(|c| c.parent_port.is_some())
+    {
+        if conn.socks_port.is_some() {
+            continue;
+        }
+        let mut placed = None;
+        for slot in 1..=neko_domain::ports::MEGA_SLOTS {
+            let Some(port) = neko_domain::ports::mega_port(preferred, slot) else {
+                continue;
+            };
+            if used.contains(&port) {
+                continue;
+            }
+            if owned.contains(&port) || crate::ports::is_free(port) {
+                placed = Some(port);
+                break;
+            }
+        }
+        let port = placed.ok_or_else(|| {
+            PublicError::new(ErrorCode::PortBusy, "no free port in the third-level block")
+        })?;
+        conn.socks_port = Some(port);
+        used.insert(port);
+    }
     Ok(())
+}
+
+/// The internal `mega-in` ports, chosen and remembered (`ADR-0240`).
+///
+/// `mega_ins` is the actor's memory of the previous answer; it is pruned to the chains that still
+/// exist so a removed child releases its listener. `owned` is every port the current runtime already
+/// binds — the AUX's `mega-in` listeners included — because those are reusable: the AUX is about to
+/// be replaced with the config that names them.
+fn assign_mega_in_ports(
+    desired: &DesiredRuntime,
+    current: &RuntimeSnapshot,
+    mega: &[RunningSlot],
+    mega_ins: &mut HashMap<(u16, u16), u16>,
+    base: u16,
+) -> Result<HashMap<u16, u16>, PublicError> {
+    let mut wanted = desired
+        .mega()
+        .filter_map(|child| Some((child.parent_port?, child.socks_port?)))
+        .collect::<Vec<_>>();
+    wanted.sort_unstable();
+    let mut reserved = desired
+        .connections
+        .iter()
+        .filter_map(|conn| conn.socks_port)
+        .collect::<Vec<_>>();
+    reserved.push(neko_domain::tun_bridge_port(base));
+    if let Some(session) = desired.chain.as_ref() {
+        reserved.push(session.port);
+    }
+    let owned = owned_ports(current, mega).into_iter().collect::<Vec<_>>();
+    let remembered = mega_ins
+        .iter()
+        .map(|(key, port)| (*key, *port))
+        .collect::<Vec<_>>();
+    let chosen = choose_mega_in_ports(base, &reserved, &wanted, &remembered, &owned)?;
+    // Replacing the memory *is* the prune: a chain that no longer exists releases its port, and the
+    // ports this apply still wants were already in `remembered` and came back unchanged.
+    *mega_ins = chosen.clone();
+    Ok(chosen
+        .into_iter()
+        .map(|((_, child), mega_in)| (child, mega_in))
+        .collect())
 }
 
 fn find_available_port(
@@ -1782,13 +2046,9 @@ fn find_available_port(
 fn validate_requested_ports(
     desired: &DesiredRuntime,
     current: &RuntimeSnapshot,
+    mega: &[RunningSlot],
 ) -> Result<(), PublicError> {
-    let owned = current
-        .applied
-        .connections
-        .iter()
-        .map(|c| c.socks_addr.port())
-        .collect::<HashSet<_>>();
+    let owned = owned_ports(current, mega);
     let mut seen = HashSet::new();
     for conn in &desired.connections {
         if let Some(port) = conn.socks_port {
@@ -1883,6 +2143,133 @@ async fn apply_slot(
                 }
             }
         }
+    }
+}
+
+/// What the third-level pass achieved: the public ports that are running, and why the rest are not.
+struct MegaOutcome {
+    /// The child ports whose process is running and matches the plan.
+    applied: Vec<u16>,
+    /// One error summarising every chain that did not start, if any.
+    error: Option<PublicError>,
+}
+
+/// The port that identifies a third-level slot: the channel it publishes (`ADR-0239`).
+fn mega_key(plan: &SlotPlan) -> Option<u16> {
+    plan.expected_listeners.first().map(SocketAddr::port)
+}
+
+/// Bring every planned third-level chain to the state the plan describes (`ADR-0240`, `ADR-0241`).
+///
+/// Deliberately **not** built on [`apply_slot`]: that function treats a failure as the apply's
+/// failure and rolls the slot back. Here a failure is local — the chain that failed is absent from
+/// the result, every other chain and the whole two-level runtime stay as they are — because a third
+/// level is an optional extension of a working chain, not a prerequisite for it.
+async fn apply_mega(
+    slots: &mut Vec<RunningSlot>,
+    plans: &[SlotPlan],
+    binary: &std::path::Path,
+    runtime_root: &std::path::Path,
+    log_tx: &broadcast::Sender<RuntimeLogLine>,
+) -> MegaOutcome {
+    let wanted = plans.iter().filter_map(mega_key).collect::<Vec<_>>();
+    // Stop children the plan no longer names first, so their public ports are free for the ones that
+    // follow and a removed chain does not keep listening.
+    let mut index = 0;
+    while index < slots.len() {
+        let key = mega_key(&slots[index].plan);
+        if key.is_none_or(|port| !wanted.contains(&port)) {
+            let slot = slots.remove(index);
+            let label = key;
+            if let Err(error) = slot.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, port=?label, "failed to stop a removed third-level chain");
+            }
+        } else {
+            index += 1;
+        }
+    }
+
+    let mut applied = Vec::new();
+    let mut failures = Vec::new();
+    for plan in plans {
+        let key = mega_key(plan);
+        // Reuse an identical running slot. The hash includes the hop target, so a child whose parent
+        // changed (or whose `mega-in` moved) is rebuilt rather than left pointing at the old port.
+        if let Some(running) = slots
+            .iter()
+            .find(|slot| mega_key(&slot.plan) == key && slot.hash == plan.semantic_hash)
+        {
+            if let Some(port) = mega_key(&running.plan) {
+                applied.push(port);
+            }
+            continue;
+        }
+        let dir = runtime_root.join(format!("mega-{}", key.unwrap_or(0)));
+        if let Err(error) = prevalidate_slot(binary, &dir, plan).await {
+            let _ = std::fs::remove_dir(&dir);
+            if let Some(position) = slots.iter().position(|slot| mega_key(&slot.plan) == key) {
+                let slot = slots.remove(position);
+                let _ = slot.stop().await;
+            }
+            failures.push(error);
+            continue;
+        }
+        if let Some(position) = slots.iter().position(|slot| mega_key(&slot.plan) == key) {
+            let slot = slots.remove(position);
+            if let Err(error) = slot.stop().await {
+                failures.push(error);
+                continue;
+            }
+        }
+        match RunningSlot::start(binary, &dir, plan, log_tx).await {
+            Ok(running) => {
+                slots.push(running);
+                if let Some(port) = key {
+                    applied.push(port);
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    let error = match failures.len() {
+        0 => None,
+        1 => failures.pop(),
+        count => Some(
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                format!("{count} third-level chains did not start"),
+            )
+            .detail(
+                failures
+                    .iter()
+                    .map(|error| error.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+        ),
+    };
+    MegaOutcome { applied, error }
+}
+
+/// Stop every third-level chain, in plan order.
+async fn stop_mega(slots: &mut Vec<RunningSlot>) {
+    for slot in slots.drain(..) {
+        if let Err(error) = slot.stop().await {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop a third-level chain");
+        }
+    }
+}
+
+/// The aggregate [`SlotStates::mega`]: every planned chain running, some, or none.
+fn mega_status(planned: usize, applied: usize) -> RuntimeStatus {
+    if planned == 0 {
+        RuntimeStatus::Stopped
+    } else if applied == planned {
+        RuntimeStatus::Running
+    } else if applied == 0 {
+        RuntimeStatus::Failed
+    } else {
+        RuntimeStatus::Degraded
     }
 }
 
@@ -2064,6 +2451,7 @@ async fn detect_runtime_exit(
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
+    mega: &mut Vec<RunningSlot>,
     current: &RuntimeSnapshot,
     plane: &ZapretPlane,
 ) -> Result<Option<RuntimeSnapshot>, PublicError> {
@@ -2082,6 +2470,7 @@ async fn detect_runtime_exit(
         {
             tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Xray exit");
         }
+        stop_mega(mega).await;
         if let Some(running) = aux.take()
             && let Err(error) = running.stop().await
         {
@@ -2113,11 +2502,13 @@ async fn detect_runtime_exit(
         snapshot.chain.applied = false;
         snapshot.chain.primary = None;
         snapshot.chain.members.clear();
+        snapshot.chain.mega.clear();
         snapshot.observed = observed(
             owner,
             primary,
             tun,
             aux,
+            mega,
             plane,
             &snapshot.applied.connections,
         );
@@ -2127,7 +2518,20 @@ async fn detect_runtime_exit(
     let primary_exit = poll_exit(primary)?;
     let tun_exit = poll_exit(tun)?;
     let aux_exit = poll_exit(aux)?;
-    if primary_exit.is_none() && tun_exit.is_none() && aux_exit.is_none() {
+    // Each third-level chain is polled on its own: one failing says nothing about the two-level
+    // runtime or about its siblings (`ADR-0241`).
+    let mut mega_exits = Vec::new();
+    let mut index = 0;
+    while index < mega.len() {
+        if let Some(status) = mega[index].poll_exit()? {
+            let slot = mega.remove(index);
+            let port = mega_key(&slot.plan);
+            mega_exits.push((port, status));
+        } else {
+            index += 1;
+        }
+    }
+    if primary_exit.is_none() && tun_exit.is_none() && aux_exit.is_none() && mega_exits.is_empty() {
         return Ok(None);
     }
 
@@ -2148,6 +2552,7 @@ async fn detect_runtime_exit(
         {
             tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Primary exit");
         }
+        stop_mega(mega).await;
         snapshot.applied.connections.clear();
         snapshot.applied.status = RuntimeStatus::Failed;
         snapshot.applied.slots.primary = RuntimeStatus::Failed;
@@ -2162,8 +2567,10 @@ async fn detect_runtime_exit(
         snapshot.chain.applied = false;
         snapshot.chain.primary = None;
         snapshot.chain.members.clear();
+        snapshot.chain.mega.clear();
     } else {
         let mut failures = Vec::new();
+        let aux_failed = aux_exit.is_some();
         if let Some(status) = tun_exit {
             snapshot.applied.slots.tun = RuntimeStatus::Failed;
             failures.push(format!("TUN sing-box exited unexpectedly: {status}"));
@@ -2175,6 +2582,61 @@ async fn detect_runtime_exit(
                 .retain(|connection| connection.primary);
             snapshot.applied.slots.aux = RuntimeStatus::Failed;
             failures.push(format!("AUX sing-box exited unexpectedly: {status}"));
+            // The children dial listeners inside the AUX. Without it they cannot work, so they are
+            // stopped with it rather than left holding public ports.
+            stop_mega(mega).await;
+            snapshot.chain.mega.clear();
+        }
+        let had_mega_exits = !mega_exits.is_empty();
+        let dead_ports = mega_exits
+            .iter()
+            .filter_map(|(port, _)| *port)
+            .collect::<Vec<_>>();
+        for (port, status) in mega_exits {
+            failures.push(match port {
+                Some(port) => {
+                    format!("third-level chain on {port} exited unexpectedly: {status}")
+                }
+                None => format!("a third-level chain exited unexpectedly: {status}"),
+            });
+        }
+        // A TUN that exits through the chain that just died is a capture with no listener. It is
+        // stopped rather than left green over a dead port.
+        if current
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.tun_aux_port)
+            .is_some_and(|port| dead_ports.contains(&port))
+            && let Some(slot) = tun.take()
+        {
+            if let Err(error) = slot.stop().await {
+                failures.push(format!(
+                    "the TUN over the dead chain could not be stopped: {error:?}"
+                ));
+            } else {
+                failures.push("the TUN over the dead third-level chain was stopped".to_owned());
+            }
+            snapshot.applied.slots.tun = RuntimeStatus::Stopped;
+        }
+        if aux_failed {
+            // They were ordered down by the AUX failure, not by a failure of their own.
+            snapshot.applied.slots.mega = RuntimeStatus::Stopped;
+        } else if had_mega_exits {
+            // Read from what is actually running, not from the plan: a child that died is gone from
+            // `chain.mega`, which is what the footer and the map count (`ADR-0241`).
+            let running = mega
+                .iter()
+                .filter_map(|slot| mega_key(&slot.plan))
+                .collect::<Vec<_>>();
+            snapshot
+                .chain
+                .mega
+                .retain(|member| running.contains(&member.port));
+            let planned = snapshot
+                .desired
+                .as_ref()
+                .map_or(0, |desired| desired.mega().count());
+            snapshot.applied.slots.mega = mega_status(planned, running.len());
         }
         snapshot.applied.status = if primary.is_some() {
             RuntimeStatus::Degraded
@@ -2191,6 +2653,7 @@ async fn detect_runtime_exit(
         primary,
         tun,
         aux,
+        mega,
         plane,
         &snapshot.applied.connections,
     );
@@ -2215,6 +2678,7 @@ async fn stop_all(
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
+    mega: &mut Vec<RunningSlot>,
     zapret: &mut Option<ZapretEngineSlot<HostEngine>>,
     current: &RuntimeSnapshot,
     paths: &AppPaths,
@@ -2239,6 +2703,9 @@ async fn stop_all(
     if let Err(error) = sync_container_bypass(false, elevation::Prompt::Never, paths) {
         tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass was not cleared");
     }
+    // Before the AUX: a child enters through a listener that lives in the AUX process, so the parent
+    // is the one that must outlive its children during teardown.
+    stop_mega(mega).await;
     if let Some(slot) = aux.take() {
         slot.stop().await?;
     }
@@ -2263,6 +2730,7 @@ fn plan_hash(plan: &RuntimePlan) -> String {
     [plan.primary.as_ref(), plan.tun.as_ref(), plan.aux.as_ref()]
         .into_iter()
         .flatten()
+        .chain(plan.mega.iter())
         .map(|p| p.semantic_hash.as_str())
         .collect::<Vec<_>>()
         .join(":")
@@ -2469,6 +2937,7 @@ mod tests {
             &None,
             &None,
             &None,
+            &[],
             &plane(ZapretEngineHealth::Stopped),
             &[],
         );
@@ -2479,6 +2948,7 @@ mod tests {
             &None,
             &None,
             &None,
+            &[],
             &plane(ZapretEngineHealth::Degraded {
                 reason: "no capture rule".to_owned(),
             }),
@@ -2491,7 +2961,15 @@ mod tests {
 
         let mut ready_plane = plane(ZapretEngineHealth::Running);
         ready_plane.snapshot.pid = Some(1234);
-        let ready = observed(RuntimeOwner::None, &None, &None, &None, &ready_plane, &[]);
+        let ready = observed(
+            RuntimeOwner::None,
+            &None,
+            &None,
+            &None,
+            &[],
+            &ready_plane,
+            &[],
+        );
         assert_eq!(ready.slots.len(), 1);
         assert_eq!(ready.slots[0].slot, RuntimeSlot::Zapret);
         assert_eq!(ready.slots[0].pid, Some(1234));
@@ -2511,7 +2989,7 @@ mod tests {
             health: refused.health,
         };
 
-        refresh_zapret(&mut current, &None, &None, &None, &plane);
+        refresh_zapret(&mut current, &None, &None, &None, &[], &plane);
 
         assert_eq!(current.applied.slots.zapret, RuntimeStatus::Failed);
         assert!(
@@ -2538,6 +3016,7 @@ mod tests {
             &None,
             &None,
             &None,
+            &[],
             &plane(ZapretEngineHealth::Stopped),
         );
         assert_eq!(current.applied.slots.zapret, RuntimeStatus::Stopped);
@@ -2553,6 +3032,7 @@ mod tests {
             &None,
             &None,
             &None,
+            &[],
             &plane(ZapretEngineHealth::Running),
         );
         assert_eq!(current.applied.slots.zapret, RuntimeStatus::Running);
@@ -2568,5 +3048,183 @@ mod tests {
         // The snapshot is persisted, so a zero or a negative value would look like a never-updated
         // row. 2020-01-01 in milliseconds is a floor that any real clock clears.
         assert!(now_ms() > 1_577_836_800_000);
+    }
+
+    // ── the third level (`ADR-0240`, `ADR-0241`) ────────────────────────────────────────────────
+
+    fn member(port: Option<u16>, primary: bool, parent_port: Option<u16>) -> DesiredRuntime {
+        DesiredRuntime {
+            generation: 1,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![neko_domain::RuntimeConnection {
+                group_id: neko_domain::GroupId::new(),
+                server_id: ServerId::new(),
+                profile_id: neko_domain::ProfileId::new(),
+                socks_port: port,
+                primary,
+                share_lan: false,
+                parent_port,
+            }],
+            chain: Some(neko_domain::ChainSession {
+                port: 20_417,
+                password: neko_domain::SecretString::new("session-secret"),
+                generation: 1,
+            }),
+        }
+    }
+
+    /// A base far from any service, so the bind probe cannot be answered by the machine itself and
+    /// the expected numbers are stable while the rest of the suite runs in parallel.
+    const TEST_BASE: u16 = 45_000;
+
+    fn three_level_plan() -> DesiredRuntime {
+        let mut desired = member(Some(TEST_BASE), true, None);
+        let aux = member(None, false, None).connections.remove(0);
+        let child = member(None, false, Some(TEST_BASE + 1))
+            .connections
+            .remove(0);
+        desired.connections.push(aux);
+        desired.connections.push(child);
+        desired
+    }
+
+    /// A child arrives without a number, so the coordinator places it on the **third-level** run —
+    /// `base + 1000 + 1` — and never on an AUX slot.
+    #[test]
+    fn a_third_level_member_takes_a_port_from_its_own_run() {
+        let mut desired = three_level_plan();
+        assign_missing_ports(&mut desired, &RuntimeSnapshot::default(), &[], TEST_BASE)
+            .expect("the block has room");
+        let child = desired.mega().next().expect("one child");
+        let child_port = child.socks_port.expect("the child got a port");
+        assert!(
+            neko_domain::ports::is_mega_port(TEST_BASE, child_port),
+            "{child_port} is not in the third-level run"
+        );
+        let aux_port = desired.aux().next().and_then(|aux| aux.socks_port);
+        assert!(
+            aux_port.is_some_and(|port| (TEST_BASE + 1..=TEST_BASE + 15).contains(&port)),
+            "the AUX stays in its own block: {aux_port:?}"
+        );
+        assert_ne!(
+            Some(child_port),
+            aux_port,
+            "the child must not share the AUX channel's port"
+        );
+    }
+
+    /// `normalize` cannot answer "is this parent an AUX channel" before ports exist, so it defers.
+    /// The coordinator re-asks once they do — and a parent that names nothing is refused then.
+    #[test]
+    fn the_deferred_parent_check_is_answered_after_assignment() {
+        let mut desired = three_level_plan();
+        assert!(
+            desired.clone().normalize().is_ok(),
+            "the AUX has no port yet, so the question is deferred"
+        );
+        assign_missing_ports(&mut desired, &RuntimeSnapshot::default(), &[], TEST_BASE)
+            .expect("the block has room");
+        // The AUX may have been placed above the base if the probe found it busy; the child follows
+        // the port the AUX actually got, which is what control passes in the real gesture.
+        let aux_port = desired
+            .aux()
+            .next()
+            .and_then(|aux| aux.socks_port)
+            .expect("the AUX got a port");
+        let child = desired
+            .connections
+            .iter_mut()
+            .find(|conn| conn.parent_port.is_some())
+            .expect("one child");
+        child.parent_port = Some(aux_port);
+        assert!(desired.clone().normalize().is_ok(), "the parent now exists");
+
+        let child = desired
+            .connections
+            .iter_mut()
+            .find(|conn| conn.parent_port.is_some())
+            .expect("one child");
+        child.parent_port = Some(2099);
+        assert!(
+            desired.normalize().is_err(),
+            "a parent that is not an AUX channel has no hop to enter through"
+        );
+    }
+
+    /// The internal ports are stable across applies and a removed child releases its own.
+    #[test]
+    fn the_third_level_entry_ports_are_remembered_and_pruned() {
+        let mut desired = three_level_plan();
+        let second = member(None, false, Some(2081)).connections.remove(0);
+        desired.connections.push(second);
+        assign_missing_ports(&mut desired, &RuntimeSnapshot::default(), &[], TEST_BASE)
+            .expect("the block has room");
+        let mut memory = HashMap::new();
+        let first = assign_mega_in_ports(
+            &desired,
+            &RuntimeSnapshot::default(),
+            &[],
+            &mut memory,
+            TEST_BASE,
+        )
+        .expect("the window has room");
+        assert_eq!(first.len(), 2);
+        let again = assign_mega_in_ports(
+            &desired,
+            &RuntimeSnapshot::default(),
+            &[],
+            &mut memory,
+            TEST_BASE,
+        )
+        .expect("the remembered ports are reused");
+        assert_eq!(again, first, "an unchanged plan must not move the AUX");
+
+        let second = neko_domain::ports::mega_port(TEST_BASE, 2).expect("slot two");
+        desired
+            .connections
+            .retain(|conn| conn.socks_port != Some(second));
+        let pruned = assign_mega_in_ports(
+            &desired,
+            &RuntimeSnapshot::default(),
+            &[],
+            &mut memory,
+            TEST_BASE,
+        )
+        .expect("one child remains");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(memory.len(), 1, "the removed child's port is forgotten");
+    }
+
+    /// The aggregate is `Stopped` with nothing planned, `Running` when all are up, `Degraded` when
+    /// some are, and `Failed` when every planned chain is down.
+    #[test]
+    fn the_third_level_slot_state_is_the_aggregate() {
+        assert_eq!(mega_status(0, 0), RuntimeStatus::Stopped);
+        assert_eq!(mega_status(2, 2), RuntimeStatus::Running);
+        assert_eq!(mega_status(2, 1), RuntimeStatus::Degraded);
+        assert_eq!(mega_status(2, 0), RuntimeStatus::Failed);
+    }
+
+    /// The plan hash covers every chain, so a change to one child is an apply the journal can name.
+    #[test]
+    fn the_plan_hash_names_every_third_level_chain() {
+        let chain = |hash: &str| SlotPlan {
+            slot: RuntimeSlot::Mega,
+            generation: 1,
+            privileged: false,
+            config: serde_json::json!({}),
+            expected_listeners: Vec::new(),
+            semantic_hash: hash.to_owned(),
+        };
+        let mut plan = RuntimePlan::default();
+        plan.mega = vec![chain("a"), chain("b")];
+        let hash = plan_hash(&plan);
+        assert!(hash.contains('a'));
+        assert!(hash.contains('b'));
+        plan.mega[1] = chain("c");
+        assert_ne!(hash, plan_hash(&plan), "one changed child changes the plan");
     }
 }

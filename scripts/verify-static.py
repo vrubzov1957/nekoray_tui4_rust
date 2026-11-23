@@ -3092,6 +3092,39 @@ def check_chain_invariants() -> None:
         "`ChainSnapshot::mega` is missing its `#[serde(default)]`",
     )
 
+    # `ADR-0240`/`ADR-0241`: the third level is a process of its own, so three places must know it —
+    # the plan, the slot status, and the store's journal (which is what reaps an orphan after a crash).
+    plan_source = (ROOT / "crates/neko-runtime/src/plan.rs").read_text(encoding="utf-8")
+    require(
+        "chain: the runtime plan carries the third level (ADR-0240)",
+        "pub mega: Vec<SlotPlan>" in plan_source,
+        "`RuntimePlan::mega` is missing",
+    )
+    require(
+        "chain: the third level has its own slot state (ADR-0241)",
+        re.search(r"#\[serde\(default\)\]\s*\n\s*pub mega: RuntimeStatus", runtime_source)
+        is not None,
+        "`SlotStates::mega` is missing or is not optional in serde",
+    )
+    compiler_source = (ROOT / "crates/neko-runtime/src/singbox/compiler.rs").read_text(
+        encoding="utf-8"
+    )
+    require(
+        "chain: the third level is one process per chain (ADR-0240)",
+        "fn compile_mega(" in compiler_source
+        and "pub mega_in_ports: HashMap<u16, u16>" in compiler_source
+        and 'RuntimeSlot::Mega' in compiler_source,
+        "the mega compiler or its internal-port input is missing",
+    )
+    journal_schema = (ROOT / "crates/neko-store/migrations/0031_runtime_journal_mega_slot.sql")
+    require(
+        "chain: the journal can hold several third-level rows (ADR-0240)",
+        journal_schema.is_file()
+        and "'mega'" in journal_schema.read_text(encoding="utf-8")
+        and "PRIMARY KEY(slot, plan_hash)" in journal_schema.read_text(encoding="utf-8"),
+        "the journal schema does not admit more than one `mega` row",
+    )
+
     policies = [
         p.relative_to(ROOT).as_posix()
         for p in sorted((ROOT / "crates").rglob("*.rs"))

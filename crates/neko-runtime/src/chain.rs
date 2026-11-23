@@ -63,6 +63,118 @@ pub fn chain_hop_socks(port: u16, password: &str) -> Value {
     })
 }
 
+/// The tag of a third level's entry into its parent AUX (`ADR-0240`).
+///
+/// One inbound per child, so the tag carries the child's **public** port — the chain's identity
+/// (`ADR-0239`) and the only number that is unique inside one AUX process. Keying on the index
+/// instead would rename a working child's entry whenever another child was added above it.
+#[must_use]
+pub fn mega_in_tag(child_port: u16) -> String {
+    format!("mega-in-{child_port}")
+}
+
+/// The parent AUX's `mega-in` inbound: a loopback SOCKS listener for one third-level child.
+///
+/// The same shape as [`chain_in_inbound`], one level down: loopback only, never the LAN address even
+/// when the AUX itself shares the LAN, and the session credentials. `port` is the **internal** port
+/// the coordinator allocated, not the child's public `308n` — a user types the latter into an
+/// application and never sees this one.
+#[must_use]
+pub fn mega_in_inbound(tag: &str, port: u16, password: &str) -> Value {
+    json!({
+        "type": "socks",
+        "tag": tag,
+        "listen": "127.0.0.1",
+        "listen_port": port,
+        "users": [{ "username": CHAIN_USER, "password": password }],
+    })
+}
+
+/// The AUX rule that sends one child's `mega-in` traffic into the AUX's **own** server outbound.
+///
+/// It is deliberately not a rule into `chain-hop`: the child has already entered the AUX, and the
+/// AUX's proxy outbound already carries the hop into the Primary's `chain-in` (`CD-03`). Routing into
+/// the hop again would send the child round the AUX a second time.
+#[must_use]
+pub fn mega_in_rule(tag: &str, outbound_tag: &str) -> Value {
+    json!({ "inbound": [tag], "outbound": outbound_tag })
+}
+
+/// Choose the internal loopback ports the parent AUX's `mega-in` listeners bind (`ADR-0240`).
+///
+/// # Why the coordinator chooses, and why it remembers
+///
+/// The port is an implementation detail of the parent process, not part of the model: the model
+/// names the child's **public** `308n`, and the AUX's listener is where that child enters. It cannot
+/// be derived from the model without inventing a fourth public run, so it is chosen here, from the
+/// same `chain-in` window the Primary's entry uses — admissible means [`is_chain_port`], so it is
+/// never a Primary, AUX or third-level public port.
+///
+/// `existing` is the previous apply's answer, as `((parent port, child port), port)` pairs, and is
+/// reused whenever it is still usable. That is not an optimisation: the port is part of the AUX's
+/// compiled config, so a different number changes its semantic hash and restarts the parent — and
+/// with it every child — on every apply.
+///
+/// `wanted` is `(parent public port, child public port)` in plan order; `owned` is the set of ports
+/// the current AUX already binds, which are unavailable to a probe but perfectly valid to reuse.
+///
+/// Slices rather than `HashMap`/`HashSet` because the caller's containers are two different types
+/// here (one grows during the apply, one is rebuilt from the runtime), and a function that only
+/// reads them should not constrain their hasher.
+///
+/// # Errors
+///
+/// [`ErrorCode::PortBusy`] when the window has no admissible, unplanned and free port left.
+pub fn choose_mega_in_ports(
+    base: u16,
+    reserved: &[u16],
+    wanted: &[(u16, u16)],
+    existing: &[((u16, u16), u16)],
+    owned: &[u16],
+) -> Result<std::collections::HashMap<(u16, u16), u16>, PublicError> {
+    use std::collections::{HashMap, HashSet};
+    let owned: HashSet<u16> = owned.iter().copied().collect();
+    let mut chosen: HashMap<(u16, u16), u16> = HashMap::with_capacity(wanted.len());
+    let mut taken: HashSet<u16> = HashSet::with_capacity(wanted.len());
+    // Reuse first, so a stable chain keeps the exact config it had and the AUX is not restarted for
+    // a reason the user cannot see.
+    for key in wanted {
+        let Some((_, port)) = existing.iter().find(|(known, _)| known == key) else {
+            continue;
+        };
+        if taken.contains(port) || reserved.contains(port) {
+            continue;
+        }
+        chosen.insert(*key, *port);
+        taken.insert(*port);
+    }
+    for key in wanted {
+        if chosen.contains_key(key) {
+            continue;
+        }
+        let mut found = None;
+        for port in CHAIN_PORT_FIRST..=CHAIN_PORT_LAST {
+            if !is_chain_port(base, port) || reserved.contains(&port) || taken.contains(&port) {
+                continue;
+            }
+            if !owned.contains(&port) && !crate::ports::is_free(port) {
+                continue;
+            }
+            found = Some(port);
+            break;
+        }
+        let port = found.ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::PortBusy,
+                format!("no free mega-in port in {CHAIN_PORT_FIRST}..={CHAIN_PORT_LAST}"),
+            )
+        })?;
+        chosen.insert(*key, port);
+        taken.insert(port);
+    }
+    Ok(chosen)
+}
+
 /// The same hop for the **Xray** sidecar (`CD-04`, handbook §4.4).
 ///
 /// A different shape, not a different idea: Xray names the same three things `servers[].address`,
@@ -424,5 +536,93 @@ mod tests {
         let rendered = format!("{session:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains(session.password.expose()));
+    }
+
+    // ── the third level's internal entry (`ADR-0240`) ───────────────────────────────────────────
+
+    /// The parent's `mega-in` is the same shape as the Primary's `chain-in`: loopback only, and the
+    /// session credentials. A listener without the password would be an open proxy for any local
+    /// process, one level down.
+    #[test]
+    fn a_mega_in_inbound_is_a_loopback_listener_with_the_session_credentials() {
+        let tag = mega_in_tag(3083);
+        let inbound = mega_in_inbound(&tag, 20_017, "s3cret");
+        assert_eq!(inbound["type"], "socks");
+        assert_eq!(inbound["tag"], "mega-in-3083");
+        assert_eq!(inbound["listen"], "127.0.0.1");
+        assert_eq!(inbound["listen_port"], 20_017);
+        assert_eq!(inbound["users"][0]["username"], CHAIN_USER);
+        assert_eq!(inbound["users"][0]["password"], "s3cret");
+    }
+
+    /// The child's rule goes into the AUX's **own** outbound, not back into the hop: the child has
+    /// already entered this process, and the AUX proxy is the one that carries the hop.
+    #[test]
+    fn a_mega_in_rule_names_the_auxs_own_outbound() {
+        let rule = mega_in_rule("mega-in-3083", "aux-proxy-2");
+        assert_eq!(rule["inbound"][0], "mega-in-3083");
+        assert_eq!(rule["outbound"], "aux-proxy-2");
+    }
+
+    /// Two children get two distinct ports inside the `chain-in` window, and a second call with the
+    /// first answer as its memory returns exactly the same ports — the property that keeps the AUX
+    /// from restarting on every apply.
+    #[test]
+    fn third_level_entry_ports_are_chosen_once_and_reused() {
+        let base = neko_domain::DEFAULT_BASE_PORT;
+        let wanted = [(2081, 3081), (2081, 3082)];
+        // The block and the bridge are reserved, as the coordinator reserves them.
+        let reserved = [
+            2080,
+            2081,
+            3081,
+            3082,
+            neko_domain::tun_bridge_port(neko_domain::DEFAULT_BASE_PORT),
+        ];
+        let first =
+            choose_mega_in_ports(base, &reserved, &wanted, &[], &[]).expect("the window has room");
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[&(2081, 3081)], first[&(2081, 3082)]);
+        for port in first.values() {
+            assert!(is_chain_port(base, *port), "{port} is not a chain-in port");
+            assert!(!reserved.contains(port), "{port} was reserved");
+        }
+        let remembered = first
+            .iter()
+            .map(|(key, port)| (*key, *port))
+            .collect::<Vec<_>>();
+        let again = choose_mega_in_ports(base, &reserved, &wanted, &remembered, &[])
+            .expect("a remembered answer is reused");
+        assert_eq!(again, first);
+    }
+
+    /// A port a live AUX already binds is valid to reuse but not to hand to a *new* child: the probe
+    /// would say "busy" and the port would be skipped. This is what makes the move of one child to a
+    /// new parent not collide with the listener the old config still holds.
+    #[test]
+    fn an_owned_port_is_reusable_but_a_reserved_one_is_not() {
+        let base = neko_domain::DEFAULT_BASE_PORT;
+        let wanted = [(2081, 3081)];
+        let existing = [(wanted[0], 20_010)];
+        let owned = [20_010];
+        let chosen = choose_mega_in_ports(base, &[], &wanted, &existing, &owned)
+            .expect("the remembered port is reused");
+        assert_eq!(chosen[&wanted[0]], 20_010);
+
+        // The same remembered port becomes unusable when the plan now claims it.
+        let chosen = choose_mega_in_ports(base, &[20_010], &wanted, &existing, &owned)
+            .expect("another port is chosen");
+        assert_ne!(chosen[&wanted[0]], 20_010);
+    }
+
+    /// The whole window taken is a refusal that names the window, not a silent low port.
+    #[test]
+    fn a_full_window_refuses_the_third_level_entry() {
+        let base = neko_domain::DEFAULT_BASE_PORT;
+        let reserved = (CHAIN_PORT_FIRST..=CHAIN_PORT_LAST).collect::<Vec<_>>();
+        let error = choose_mega_in_ports(base, &reserved, &[(2081, 3081)], &[], &[])
+            .expect_err("no port is left");
+        assert_eq!(error.code, ErrorCode::PortBusy);
+        assert!(error.message.contains("mega-in"), "{}", error.message);
     }
 }

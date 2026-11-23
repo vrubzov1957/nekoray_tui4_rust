@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — iteration 90
+
+### The third chain level gets a process
+
+`Primary → AUX → AUXM` can now be compiled and run. There is still no key that creates a chain (that
+is iteration 91) and no screen that shows one (92), but the runtime can carry a plan that already
+names one.
+
+- **One process per chain.** `RuntimePlan.mega` holds a slot per child, each with its own listener on
+  the `base + 1000` run and its own controller. A third-level node may use a different engine from
+  its AUX, and its failure is local (`ADR-0240`).
+- **The parent AUX gains a `mega-in`.** One loopback SOCKS inbound per child, with the session
+  credentials, routed into the AUX's own outbound — the child has already entered the AUX, so it
+  must not be sent round the hop a second time. The inbound's port is in the AUX's expected
+  listeners.
+- **The internal entry port is allocated and remembered.** The coordinator chooses it from the
+  `chain-in` window, keeps it across applies and prunes it with the chain; a changing number would
+  restart the parent on every apply for no visible reason.
+- **The third level starts after the AUX and fails on its own.** A child that does not start leaves
+  the two-level chain running, is absent from `ChainSnapshot.mega`, sets `Slots.mega` to `Degraded`
+  and is named in `applied.last_error`. A TUN pointed at a channel that failed is not started
+  (`ADR-0241`).
+- **The journal can hold several chains.** `runtime_journal` is keyed by `(slot, plan_hash)` and
+  admits `mega`, so two children do not overwrite each other and an orphaned process is reaped after
+  a crash (schema 31).
+- **A sidecar-backed child is refused for now.** Its sidecar needs the hop into the parent's internal
+  port, which is control's handoff in iteration 91; dialling directly would leak the chain.
+
 ## Unreleased — iteration 89
 
 ### The plan can describe a third chain level
