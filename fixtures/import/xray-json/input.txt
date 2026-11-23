@@ -18,14 +18,9 @@
         ]
       },
       "streamSettings": {
-        "network": "ws",
+        "network": "tcp",
         "security": "reality",
-        "wsSettings": {
-          "path": "/ray",
-          "headers": {
-            "Host": "cdn.example.com"
-          }
-        },
+        "tcpSettings": {},
         "realitySettings": {
           "serverName": "xray.example.com",
           "fingerprint": "chrome",

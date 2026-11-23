@@ -90,10 +90,12 @@ mod tests {
             },
             uuid: SecretString::new("11111111-1111-4111-8111-111111111111"),
             flow: None,
+            encryption: None,
             transport: Transport::Xhttp {
                 path: "/assets/v1/sync".into(),
                 host: Some("front.example.com".into()),
                 mode: XhttpMode::PacketUp,
+                extra: None,
             },
             tls: TlsOptions {
                 mode,

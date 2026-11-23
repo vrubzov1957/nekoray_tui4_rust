@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use neko_domain::{
     ImportWarning, RuntimeCompatibility, ServerDraft, ServerSpec, SocksVersion, TlsMode, Transport,
 };
@@ -126,8 +127,18 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
             warn_compact_uuid("VLESS", v.uuid.expose(), &mut warnings);
             normalize_transport(&mut v.transport, &mut warnings);
             normalize_tls(&mut v.tls, &mut warnings)?;
+            normalize_vless_encryption(&mut v.encryption, &mut warnings);
             if let Some(flow) = v.flow.as_mut() {
                 *flow = flow.trim().to_ascii_lowercase();
+                // A provider that concatenated its channel tag twice produces
+                // `xtls-rprx-vision-udp443-udp443`; the duplicate suffix is the same flow.
+                while flow.ends_with("-udp443-udp443") {
+                    flow.truncate(flow.len() - "-udp443".len());
+                    warnings.push(warn(
+                        "repair_flow_duplicate_suffix",
+                        "removed a duplicated -udp443 suffix from the VLESS flow",
+                    ));
+                }
                 if flow.is_empty() {
                     v.flow = None;
                 } else if !matches!(
@@ -138,7 +149,7 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 }
             }
             if let Some(flow) = v.flow.as_deref() {
-                validate_vless_flow_transport(flow, &v.transport, &v.tls)?;
+                validate_vless_flow_transport(flow, &v.transport, &v.tls, v.encryption.as_deref())?;
             }
             if let Some(packet) = v.packet_encoding.clone() {
                 match packet.trim().to_ascii_lowercase().as_str() {
@@ -175,6 +186,21 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 *security = security.trim().to_ascii_lowercase();
                 if security.is_empty() {
                     v.security = None;
+                } else if !matches!(
+                    security.as_str(),
+                    "auto" | "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305"
+                ) {
+                    // `null` and `tls` are the two spellings the pinned engine refuses at config
+                    // load; providers also leak other cipher names. `auto` is the VMess default
+                    // and the only value that cannot make the outbound unusable.
+                    let original = security.clone();
+                    v.security = Some("auto".into());
+                    warnings.push(warn(
+                        "repair_vmess_security",
+                        &format!(
+                            "mapped unsupported VMess security '{original}' to auto; the pinned sing-box refuses the raw value at config load"
+                        ),
+                    ));
                 }
             }
         }
@@ -272,7 +298,13 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
             }
             if let Some(obfs) = v.obfs.as_mut() {
                 *obfs = obfs.trim().to_ascii_lowercase();
-                if obfs.is_empty() {
+                if obfs.is_empty() || obfs == "none" {
+                    if *obfs == "none" {
+                        warnings.push(warn(
+                            "repair_hysteria2_obfs_none",
+                            "dropped obfs=none; it means no obfuscation",
+                        ));
+                    }
                     v.obfs = None;
                     v.obfs_password = None;
                 } else if !matches!(obfs.as_str(), "salamander" | "gecko") {
@@ -284,6 +316,47 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 {
                     return Err("hysteria2 obfs password is empty".into());
                 }
+            }
+            normalize_server_ports("Hysteria2", &mut v.server_ports, &mut warnings)?;
+            normalize_hop_interval(&mut v.hop_interval, &mut warnings);
+        }
+        ServerSpec::Hysteria(v) => {
+            v.auth = neko_domain::SecretString::new(v.auth.expose().trim());
+            if v.tls.mode == TlsMode::Disabled {
+                v.tls.mode = TlsMode::Tls;
+                warnings.push(warn(
+                    "repair_hysteria_tls",
+                    "enabled TLS because Hysteria v1 requires TLS",
+                ));
+            }
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            if let Some(obfs) = v.obfs.as_mut() {
+                *obfs = obfs.trim().to_ascii_lowercase();
+                if obfs.is_empty() || obfs == "none" {
+                    v.obfs = None;
+                    v.obfs_password = None;
+                }
+            }
+            normalize_server_ports("Hysteria v1", &mut v.server_ports, &mut warnings)?;
+            normalize_hop_interval(&mut v.hop_interval, &mut warnings);
+        }
+        ServerSpec::Http(v) => {
+            if v.username
+                .as_ref()
+                .is_some_and(|value| has_invalid_printable_text(value.expose()))
+                || v.password
+                    .as_ref()
+                    .is_some_and(|value| has_invalid_printable_text(value.expose()))
+            {
+                return Err("HTTP proxy credentials contain invalid characters".into());
+            }
+            if v.tls.mode == TlsMode::Disabled {
+                warnings.push(warn(
+                    "warn_http_proxy_cleartext",
+                    "HTTP proxy is cleartext; there is no TLS layer to protect the connection",
+                ));
+            } else {
+                normalize_tls(&mut v.tls, &mut warnings)?;
             }
         }
         ServerSpec::Tuic(v) => {
@@ -418,10 +491,10 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 ));
             }
         }
-        // A WGx node is now importable from a `wireguard://` link as well as from WARP. The
+        // A `Wg` node is now importable from a `wireguard://` link as well as from WARP. The
         // renderer refuses an unusable account at start; saying so at import is the earlier, more
         // useful answer. The tunnel endpoint is validated above like every other endpoint.
-        ServerSpec::Wgx(v) => {
+        ServerSpec::Wg(v) => {
             if let Some(reason) = v.account.unusable_because() {
                 return Err(format!("WireGuard profile cannot be used: {reason}"));
             }
@@ -450,10 +523,13 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 .map_err(|reason| format!("AmneziaWG profile cannot be used: {reason}"))?;
         }
         // A MASQUE node is not built from a share link; it arrives through the acquire flow or the
-        // one-shot fold, and both already validate the account. `Mx` is the same node as `Mu`
-        // (`ADR-0203`) and is validated by the renderer, not here.
-        ServerSpec::Mx(_) | ServerSpec::Mu(_) => {}
+        // one-shot fold, and both already validate the account. One `Masque` kind now; the old
+        // `mx`/`mu` spellings are aliases, and the renderer validates the node (`ADR-0236`).
+        ServerSpec::Masque(_) => {}
     }
+
+    apply_transport_host_as_sni(&mut spec, &mut warnings);
+    mark_unrenderable_xray_transport(&spec, &mut compatibility, &mut warnings);
 
     Ok(MappingOutcome {
         name: normalize_name(name),
@@ -480,19 +556,197 @@ fn validate_vless_flow_transport(
     flow: &str,
     transport: &Transport,
     tls: &neko_domain::TlsOptions,
+    encryption: Option<&str>,
 ) -> Result<(), String> {
-    if !matches!(transport, Transport::Tcp) {
+    let encrypted_layer = encryption.is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && !value.eq_ignore_ascii_case("none")
+    });
+    // lx documents (and Xray implements) Vision over XHTTP when the VLESS encryption layer is set,
+    // and over raw TCP when that layer supplies the security. A flow without either is still
+    // refused: Vision looks the TLS connection up in a private registry, and a wrapper is not it.
+    let vision_transport = matches!(transport, Transport::Tcp)
+        || (encrypted_layer && matches!(transport, Transport::Xhttp { .. }));
+    if !vision_transport {
         return Err(format!(
             "VLESS flow '{flow}' requires the tcp transport, but this link uses {}",
             transport_label(transport)
         ));
     }
-    if tls.mode == TlsMode::Disabled {
+    if tls.mode == TlsMode::Disabled && !encrypted_layer {
         return Err(format!(
-            "VLESS flow '{flow}' requires TLS or REALITY, but this link has encryption disabled"
+            "VLESS flow '{flow}' requires TLS, REALITY or the VLESS encryption layer, but this link has none"
         ));
     }
     Ok(())
+}
+
+/// Store only a real VLESS encryption layer.
+///
+/// The corpus also contains `encryption=auto`, `chacha20-poly1305`, `aes-128-gcm` and `tls` — `VMess`
+/// cipher names leaked into VLESS links — and provider tags glued after `none`. None of those is a
+/// VLESS layer: the first family is junk, and the second is "no layer". Both are dropped with a
+/// warning rather than handed to lx, which would refuse the config at load.
+fn normalize_vless_encryption(encryption: &mut Option<String>, warnings: &mut Vec<ImportWarning>) {
+    let Some(value) = encryption.take() else {
+        return;
+    };
+    let value = value.trim();
+    if value.is_empty()
+        || value
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("none"))
+    {
+        if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
+            warnings.push(warn(
+                "warn_vless_encryption_noise",
+                "dropped provider text appended to VLESS encryption=none",
+            ));
+        }
+        return;
+    }
+    if value
+        .to_ascii_lowercase()
+        .starts_with("mlkem768x25519plus.")
+    {
+        *encryption = Some(value.to_owned());
+        return;
+    }
+    warnings.push(warn(
+        "warn_vless_encryption_ignored",
+        "dropped an unsupported VLESS encryption value; the link is imported as plain VLESS",
+    ));
+}
+
+/// `host` in the transport headers and `sni` in the TLS block are two spellings of the name the
+/// certificate is checked against. The corpus has 366 TLS links that name only the former.
+fn apply_transport_host_as_sni(spec: &mut ServerSpec, warnings: &mut Vec<ImportWarning>) {
+    let (tls, transport) = match spec {
+        ServerSpec::Vless(v) => (&mut v.tls, Some(&v.transport)),
+        ServerSpec::Vmess(v) => (&mut v.tls, Some(&v.transport)),
+        ServerSpec::Trojan(v) => (&mut v.tls, Some(&v.transport)),
+        _ => return,
+    };
+    if tls.mode == TlsMode::Disabled || tls.server_name.is_some() {
+        return;
+    }
+    let Some(host) = transport.and_then(transport_host) else {
+        return;
+    };
+    if host.is_empty() {
+        return;
+    }
+    tls.server_name = Some(host.to_owned());
+    warnings.push(warn(
+        "repair_tls_sni_from_host",
+        "used the transport Host header as the TLS server_name because the link had no sni",
+    ));
+}
+
+fn transport_host(transport: &Transport) -> Option<&str> {
+    match transport {
+        Transport::WebSocket { host, .. }
+        | Transport::Http { host, .. }
+        | Transport::HttpUpgrade { host, .. }
+        | Transport::Xhttp { host, .. }
+        | Transport::TcpHttpHeader { host, .. } => host.as_deref(),
+        Transport::Grpc { .. } | Transport::Tcp | Transport::Mkcp { .. } => None,
+    }
+}
+
+/// A node whose transport only Xray speaks is imported, but a no-TLS VLESS node has no engine at
+/// all: Xray refuses VLESS without TLS **or another encryption layer**, and neither sing-box build
+/// has the transport. Marking it unsupported keeps it for export and says why, instead of mapping
+/// it to a transport that cannot connect.
+fn mark_unrenderable_xray_transport(
+    spec: &ServerSpec,
+    compatibility: &mut RuntimeCompatibility,
+    warnings: &mut Vec<ImportWarning>,
+) {
+    let ServerSpec::Vless(vless) = spec else {
+        return;
+    };
+    let xray_only = matches!(
+        vless.transport,
+        Transport::TcpHttpHeader { .. } | Transport::Mkcp { .. }
+    );
+    if !xray_only || vless.tls.mode != TlsMode::Disabled || vless.encryption_layer().is_some() {
+        return;
+    }
+    *compatibility = RuntimeCompatibility::Unsupported {
+        reason_code: "xray_transport_requires_vless_security".into(),
+        message: "the transport is implemented only by Xray, and Xray refuses VLESS without TLS or the VLESS encryption layer; the profile is preserved for export but cannot run on any pinned engine".into(),
+    };
+    warnings.push(warn(
+        "unsupported_xray_transport_without_vless_security",
+        "no pinned engine can run this no-TLS VLESS node with an Xray-only transport; preserved but marked runtime-incompatible",
+    ));
+}
+
+/// Validate Hysteria's `server_ports` list and warn when a range enumerates many ports.
+fn normalize_server_ports(
+    label: &str,
+    ports: &mut [String],
+    warnings: &mut Vec<ImportWarning>,
+) -> Result<(), String> {
+    let mut total = 0u32;
+    for entry in ports.iter_mut() {
+        let Some((start, end)) = entry.split_once(':') else {
+            return Err(format!("{label} server port range is malformed: {entry}"));
+        };
+        let start: u16 = start
+            .parse()
+            .map_err(|_| format!("{label} server port start is invalid: {start}"))?;
+        let end: u16 = end
+            .parse()
+            .map_err(|_| format!("{label} server port end is invalid: {end}"))?;
+        if start == 0 || end == 0 {
+            return Err(format!("{label} server port must be greater than zero"));
+        }
+        if start > end {
+            return Err(format!(
+                "{label} server port range starts after it ends: {entry}"
+            ));
+        }
+        *entry = format!("{start}:{end}");
+        total = total.saturating_add(u32::from(end - start) + 1);
+    }
+    if total > 8_192 {
+        warnings.push(warn(
+            "warn_hysteria_wide_port_range",
+            &format!(
+                "{label} port hopping enumerates {total} ports; the outbound allocates one port per range entry"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_hop_interval(hop: &mut Option<String>, warnings: &mut Vec<ImportWarning>) {
+    let Some(value) = hop.take() else {
+        return;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    let normalized = if value.chars().all(|ch| ch.is_ascii_digit()) {
+        format!("{value}s")
+    } else {
+        value.to_ascii_lowercase()
+    };
+    if !normalized
+        .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
+        .chars()
+        .all(|ch| ch.is_ascii_digit())
+    {
+        warnings.push(warn(
+            "warn_hysteria_hop_interval",
+            "dropped an unparseable Hysteria hop interval; the engine default applies",
+        ));
+        return;
+    }
+    *hop = Some(normalized);
 }
 
 fn transport_label(transport: &Transport) -> &'static str {
@@ -503,6 +757,8 @@ fn transport_label(transport: &Transport) -> &'static str {
         Transport::Http { .. } => "http",
         Transport::HttpUpgrade { .. } => "httpupgrade",
         Transport::Xhttp { .. } => "xhttp",
+        Transport::TcpHttpHeader { .. } => "tcp-http-header",
+        Transport::Mkcp { .. } => "mkcp",
     }
 }
 
@@ -531,18 +787,20 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         ServerSpec::Vmess(v) => &mut v.endpoint,
         ServerSpec::Shadowsocks(v) => &mut v.endpoint,
         ServerSpec::Trojan(v) => &mut v.endpoint,
+        ServerSpec::Hysteria(v) => &mut v.endpoint,
         ServerSpec::Hysteria2(v) => &mut v.endpoint,
         ServerSpec::Tuic(v) => &mut v.endpoint,
         ServerSpec::Socks(v) => &mut v.endpoint,
+        ServerSpec::Http(v) => &mut v.endpoint,
         ServerSpec::Naive(v) => &mut v.endpoint,
         ServerSpec::AnyTls(v) => &mut v.endpoint,
         // The endpoint that gets trimmed and validated is the **tunnel**, because that is what
         // `ServerSpec::endpoint()` answers and what the user reads (`ADR-0113`, kept by
         // `ADR-0117`). There is no stored sidecar address to normalize: it is loopback by
         // construction, with a port chosen at start time.
-        ServerSpec::Wgx(v) => &mut v.tunnel,
+        ServerSpec::Wg(v) => &mut v.tunnel,
         ServerSpec::Awg(v) => &mut v.tunnel,
-        ServerSpec::Mx(v) | ServerSpec::Mu(v) => &mut v.tunnel,
+        ServerSpec::Masque(v) => &mut v.tunnel,
     };
     endpoint.host = endpoint
         .host
@@ -580,13 +838,39 @@ fn normalize_transport(transport: &mut neko_domain::Transport, warnings: &mut Ve
                 *host = None;
             }
         }
-        neko_domain::Transport::Xhttp { path, host, .. } => {
+        neko_domain::Transport::Xhttp {
+            path, host, extra, ..
+        } => {
             if path.trim().is_empty() {
                 *path = "/".into();
             }
             if host.as_ref().is_some_and(|v| v.trim().is_empty()) {
                 *host = None;
             }
+            *extra = extra
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|v| !v.is_empty());
+        }
+        neko_domain::Transport::TcpHttpHeader { path, host } => {
+            *path = path
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            *host = host
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|v| !v.is_empty());
+        }
+        neko_domain::Transport::Mkcp { header_type, seed } => {
+            *header_type = header_type
+                .take()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty() && v != "none");
+            *seed = seed
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|v| !v.is_empty());
         }
         neko_domain::Transport::Tcp => {}
     }
@@ -609,7 +893,15 @@ fn normalize_tls(
         if fp.is_empty() {
             tls.utls_fingerprint = None;
         } else if !known_utls_fingerprint(fp) {
-            return Err(format!("unsupported TLS fingerprint: {}", compact(fp)));
+            if let Some(canonical) = canonical_truncated_fingerprint(fp) {
+                *fp = canonical.to_owned();
+                warnings.push(warn(
+                    "repair_fingerprint_truncated",
+                    "completed a truncated TLS fingerprint to the canonical engine name",
+                ));
+            } else {
+                return Err(format!("unsupported TLS fingerprint: {}", compact(fp)));
+            }
         }
     }
     let mut seen = HashSet::new();
@@ -644,6 +936,26 @@ fn normalize_tls(
         .take()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
+    if let Some(ech) = tls.ech.as_mut() {
+        if tls.mode != TlsMode::Tls {
+            tls.ech = None;
+            warnings.push(warn(
+                "warn_ech_requires_tls",
+                "dropped ECH because it is only meaningful beside TLS",
+            ));
+        } else if let Some(value) = ech.config_list.take() {
+            let value = value.trim().to_owned();
+            if value.len() < 8 || decode_base64_value(&value).is_none() {
+                warnings.push(warn(
+                    "warn_ech_invalid",
+                    "dropped an unparseable ECHConfigList; the rest of the TLS block is kept",
+                ));
+                tls.ech = None;
+            } else {
+                ech.config_list = Some(value);
+            }
+        }
+    }
     if let Some(reality) = tls.reality.as_mut() {
         reality.public_key = reality.public_key.trim().to_owned();
         reality.short_id = reality
@@ -755,6 +1067,50 @@ fn known_utls_fingerprint(value: &str) -> bool {
             | "unsafe"
             | "randomizednoalpn"
     ) || value.starts_with("hello")
+}
+
+/// Complete a fingerprint the provider truncated (`chrome...`, `chr…`).
+///
+/// A fingerprint is an engine enum, not free text, so a unique prefix is the canonical value. The
+/// three-character floor keeps a one-letter tag from matching half the table, and a prefix that
+/// matches two names is left alone rather than guessed.
+fn canonical_truncated_fingerprint(value: &str) -> Option<&'static str> {
+    const CANONICAL: &[&str] = &[
+        "chrome",
+        "firefox",
+        "edge",
+        "safari",
+        "360",
+        "qq",
+        "ios",
+        "android",
+        "random",
+        "unsafe",
+        "randomizednoalpn",
+    ];
+    let cleaned = value.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if cleaned.len() < 3 {
+        return None;
+    }
+    if cleaned.starts_with("hel") {
+        return Some("hello");
+    }
+    let mut matches = CANONICAL
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.starts_with(cleaned));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn decode_base64_value(value: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    STANDARD
+        .decode(value)
+        .or_else(|_| STANDARD_NO_PAD.decode(value))
+        .or_else(|_| URL_SAFE.decode(value))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(value))
+        .ok()
 }
 
 fn tls_server_name_has_port(value: &str) -> bool {
@@ -1287,6 +1643,7 @@ mod tests {
             },
             uuid: neko_domain::SecretString::new("00000000-0000-0000-0000-000000000001"),
             flow: flow.map(str::to_owned),
+            encryption: None,
             transport,
             tls: neko_domain::TlsOptions {
                 mode: tls,
@@ -1317,6 +1674,7 @@ mod tests {
                 path: "/".into(),
                 host: None,
                 mode: neko_domain::XhttpMode::default(),
+                extra: None,
             },
             TlsMode::Tls,
         );
@@ -1350,7 +1708,10 @@ mod tests {
     fn a_vision_flow_also_needs_tls_or_reality_even_on_tcp() {
         let plain = vless_spec(Some("xtls-rprx-vision"), Transport::Tcp, TlsMode::Disabled);
         let error = normalize_for_sing_box("x", plain).expect_err("vision needs encryption");
-        assert!(error.contains("TLS or REALITY"), "{error}");
+        assert!(
+            error.contains("TLS, REALITY or the VLESS encryption layer"),
+            "{error}"
+        );
     }
 
     #[test]

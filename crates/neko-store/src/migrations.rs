@@ -2605,6 +2605,7 @@ mod tests {
                 },
                 uuid: SecretString::new("11111111-1111-4111-8111-111111111111"),
                 flow: flow.map(str::to_owned),
+                encryption: None,
                 transport,
                 tls: TlsOptions {
                     mode,
@@ -2648,6 +2649,7 @@ mod tests {
             path: "/".into(),
             host: None,
             mode: XhttpMode::Auto,
+            extra: None,
         };
         let cases = [
             (

@@ -3,8 +3,8 @@
 **Status:** Accepted (iteration 79).
 **Date:** 2026-11-21
 **Related:** `ADR-0209` (the engine badge), `ADR-0212`/`ADR-0213` (XHTTP moves to lx; the stored
-backend is the engine), `ADR-0198` (the compact summary row and the 100k list contract), `DB-perf`
-§"summary columns".
+backend is the engine), `ADR-0198` (the compact summary row and the 100k list contract), `ADR-0231`
+(the VLESS encryption layer is a second protection, iteration 88), `DB-perf` §"summary columns".
 
 ---
 
@@ -32,7 +32,7 @@ question. It says `false` — the row is marked — for:
 
 | shape | why it is unencrypted |
 |---|---|
-| VLESS with `TlsMode::Disabled` | VLESS has no cipher of its own; the pinned model keeps no `encryption` field, so TLS/REALITY is the only layer |
+| VLESS with `TlsMode::Disabled` and no VLESS encryption layer | VLESS has no cipher of its own; TLS/REALITY and the `mlkem768x25519plus…` layer are the only layers, and `ADR-0231` added the second one to the model |
 | SOCKS, always | the model has no TLS, and SOCKS5 username/password is cleartext authentication, not encryption |
 | VMess with `security = none`/`zero` **and** no TLS | the header is authenticated, the payload is not |
 | Shadowsocks with method `none` **and no TLS-providing plugin** | the AEAD **is** the encryption; `none` removes it |
@@ -80,6 +80,10 @@ row that cannot justify a warning does not get one; a false `!` would train user
 - The list query grows by one integer column; the 100k definition is unchanged.
 - When a new protocol arrives, `is_encrypted()` is the one match arm to extend — the store, the
   migration and the badge need no change, because they read the derived bit.
+- **Widened by `ADR-0231` (iteration 88).** VLESS gained an encryption layer of its own
+  (`encryption=mlkem768x25519plus…`). A VLESS node with that layer is encrypted on the wire even with
+  `security=none`, so `is_encrypted()` now answers `true` for it and the `!` disappears. The
+  derived-bit design absorbed the change without a schema version: only the predicate moved.
 
 ## Alternatives considered
 

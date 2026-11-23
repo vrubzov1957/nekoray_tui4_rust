@@ -14,7 +14,7 @@ pub const PURPLE: Color = Color::Rgb(203, 166, 247);
 pub const PEACH: Color = Color::Rgb(250, 179, 135);
 pub const CYAN: Color = Color::Rgb(148, 226, 213);
 pub const MAUVE: Color = Color::Rgb(203, 166, 247);
-/// The `proto` badge colour of a `WGx`/`Mu` node (`ADR-0113`).
+/// The `proto` badge colour of a `WGx`/`MASQUEx` node (`ADR-0113`).
 ///
 /// One colour for both variants: they are the two transports of one kind of node — a Cloudflare
 /// tunnel built by a sidecar — and the badge text is what tells them apart. A second hue would be

@@ -2062,19 +2062,22 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         "vmess" => Ok(ProtocolKind::Vmess),
         "shadowsocks" => Ok(ProtocolKind::Shadowsocks),
         "trojan" => Ok(ProtocolKind::Trojan),
+        "hysteria" => Ok(ProtocolKind::Hysteria),
         "hysteria2" => Ok(ProtocolKind::Hysteria2),
         "tuic" => Ok(ProtocolKind::Tuic),
         "socks" => Ok(ProtocolKind::Socks),
+        "http" => Ok(ProtocolKind::Http),
         "naive" => Ok(ProtocolKind::Naive),
         "anytls" => Ok(ProtocolKind::AnyTls),
         // The two WARP node kinds (`ADR-0113`). They are ordinary `protocol` column values rather
         // than a WARP-private encoding, which is what lets a node of this kind be listed, searched,
         // exported and re-read by the generic catalogue path with no special case.
-        "wgx" => Ok(ProtocolKind::Wgx),
-        "mx" => Ok(ProtocolKind::Mx),
-        // The pre-iteration-74 badge. Read only; a row that carries it is never rewritten
-        // (`ADR-0203`).
-        "mu" => Ok(ProtocolKind::Mu),
+        // `wg` is the protocol; `wgx` is the pre-iteration-88 spelling of the same row and stays
+        // readable forever (`ADR-0236`).
+        "wg" | "wgx" => Ok(ProtocolKind::Wg),
+        // A MASQUE row is `masque`; `mx` and `mu` are the pre-iteration-88 spellings of the same row
+        // and stay readable forever (`ADR-0236`).
+        "masque" | "mx" | "mu" => Ok(ProtocolKind::Masque),
         // AmneziaWG, built by the `sing-box-lx` sidecar (`ADR-0209`).
         "awg" => Ok(ProtocolKind::Awg),
         other => Err(invalid_db(format!("unknown protocol {other}"))),
@@ -2107,17 +2110,18 @@ pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
         ProtocolKind::Vmess => "vmess",
         ProtocolKind::Shadowsocks => "shadowsocks",
         ProtocolKind::Trojan => "trojan",
+        ProtocolKind::Hysteria => "hysteria",
         ProtocolKind::Hysteria2 => "hysteria2",
         ProtocolKind::Tuic => "tuic",
         ProtocolKind::Socks => "socks",
+        ProtocolKind::Http => "http",
         ProtocolKind::Naive => "naive",
         ProtocolKind::AnyTls => "anytls",
         // The wire spelling of the two WARP node kinds (`ADR-0113`), lowercase like every other
         // value in this column. `protocol_from_db` is the inverse, and the pair is asserted together
         // in this module's tests so a value added to one and not the other fails a check.
-        ProtocolKind::Wgx => "wgx",
-        ProtocolKind::Mx => "mx",
-        ProtocolKind::Mu => "mu",
+        ProtocolKind::Wg => "wg",
+        ProtocolKind::Masque => "masque",
         ProtocolKind::Awg => "awg",
     }
 }
@@ -4963,6 +4967,28 @@ mod tests {
             dedupe_key: format!("socks:127.0.0.1:{port}"),
         };
         StoredServer::from_draft(ServerId::new(), group_id, 0, draft)
+    }
+
+    /// The protocol column writes the protocol's own name and reads the old spellings (`ADR-0236`):
+    /// a saved `mx`/`mu` row must still list, test and export, and a new row is written `masque`.
+    #[test]
+    fn the_warp_protocol_spellings_round_trip() {
+        for spelling in ["masque", "mx", "mu"] {
+            assert_eq!(
+                protocol_from_db(spelling).expect("legacy MASQUE spelling reads"),
+                neko_domain::ProtocolKind::Masque
+            );
+        }
+        assert_eq!(protocol_to_db(neko_domain::ProtocolKind::Masque), "masque");
+        assert_eq!(
+            protocol_from_db("wgx").expect("legacy WG spelling reads"),
+            neko_domain::ProtocolKind::Wg
+        );
+        assert_eq!(
+            protocol_from_db("wg").expect("WG reads"),
+            neko_domain::ProtocolKind::Wg
+        );
+        assert_eq!(protocol_to_db(neko_domain::ProtocolKind::Wg), "wg");
     }
 
     #[tokio::test]

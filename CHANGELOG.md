@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased — iteration 88
+
+### A mislabelled link is repaired, and every node goes to the engine that can run it
+
+- **`ss://` is an envelope, not a protocol.** 9,551 corpus links labelled `ss://` carry a complete
+  VMess JSON profile; the importer now decodes the payload (Base64 or JSON), recognises the profile
+  by its own address/id/port, and parses it as VMess. The measured recovery is 9,388 links. A
+  wrapped `ss://<profile>@host:port` takes the profile's own endpoint. `ADR-0229`.
+- **A UUID credential is VLESS with or without the query.** `ss://<uuid>@host` and
+  `vmess://<uuid>@host` lose the vanity label instead of failing as Shadowsocks, recovering the
+  ~1,404 links that named a server but not a transport. `ADR-0229`.
+- **Provider-prefixed schemes are repaired through an explicit table.** `germanyvmess://`,
+  `ar-vless://`, `hiddifyhttps://` and ~155 links with a country/channel prefix parse; `less://` is
+  `vless://`, not `ss://`. `ADR-0229`.
+- **VMess envelope defects are repaired locally.** A payload followed by a query, percent-encoded,
+  or followed by a display token now decodes at the prefix, recovering ~571 links. `ADR-0229`.
+- **Stock sing-box is the default engine.** Xray answers only for a feature stock cannot express
+  (unsafe uTLS, Vision-over-UDP443, TCP HTTP-header, mKCP); `sing-box-lx` only for XHTTP and VLESS
+  encryption. The order is one function and it is pinned by the static verifier. `ADR-0230`.
+- **VLESS `encryption=mlkem768x25519plus…` is a security layer.** It is stored, counted as
+  encrypted (no `!`), makes a Vision flow legal on raw TCP, and is rendered by lx/Xray; stock
+  sing-box refuses the field by name. `ADR-0231` (amends `ADR-0214`, `ADR-0226`).
+- **ECH reaches the engine.** The raw `ECHConfigList` (or `ech=true` without one) is stored and
+  rendered as a PEM block for sing-box/lx and Base64 for Xray; a non-TLS `ech` is dropped with a
+  warning. `ADR-0232`.
+- **Xray's TCP HTTP-header and mKCP are typed transports.** They are no longer silently mapped to
+  HTTP/2 or raw TCP: Xray renders them, both sing-box builds fail closed, and the no-TLS VLESS
+  subset is imported as runtime-incompatible with a reason. `ADR-0233`.
+- **Hysteria port hopping is preserved.** `mport=a-b,port` becomes `server_ports` (`a:b`,
+  `port:port`) plus `hop_interval`; a range over 8,192 ports is warned about, not refused.
+  `ADR-0234`.
+- **Hysteria v1 and HTTP(S) proxy are node kinds.** Both are built by stock sing-box; a cleartext
+  `http://` proxy wears `!`, an `https://` proxy does not. `ADR-0235`.
+- **`XHTTP extra` reaches lx's flat fields.** Known keys are mapped to lx's snake_case names with
+  the string/integer coercions its schema requires; unknown keys are dropped so the documented
+  defaults stand. `ADR-0212`, `ADR-0233`.
+- **The WARP variants are `Wg` and `Masque`, not `Wgx`/`Mx`/`Mu`.** `WG` and `MASQUE` are the
+  protocols; `x` is the engine suffix the badge composes, so the rows read `WGx` and `MASQUEx`.
+  `Mx` and `Mu` were two spellings of one MASQUE-through-Xray kind and are now aliases. Stored rows
+  and snapshots that say `wgx`, `mx` or `mu` still read, and new writes say `wg`/`masque`; no row is
+  lost or rejected. `ADR-0236`.
+
+> **Re-import required:** `encryption`, `ech`, `mport`/`server_ports` and XHTTP `extra` are new model
+> fields. Rows imported before this iteration do not have them until their subscription is
+> refreshed; until then they behave as they did before.
+
 ## Unreleased — iteration 87
 
 ### The group list moves the cursor before it scrolls, and a tester shows its progress

@@ -601,7 +601,7 @@ mod tests {
             SkipReason::StrategyGone,
             SkipReason::ContainerMissing,
             SkipReason::Unsupported {
-                protocol_hint: "Mu".into(),
+                protocol_hint: "MASQUE".into(),
             },
             SkipReason::ChainNotRestored,
             SkipReason::ChainTunDisabled,

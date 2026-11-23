@@ -401,6 +401,8 @@ const PROXY_SCHEMES: &[&str] = &[
     "hy2://",
     "hysteria2://",
     "hysteria://",
+    "http://",
+    "https://",
     // WireGuard is intentionally detected and surfaced as unsupported instead of being silently
     // dropped. It is not an MVP ServerSpec/runtime protocol (handbook §14.3).
     "wireguard://",
@@ -582,7 +584,7 @@ mod tests {
     }
 
     /// A `.conf` is a file the smart importer understands as well as JSON or a URI list. The preview
-    /// names the format, produces one `Wgx` draft and keeps the parser's warnings.
+    /// names the format, produces one `Wg` draft and keeps the parser's warnings.
     #[test]
     fn an_amneziawg_conf_previews_as_one_wgx_node() {
         let conf = "\
@@ -609,7 +611,7 @@ Endpoint = 198.51.100.7:51820
         assert_eq!(preview.detected_format, ImportFormat::AmneziaWg);
         assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
         let draft = &preview.servers[0];
-        assert!(matches!(draft.spec, neko_domain::ServerSpec::Wgx(_)));
+        assert!(matches!(draft.spec, neko_domain::ServerSpec::Wg(_)));
         assert_eq!(
             draft.spec.endpoint().port,
             51820,
@@ -619,7 +621,7 @@ Endpoint = 198.51.100.7:51820
 
     /// A `.conf` whose `S` is non-zero is `AmneziaWG`, not a `WireGuard` node with junk. It imports as
     /// an `Awg` draft with the field preserved — refusing it, or silently de-obfuscating it into a
-    /// `Wgx`, would be a tunnel that looks configured and never completes a handshake (`ADR-0209`).
+    /// `Wg`, would be a tunnel that looks configured and never completes a handshake (`ADR-0209`).
     #[test]
     fn an_awg_server_conf_previews_as_an_awg_node_with_its_obfuscation() {
         let conf = "\
@@ -733,7 +735,7 @@ Endpoint = 198.51.100.9:37330
         );
     }
 
-    /// The same container shape with **vanilla** `WireGuard` (`S = 0`, `H = 1..4`) is a `Wgx` on
+    /// The same container shape with **vanilla** `WireGuard` (`S = 0`, `H = 1..4`) is a `Wg` on
     /// Xray, not an AWG node on lx: the two exports differ by their fields, not by their extension.
     #[test]
     fn a_vpn_export_with_a_vanilla_wireguard_last_config_previews_as_wgx() {
@@ -764,7 +766,7 @@ Endpoint = 198.51.100.7:51820
         let preview = preview_text(&text, source(), SourceLimits::default()).expect("preview");
         assert_eq!(preview.servers.len(), 1, "{:?}", preview.invalid);
         let draft = &preview.servers[0];
-        assert!(matches!(draft.spec, neko_domain::ServerSpec::Wgx(_)));
+        assert!(matches!(draft.spec, neko_domain::ServerSpec::Wg(_)));
         assert_ne!(
             draft.spec.required_backend(),
             neko_domain::RequiredBackend::SingBoxLx
@@ -901,8 +903,8 @@ Endpoint = 198.51.100.7:51820
 
     #[test]
     fn malformed_wireguard_is_reported_instead_of_silently_ignored() {
-        // WireGuard is imported as `WGx` now, so the refusal is about the missing device material,
-        // not about the scheme.
+        // WireGuard is imported as `Wg` now (badge `WGx`), so the refusal is about the missing device
+        // material, not about the scheme.
         let preview = preview_text(
             "wireguard://example.invalid/config",
             source(),
@@ -1019,6 +1021,7 @@ Endpoint = 198.51.100.7:51820
                 path: "/SecondPart".into(),
                 host: None,
                 mode: neko_domain::XhttpMode::Auto,
+                extra: None,
             }
         );
         assert_eq!(

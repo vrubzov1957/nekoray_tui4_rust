@@ -939,7 +939,7 @@ fn pinned_port(base: u16, slot: Option<u16>) -> Option<u16> {
     slot.and_then(|slot| ports::aux_port(base, slot))
 }
 
-/// The protocol of a member, spelled for a skip message; `Mu`/`Xray` blocks carry no protocol of
+/// The protocol of a member, spelled for a skip message; `MASQUEx`/`Xray` blocks carry no protocol of
 /// their own, so the fact is looked up and a bare block name is the fallback.
 fn protocol_hint(facts: &RestoreFacts, server_id: ServerId, block: ChainBlock) -> String {
     let fallback = || match block {
@@ -1758,7 +1758,7 @@ mod tests {
                     name_hint: "u".into(),
                     group_hint: "g".into(),
                     reason: SkipReason::Unsupported {
-                        protocol_hint: "Mu".into(),
+                        protocol_hint: "MASQUE".into(),
                     },
                 },
             ],

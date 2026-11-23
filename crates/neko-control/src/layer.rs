@@ -57,7 +57,7 @@ use tokio_util::sync::CancellationToken;
 /// same chain-support table `chain_preflight` uses, and a session that is rebuilt from scratch
 /// (port, password, generation) rather than trusted from the layer. What the opening does **not**
 /// claim is live verification: the `S-R12` spike (a chain of real nodes, end to end) is still owed,
-/// and a `Reality`/`Mu` member does not lean on the gate at all — the chain-support table skips it
+/// and a `Reality`/`MASQUEx` member does not lean on the gate at all — the chain-support table skips it
 /// with a named reason.
 ///
 /// **TUN-with-chain stays closed** until the `S-TUN` spike: a chain layer with `tun: true` restores

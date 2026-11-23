@@ -1,10 +1,10 @@
 use crate::normalize::{finish_draft, normalize_name};
 use base64::{Engine as _, engine::general_purpose};
 use neko_domain::{
-    AnyTlsSpec, DEFAULT_WG_MTU, Endpoint, Hysteria2Spec, ImportFormat, ImportWarning, NaiveSpec,
-    RealityOptions, SecretString, ServerDraft, ServerSpec, ShadowsocksSpec, SocksSpec,
-    SocksVersion, SourceMeta, TlsMode, TlsOptions, Transport, TrojanSpec, TuicSpec, VlessSpec,
-    VmessSpec, WarpDecoy, WgAccount, WgWarpSpec, XhttpMode,
+    AnyTlsSpec, DEFAULT_WG_MTU, EchConfig, Endpoint, HttpProxySpec, Hysteria2Spec, HysteriaSpec,
+    ImportFormat, ImportWarning, NaiveSpec, RealityOptions, SecretString, ServerDraft, ServerSpec,
+    ShadowsocksSpec, SocksSpec, SocksVersion, SourceMeta, TlsMode, TlsOptions, Transport,
+    TrojanSpec, TuicSpec, VlessSpec, VmessSpec, WarpDecoy, WgAccount, WgWarpSpec, XhttpMode,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -67,7 +67,6 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     let (prepared, opaque_vless) = prepare_opaque_base64_vless(&percent_safe)?;
     let (prepared, repaired_credentials) = prepare_hierarchical_credentials(&prepared)?;
     let lower = prepared.to_ascii_lowercase();
-    let mut repaired_xray_tcp_http = false;
     let mut repaired_xtls = false;
     let mut ignored_final_mask = false;
 
@@ -79,7 +78,6 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
         let url = Url::parse(&prepared).map_err(|e| invalid_uri_message(&prepared, e))?;
         let scheme = url.scheme().to_ascii_lowercase();
         let query = query(&url);
-        repaired_xray_tcp_http = xray_tcp_http_header(&query);
         repaired_xtls = lookup(&query, &["security"])
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("xtls"));
         ignored_final_mask =
@@ -90,17 +88,15 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
             "trojan" => ServerSpec::Trojan(parse_trojan(&url, source)?),
             "hy2" | "hysteria2" => ServerSpec::Hysteria2(parse_hysteria2(&url, source)?),
             // Hysteria v1 and Hysteria2 are different wire protocols with different share-link
-            // fields. Mapping `hysteria://` onto the Hysteria2 parser would produce a config that
-            // looks imported and then cannot connect.
-            "hysteria" => {
-                return Err(
-                    "Hysteria v1 (hysteria://) is not implemented; only Hysteria2 (hysteria2://) is supported".into(),
-                );
-            }
+            // fields. Both are implemented: stock sing-box builds v1 as `type: "hysteria"`.
+            "hysteria" => ServerSpec::Hysteria(parse_hysteria(&url, source)?),
             "tuic" => ServerSpec::Tuic(parse_tuic(&url, source)?),
             "socks" | "socks5" | "socks4" | "socks4a" => {
                 ServerSpec::Socks(parse_socks(&url, source)?)
             }
+            // A forward proxy, not a web page: the parser requires an explicit port, and the
+            // detector only treats `http(s)://` as a proxy when that port is present.
+            "http" | "https" => ServerSpec::Http(parse_http_proxy(&url, source)?),
             // NaiveProxy spells its two transports in the scheme. `naive://` is accepted as the
             // HTTP/2 form because clients in the wild emit it, but the canonical export uses the
             // explicit `naive+https://`.
@@ -111,7 +107,7 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
             "juicity" => return Err(unsupported_protocol_message("Juicity", "juicity")),
             "ssr" => return Err(unsupported_protocol_message("ShadowsocksR", "ssr")),
             "tg" => return Err(unsupported_protocol_message("Telegram MTProto", "tg")),
-            "wireguard" => ServerSpec::Wgx(parse_wireguard(&url, source)?),
+            "wireguard" => ServerSpec::Wg(parse_wireguard(&url, source)?),
             _ => return Err(format!("unsupported URI scheme: {scheme}")),
         };
         finish(&name, spec)?
@@ -151,12 +147,6 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
         parsed.warnings.push(repair_warning(
             "repair_uri_credentials",
             "escaped non-standard URI credentials before parsing",
-        ));
-    }
-    if repaired_xray_tcp_http {
-        parsed.warnings.push(repair_warning(
-            "repair_xray_tcp_http",
-            "mapped Xray TCP HTTP-header transport to sing-box HTTP transport",
         ));
     }
     if repaired_xtls {
@@ -214,40 +204,140 @@ fn decode_html_entities(value: &str) -> (String, bool) {
     (out, changed)
 }
 
-/// Some aggregators relabel a VLESS share link as `ss://` or `vmess://`. The credential slot and
-/// the query are still unmistakably VLESS, so recover the link instead of failing on a base64
-/// decode of a UUID. The check is deliberately narrow: a UUID credential *and* an Xray-style query
-/// must both be present, which no genuine Shadowsocks or `VMess` link can satisfy.
+/// Some aggregators relabel a VLESS share link as `ss://` or `vmess://`, or glue a country/channel
+/// tag onto the scheme (`germanyvmess://`, `ar-vless://`). The credential slot and the query are
+/// still unmistakably VLESS, so recover the link instead of failing on a base64 decode of a UUID.
+///
+/// # Why the prefix repair is a table and not a suffix match
+///
+/// A blind suffix match turns the truncated `less://` into Shadowsocks (`…ss`). The base list is
+/// explicit, names the one observed truncation, and requires a non-empty provider prefix made only
+/// of scheme-safe characters. Anything it does not recognise stays untouched and is refused by its
+/// own name later.
 fn repair_mislabeled_scheme(value: &str) -> (String, bool) {
     let Some(scheme_end) = value.find("://") else {
         return (value.to_owned(), false);
     };
     let scheme = value[..scheme_end].trim().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "ss" | "vmess") {
-        return (value.to_owned(), false);
+    let mut repaired = value.to_owned();
+    let mut changed = false;
+
+    if let Some(canonical) = prefixed_scheme(&scheme) {
+        repaired = format!("{canonical}://{}", &value[scheme_end + 3..]);
+        changed = true;
     }
-    let body = &value[scheme_end + 3..];
-    let without_fragment = body.split_once('#').map_or(body, |(head, _)| head);
-    let Some((authority, query_text)) = without_fragment.split_once('?') else {
-        return (value.to_owned(), false);
+
+    let Some(scheme_end) = repaired.find("://") else {
+        return (repaired, changed);
     };
+    let current = repaired[..scheme_end].trim().to_ascii_lowercase();
+    if !matches!(current.as_str(), "ss" | "vmess") {
+        return (repaired, changed);
+    }
+    let body = &repaired[scheme_end + 3..];
+    let without_fragment = body.split_once('#').map_or(body, |(head, _)| head);
+    let (authority, query_text) = without_fragment
+        .split_once('?')
+        .map_or((without_fragment, None), |(head, query)| {
+            (head, Some(query))
+        });
     let Some((userinfo, _)) = authority.rsplit_once('@') else {
-        return (value.to_owned(), false);
+        return (repaired, changed);
     };
     if uuid::Uuid::parse_str(percent_decode(userinfo).trim()).is_err() {
-        return (value.to_owned(), false);
+        return (repaired, changed);
     }
-    let mut has_transport = false;
-    let mut has_security = false;
-    for (key, _) in url::form_urlencoded::parse(query_text.as_bytes()) {
-        let key = key.to_ascii_lowercase();
-        has_transport |= key == "type";
-        has_security |= key == "security" || key == "encryption";
-    }
-    if !has_transport || !has_security {
-        return (value.to_owned(), false);
+    // A UUID credential is not a Shadowsocks `method:password` pair and is not a VMess Base64
+    // payload. The full Xray query is strong evidence but not required: 1,404 corpus links lost it
+    // and still name a VLESS server.
+    if let Some(query_text) = query_text {
+        let has_transport = url::form_urlencoded::parse(query_text.as_bytes())
+            .any(|(key, _)| key.eq_ignore_ascii_case("type"));
+        let has_security = url::form_urlencoded::parse(query_text.as_bytes()).any(|(key, _)| {
+            key.eq_ignore_ascii_case("security") || key.eq_ignore_ascii_case("encryption")
+        });
+        // A `?` that carries neither field is still a VLESS-shaped authority; only a `?` that
+        // clearly belongs to a Shadowsocks plugin (`?plugin=`) is not.
+        let looks_like_ss_plugin = url::form_urlencoded::parse(query_text.as_bytes())
+            .any(|(key, _)| key.eq_ignore_ascii_case("plugin"));
+        if looks_like_ss_plugin && !(has_transport || has_security) {
+            return (repaired, changed);
+        }
     }
     (format!("vless://{body}"), true)
+}
+
+fn prefixed_scheme(scheme: &str) -> Option<&'static str> {
+    // Longest base first: `socks5` must win over `socks`, and `hysteria2` over `hysteria`.
+    const BASES: &[&str] = &[
+        "hysteria2",
+        "hysteria",
+        "wireguard",
+        "httpupgrade",
+        "anytls",
+        "vmess",
+        "vless",
+        "trojan",
+        "naive",
+        "socks5",
+        "socks4",
+        "socks",
+        "ssr",
+        "https",
+        "http",
+        "hy2",
+        "tuic",
+        "ss",
+    ];
+    if scheme == "less" {
+        return Some("vless");
+    }
+    // A canonical scheme must never be treated as another scheme plus a prefix: `hysteria2` ends in
+    // `hysteria` and `socks5` ends in `socks`.
+    if matches!(
+        scheme,
+        "vless"
+            | "vmess"
+            | "ss"
+            | "ssr"
+            | "trojan"
+            | "hysteria"
+            | "hysteria2"
+            | "hy2"
+            | "tuic"
+            | "socks"
+            | "socks4"
+            | "socks4a"
+            | "socks5"
+            | "wireguard"
+            | "anytls"
+            | "naive"
+            | "naive+https"
+            | "naive+quic"
+            | "http"
+            | "https"
+            | "mieru"
+            | "juicity"
+            | "tg"
+    ) {
+        return None;
+    }
+    // Longest base first: `socks5` must win over `socks`, and `hysteria2` over `hysteria`.
+    for base in BASES {
+        let Some(prefix) = scheme.strip_suffix(base) else {
+            continue;
+        };
+        if prefix.is_empty() || prefix.len() > 96 {
+            continue;
+        }
+        if prefix
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '+')
+        {
+            return Some(base);
+        }
+    }
+    None
 }
 
 fn strip_uri_controls(value: &str) -> (String, bool) {
@@ -369,7 +459,16 @@ fn prepare_hierarchical_credentials(value: &str) -> Result<(String, bool), Strin
         .map_err(|_| format!("decode {scheme} userinfo: invalid UTF-8"))?;
     let encoded = if matches!(
         scheme.as_str(),
-        "tuic" | "socks" | "socks5" | "socks4" | "socks4a" | "naive" | "naive+https" | "naive+quic"
+        "tuic"
+            | "socks"
+            | "socks5"
+            | "socks4"
+            | "socks4a"
+            | "naive"
+            | "naive+https"
+            | "naive+quic"
+            | "http"
+            | "https"
     ) {
         if let Some((username, password)) = decoded.split_once(':') {
             format!(
@@ -431,6 +530,7 @@ fn parse_vless(url: &Url, source: SourceMeta) -> Result<VlessSpec, String> {
         endpoint,
         uuid: SecretString::new(user(url)?),
         flow,
+        encryption: lookup(&q, &["encryption"]).map(|value| value.trim().to_owned()),
         transport: parse_transport(&q)?,
         tls,
         packet_encoding: lookup(
@@ -479,6 +579,126 @@ fn parse_hysteria2(url: &Url, source: SourceMeta) -> Result<Hysteria2Spec, Strin
             .map(SecretString::new),
         up_mbps: lookup(&q, &["upmbps", "up", "up_mbps"]).and_then(|v| parse_rate_hint(&v)),
         down_mbps: lookup(&q, &["downmbps", "down", "down_mbps"]).and_then(|v| parse_rate_hint(&v)),
+        server_ports: lookup(&q, &["mport", "ports", "server_ports"])
+            .map(|value| parse_server_ports(&value))
+            .transpose()?
+            .unwrap_or_default(),
+        hop_interval: lookup(&q, &["hopinterval", "hop_interval", "hop-interval"]),
+        source,
+    })
+}
+
+/// Parse Hysteria's `mport` / `server_ports` list into sing-box's `start:end` entries.
+///
+/// The link says `20000-40000,46160`; sing-box says `20000:40000` and `46160:46160`. A single port
+/// is a one-port range for the same reason: the engine's array is the only shape it accepts.
+fn parse_server_ports(value: &str) -> Result<Vec<String>, String> {
+    let mut ports = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let cleansed = part.trim_matches(|ch| ch == '(' || ch == ')' || ch == '[' || ch == ']');
+        let (start, end) = cleansed
+            .split_once('-')
+            .or_else(|| cleansed.split_once(':'))
+            .unwrap_or((cleansed, cleansed));
+        let start: u16 = start
+            .trim()
+            .parse()
+            .map_err(|_| format!("Hysteria server port is invalid: {part}"))?;
+        let end: u16 = end
+            .trim()
+            .parse()
+            .map_err(|_| format!("Hysteria server port is invalid: {part}"))?;
+        if start == 0 || end == 0 {
+            return Err("Hysteria server port must be greater than zero".into());
+        }
+        if start > end {
+            return Err(format!("Hysteria server port range is reversed: {part}"));
+        }
+        ports.push(format!("{start}:{end}"));
+    }
+    Ok(ports)
+}
+
+/// A Hysteria v1 share link.
+///
+/// The link has no userinfo: the credential is `auth`, the TLS name is `peer`/`sni`, the rate hints
+/// are `upmbps`/`downmbps`, and the obfuscation is `obfs=xplus` plus `obfsParam`. Stock sing-box's
+/// outbound is `type: "hysteria"`; `auth_str` is the credential and `obfs` is the **password**.
+fn parse_hysteria(url: &Url, source: SourceMeta) -> Result<HysteriaSpec, String> {
+    let q = query(url);
+    let mut tls = parse_tls(&q);
+    if tls.mode == TlsMode::Disabled {
+        tls.mode = TlsMode::Tls;
+    }
+    // Hysteria v1 names the certificate in `peer`, not in the generic `sni` key.
+    if tls.server_name.is_none() {
+        tls.server_name = lookup(&q, &["peer", "sni"]);
+    }
+    if tls.alpn.is_empty() {
+        tls.alpn = lookup(&q, &["alpn"]).map_or_else(Vec::new, |value| {
+            value.split(',').map(str::to_owned).collect()
+        });
+    }
+    let auth = lookup(&q, &["auth", "auth_str", "auth-str", "password"]).unwrap_or_default();
+    let obfs = lookup(&q, &["obfs"]).filter(|value| !value.trim().eq_ignore_ascii_case("none"));
+    let obfs_password =
+        lookup(&q, &["obfsParam", "obfs-param", "obfs_param"]).map(SecretString::new);
+    Ok(HysteriaSpec {
+        endpoint: endpoint_with_default(url, 443)?,
+        auth: SecretString::new(auth),
+        tls,
+        obfs,
+        obfs_password,
+        up_mbps: lookup(&q, &["upmbps", "up", "up_mbps"]).and_then(|v| parse_rate_hint(&v)),
+        down_mbps: lookup(&q, &["downmbps", "down", "down_mbps"]).and_then(|v| parse_rate_hint(&v)),
+        server_ports: lookup(&q, &["mport", "ports", "server_ports"])
+            .map(|value| parse_server_ports(&value))
+            .transpose()?
+            .unwrap_or_default(),
+        hop_interval: lookup(&q, &["hopinterval", "hop_interval", "hop-interval"]),
+        source,
+    })
+}
+
+/// A plain HTTP/HTTPS forward proxy.
+///
+/// The detector only sends `http(s)://` here when an explicit port is present, so an ordinary web
+/// URL in a mixed paste is not mistaken for a node. `https://` is a TLS proxy and `http://` is
+/// cleartext.
+fn parse_http_proxy(url: &Url, source: SourceMeta) -> Result<HttpProxySpec, String> {
+    if url.port().is_none() {
+        return Err("HTTP proxy URI has no explicit port; a web URL is not a proxy node".into());
+    }
+    let q = query(url);
+    let mut tls = parse_tls(&q);
+    if url.scheme().eq_ignore_ascii_case("https") {
+        tls.mode = TlsMode::Tls;
+    } else if tls.mode != TlsMode::Disabled {
+        // `http://` with `security=tls` is contradictory; the scheme is the transport the engine
+        // dials, so the scheme wins.
+        tls.mode = TlsMode::Disabled;
+    }
+    let username = {
+        let value = percent_decode(url.username());
+        (!value.is_empty()).then(|| SecretString::new(value))
+    };
+    let password = url.password().map(percent_decode).map(SecretString::new);
+    Ok(HttpProxySpec {
+        endpoint: endpoint_with_default(
+            url,
+            if tls.mode == TlsMode::Disabled {
+                80
+            } else {
+                443
+            },
+        )?,
+        username,
+        password,
+        tls,
         source,
     })
 }
@@ -528,18 +748,19 @@ pub(crate) fn unsupported_protocol_message(name: &str, scheme: &str) -> String {
 }
 
 /// `WireGuard` is different from Mieru or Juicity: the pinned engines **do** implement it, and this
-/// product already runs it through the Xray sidecar as the `WGx` node kind (`ADR-0117`). The URI is
-/// therefore imported as `WGx`, not refused. This message is kept for the structured importers that
-/// see a `WireGuard` *outbound* in a sing-box config, which the pinned sing-box does not accept.
+/// product already runs it through the Xray sidecar as the `Wg` node kind, whose badge is `WGx`
+/// (`ADR-0117`, `ADR-0236`). The URI is therefore imported as `Wg`, not refused. This message is kept
+/// for the structured importers that see a `WireGuard` *outbound* in a sing-box config, which the
+/// pinned sing-box does not accept.
 pub(crate) fn unsupported_wireguard_message() -> String {
-    "WireGuard (wireguard://) is imported through the Xray sidecar as a WGx node; a sing-box `wireguard` *outbound* is not supported because the pinned sing-box exposes WireGuard as an endpoint, not an outbound".into()
+    "WireGuard (wireguard://) is imported through the Xray sidecar as a WG node; a sing-box `wireguard` *outbound* is not supported because the pinned sing-box exposes WireGuard as an endpoint, not an outbound".into()
 }
 
-/// Parse a `wireguard://` share link into the existing `WGx` node kind.
+/// Parse a `wireguard://` share link into the existing `Wg` node kind.
 ///
 /// The shape is the one clients emit:
 /// `wireguard://<private-key>@<host>:<port>?publickey=...&address=...&mtu=...&reserved=...`.
-/// Xray's `wireguard` outbound (which the `WGx` sidecar already renders) accepts exactly these
+/// Xray's `wireguard` outbound (which the `Wg` sidecar already renders) accepts exactly these
 /// fields, so an imported node can live in any group, not only the WARP one.
 fn parse_wireguard(url: &Url, source: SourceMeta) -> Result<WgWarpSpec, String> {
     let q = query(url);
@@ -827,6 +1048,33 @@ fn parse_ss(input: &str, source: SourceMeta) -> Result<ParsedDraft, String> {
         .into_owned()
         .collect::<HashMap<_, _>>();
 
+    // An `ss://` envelope whose payload is a complete VMess JSON profile is a relabelled VMess
+    // link, not Shadowsocks. In the corpus the profile is Base64; a raw, percent-encoded JSON body
+    // shows up too. A payload with `@` is a wrapped credentials@endpoint shape and belongs to the
+    // branch below; the check itself is structural (address, id and port), not a guess.
+    if !authority.contains('@') {
+        let text = percent_decode(authority);
+        let profile = decode_vmess_profile(&text).or_else(|| {
+            decode_base64(&text).ok().and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .ok()
+                    .and_then(|decoded| decode_vmess_profile(&decoded))
+            })
+        });
+        if let Some(mut value) = profile {
+            give_profile_the_fragment_name(&mut value, fragment);
+            let mut draft = parse_vmess_object(&value, source)?;
+            draft.warnings.insert(
+                0,
+                repair_warning(
+                    "repair_ss_vmess_payload",
+                    "an ss:// envelope carried a complete VMess JSON profile; parsed it as VMess",
+                ),
+            );
+            return Ok(draft);
+        }
+    }
+
     let (userinfo, hostport) = if let Some((left, right)) = authority.rsplit_once('@') {
         (decode_b64_or_plain(left)?, right.to_string())
     } else {
@@ -836,11 +1084,30 @@ fn parse_ss(input: &str, source: SourceMeta) -> Result<ParsedDraft, String> {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .ok_or("Shadowsocks URI is missing endpoint")?
     };
+    // The same relabel can put the Base64 profile in the credential slot and a redundant endpoint
+    // after it (`ss://<base64-json>@host:port`). The profile's own address wins; the endpoint slot
+    // is what the producer wrapped around it.
+    if let Some(mut value) = decode_vmess_profile(&userinfo) {
+        give_profile_the_fragment_name(&mut value, fragment);
+        let mut draft = parse_vmess_object(&value, source)?;
+        draft.warnings.insert(
+            0,
+            repair_warning(
+                "repair_ss_vmess_payload",
+                "an ss:// envelope carried a complete VMess JSON profile; parsed it as VMess",
+            ),
+        );
+        return Ok(draft);
+    }
     let (method, password) = userinfo
         .split_once(':')
         .ok_or("Shadowsocks credentials must be method:password")?;
     let endpoint = parse_host_port(&hostport, None)?;
-    let plugin_value = q.get("plugin").cloned();
+    let plugin_value = q
+        .get("plugin")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+        .map(str::to_owned);
     let (plugin, plugin_opts) = plugin_value.as_deref().map_or((None, None), |value| {
         let mut parts = value.splitn(2, ';');
         (
@@ -869,8 +1136,29 @@ pub fn parse_vmess_payload(input: &str, mut source: SourceMeta) -> Result<Parsed
     let (payload, fragment) = encoded
         .split_once('#')
         .map_or((encoded, None), |(head, tail)| (head, Some(tail)));
-    let raw =
-        decode_base64(payload).map_err(|_| "VMess payload is not valid base64".to_string())?;
+    // Three envelope defects seen in the corpus, all outside the Base64 payload: a query appended
+    // to it, a percent-encoded payload, and a display token separated by a space.
+    let mut repaired = false;
+    let mut candidate = payload.trim();
+    if let Some((head, _)) = candidate.split_once('?') {
+        candidate = head.trim();
+        repaired = true;
+    }
+    if let Some(first) = candidate.split_whitespace().next()
+        && first.len() != candidate.len()
+    {
+        candidate = first;
+        repaired = true;
+    }
+    let raw = if let Ok(bytes) = decode_base64(candidate) {
+        bytes
+    } else {
+        let decoded = percent_decode(candidate);
+        let bytes =
+            decode_base64(&decoded).map_err(|_| "VMess payload is not valid base64".to_string())?;
+        repaired = true;
+        bytes
+    };
     let mut value: Value =
         serde_json::from_slice(&raw).map_err(|e| format!("invalid VMess JSON: {e}"))?;
     // The payload's own `ps`/`name` wins; the fragment is only a fallback when the JSON carries no
@@ -883,7 +1171,44 @@ pub fn parse_vmess_payload(input: &str, mut source: SourceMeta) -> Result<Parsed
             object.insert("ps".into(), Value::String(name));
         }
     }
-    parse_vmess_object(&value, source)
+    let mut parsed = parse_vmess_object(&value, source)?;
+    if repaired {
+        parsed.warnings.push(repair_warning(
+            "repair_vmess_payload_envelope",
+            "stripped a query, percent-encoding or display token from the VMess payload",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Recognise a complete `VMess` JSON profile inside an `ss://` envelope.
+///
+/// The test is structural and deliberately strict: an address, a credential and a port. A
+/// Shadowsocks `method:password` string and a Base64 credential can never satisfy it.
+fn decode_vmess_profile(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if !text.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    let has_address = object.contains_key("add") || object.contains_key("address");
+    let has_id = object.contains_key("id") || object.contains_key("uuid");
+    let has_port = object.contains_key("port");
+    (has_address && has_id && has_port).then_some(value)
+}
+
+fn give_profile_the_fragment_name(value: &mut Value, fragment: &str) {
+    if value.get("ps").is_some() || value.get("name").is_some() {
+        return;
+    }
+    let name = normalize_name(&percent_decode(fragment));
+    if name.trim().is_empty() {
+        return;
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("ps".into(), Value::String(name));
+    }
 }
 
 pub fn parse_vmess_object(value: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
@@ -962,6 +1287,7 @@ pub fn parse_vmess_object(value: &Value, source: SourceMeta) -> Result<ParsedDra
             .and_then(Value::as_str)
             .map(str::to_owned),
         reality: None,
+        ..TlsOptions::default()
     };
     if tls.mode == TlsMode::Disabled
         && (tls.server_name.is_some() || tls.utls_fingerprint.is_some() || !tls.alpn.is_empty())
@@ -1063,6 +1389,11 @@ pub fn transport_from_parts(
             path: path.unwrap_or("/").to_string(),
             host: nonempty_str(host),
             mode: XhttpMode::parse(mode).unwrap_or_default(),
+            extra: None,
+        }),
+        "kcp" => Ok(Transport::Mkcp {
+            header_type: None,
+            seed: None,
         }),
         other => Err(format!("unsupported sing-box transport: {other}")),
     }
@@ -1075,32 +1406,38 @@ fn parse_transport(q: &HashMap<String, String>) -> Result<Transport, String> {
             transport_kind_token(&lookup(q, &["headerType", "header_type"]).unwrap_or_default());
         match header_type.as_str() {
             "" | "none" => {}
+            // Xray's camouflage over raw TCP is not HTTP/2. It is its own transport, rendered by
+            // Xray; stock sing-box and lx have no equivalent (`ADR-0233`).
             "http" => {
-                return transport_from_parts(
-                    "http",
-                    lookup(q, &["path"]).as_deref(),
-                    lookup(q, &["host"]).as_deref(),
-                    None,
-                    None,
-                );
+                return Ok(Transport::TcpHttpHeader {
+                    path: lookup(q, &["path"]),
+                    host: lookup(q, &["host"]),
+                });
             }
             other => return Err(format!("unsupported Xray TCP header type: {other}")),
         }
     }
-    transport_from_parts(
+    if kind == "kcp" {
+        return Ok(Transport::Mkcp {
+            header_type: lookup(q, &["headerType", "header_type"])
+                .map(|value| transport_kind_token(&value))
+                .filter(|value| !value.is_empty() && value != "none"),
+            seed: lookup(q, &["seed"]),
+        });
+    }
+    let mut transport = transport_from_parts(
         &kind,
         lookup(q, &["path"]).as_deref(),
         lookup(q, &["host"]).as_deref(),
         lookup(q, &["serviceName", "service_name", "service-name"]).as_deref(),
         lookup(q, &["mode"]).as_deref(),
-    )
-}
-
-fn xray_tcp_http_header(q: &HashMap<String, String>) -> bool {
-    let kind = transport_kind_token(&lookup(q, &["type", "network", "net"]).unwrap_or_default());
-    matches!(kind.as_str(), "" | "tcp" | "raw" | "none")
-        && lookup(q, &["headerType", "header_type"])
-            .is_some_and(|value| transport_kind_token(&value) == "http")
+    )?;
+    // Xray's XHTTP `extra` object is richer than anything the canonical transport names, so it is
+    // kept verbatim for export and for the flat fields `sing-box-lx` does expose (`ADR-0233`).
+    if let Transport::Xhttp { extra, .. } = &mut transport {
+        *extra = lookup(q, &["extra"]).filter(|value| !value.trim().is_empty());
+    }
+    Ok(transport)
 }
 
 /// The eight fields a link or an export can say about TLS.
@@ -1127,6 +1464,10 @@ pub struct TlsFields<'a> {
     pub short_id: Option<&'a str>,
     /// `pinSHA256=` — a pinned certificate hash.
     pub pin: Option<&'a str>,
+    /// `ech=` — an `ECHConfigList`, or the literal `true` when DNS supplies it.
+    pub ech: Option<&'a str>,
+    /// `disable_sni=` — TUIC's "omit the SNI extension".
+    pub disable_sni: bool,
 }
 
 #[must_use]
@@ -1140,6 +1481,8 @@ pub fn parse_tls_fields(fields: TlsFields<'_>) -> TlsOptions {
         public_key,
         short_id,
         pin,
+        ech,
+        disable_sni,
     } = fields;
     let security = security.unwrap_or("").trim().to_ascii_lowercase();
     // The recognised off-sentinels are `none`, `false`, `0` and `""`; an unrecognised value is off
@@ -1166,7 +1509,23 @@ pub fn parse_tls_fields(fields: TlsFields<'_>) -> TlsOptions {
             public_key: public_key.unwrap_or("").trim().to_string(),
             short_id: nonempty_str(short_id),
         }),
+        ech: ech.and_then(parse_ech),
+        disable_sni,
     }
+}
+
+/// `ech=true` enables ECH with no list; anything else is a Base64 `ECHConfigList`.
+fn parse_ech(value: &str) -> Option<EchConfig> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if matches!(value.to_ascii_lowercase().as_str(), "true" | "1") {
+        return Some(EchConfig { config_list: None });
+    }
+    Some(EchConfig {
+        config_list: Some(value.to_owned()),
+    })
 }
 
 fn tls_has_evidence(tls: &TlsOptions) -> bool {
@@ -1202,6 +1561,9 @@ fn parse_tls(q: &HashMap<String, String>) -> TlsOptions {
         public_key: lookup(q, &["pbk", "public_key", "public-key"]).as_deref(),
         short_id: lookup(q, &["sid", "short_id", "short-id"]).as_deref(),
         pin: lookup(q, &["pinSHA256", "pin_sha256"]).as_deref(),
+        ech: lookup(q, &["ech"]).as_deref(),
+        disable_sni: lookup(q, &["disable_sni", "disable-sni", "disableSni"])
+            .is_some_and(|v| boolish(&v)),
     })
 }
 
@@ -1436,6 +1798,7 @@ mod tests {
                 path: "/assets/v1/sync".into(),
                 host: Some("cdn.example.com".into()),
                 mode: XhttpMode::PacketUp,
+                extra: None,
             }
         );
         // XHTTP cannot run on stock sing-box; since `ADR-0212` it is the `sing-box-lx` sidecar.
@@ -1443,6 +1806,22 @@ mod tests {
             parsed.draft.spec.required_backend(),
             neko_domain::RequiredBackend::SingBoxLx
         );
+    }
+
+    #[test]
+    fn xhttp_extra_is_preserved_for_export_and_the_lx_fields() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=reality&pbk=PublicKey&type=xhttp&mode=stream-up&extra=%7B%22xPaddingBytes%22%3A100%7D",
+            source(),
+        )
+        .expect("parse xhttp extra");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        let Transport::Xhttp { extra, .. } = &spec.transport else {
+            panic!("expected XHTTP");
+        };
+        assert_eq!(extra.as_deref(), Some(r#"{"xPaddingBytes":100}"#));
     }
 
     #[test]
@@ -1461,6 +1840,7 @@ mod tests {
                 path: "/".into(),
                 host: None,
                 mode: XhttpMode::Auto,
+                extra: None,
             }
         );
     }
@@ -1713,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_xray_tcp_http_header_to_http_transport() {
+    fn xray_tcp_http_header_is_a_typed_transport_not_http2() {
         let parsed = parse_uri_with_warnings(
             "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp&headerType=http&host=cdn.example.com&path=%2Fprobe&security=tls",
             source(),
@@ -1724,13 +2104,17 @@ mod tests {
         };
         assert_eq!(
             spec.transport,
-            Transport::Http {
+            Transport::TcpHttpHeader {
                 path: Some("/probe".into()),
                 host: Some("cdn.example.com".into()),
             }
         );
+        assert_eq!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::Xray
+        );
         assert!(
-            parsed
+            !parsed
                 .warnings
                 .iter()
                 .any(|warning| warning.code == "repair_xray_tcp_http")
@@ -1925,7 +2309,7 @@ mod tests {
             source(),
         )
         .expect("parse wireguard link");
-        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+        let ServerSpec::Wg(spec) = &parsed.draft.spec else {
             panic!("expected WGx");
         };
         assert_eq!(spec.tunnel.host, "162.159.195.6");
@@ -1960,7 +2344,7 @@ mod tests {
         assert!(canonical.ends_with("#wg"));
         // The canonical form is itself importable and keeps the device material.
         let again = parse_uri_with_warnings(&canonical, source()).expect("reparse canonical");
-        let ServerSpec::Wgx(again) = again.draft.spec else {
+        let ServerSpec::Wg(again) = again.draft.spec else {
             panic!("expected WGx");
         };
         assert_eq!(
@@ -1979,13 +2363,13 @@ mod tests {
             "wireguard://{key}@162.159.195.6:908?address=172.16.0.2%2F32&publickey=cHVibGlj"
         );
         let parsed = parse_uri_with_warnings(&uri, source()).expect("parse special key");
-        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+        let ServerSpec::Wg(spec) = &parsed.draft.spec else {
             panic!("expected WGx");
         };
         assert_eq!(spec.account.private_key.expose(), key);
         let canonical = parsed.draft.canonical_uri.expect("canonical");
         let again = parse_uri_with_warnings(&canonical, source()).expect("reparse canonical");
-        let ServerSpec::Wgx(again) = again.draft.spec else {
+        let ServerSpec::Wg(again) = again.draft.spec else {
             panic!("expected WGx");
         };
         assert_eq!(again.account.private_key.expose(), key);
@@ -2020,7 +2404,7 @@ mod tests {
     }
 
     #[test]
-    fn ssr_tg_and_hysteria_v1_are_refused_by_name() {
+    fn ssr_and_tg_are_refused_by_name() {
         for (uri, expected) in [
             (
                 "ssr://MTE2LjE2Mi4xMjAuNTk6NTY2OmF1dGhfYWVzMTI4X21kNTpjaGFjaGEyMC1pZXRmOnBsYWluOmJXSnNZVzVyTVhCdmNuUT0vP2dyb3VwPQ==",
@@ -2030,13 +2414,343 @@ mod tests {
                 "tg://proxy?server=example.com&port=443&secret=secret",
                 "Telegram MTProto",
             ),
-            (
-                "hysteria://example.com:443?auth=secret&peer=example.com",
-                "Hysteria v1",
-            ),
         ] {
             let error = parse_uri_with_warnings(uri, source()).expect_err("must be refused");
             assert!(error.contains(expected), "{uri}: {error}");
         }
+    }
+
+    #[test]
+    fn hysteria_v1_is_a_first_class_node() {
+        let parsed = parse_uri_with_warnings(
+            "hysteria://example.com:443?auth=secret&peer=example.com&insecure=1&upmbps=100&downmbps=100&alpn=h3&mport=6000-6100",
+            source(),
+        )
+        .expect("parse hysteria v1");
+        let ServerSpec::Hysteria(spec) = &parsed.draft.spec else {
+            panic!("expected Hysteria v1");
+        };
+        assert_eq!(spec.auth.expose(), "secret");
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("example.com"));
+        assert_eq!(spec.server_ports, vec!["6000:6100"]);
+        assert_eq!(spec.up_mbps, Some(100));
+        assert_eq!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::SingBox
+        );
+    }
+
+    fn vmess_profile(ps: &str) -> String {
+        let object = serde_json::json!({
+            "v": "2",
+            "ps": ps,
+            "add": "vmess.example.com",
+            "port": "443",
+            "id": "00000000-0000-0000-0000-000000000001",
+            "aid": "0",
+            "net": "ws",
+            "path": "/ws",
+            "host": "cdn.example.com",
+            "tls": "tls",
+            "sni": "cdn.example.com"
+        });
+        general_purpose::STANDARD.encode(serde_json::to_vec(&object).expect("json"))
+    }
+
+    #[test]
+    fn an_ss_envelope_carrying_a_vmess_profile_is_parsed_as_vmess() {
+        let payload = vmess_profile("Channel @news");
+        let parsed = parse_uri_with_warnings(&format!("ss://{payload}#NL"), source())
+            .expect("parse ss-wrapped vmess");
+        let ServerSpec::Vmess(spec) = &parsed.draft.spec else {
+            panic!("expected VMess");
+        };
+        assert_eq!(spec.endpoint.host, "vmess.example.com");
+        assert_eq!(spec.endpoint.port, 443);
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(
+            spec.transport,
+            Transport::WebSocket {
+                path: "/ws".into(),
+                host: Some("cdn.example.com".into()),
+            }
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_ss_vmess_payload")
+        );
+    }
+
+    #[test]
+    fn an_ss_envelope_carrying_a_vmess_profile_and_a_redundant_endpoint_is_still_vmess() {
+        let payload = vmess_profile("Channel @news");
+        let parsed =
+            parse_uri_with_warnings(&format!("ss://{payload}@192.0.2.1:8388#NL"), source())
+                .expect("parse wrapped vmess with endpoint");
+        let ServerSpec::Vmess(spec) = &parsed.draft.spec else {
+            panic!("expected VMess");
+        };
+        assert_eq!(spec.endpoint.host, "vmess.example.com");
+    }
+
+    #[test]
+    fn an_ss_label_with_a_uuid_credential_is_a_vless_link_even_without_a_query() {
+        let parsed = parse_uri_with_warnings(
+            "ss://33333333-3333-4333-8333-333333333333@192.0.2.12:80#SE-1893",
+            source(),
+        )
+        .expect("parse ss-labelled vless");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(spec.uuid.expose(), "33333333-3333-4333-8333-333333333333");
+        assert_eq!(spec.transport, Transport::Tcp);
+        assert_eq!(spec.tls.mode, TlsMode::Disabled);
+    }
+
+    #[test]
+    fn provider_prefixes_are_repaired_through_the_explicit_table() {
+        let payload = vmess_profile("prefixed");
+        let vmess = parse_uri_with_warnings(&format!("germanyvmess://{payload}"), source())
+            .expect("parse prefixed vmess");
+        assert!(matches!(vmess.draft.spec, ServerSpec::Vmess(_)));
+
+        let vless_link = parse_uri_with_warnings(
+            "ar-vless://33333333-3333-4333-8333-333333333333@192.0.2.12:443?security=tls&type=ws&path=%2Fws",
+            source(),
+        )
+        .expect("parse prefixed vless");
+        assert!(matches!(vless_link.draft.spec, ServerSpec::Vless(_)));
+
+        // A truncated `vless://` must not be mistaken for Shadowsocks because it ends in `ss`.
+        let truncated = parse_uri_with_warnings(
+            "less://33333333-3333-4333-8333-333333333333@192.0.2.12:443?security=tls&type=ws",
+            source(),
+        )
+        .expect("parse truncated vless");
+        assert!(matches!(truncated.draft.spec, ServerSpec::Vless(_)));
+    }
+
+    #[test]
+    fn a_vmess_payload_survives_a_query_percent_encoding_and_a_display_token() {
+        let payload = vmess_profile("envelope");
+        for input in [
+            format!("vmess://{payload}?remarks=hello"),
+            format!("vmess://{}", payload.replace('=', "%3D")),
+            format!("vmess://{payload} DisplayName"),
+        ] {
+            let parsed = parse_uri_with_warnings(&input, source()).expect("parse repaired vmess");
+            assert!(matches!(parsed.draft.spec, ServerSpec::Vmess(_)), "{input}");
+            assert!(
+                parsed
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "repair_vmess_payload_envelope"),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn vless_encryption_is_a_security_layer_and_routes_to_lx() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=none&type=tcp&encryption=mlkem768x25519plus.random.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            source(),
+        )
+        .expect("parse encrypted vless");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.encryption_layer(),
+            Some("mlkem768x25519plus.random.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        );
+        assert!(parsed.draft.spec.is_encrypted());
+        assert_eq!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::SingBoxLx
+        );
+    }
+
+    #[test]
+    fn provider_noise_after_encryption_none_is_dropped_instead_of_handed_to_lx() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&encryption=none=%2F%40channel",
+            source(),
+        )
+        .expect("parse noisy vless");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert!(spec.encryption_layer().is_none());
+        assert_eq!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::SingBox
+        );
+    }
+
+    #[test]
+    fn ech_is_preserved_and_tls_only() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&ech=AHn%2BDQB1AA==",
+            source(),
+        )
+        .expect("parse ech");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.tls
+                .ech
+                .as_ref()
+                .and_then(|ech| ech.config_list.as_deref()),
+            Some("AHn+DQB1AA==")
+        );
+
+        let reality = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=reality&pbk=PublicKey&ech=AHn%2BDQB1AA==",
+            source(),
+        )
+        .expect("parse reality ech");
+        let ServerSpec::Vless(spec) = &reality.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert!(spec.tls.ech.is_none());
+        assert!(
+            reality
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "warn_ech_requires_tls")
+        );
+    }
+
+    #[test]
+    fn hysteria2_mport_becomes_server_ports() {
+        let parsed = parse_uri_with_warnings(
+            "hysteria2://secret@example.com:443?sni=example.com&mport=9000-20000,46160&hopinterval=30s",
+            source(),
+        )
+        .expect("parse hysteria2 mport");
+        let ServerSpec::Hysteria2(spec) = &parsed.draft.spec else {
+            panic!("expected Hysteria2");
+        };
+        assert_eq!(spec.server_ports, vec!["9000:20000", "46160:46160"]);
+        assert_eq!(spec.hop_interval.as_deref(), Some("30s"));
+    }
+
+    #[test]
+    fn an_https_link_with_credentials_is_an_http_proxy() {
+        for (scheme, tls) in [("http", TlsMode::Disabled), ("https", TlsMode::Tls)] {
+            let parsed = parse_uri_with_warnings(
+                &format!("{scheme}://alice:s3cr%3At@proxy.example:8443#proxy"),
+                source(),
+            )
+            .expect("parse http proxy");
+            let ServerSpec::Http(spec) = &parsed.draft.spec else {
+                panic!("expected HTTP proxy");
+            };
+            assert_eq!(
+                spec.username.as_ref().map(SecretString::expose),
+                Some("alice")
+            );
+            assert_eq!(
+                spec.password.as_ref().map(SecretString::expose),
+                Some("s3cr:t")
+            );
+            assert_eq!(spec.tls.mode, tls);
+            assert_eq!(
+                parsed.draft.spec.is_encrypted(),
+                tls != TlsMode::Disabled,
+                "{scheme}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_web_url_without_a_port_is_not_an_http_proxy() {
+        let error = parse_uri_with_warnings("https://example.com/path", source())
+            .expect_err("a web URL is not a node");
+        assert!(error.contains("explicit port"), "{error}");
+    }
+
+    #[test]
+    fn an_xray_tcp_http_header_without_vless_security_is_marked_unrenderable() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:80?type=tcp&headerType=http&host=cdn.example.com",
+            source(),
+        )
+        .expect("the link is imported for export");
+        assert!(matches!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::Xray
+        ));
+        assert!(matches!(
+            parsed.draft.compatibility,
+            neko_domain::RuntimeCompatibility::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn mkcp_is_typed_and_routed_to_xray() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?type=kcp&headerType=srtp&seed=seed&security=tls&sni=example.com",
+            source(),
+        )
+        .expect("parse mkcp");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.transport,
+            Transport::Mkcp {
+                header_type: Some("srtp".into()),
+                seed: Some("seed".into()),
+            }
+        );
+        assert_eq!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::Xray
+        );
+    }
+
+    #[test]
+    fn a_truncated_fingerprint_and_a_duplicated_flow_suffix_are_repaired() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&fp=chr...&flow=xtls-rprx-vision-udp443-udp443",
+            source(),
+        )
+        .expect("parse repaired values");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(spec.tls.utls_fingerprint.as_deref(), Some("chrome"));
+        assert_eq!(spec.flow.as_deref(), Some("xtls-rprx-vision-udp443"));
+    }
+
+    #[test]
+    fn a_vmess_security_the_engine_refuses_is_mapped_to_auto() {
+        let payload = {
+            let object = serde_json::json!({
+                "v": "2", "ps": "x", "add": "example.com", "port": "443",
+                "id": "00000000-0000-0000-0000-000000000001", "aid": "0",
+                "net": "tcp", "scy": "null"
+            });
+            general_purpose::STANDARD.encode(serde_json::to_vec(&object).expect("json"))
+        };
+        let parsed =
+            parse_uri_with_warnings(&format!("vmess://{payload}"), source()).expect("parse vmess");
+        let ServerSpec::Vmess(spec) = &parsed.draft.spec else {
+            panic!("expected VMess");
+        };
+        assert_eq!(spec.security.as_deref(), Some("auto"));
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_vmess_security")
+        );
     }
 }

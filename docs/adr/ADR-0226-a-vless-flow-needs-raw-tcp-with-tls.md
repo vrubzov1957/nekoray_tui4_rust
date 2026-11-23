@@ -1,10 +1,11 @@
 # ADR-0226 — A VLESS `flow` is refused at import unless it is raw TCP with TLS/REALITY
 
-**Status:** Accepted (iteration 85).
+**Status:** Accepted (iteration 85). Amended by `ADR-0231` (iteration 88): a VLESS encryption layer
+is now a third valid connection for Vision.
 **Date:** 2026-11-22
 **Related:** `ADR-0023` (typed XHTTP), `ADR-0212` (XHTTP on `sing-box-lx`), `ADR-0210` (Xray for
-the features sing-box cannot express), `crates/neko-import/src/normalize.rs::
-validate_vless_flow_transport`.
+the features sing-box cannot express), `ADR-0231` (VLESS encryption is a security layer),
+`crates/neko-import/src/normalize.rs::validate_vless_flow_transport`.
 
 ---
 
@@ -38,14 +39,16 @@ neither engine can splice a cleartext TCP connection.
 normalized, a VLESS `flow` (`xtls-rprx-vision` or `xtls-rprx-vision-udp443`) must satisfy both:
 
 1. `transport == Transport::Tcp`;
-2. `tls.mode == TlsMode::Tls || tls.mode == TlsMode::Reality`.
+2. `tls.mode == TlsMode::Tls || tls.mode == TlsMode::Reality`, **or** the node carries the VLESS
+   encryption layer (`ADR-0231`).
 
 Otherwise `finish_draft` returns an error naming the actual transport, and the subscription/import
 counts the entry as skipped instead of writing a row. The error is one sentence, e.g.
 `VLESS flow 'xtls-rprx-vision' requires the tcp transport, but this link uses xhttp`.
 
-The validator runs **after** `normalize_transport` and `normalize_tls`, so a repaired transport or a
-repaired TLS mode is what it judges.
+The validator runs **after** `normalize_transport`, `normalize_tls` and
+`normalize_vless_encryption`, so a repaired transport, a repaired TLS mode or a preserved layer is
+what it judges.
 
 ## Consequences
 

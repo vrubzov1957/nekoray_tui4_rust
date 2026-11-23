@@ -21,7 +21,7 @@ enum Cmd {
         token: String,
         reply: oneshot::Sender<Result<ImportPreview, PublicError>>,
     },
-    CarriesWgx {
+    CarriesWg {
         token: String,
         reply: oneshot::Sender<Result<bool, PublicError>>,
     },
@@ -50,12 +50,12 @@ impl ImportRegistry {
                         });
                         let _ = reply.send(value);
                     }
-                    Cmd::CarriesWgx { token, reply } => {
+                    Cmd::CarriesWg { token, reply } => {
                         let value = map
                             .get(&token)
                             .map(|(_, v)| {
                                 v.servers.iter().any(|draft| {
-                                    matches!(draft.spec, neko_domain::ServerSpec::Wgx(_))
+                                    matches!(draft.spec, neko_domain::ServerSpec::Wg(_))
                                 })
                             })
                             .ok_or_else(|| {
@@ -92,7 +92,7 @@ impl ImportRegistry {
             .map_err(|_| PublicError::new(ErrorCode::Internal, "import registry stopped"))?
     }
 
-    /// Whether the preview behind `token` carries a `Wgx` draft, **without** consuming it.
+    /// Whether the preview behind `token` carries a `Wg` draft, **without** consuming it.
     ///
     /// The commit asks the destination question before it takes the token: a refusal must leave the
     /// preview usable so the user can switch groups and press Enter again, instead of being sent back
@@ -102,7 +102,7 @@ impl ImportRegistry {
     pub async fn carries_wgx(&self, token: String) -> Result<bool, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Cmd::CarriesWgx { token, reply: tx })
+            .send(Cmd::CarriesWg { token, reply: tx })
             .await
             .map_err(|_| PublicError::new(ErrorCode::Internal, "import registry stopped"))?;
         rx.await

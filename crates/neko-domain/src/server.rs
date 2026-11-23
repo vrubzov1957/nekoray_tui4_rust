@@ -12,9 +12,20 @@ pub enum ProtocolKind {
     Vmess,
     Shadowsocks,
     Trojan,
+    /// Hysteria v1 (`hysteria://`), a different wire protocol from Hysteria2.
+    ///
+    /// Stock sing-box builds it (`type: "hysteria"`); the pinned Xray has Hysteria2 only through
+    /// its `hysteria` outbound `version: 2`, and the two share no credential or obfuscation shape.
+    Hysteria,
     Hysteria2,
     Tuic,
     Socks,
+    /// A plain HTTP/HTTPS forward proxy (`http://`, `https://`), built by stock sing-box as
+    /// `type: "http"`.
+    ///
+    /// This is a proxy, not a web URL. A cleartext `http://` node has no encryption layer and wears
+    /// the `!` badge; `https://` is a TLS proxy.
+    Http,
     /// `NaiveProxy` over HTTP/2 (or HTTP/3 when `quic` is set), built by the pinned sing-box.
     ///
     /// A first-class node kind rather than a variant of Trojan or HTTP: the credential shape and
@@ -30,26 +41,26 @@ pub enum ProtocolKind {
     ///
     /// A **node kind**, not a subsystem's private state: a node of this kind can live in any group,
     /// exactly as a `Vless` one can, and the group it happens to be in is not what makes it what it
-    /// is. The label is the one the maintainer asked for — `WGx`, for `WireGuard` through the `xray`
-    /// sidecar — and it is spelled here rather than composed from a transport and a backend, because
-    /// it is a name a user reads in the `proto` column.
-    Wgx,
+    /// is. The protocol label is `WG`; the badge's `x` is the engine suffix every Xray-backed node
+    /// gets, not part of the protocol name.
+    ///
+    /// `wgx` is the pre-iteration-88 serialized spelling; it is read as an alias so a stored summary
+    /// or backup from an older build is not rejected.
+    #[serde(rename = "wg", alias = "wgx")]
+    Wg,
     /// `AmneziaWG` 2.0/3.x, built by the `sing-box-lx` sidecar (`ADR-0209`).
     ///
     /// `WireGuard` plus packet reshaping; a plain `wireguard` outbound cannot carry it. The badge is
     /// `AWGlx` — the protocol name plus the engine suffix the product uses for the lx binary.
     Awg,
-    /// Cloudflare WARP over MASQUE, rendered by the `xray` sidecar since `ADR-0203`.
+    /// Cloudflare WARP over MASQUE, rendered by the `xray` sidecar (`ADR-0203`).
     ///
-    /// New nodes are written as `Mx`. The label means "this build's MASQUE path"; the engine is not
-    /// derived from it.
-    Mx,
-    /// The **legacy** MASQUE badge written before iteration 74.
-    ///
-    /// Read, never written: an existing `servers.spec_json` says `"protocol": "mu"`, and rewriting it
-    /// would change the label under a user who did nothing. It runs through Xray like `Mx` — a
-    /// `Mu` node is not "a usque node" (`ADR-0203`).
-    Mu,
+    /// The protocol label is `MASQUE`; the badge's `x` is the engine suffix every Xray-backed node
+    /// gets, so a MASQUE row reads `MASQUEx`. Serialized as `masque`: the pre-iteration-88
+    /// spellings `mx` and `mu` are read as aliases so a stored row or backup from an older build is
+    /// not rejected (`ADR-0236`).
+    #[serde(rename = "masque", alias = "mx", alias = "mu")]
+    Masque,
 }
 
 impl fmt::Display for ProtocolKind {
@@ -59,15 +70,16 @@ impl fmt::Display for ProtocolKind {
             Self::Vmess => "VMESS",
             Self::Shadowsocks => "SS",
             Self::Trojan => "TROJAN",
+            Self::Hysteria => "HY1",
             Self::Hysteria2 => "HY2",
             Self::Tuic => "TUIC",
             Self::Socks => "SOCKS",
+            Self::Http => "HTTP",
             Self::Naive => "NAIVE",
             Self::AnyTls => "ANYTLS",
-            Self::Wgx => "WGx",
+            Self::Wg => "WG",
             Self::Awg => "AWG",
-            Self::Mx => "Mx",
-            Self::Mu => "Mu",
+            Self::Masque => "MASQUE",
         };
         f.write_str(label)
     }
@@ -194,6 +206,10 @@ impl ServerSummary {
     /// "remember the new field": it is that a hand-written copy of the mapping is a second, disagreeing
     /// answer to the same question. The mapping is stated once, here, on the type it is about.
     ///
+    /// The mark's shape was revisited in iteration 88: a leading `↠` saved three cells and was
+    /// reverted because the result cell already carries `↓`/`↑`, so it read as another dash. `[C]`
+    /// stays; `table::chain_marker` records the experiment and the requirement for a future marker.
+    ///
     /// # The tri-state, and why `None` is not `false`
     ///
     /// `measured_via_chain` is `Option<bool>` (`CD-14`, `ADR-0133`), and this is the reason: a `Running`
@@ -307,6 +323,25 @@ pub enum Transport {
         path: String,
         host: Option<String>,
         mode: XhttpMode,
+        /// The raw Xray `extra` object, preserved for export and for the `sing-box-lx` fields it
+        /// can express. `None` is the engine's documented default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra: Option<String>,
+    },
+    /// Xray's HTTP camouflage over raw TCP (`tcpSettings.header.type = http`).
+    ///
+    /// This is **not** HTTP/2: the connection is a raw TCP stream whose first bytes are an HTTP
+    /// request. Stock sing-box has no such transport and the pinned `sing-box-lx` does not either,
+    /// so the node is rendered by Xray — and Xray refuses it for VLESS without TLS or another
+    /// encryption layer.
+    TcpHttpHeader {
+        path: Option<String>,
+        host: Option<String>,
+    },
+    /// Xray's mKCP transport. Stock sing-box and `sing-box-lx` have no equivalent.
+    Mkcp {
+        header_type: Option<String>,
+        seed: Option<String>,
     },
 }
 
@@ -363,6 +398,18 @@ pub struct RealityOptions {
     pub short_id: Option<String>,
 }
 
+/// Encrypted Client Hello, as a share link or a config states it.
+///
+/// `config_list` is the raw `ECHConfigList` the link carried, still Base64. The engines spell the
+/// same bytes differently — sing-box wants an `ECH CONFIGS` PEM block, Xray wants the Base64 value —
+/// so the model keeps the bytes and the renderer chooses the envelope. `None` means the link said
+/// `ech=true`: ECH is enabled and the config is resolved through DNS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EchConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_list: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsOptions {
     pub mode: TlsMode,
@@ -372,6 +419,12 @@ pub struct TlsOptions {
     pub utls_fingerprint: Option<String>,
     pub certificate_pin_sha256: Option<String>,
     pub reality: Option<RealityOptions>,
+    /// Encrypted Client Hello. `None` is "the link said nothing".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech: Option<EchConfig>,
+    /// sing-box's `tls.disable_sni`; TUIC links carry it and Xray has no equivalent field.
+    #[serde(default)]
+    pub disable_sni: bool,
 }
 
 impl Default for TlsOptions {
@@ -384,6 +437,8 @@ impl Default for TlsOptions {
             utls_fingerprint: None,
             certificate_pin_sha256: None,
             reality: None,
+            ech: None,
+            disable_sni: false,
         }
     }
 }
@@ -411,7 +466,7 @@ pub enum ImportFormat {
     Happ,
     Amnezia,
     /// An `AmneziaWG`/`wg-quick` `.conf` file: a `[Interface]`/`[Peer]` file, recognised by its
-    /// structure rather than by a scheme. The smart importer turns it into a `Wgx` node; any peer
+    /// structure rather than by a scheme. The smart importer turns it into a `Wg` node; any peer
     /// key is accepted, and the `S`/`H` parameters are refused because the Xray `WireGuard` outbound
     /// cannot render `AmneziaWG`'s obfuscation.
     AmneziaWg,
@@ -446,6 +501,11 @@ pub struct VlessSpec {
     pub endpoint: Endpoint,
     pub uuid: SecretString,
     pub flow: Option<String>,
+    /// VLESS's own security layer (`mlkem768x25519plus…`). Separate from TLS: `security=none` with
+    /// this field set is encrypted at the VLESS layer. `None` and the literal `none` both mean "no
+    /// layer"; the importer stores only a real layer and drops junk spellings with a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<String>,
     pub transport: Transport,
     pub tls: TlsOptions,
     pub packet_encoding: Option<String>,
@@ -457,11 +517,26 @@ impl fmt::Debug for VlessSpec {
             .field("endpoint", &self.endpoint)
             .field("uuid", &self.uuid)
             .field("flow", &self.flow)
+            .field("encryption", &self.encryption)
             .field("transport", &self.transport)
             .field("tls", &self.tls)
             .field("packet_encoding", &self.packet_encoding)
             .field("source", &self.source)
             .finish()
+    }
+}
+
+impl VlessSpec {
+    /// The VLESS encryption layer, if the link carried a real one.
+    ///
+    /// `none`, an empty value and the `VMess` cipher spellings that providers leak into VLESS links
+    /// are **not** layers: the first two mean "no layer", and the last are junk the importer drops.
+    #[must_use]
+    pub fn encryption_layer(&self) -> Option<&str> {
+        self.encryption.as_deref().filter(|value| {
+            let value = value.trim();
+            !value.is_empty() && !value.eq_ignore_ascii_case("none")
+        })
     }
 }
 
@@ -661,6 +736,12 @@ pub struct Hysteria2Spec {
     pub obfs_password: Option<SecretString>,
     pub up_mbps: Option<u32>,
     pub down_mbps: Option<u32>,
+    /// Hysteria port hopping, translated from the link's `mport` to sing-box's `start:end` form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_ports: Vec<String>,
+    /// The hop interval as a duration string (for example `30s`), when the link states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_interval: Option<String>,
     pub source: SourceMeta,
 }
 impl fmt::Debug for Hysteria2Spec {
@@ -673,6 +754,74 @@ impl fmt::Debug for Hysteria2Spec {
             .field("obfs_password", &self.obfs_password)
             .field("up_mbps", &self.up_mbps)
             .field("down_mbps", &self.down_mbps)
+            .field("server_ports", &self.server_ports)
+            .field("hop_interval", &self.hop_interval)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// A Hysteria v1 node (`hysteria://`).
+///
+/// Hysteria v1 and Hysteria2 are different wire protocols. The v1 share link names its TLS peer in
+/// `peer`, its authentication in `auth`, and its QUIC profile in `protocol`; stock sing-box builds
+/// it as `type: "hysteria"`. The fields the pinned sing-box outbound cannot express (`protocol`,
+/// and the `udp` flag) are preserved only where the model has them and are warned about otherwise.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HysteriaSpec {
+    pub endpoint: Endpoint,
+    pub auth: SecretString,
+    pub tls: TlsOptions,
+    /// The link's `obfs` type (`xplus`). Held for export; the engine's `obfs` field carries the
+    /// password below.
+    pub obfs: Option<String>,
+    /// The link's `obfsParam`; this is what sing-box's Hysteria v1 `obfs` field expects.
+    pub obfs_password: Option<SecretString>,
+    pub up_mbps: Option<u32>,
+    pub down_mbps: Option<u32>,
+    /// Hysteria v1 `mport`, translated to sing-box's `start:end` form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_interval: Option<String>,
+    pub source: SourceMeta,
+}
+impl fmt::Debug for HysteriaSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HysteriaSpec")
+            .field("endpoint", &self.endpoint)
+            .field("auth", &self.auth)
+            .field("tls", &self.tls)
+            .field("obfs", &self.obfs)
+            .field("obfs_password", &self.obfs_password)
+            .field("up_mbps", &self.up_mbps)
+            .field("down_mbps", &self.down_mbps)
+            .field("server_ports", &self.server_ports)
+            .field("hop_interval", &self.hop_interval)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// A plain HTTP/HTTPS forward proxy.
+///
+/// The pinned sing-box outbound is `type: "http"`, with Basic credentials and an optional TLS
+/// block. A cleartext `http://` node has no encryption layer (`ADR-0214`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HttpProxySpec {
+    pub endpoint: Endpoint,
+    pub username: Option<SecretString>,
+    pub password: Option<SecretString>,
+    pub tls: TlsOptions,
+    pub source: SourceMeta,
+}
+impl fmt::Debug for HttpProxySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpProxySpec")
+            .field("endpoint", &self.endpoint)
+            .field("username", &self.username)
+            .field("password", &self.password)
+            .field("tls", &self.tls)
             .field("source", &self.source)
             .finish()
     }
@@ -804,9 +953,13 @@ pub enum ServerSpec {
     Vmess(VmessSpec),
     Shadowsocks(ShadowsocksSpec),
     Trojan(TrojanSpec),
+    /// A Hysteria v1 node (`ADR-0235`).
+    Hysteria(HysteriaSpec),
     Hysteria2(Hysteria2Spec),
     Tuic(TuicSpec),
     Socks(SocksSpec),
+    /// A plain HTTP/HTTPS forward proxy (`ADR-0235`).
+    Http(HttpProxySpec),
     /// A `NaiveProxy` node (`ADR-0152`).
     Naive(NaiveSpec),
     /// An `AnyTLS` node (`ADR-0153`).
@@ -814,11 +967,15 @@ pub enum ServerSpec {
     /// A Cloudflare WARP tunnel over `WireGuard` (`ADR-0117`).
     ///
     /// Two variants rather than one with a transport field, because the transport is what the user
-    /// reads in the `proto` column and what the plan's own vocabulary is keyed on: `Wgx` and `Mu`
+    /// reads in the `proto` column and what the plan's own vocabulary is keyed on: `Wg` and `Masque`
     /// are the two things a node of this kind can be, and neither is a setting of the other. The
     /// spec is **self-contained** — keys in `spec_json` like every ordinary protocol, no profile
     /// catalogue, no secrets file, no stored sidecar port (`ADR-0117`).
-    Wgx(WgWarpSpec),
+    ///
+    /// Serialized as `wg`; the pre-iteration-88 spelling `wgx` is an alias so an old `spec_json`
+    /// still reads as this node kind.
+    #[serde(rename = "wg", alias = "wgx")]
+    Wg(WgWarpSpec),
     /// An `AmneziaWG` 2.0/3.x tunnel, built by the `sing-box-lx` sidecar (`ADR-0209`).
     ///
     /// Boxed because the obfuscation block makes this the largest variant by a wide margin (the
@@ -826,12 +983,13 @@ pub enum ServerSpec {
     /// rebuild, and paying the largest node's size for every VLESS row is the cost the lint names.
     Awg(Box<AwgSpec>),
     /// A Cloudflare WARP tunnel over MASQUE rendered by Xray (`ADR-0203`).
-    Mx(MasqueWarpSpec),
-    /// A Cloudflare WARP tunnel over MASQUE written before `ADR-0203` (legacy `Mu`).
     ///
-    /// The same payload and the same engine as [`Self::Mx`]; kept so a stored `"protocol":"mu"` is
-    /// read rather than migrated, and so the badge a user has seen does not change under them.
-    Mu(MasqueWarpSpec),
+    /// Serialized as `masque`; `mx` and `mu` are the pre-iteration-88 spellings and are read as
+    /// aliases. `mu` was the usque label before `ADR-0203`; both run through the same Xray sidecar
+    /// now, so one variant is the truth and the aliases only keep old rows readable. The protocol
+    /// label is `MASQUE`, and the badge composes `MASQUEx` from it and the engine suffix.
+    #[serde(rename = "masque", alias = "mx", alias = "mu")]
+    Masque(MasqueWarpSpec),
 }
 
 impl fmt::Debug for ServerSpec {
@@ -841,14 +999,16 @@ impl fmt::Debug for ServerSpec {
             Self::Vmess(v) => v.fmt(f),
             Self::Shadowsocks(v) => v.fmt(f),
             Self::Trojan(v) => v.fmt(f),
+            Self::Hysteria(v) => v.fmt(f),
             Self::Hysteria2(v) => v.fmt(f),
             Self::Tuic(v) => v.fmt(f),
             Self::Socks(v) => v.fmt(f),
+            Self::Http(v) => v.fmt(f),
             Self::Naive(v) => v.fmt(f),
             Self::AnyTls(v) => v.fmt(f),
-            Self::Wgx(v) => v.fmt(f),
+            Self::Wg(v) => v.fmt(f),
             Self::Awg(v) => v.fmt(f),
-            Self::Mx(v) | Self::Mu(v) => v.fmt(f),
+            Self::Masque(v) => v.fmt(f),
         }
     }
 }
@@ -868,15 +1028,16 @@ impl ServerSpec {
             Self::Vmess(_) => ProtocolKind::Vmess,
             Self::Shadowsocks(_) => ProtocolKind::Shadowsocks,
             Self::Trojan(_) => ProtocolKind::Trojan,
+            Self::Hysteria(_) => ProtocolKind::Hysteria,
             Self::Hysteria2(_) => ProtocolKind::Hysteria2,
             Self::Tuic(_) => ProtocolKind::Tuic,
             Self::Socks(_) => ProtocolKind::Socks,
+            Self::Http(_) => ProtocolKind::Http,
             Self::Naive(_) => ProtocolKind::Naive,
             Self::AnyTls(_) => ProtocolKind::AnyTls,
-            Self::Wgx(_) => ProtocolKind::Wgx,
+            Self::Wg(_) => ProtocolKind::Wg,
             Self::Awg(_) => ProtocolKind::Awg,
-            Self::Mx(_) => ProtocolKind::Mx,
-            Self::Mu(_) => ProtocolKind::Mu,
+            Self::Masque(_) => ProtocolKind::Masque,
         }
     }
 
@@ -903,11 +1064,34 @@ impl ServerSpec {
             matches!(transport, Transport::Xhttp { .. })
         }
 
+        fn transport_is_xray_only(transport: &Transport) -> bool {
+            matches!(
+                transport,
+                Transport::TcpHttpHeader { .. } | Transport::Mkcp { .. }
+            )
+        }
+
+        fn transport_of(spec: &ServerSpec) -> Option<&Transport> {
+            match spec {
+                ServerSpec::Vless(v) => Some(&v.transport),
+                ServerSpec::Vmess(v) => Some(&v.transport),
+                ServerSpec::Trojan(v) => Some(&v.transport),
+                _ => None,
+            }
+        }
+
         // `AmneziaWG` is the one construct neither stock sing-box nor Xray can render (`ADR-0209`).
         // Asked before the table below because it is not a "needs an auxiliary Xray" fact: it needs a
         // different sing-box build, which is a third answer.
         if matches!(self, Self::Awg(_)) {
             return RequiredBackend::SingBoxLx;
+        }
+
+        // A transport only Xray speaks is an engine fact, not a per-protocol one. Asked before the
+        // TLS/fingerprint table because it does not matter which of the other Xray-only features is
+        // present: none of them can turn this transport into one stock sing-box or lx can start.
+        if transport_of(self).is_some_and(transport_is_xray_only) {
+            return RequiredBackend::Xray;
         }
 
         if match self {
@@ -919,53 +1103,54 @@ impl ServerSpec {
             }
             Self::Vmess(v) => tls_requires_xray(&v.tls),
             Self::Trojan(v) => tls_requires_xray(&v.tls),
-            // Keep ordinary Hysteria2 on sing-box, matching the Go reference. Xray becomes
-            // necessary for HY2 only when backend-specific canonical semantics (notably a valid
-            // FinalMask) are preserved by the domain model. Routing every HY2 node through Xray
-            // merely because Xray can speak the protocol would violate the auxiliary-fallback
+            // Keep ordinary Hysteria v1/Hysteria2 on sing-box, matching the Go reference. Xray
+            // becomes necessary for HY2 only when backend-specific canonical semantics (notably a
+            // valid FinalMask) are preserved by the domain model. Routing every HY2 node through
+            // Xray merely because Xray can speak the protocol would violate the auxiliary-fallback
             // boundary recorded in ADR-0015.
             //
-            // Tuic and Socks share that answer: the current model preserves no Xray-only feature
-            // for either, so they stay on sing-box for the same reason. NaiveProxy and AnyTLS are
-            // the same case again — both are built by the pinned sing-box (`ADR-0152`, `ADR-0153`)
-            // and the pinned Xray has neither.
+            // Tuic, Socks and the plain HTTP proxy share that answer: the current model preserves
+            // no Xray-only feature for them, so they stay on sing-box. NaiveProxy and AnyTLS are
+            // the same case again — both are built by the pinned sing-box (`ADR-0152`,
+            // `ADR-0153`) and the pinned Xray has neither.
             //
             // A WARP node is a SOCKS listener from the plan's point of view (`ADR-0117`, as
             // `ADR-0113` decided): the plan's outbound dials the sidecar on loopback, and the
             // sidecar — not `xray`'s *plan* builder — is what speaks WireGuard or MASQUE. So the
             // required backend is sing-box, and the node's own label says which sidecar it needs.
             // This is also what keeps `protocol_badge` honest without a special case: it appends
-            // `x` for the `Xray` backend only, and `WGx`/`Mu` are already complete names.
+            // `x` for the `Xray` backend only, and `WGx`/`MASQUEx` are already complete names.
             //
-            // One arm, because the answer is one answer: six different reasons above, all
-            // `sing-box`. Splitting them by reason would need a comment per arm saying "and this
-            // one is also false", which is what clippy is pointing at. Shadowsocks is here for a
-            // different reason worth naming: the `chacha20-poly1305`/`xchacha20-poly1305` spellings
-            // used to select Xray because sing-box only accepts the `-ietf-` names; they are the
-            // same AEADs, so the compiler projects the spelling instead (`ADR-0210`).
+            // One arm, because the answer is one answer: many different reasons above, all
+            // `sing-box`. Shadowsocks is here for a different reason worth naming: the
+            // `chacha20-poly1305`/`xchacha20-poly1305` spellings used to select Xray because
+            // sing-box only accepts the `-ietf-` names; they are the same AEADs, so the compiler
+            // projects the spelling instead (`ADR-0210`).
             Self::Shadowsocks(_)
+            | Self::Hysteria(_)
             | Self::Hysteria2(_)
             | Self::Tuic(_)
             | Self::Socks(_)
+            | Self::Http(_)
             | Self::Naive(_)
             | Self::AnyTls(_)
-            | Self::Wgx(_)
+            | Self::Wg(_)
             | Self::Awg(_)
-            | Self::Mx(_)
-            | Self::Mu(_) => false,
+            | Self::Masque(_) => false,
         } {
             return RequiredBackend::Xray;
+        }
+        // VLESS encryption is a security layer stock sing-box does not parse (`ADR-0231`). Xray
+        // accepts it too, but lx is the engine that already shares the stock outbound builder and
+        // is selected for XHTTP; a node with an Xray-only fingerprint or transport has already
+        // returned above. XHTTP on lx is the next rule, after this one.
+        if matches!(self, Self::Vless(v) if v.encryption_layer().is_some()) {
+            return RequiredBackend::SingBoxLx;
         }
         // XHTTP on lx, after the Xray-only features above have had their say (`ADR-0212`): a
         // `vision-udp443` or `unsafe` node keeps Xray whatever its transport, and every other XHTTP
         // node gets the engine that can actually start it.
-        let carries_xhttp = match self {
-            Self::Vless(v) => transport_is_xhttp(&v.transport),
-            Self::Vmess(v) => transport_is_xhttp(&v.transport),
-            Self::Trojan(v) => transport_is_xhttp(&v.transport),
-            _ => false,
-        };
-        if carries_xhttp {
+        if transport_of(self).is_some_and(transport_is_xhttp) {
             return RequiredBackend::SingBoxLx;
         }
         RequiredBackend::SingBox
@@ -983,13 +1168,13 @@ impl ServerSpec {
     /// ```
     ///
     /// — reproduced with `xray run -test` on a minimal outbound (`tmp/iter79/x1.json`), while the same
-    /// config on VMess validates. It is an engine property, so it holds for every transport: the
+    /// config on `VMess` validates. It is an engine property, so it holds for every transport: the
     /// no-TLS VLESS rows in the live catalogue are XHTTP, but a no-TLS `tcp`/`ws` VLESS row written by
     /// an older build would fail the same way, and this predicate catches both.
     #[must_use]
     pub fn xray_can_render(&self) -> bool {
         match self {
-            Self::Vless(v) => v.tls.mode != TlsMode::Disabled,
+            Self::Vless(v) => v.tls.mode != TlsMode::Disabled || v.encryption_layer().is_some(),
             _ => true,
         }
     }
@@ -1000,17 +1185,18 @@ impl ServerSpec {
     /// about authentication: a SOCKS username/password proves who is dialling and protects nothing.
     /// The answer is `false` (the row is marked) for:
     ///
-    /// * **VLESS without TLS/REALITY.** VLESS itself has no encryption; the pinned model keeps no
-    ///   `encryption` field, so no TLS means the payload is plain once it leaves the transport.
+    /// * **VLESS without TLS/REALITY and without a VLESS encryption layer.** VLESS itself has no
+    ///   cipher; TLS/REALITY and the `mlkem768x25519plus…` layer are the two things that protect it
+    ///   (`ADR-0231`), so neither means the payload is plain once it leaves the transport.
     /// * **SOCKS, always.** The model has no TLS layer for it, and SOCKS5 auth is cleartext.
-    /// * **VMess with `security = none`/`zero` and no TLS.** Its header is authenticated but the
+    /// * **`VMess` with `security = none`/`zero` and no TLS.** Its header is authenticated but the
     ///   payload is not encrypted, which is exactly the "no encryption at all" case.
     /// * **Shadowsocks with method `none` and no TLS.** The AEAD is the encryption; `none` removes it.
     ///   The exception is a SIP003 plugin that supplies TLS itself, such as `v2ray-plugin;tls`.
     /// * **Trojan/Hysteria2/TUIC/Naive/AnyTLS with TLS disabled.** None of them has a second cipher;
     ///   such a row is also one the engine will refuse, but the badge should not claim protection.
     ///
-    /// WireGuard/AmneziaWG (Noise), MASQUE (TLS), Shadowsocks' AEAD and VMess's default crypto are
+    /// WireGuard/AmneziaWG (Noise), MASQUE (TLS), Shadowsocks' AEAD and `VMess`'s default crypto are
     /// encrypted by construction, so they never carry the mark.
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
@@ -1018,7 +1204,7 @@ impl ServerSpec {
             tls.mode != TlsMode::Disabled
         }
         match self {
-            Self::Vless(v) => tls(&v.tls),
+            Self::Vless(v) => tls(&v.tls) || v.encryption_layer().is_some(),
             Self::Vmess(v) => {
                 let security = v
                     .security
@@ -1037,14 +1223,16 @@ impl ServerSpec {
                     || plugin_provides_tls(v.plugin.as_deref(), v.plugin_opts.as_deref())
             }
             Self::Trojan(v) => tls(&v.tls),
+            Self::Hysteria(v) => tls(&v.tls),
             Self::Hysteria2(v) => tls(&v.tls),
             Self::Tuic(v) => tls(&v.tls),
+            Self::Http(v) => tls(&v.tls),
             Self::Naive(v) => tls(&v.tls),
             Self::AnyTls(v) => tls(&v.tls),
             // A SOCKS row has no TLS layer in the model, and its auth is cleartext; a WARP tunnel is
             // Noise (WireGuard) or TLS (MASQUE) by construction.
             Self::Socks(_) => false,
-            Self::Wgx(_) | Self::Awg(_) | Self::Mx(_) | Self::Mu(_) => true,
+            Self::Wg(_) | Self::Awg(_) | Self::Masque(_) => true,
         }
     }
 
@@ -1055,14 +1243,16 @@ impl ServerSpec {
             Self::Vmess(v) => &v.source,
             Self::Shadowsocks(v) => &v.source,
             Self::Trojan(v) => &v.source,
+            Self::Hysteria(v) => &v.source,
             Self::Hysteria2(v) => &v.source,
             Self::Tuic(v) => &v.source,
             Self::Socks(v) => &v.source,
+            Self::Http(v) => &v.source,
             Self::Naive(v) => &v.source,
             Self::AnyTls(v) => &v.source,
-            Self::Wgx(v) => &v.source,
+            Self::Wg(v) => &v.source,
             Self::Awg(v) => &v.source,
-            Self::Mx(v) | Self::Mu(v) => &v.source,
+            Self::Masque(v) => &v.source,
         }
     }
 
@@ -1079,14 +1269,16 @@ impl ServerSpec {
             Self::Vmess(v) => &v.endpoint,
             Self::Shadowsocks(v) => &v.endpoint,
             Self::Trojan(v) => &v.endpoint,
+            Self::Hysteria(v) => &v.endpoint,
             Self::Hysteria2(v) => &v.endpoint,
             Self::Tuic(v) => &v.endpoint,
             Self::Socks(v) => &v.endpoint,
+            Self::Http(v) => &v.endpoint,
             Self::Naive(v) => &v.endpoint,
             Self::AnyTls(v) => &v.endpoint,
-            Self::Wgx(v) => &v.tunnel,
+            Self::Wg(v) => &v.tunnel,
             Self::Awg(v) => &v.tunnel,
-            Self::Mx(v) | Self::Mu(v) => &v.tunnel,
+            Self::Masque(v) => &v.tunnel,
         }
     }
 
@@ -1105,9 +1297,9 @@ impl ServerSpec {
     #[must_use]
     pub fn warp_tunnel(&self) -> Option<&Endpoint> {
         match self {
-            Self::Wgx(v) => Some(&v.tunnel),
+            Self::Wg(v) => Some(&v.tunnel),
             Self::Awg(v) => Some(&v.tunnel),
-            Self::Mx(v) | Self::Mu(v) => Some(&v.tunnel),
+            Self::Masque(v) => Some(&v.tunnel),
             _ => None,
         }
     }
@@ -1155,6 +1347,7 @@ mod test_status_tests {
             },
             uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
             flow: Some("xtls-rprx-vision".into()),
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions {
                 mode: TlsMode::Reality,
@@ -1183,6 +1376,7 @@ mod test_status_tests {
             path: "/assets/v1/sync".into(),
             host: None,
             mode: XhttpMode::Auto,
+            extra: None,
         };
         assert_eq!(xhttp.required_backend(), RequiredBackend::SingBoxLx);
         // The classifier keys off the transport, not off the protocol, so a VMess or Trojan node
@@ -1199,6 +1393,7 @@ mod test_status_tests {
                 path: "/".into(),
                 host: Some("cdn.example.com".into()),
                 mode: XhttpMode::StreamOne,
+                extra: None,
             },
             tls: TlsOptions {
                 mode: TlsMode::Tls,
@@ -1257,6 +1452,8 @@ mod test_status_tests {
             obfs_password: None,
             up_mbps: None,
             down_mbps: None,
+            server_ports: Vec::new(),
+            hop_interval: None,
             source: source(),
         });
         assert_eq!(plain_hy2.required_backend(), RequiredBackend::SingBox);
@@ -1264,7 +1461,7 @@ mod test_status_tests {
 
     /// The migration predicate is the engine's own refusal, not a second classifier (`ADR-0213`).
     ///
-    /// Xray 26.10.31 refuses a VLESS outbound with no TLS layer; the same shape on VMess validates.
+    /// Xray 26.10.31 refuses a VLESS outbound with no TLS layer; the same shape on `VMess` validates.
     /// A row's stored engine only changes when this answers `false`.
     #[test]
     fn xray_can_render_refuses_only_the_measured_vless_no_tls_case() {
@@ -1276,10 +1473,12 @@ mod test_status_tests {
                 },
                 uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
                 flow: None,
+                encryption: None,
                 transport: Transport::Xhttp {
                     path: "/".into(),
                     host: None,
                     mode: XhttpMode::Auto,
+                    extra: None,
                 },
                 tls: TlsOptions {
                     mode,
@@ -1293,7 +1492,7 @@ mod test_status_tests {
         assert!(vless(TlsMode::Tls).xray_can_render());
         assert!(vless(TlsMode::Reality).xray_can_render());
 
-        let vmess = ServerSpec::Vmess(VmessSpec {
+        let vmess_node = ServerSpec::Vmess(VmessSpec {
             endpoint: Endpoint {
                 host: "example.com".into(),
                 port: 443,
@@ -1305,12 +1504,13 @@ mod test_status_tests {
                 path: "/".into(),
                 host: None,
                 mode: XhttpMode::Auto,
+                extra: None,
             },
             tls: TlsOptions::default(),
             source: source(),
         });
         assert!(
-            vmess.xray_can_render(),
+            vmess_node.xray_can_render(),
             "VMess without TLS validates on Xray"
         );
     }
@@ -1425,26 +1625,23 @@ mod warp_node_tests {
     }
 
     #[test]
-    fn the_three_warp_badges_are_three_protocol_labels() {
-        assert_eq!(ServerSpec::Wgx(wg_node()).protocol().to_string(), "WGx");
-        assert_eq!(ServerSpec::Mx(masque_node()).protocol().to_string(), "Mx");
-        assert_eq!(ServerSpec::Mu(masque_node()).protocol().to_string(), "Mu");
+    fn the_two_warp_protocol_labels_are_wg_and_masque() {
+        assert_eq!(ServerSpec::Wg(wg_node()).protocol().to_string(), "WG");
+        assert_eq!(
+            ServerSpec::Masque(masque_node()).protocol().to_string(),
+            "MASQUE"
+        );
         // …and they are kinds, not one kind with a flag: the badge is the name, and a match on the
-        // protocol has to be able to tell them apart. `Mu` and `Mx` are two labels for the same
-        // engine (ADR-0203): the letter records what wrote the row, not what runs it.
-        assert_ne!(ProtocolKind::Wgx, ProtocolKind::Mx);
-        assert_ne!(ProtocolKind::Mx, ProtocolKind::Mu);
+        // protocol has to be able to tell them apart. `MASQUE` is the protocol; `x` is the engine
+        // suffix the badge composes (`ADR-0236`).
+        assert_ne!(ProtocolKind::Wg, ProtocolKind::Masque);
     }
 
     /// The node describes itself as the tunnel, and **no accessor hands out a sidecar address or a
     /// profile id**: the dial address is a start-time decision over the ordinary AUX pool.
     #[test]
     fn the_node_describes_itself_as_the_tunnel_and_carries_its_own_secrets() {
-        for spec in [
-            ServerSpec::Wgx(wg_node()),
-            ServerSpec::Mx(masque_node()),
-            ServerSpec::Mu(masque_node()),
-        ] {
+        for spec in [ServerSpec::Wg(wg_node()), ServerSpec::Masque(masque_node())] {
             assert_eq!(&*spec.endpoint().host, "162.159.192.8");
             assert_eq!(spec.endpoint().port, 2408);
             // The Debug of either spec is redacted by the account types' own impls: a struct dump
@@ -1464,11 +1661,7 @@ mod warp_node_tests {
     /// the traffic the user turned the TUN on to capture.
     #[test]
     fn only_a_warp_node_reports_a_tunnel_of_its_own() {
-        for spec in [
-            ServerSpec::Wgx(wg_node()),
-            ServerSpec::Mx(masque_node()),
-            ServerSpec::Mu(masque_node()),
-        ] {
+        for spec in [ServerSpec::Wg(wg_node()), ServerSpec::Masque(masque_node())] {
             assert_eq!(spec.warp_tunnel(), Some(&tunnel()));
         }
         // Same address, same port — and still `None`, because this node is a *client* of that
@@ -1485,15 +1678,11 @@ mod warp_node_tests {
     }
 
     /// The plan's outbound for a WARP node is a plain SOCKS dial, so the required backend is
-    /// sing-box — and `protocol_badge` therefore appends no `x`, which is what keeps `WGx` from
-    /// reading `WGxx`.
+    /// sing-box — and `protocol_badge` adds the engine suffix by name, which is what keeps `WGx` and
+    /// `MASQUEx` from reading as a stored backend the row does not have.
     #[test]
     fn a_warp_node_runs_on_sing_box_and_its_label_is_complete() {
-        for spec in [
-            ServerSpec::Wgx(wg_node()),
-            ServerSpec::Mx(masque_node()),
-            ServerSpec::Mu(masque_node()),
-        ] {
+        for spec in [ServerSpec::Wg(wg_node()), ServerSpec::Masque(masque_node())] {
             assert_eq!(spec.required_backend(), RequiredBackend::SingBox);
         }
     }
@@ -1511,6 +1700,7 @@ mod warp_node_tests {
                 },
                 uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
                 flow: None,
+                encryption: None,
                 transport: Transport::Tcp,
                 tls: TlsOptions {
                     mode,
@@ -1524,7 +1714,7 @@ mod warp_node_tests {
         assert!(vless(TlsMode::Tls).is_encrypted());
         assert!(vless(TlsMode::Reality).is_encrypted());
 
-        let vmess = |security: Option<&str>, mode: TlsMode| {
+        let vmess_node = |security: Option<&str>, mode: TlsMode| {
             ServerSpec::Vmess(VmessSpec {
                 endpoint: Endpoint {
                     host: "example.com".into(),
@@ -1541,9 +1731,12 @@ mod warp_node_tests {
                 source: source(),
             })
         };
-        assert!(vmess(None, TlsMode::Disabled).is_encrypted(), "VMess auto");
-        assert!(!vmess(Some("none"), TlsMode::Disabled).is_encrypted());
-        assert!(vmess(Some("none"), TlsMode::Tls).is_encrypted());
+        assert!(
+            vmess_node(None, TlsMode::Disabled).is_encrypted(),
+            "VMess auto"
+        );
+        assert!(!vmess_node(Some("none"), TlsMode::Disabled).is_encrypted());
+        assert!(vmess_node(Some("none"), TlsMode::Tls).is_encrypted());
 
         let ss = |method: &str, plugin: Option<&str>, plugin_opts: Option<&str>| {
             ServerSpec::Shadowsocks(ShadowsocksSpec {
@@ -1609,6 +1802,8 @@ mod warp_node_tests {
                     obfs_password: Some(password.clone()),
                     up_mbps: None,
                     down_mbps: None,
+                    server_ports: Vec::new(),
+                    hop_interval: None,
                     source: source(),
                 }),
                 ServerSpec::Tuic(TuicSpec {
@@ -1668,12 +1863,23 @@ mod warp_node_tests {
 
         // A tunnel's own handshake is the encryption; it never carries the mark.
         for spec in [
-            ServerSpec::Wgx(wg_node()),
+            ServerSpec::Wg(wg_node()),
             ServerSpec::Awg(Box::new(awg_node())),
-            ServerSpec::Mx(masque_node()),
-            ServerSpec::Mu(masque_node()),
+            ServerSpec::Masque(masque_node()),
         ] {
             assert!(spec.is_encrypted(), "{:?}", spec.protocol());
+        }
+    }
+
+    /// The old `mx`/`mu` spellings are read forever: a saved row or a backup written by an older
+    /// build must load as the one MASQUE kind, never be rejected (`ADR-0236`).
+    #[test]
+    fn a_legacy_mx_or_mu_spec_still_reads_as_masque() {
+        let spec = serde_json::to_value(masque_node()).expect("a MASQUE spec serializes");
+        for tag in ["mx", "mu"] {
+            let json = serde_json::json!({"protocol": tag, "spec": spec});
+            let back: ServerSpec = serde_json::from_value(json).expect("a legacy tag reads");
+            assert!(matches!(back, ServerSpec::Masque(_)), "{tag}");
         }
     }
 
@@ -1684,9 +1890,8 @@ mod warp_node_tests {
     #[test]
     fn the_node_round_trips_through_its_wire_form() {
         for (spec, tag) in [
-            (ServerSpec::Wgx(wg_node()), "wgx"),
-            (ServerSpec::Mx(masque_node()), "mx"),
-            (ServerSpec::Mu(masque_node()), "mu"),
+            (ServerSpec::Wg(wg_node()), "wg"),
+            (ServerSpec::Masque(masque_node()), "masque"),
         ] {
             let json = serde_json::to_string(&spec).expect("a WARP node serializes");
             assert!(json.contains(&format!("\"protocol\":\"{tag}\"")), "{json}");
@@ -1696,8 +1901,8 @@ mod warp_node_tests {
             // The secrets survive: the round-tripped node is launchable without anything else.
             assert!(
                 match &back {
-                    ServerSpec::Wgx(v) => v.account.is_usable(),
-                    ServerSpec::Mx(v) | ServerSpec::Mu(v) => v.account.is_usable(),
+                    ServerSpec::Wg(v) => v.account.is_usable(),
+                    ServerSpec::Masque(v) => v.account.is_usable(),
                     _ => false,
                 },
                 "the round-tripped node carries a usable account: {json}"

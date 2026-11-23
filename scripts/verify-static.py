@@ -850,7 +850,7 @@ def check_architecture_constants() -> None:
             # A VLESS `flow` is only defined over raw TCP with TLS/REALITY (`ADR-0226`).
             and "fn validate_vless_flow_transport(" in normalize
             and "requires the tcp transport" in normalize
-            and 'requires TLS or REALITY' in normalize
+            and 'requires TLS, REALITY or the VLESS encryption layer' in normalize
             and "neko_domain::canonical_sip003_plugin" in compiler
             and 'reason_code: "shadowsocks_sip003_plugin"' in normalize
             # Iteration 78 retired the one conflict this arm used to report: chacha aliases are the
@@ -2748,11 +2748,12 @@ def check_dns_subsystem() -> None:
             in read("docs/adr/ADR-0112-a-warp-profile-publishes-an-ordinary-node-and-the-group-is-that-node-s-group.md")
             and "Superseded by `ADR-0117`"
             in read("docs/adr/ADR-0112-a-warp-profile-publishes-an-ordinary-node-and-the-group-is-that-node-s-group.md")
-            and "Wgx(WgWarpSpec)," in read("crates/neko-domain/src/server.rs")
-            and "Mu(MasqueWarpSpec)," in read("crates/neko-domain/src/server.rs")
-            # Repointed by `ADR-0203` (iteration 74): the two transports became **three badges**
-            # (`WGx`, `Mx`, `Mu`) without becoming three engines; the test name says so.
-            and "the_three_warp_badges_are_three_protocol_labels" in read("crates/neko-domain/src/server.rs")
+            and "Wg(WgWarpSpec)," in read("crates/neko-domain/src/server.rs")
+            and "Masque(MasqueWarpSpec)," in read("crates/neko-domain/src/server.rs")
+            # Repointed by `ADR-0203` (iteration 74) and `ADR-0236` (iteration 88): the three badges
+            # became two protocol labels (`WG`, `MASQUE`) and the engine suffix is composed, without
+            # becoming three engines; the test name says so.
+            and "the_two_warp_protocol_labels_are_wg_and_masque" in read("crates/neko-domain/src/server.rs")
             and "the_node_round_trips_through_its_wire_form" in read("crates/neko-domain/src/server.rs")
             # The machinery the pivot was built from is gone, not hidden.
             and "WarpRowRequest" not in read("crates/neko-store/src/warp.rs")
@@ -2772,7 +2773,7 @@ def check_dns_subsystem() -> None:
             in read("docs/adr/ADR-0113-a-warp-node-is-the-tunnel-and-the-group-stays-dumb.md")
             and "pub struct WgWarpSpec {" in read("crates/neko-domain/src/warp_node.rs")
             and "pub struct MasqueWarpSpec {" in read("crates/neko-domain/src/warp_node.rs")
-            and "Self::Wgx(v) => &v.tunnel," in read("crates/neko-domain/src/server.rs")
+            and "Self::Wg(v) => &v.tunnel," in read("crates/neko-domain/src/server.rs")
             and "WarpNodeSpec" not in read("crates/neko-domain/src/server.rs")
             and "sidecar_endpoint" not in read("crates/neko-domain/src/server.rs")
             # The data plane: the compiler refuses an unbridged node; the caller bridges.
@@ -2781,9 +2782,10 @@ def check_dns_subsystem() -> None:
             and '"server":v.sidecar.host' not in read("crates/neko-runtime/src/singbox/compiler.rs")
             and "fn secrets_from_spec" in read("crates/neko-control/src/warp.rs")
             and "neko_runtime::synthetic_socks_spec(&stored.spec, port)" in read("crates/neko-control/src/app.rs")
-            # A `WGx`/`Mx`/`Mu` node has no share-link form, so `y`/`Y` copy nothing. Repointed by
-            # `ADR-0203`: `Mx` joined the arm when MASQUE moved to Xray.
-            and "ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => None,"
+            # A `WGx`/`MASQUEx` node has no share-link form, so `y`/`Y` copy nothing. Repointed by
+            # `ADR-0203`: `Masque` joined the arm when MASQUE moved to Xray; `ADR-0236` collapsed the
+            # two spellings into one variant.
+            and "ServerSpec::Awg(_) | ServerSpec::Wg(_) | ServerSpec::Masque(_) => None,"
             in read("crates/neko-import/src/export.rs"),
         ),
         (
@@ -4042,10 +4044,10 @@ def check_sidecar_engines() -> None:
         "AWG is not a ServerSpec/RequiredBackend that renders as `AWGlx`",
     )
     require(
-        "engines: WGx/Mx are WireGuard/MASQUE over Xray and are never suffixed",
-        "let is_a_warp_pair = matches!(" in badge
-        and "neko_domain::ProtocolKind::Wgx" in badge
-        and "neko_domain::ProtocolKind::Mu" in badge,
+        "engines: WG/MASQUE are WireGuard/MASQUE over Xray and compose their suffix",
+        "let is_a_warp_pair = matches!(" not in badge
+        and "neko_domain::ProtocolKind::Wg" in badge
+        and "neko_domain::ProtocolKind::Masque" in badge,
         "`protocol_badge` would print `WGxx` or claim an lx WARP path",
     )
     require(
@@ -4150,7 +4152,7 @@ def check_lx_ordinary_nodes() -> None:
 
     require(
         "lx nodes: the renderer is the stock outbound builder with XHTTP enabled (ADR-0212)",
-        'Transport::Xhttp { path, host, mode }' in compiler
+        'Transport::Xhttp {' in compiler
         and 'xhttp["host"] = json!(host);' in compiler
         and "pub(crate) fn lx_sidecar_config(" in compiler
         and 'proxy["tag"] = json!("proxy");' in compiler
@@ -4176,7 +4178,7 @@ def check_lx_ordinary_nodes() -> None:
     require(
         "lx nodes: the repair moves only what Xray cannot render, and the tester follows the engine",
         "pub fn xray_can_render(&self) -> bool" in server
-        and "Self::Vless(v) => v.tls.mode != TlsMode::Disabled," in server
+        and "Self::Vless(v) => v.tls.mode != TlsMode::Disabled || v.encryption_layer().is_some()," in server
         and "fn apply_xhttp_backend_migration(" in migrations
         and "!spec.xray_can_render()" in migrations
         and "wanted == neko_domain::RequiredBackend::SingBoxLx" in migrations
@@ -4189,6 +4191,113 @@ def check_lx_ordinary_nodes() -> None:
         and "The stored backend is the engine." in adr
         and "moves only what cannot run" in adr,
         "the data repair or the tester's engine choice is missing",
+    )
+
+
+def check_import_repairs_and_engine_routing() -> None:
+    """Iteration 88: a mislabelled link is repaired, and each node goes to the engine that runs it.
+
+    The failure modes this catches: the importer falls back to the scheme label instead of the
+    structure, a repaired field is dropped before it reaches a renderer, or a transport no pinned
+    engine can run is silently mapped to a different wire protocol (`ADR-0229`-`ADR-0236`).
+    """
+    uri = read("crates/neko-import/src/protocols/uri.rs")
+    normalize = read("crates/neko-import/src/normalize.rs")
+    server = read("crates/neko-domain/src/server.rs")
+    compiler = read("crates/neko-runtime/src/singbox/compiler.rs")
+    xray = read("crates/neko-runtime/src/xray/mod.rs")
+    store = read("crates/neko-store/src/actor.rs")
+    badge = read("crates/neko-tui/src/table.rs")
+    require(
+        "import: structural repairs recover a mislabelled link and never guess a credential (ADR-0229)",
+        "fn decode_vmess_profile(" in uri
+        and '"repair_ss_vmess_payload"' in uri
+        and "fn repair_mislabeled_scheme(" in uri
+        and 'scheme == "less"' in uri
+        and '"repair_vmess_payload_envelope"' in uri,
+        "the ss:// VMess envelope, the UUID credential or the explicit prefix table is missing",
+    )
+    require(
+        "import: stock sing-box is the default and Xray/lx only answer for their own features (ADR-0230)",
+        "transport_is_xray_only" in server
+        and "Transport::TcpHttpHeader { .. } | Transport::Mkcp { .. }" in server
+        and "if matches!(self, Self::Vless(v) if v.encryption_layer().is_some())" in server
+        and "return RequiredBackend::SingBoxLx;" in server,
+        "a new feature is routed without a stated engine rule, or the default engine is not sing-box",
+    )
+    require(
+        "import: the VLESS encryption layer is a security layer and only lx renders it (ADR-0231)",
+        "pub fn encryption_layer(&self) -> Option<&str>" in server
+        and "tls(&v.tls) || v.encryption_layer().is_some()" in server
+        and "v.tls.mode != TlsMode::Disabled || v.encryption_layer().is_some()" in server
+        and "vless encryption cannot be rendered by stock sing-box" in compiler
+        and 'x["encryption"] = json!(encryption);' in compiler,
+        "VLESS encryption is not counted, not routed, or is rendered by the stock builder",
+    )
+    require(
+        "import: ECH is stored as bytes and each engine gets its own envelope (ADR-0232)",
+        "pub struct EchConfig {" in server
+        and "fn ech_configs_pem(" in compiler
+        and "BEGIN ECH CONFIGS" in compiler
+        and 'options["echConfigList"] = json!(list);' in xray
+        and '"warn_ech_requires_tls"' in normalize,
+        "an engine is handed an ECH encoding it does not read, or a non-TLS ECH value is kept",
+    )
+    require(
+        "import: Xray-only transports are typed and fail closed, never emulated (ADR-0233)",
+        "TcpHttpHeader {" in server
+        and "Mkcp {" in server
+        and "Xray's TCP HTTP-header transport cannot be rendered by sing-box" in compiler
+        and "the mKCP transport cannot be rendered by sing-box" in compiler
+        and '("raw", "rawSettings", settings)' in xray
+        and '("kcp", "kcpSettings", settings)' in xray,
+        "a transport one engine cannot run was silently mapped to another wire protocol",
+    )
+    require(
+        "import: Hysteria port hopping and Hysteria v1/HTTP proxy are first-class on stock sing-box (ADR-0234, ADR-0235)",
+        '"mport", "ports", "server_ports"' in uri
+        and "fn parse_hysteria(" in uri
+        and "fn parse_http_proxy(" in uri
+        and 'x["server_ports"] = json!(&v.server_ports);' in compiler
+        and 'json!({"type":"hysteria"' in compiler
+        and 'json!({"type":"http"' in compiler,
+        "a Hysteria/Hysteria2 field or a whole protocol that stock sing-box runs is still dropped",
+    )
+    require(
+        "import: XHTTP extra reaches only the flat fields lx exposes (ADR-0212, ADR-0233)",
+        "fn xhttp_extra_fields(" in compiler
+        and '"xPaddingBytes" => "x_padding_bytes"' in compiler
+        and "extra.as_deref().and_then(xhttp_extra_fields)" in compiler,
+        "the lx-only XHTTP fields are dropped or forwarded under an unrepresentable shape",
+    )
+    require(
+        "naming: WG/MASQUE are the protocols and `x` is the engine suffix (ADR-0236)",
+        '#[serde(rename = "wg", alias = "wgx")]' in server
+        and '#[serde(rename = "masque", alias = "mx", alias = "mu")]' in server
+        and '"wg" | "wgx" => Ok(ProtocolKind::Wg)' in store
+        and '"masque" | "mx" | "mu" => Ok(ProtocolKind::Masque)' in store
+        and 'ProtocolKind::Wg => "wg"' in store
+        and 'ProtocolKind::Masque => "masque"' in store
+        and '(ProtocolKind::Wg, "WGx")' in badge
+        and '(ProtocolKind::Masque, "MASQUEx")' in badge,
+        "the stored spelling or the badge composition drifted",
+    )
+    require(
+        "import: the iteration records one ADR per widened contract",
+        all(
+            (ROOT / "docs/adr" / name).is_file()
+            for name in (
+                "ADR-0229-the-importer-trusts-structure-over-the-scheme-label.md",
+                "ADR-0230-stock-sing-box-is-the-default-engine.md",
+                "ADR-0231-vless-encryption-is-a-security-layer.md",
+                "ADR-0232-ech-is-stored-as-bytes-and-rendered-per-engine.md",
+                "ADR-0233-xray-only-transports-are-typed-and-fail-closed.md",
+                "ADR-0234-hysteria2-port-hopping-is-server-ports.md",
+                "ADR-0235-hysteria-v1-and-http-proxy-are-first-class-nodes.md",
+                "ADR-0236-the-protocol-is-wg-and-x-is-the-engine-suffix.md",
+            )
+        ),
+        "an ADR referenced by the working document is missing",
     )
 
 
@@ -4400,6 +4509,7 @@ def main() -> int:
     check_packaged_defaults()
     check_sidecar_engines()
     check_lx_ordinary_nodes()
+    check_import_repairs_and_engine_routing()
     check_unencrypted_mark()
     check_warp_service_badge()
     check_warp_catalogues()

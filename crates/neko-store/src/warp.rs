@@ -14,7 +14,7 @@
 //!
 //! # The row is a node, and the node is the tunnel
 //!
-//! `ADR-0113` moved this module's row off `ServerSpec::Socks` and onto `ServerSpec::Wgx`/`Mu`. That
+//! `ADR-0113` moved this module's row off `ServerSpec::Socks` and onto `ServerSpec::Wg`/`Masque`. That
 //! is not a rename: the old shape said the node **was** the sidecar, so the `address` column, the
 //! `search_key`, the geo lookup and the tester all pointed at `127.0.0.1` and measured loopback. The
 //! node is now the tunnel — `WgWarpSpec::tunnel` is what [`ServerSpec::endpoint`] answers and what

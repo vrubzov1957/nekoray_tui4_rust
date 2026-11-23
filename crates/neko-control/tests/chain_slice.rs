@@ -216,6 +216,7 @@ fn vless() -> ServerSpec {
         },
         uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
         flow: None,
+        encryption: None,
         transport: Transport::Tcp,
         tls: TlsOptions {
             mode: TlsMode::Tls,

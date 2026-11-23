@@ -247,16 +247,16 @@ pub fn chain_support(aux: &ServerSpec, primary: Option<&ServerSpec>) -> ChainSup
 /// that refuses a working engine.
 fn chain_support_for(aux: ProtocolKind, primary: Option<ProtocolKind>) -> ChainSupport {
     match aux {
-        ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {
+        ProtocolKind::Hysteria | ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {
             if primary.is_some_and(is_quic_protocol) {
                 ChainSupport::Warned(ChainWarning::QuicOverQuic)
             } else {
                 ChainSupport::Warned(ChainWarning::QuicInChain)
             }
         }
-        // `Wgx`, `Mu`, `Mx` and `Awg` are `Supported` here (`ADR-0203`, `ADR-0209`): every sidecar
+        // `Wg`, `Masque` and `Awg` are `Supported` here (`ADR-0203`, `ADR-0209`): every sidecar
         // kind dials its own hop through its engine's dialer — Xray's `sockopt.dialerProxy` for the
-        // WARP pair, an lx `detour` for AmneziaWG. Whether `Wgx` stays so depended on `S3`, which
+        // WARP pair, an lx `detour` for AmneziaWG. Whether `Wg` stays so depended on `S3`, which
         // the `WgDisabled` block describes if it fails; that block is not produced today.
         _ => ChainSupport::Supported,
     }
@@ -270,7 +270,10 @@ fn chain_support_for(aux: ProtocolKind, primary: Option<ProtocolKind>) -> ChainS
 /// `QuicOverQuic` uses this function, so the two readings cannot disagree.
 #[must_use]
 pub const fn is_quic_protocol(protocol: ProtocolKind) -> bool {
-    matches!(protocol, ProtocolKind::Hysteria2 | ProtocolKind::Tuic)
+    matches!(
+        protocol,
+        ProtocolKind::Hysteria | ProtocolKind::Hysteria2 | ProtocolKind::Tuic
+    )
 }
 
 #[cfg(test)]
@@ -298,6 +301,7 @@ mod tests {
             },
             uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
             flow: flow.map(str::to_owned),
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions {
                 mode: TlsMode::Reality,
@@ -348,10 +352,9 @@ mod tests {
             P::Trojan,
             P::Shadowsocks,
             P::Socks,
-            P::Wgx,
+            P::Wg,
             P::Awg,
-            P::Mu,
-            P::Mx,
+            P::Masque,
         ] {
             assert_eq!(
                 chain_support_for(kind, None),
@@ -444,10 +447,10 @@ mod tests {
             ProtocolKind::Trojan,
             ProtocolKind::Shadowsocks,
             ProtocolKind::Socks,
-            ProtocolKind::Wgx,
+            ProtocolKind::Wg,
             ProtocolKind::Awg,
-            ProtocolKind::Mx,
-            ProtocolKind::Mu,
+            ProtocolKind::Masque,
+            ProtocolKind::Masque,
         ] {
             assert!(
                 !is_quic_protocol(protocol),

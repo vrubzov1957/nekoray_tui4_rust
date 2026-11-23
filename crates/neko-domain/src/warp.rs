@@ -40,7 +40,7 @@ pub const WARP_LEGACY_PROFILE_NAME: &str = "WARP (MASQUE)";
 /// Whether the WARP group's per-service availability tester is compiled in (`ADR-0223`).
 ///
 /// That tester is the narrow `svc` column and the nine-probe suite a speed test runs after the
-/// verdict: `D+Y+G+C` for Discord, YouTube, Google and Cloudflare. It is **off by default** because
+/// verdict: `D+Y+G+C` for Discord, `YouTube`, Google and Cloudflare. It is **off by default** because
 /// the colo column answers the question this group is actually read for, and the suite adds nine
 /// TLS handshakes to every WARP speed test.
 ///

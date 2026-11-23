@@ -13,9 +13,9 @@
 //!
 //! * **[`WarpAcquire`]** — the modal's engine. It registers a Cloudflare device or parses a
 //!   `wg-quick` file, turns the result into a **self-contained** [`neko_domain::ServerSpec`]
-//!   (`Wgx`/`Mu`), and writes it as one row. The credentials ride inside `spec_json` exactly as
+//!   (`Wg`/`Masque`), and writes it as one row. The credentials ride inside `spec_json` exactly as
 //!   `VlessSpec.uuid` does, so `ConfigBackupV1` carries a working WARP node for free.
-//! * **[`WarpEngineHandle`]** — the actor that starts and stops the local sidecar a `WGx`/`Mu` node
+//! * **[`WarpEngineHandle`]** — the actor that starts and stops the local sidecar a `WGx`/`MASQUEx` node
 //!   dials. This is the same sidecar the `xhttp` transport has always used; a WARP node is simply
 //!   another thing that needs a loopback SOCKS listener it does not itself provide.
 //!
@@ -1105,7 +1105,8 @@ impl Actor {
                 "a non-WARP job reached the WARP start loop",
             ));
         };
-        // Both transports are rendered by Xray (`ADR-0203`); a legacy `Mu` row takes the same path.
+        // Both transports are rendered by Xray (`ADR-0203`); any legacy `mx`/`mu` row reads as the
+        // same `Masque` node and takes the same path (`ADR-0236`).
         let engine = self.engine_for(job.engine())?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
         // them: a log that says "could not parse config" without saying which engine produced it is
@@ -2303,7 +2304,7 @@ fn key_digest(private_key: &str) -> String {
 
 /// The four-character code that tells two generated WARP devices of one transport apart.
 ///
-/// Every generated `WGx` row used to be called `WARP (WireGuard)` and every `Mu` row `WARP (MASQUE)`,
+/// Every generated `WGx` row used to be called `WARP (WireGuard)` and every MASQUE row `WARP (MASQUE)`,
 /// so a user with several obtained configs saw a list of identical names. Cloudflare's device id is
 /// a UUID (a `wg-quick` import carries none), and the first four alphanumeric characters are a
 /// stable, human-sized fragment of it — lowercased so the same device reads the same whatever case
@@ -2375,7 +2376,7 @@ fn endpoint_address(raw: &str) -> Option<String> {
 ///
 /// This is the **one** place a spec is classified into a sidecar:
 ///
-/// * a WARP transport (`WGx`/`Mx`/`Mu`) — the plan dials a loopback SOCKS listener, never the peer;
+/// * a WARP transport (`WGx`/`MASQUEx`) — the plan dials a loopback SOCKS listener, never the peer;
 /// * an `AmneziaWG` node — stock sing-box and Xray both cannot render it, so the lx sidecar carries it;
 /// * an ordinary node whose **stored** backend needs an engine **and is not the Primary on Xray** —
 ///   the Primary's Xray is started by the coordinator, and a second process for it would be a second
@@ -2398,9 +2399,7 @@ pub fn sidecar_job_for(
     use neko_domain::RequiredBackend;
     use neko_runtime::sidecar::SidecarJob;
     match spec {
-        neko_domain::ServerSpec::Wgx(_)
-        | neko_domain::ServerSpec::Mx(_)
-        | neko_domain::ServerSpec::Mu(_) => {
+        neko_domain::ServerSpec::Wg(_) | neko_domain::ServerSpec::Masque(_) => {
             secrets_from_spec(spec).map(|secrets| SidecarJob::Warp(Box::new(secrets)))
         }
         neko_domain::ServerSpec::Awg(node) => Some(SidecarJob::Awg(node.clone())),
@@ -2415,14 +2414,12 @@ pub fn sidecar_job_for(
 #[must_use]
 pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> {
     match spec {
-        neko_domain::ServerSpec::Wgx(v) => Some(WarpSecrets::WireGuard(WireGuardMaterial {
+        neko_domain::ServerSpec::Wg(v) => Some(WarpSecrets::WireGuard(WireGuardMaterial {
             account: v.account.clone(),
             decoy: v.decoy.clone(),
             endpoint: v.tunnel.host.clone(),
         })),
-        neko_domain::ServerSpec::Mx(v) | neko_domain::ServerSpec::Mu(v) => {
-            Some(WarpSecrets::Masque(v.account.clone()))
-        }
+        neko_domain::ServerSpec::Masque(v) => Some(WarpSecrets::Masque(v.account.clone())),
         _ => None,
     }
 }
@@ -2435,7 +2432,7 @@ pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> 
 #[must_use]
 pub fn sni_from_spec(spec: &neko_domain::ServerSpec) -> Option<String> {
     match spec {
-        neko_domain::ServerSpec::Mx(v) | neko_domain::ServerSpec::Mu(v) => v.masque_sni.clone(),
+        neko_domain::ServerSpec::Masque(v) => v.masque_sni.clone(),
         _ => None,
     }
 }
@@ -2468,7 +2465,7 @@ fn spec_from_secrets(
                 .first()
                 .copied()
                 .unwrap_or_else(|| neko_runtime::warp::wgconf::own_endpoint_port(&[]));
-            let spec = neko_domain::ServerSpec::Wgx(neko_domain::WgWarpSpec {
+            let spec = neko_domain::ServerSpec::Wg(neko_domain::WgWarpSpec {
                 tunnel: neko_domain::Endpoint {
                     host: material.endpoint.clone(),
                     port,
@@ -2485,7 +2482,7 @@ fn spec_from_secrets(
                 .find(|value| !value.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| account.ipv4.clone());
-            let spec = neko_domain::ServerSpec::Mx(neko_domain::MasqueWarpSpec {
+            let spec = neko_domain::ServerSpec::Masque(neko_domain::MasqueWarpSpec {
                 tunnel: neko_domain::Endpoint {
                     host,
                     port: neko_runtime::warp::profile::MASQUE_DIAL_PORT,
@@ -2755,6 +2752,7 @@ mod spec_key_tests {
             },
             uuid: neko_domain::SecretString::new("00000000-0000-4000-8000-000000000001"),
             flow: None,
+            encryption: None,
             transport,
             tls: neko_domain::TlsOptions::default(),
             packet_encoding: None,
@@ -2798,6 +2796,7 @@ Endpoint = 198.51.100.9:37330
             path: "/".into(),
             host: None,
             mode: neko_domain::XhttpMode::Auto,
+            extra: None,
         });
         // New imports classify as lx, and a Primary on lx is a sidecar like AWG.
         let job = sidecar_job_for(&xhttp, xhttp.required_backend(), false)

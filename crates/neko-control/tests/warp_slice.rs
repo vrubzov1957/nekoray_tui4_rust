@@ -202,7 +202,7 @@ async fn an_imported_file_becomes_a_self_contained_node_row() {
         .expect("read")
         .expect("exists");
     match &stored.spec {
-        neko_domain::ServerSpec::Wgx(node) => {
+        neko_domain::ServerSpec::Wg(node) => {
             assert!(node.account.is_usable(), "the credentials are in the spec");
             assert_eq!(&*node.tunnel.host, "162.159.195.1");
             assert_eq!(node.tunnel.port, 2408);
@@ -337,13 +337,14 @@ async fn the_fold_turns_the_legacy_account_into_a_node() {
         .expect("read")
         .expect("exists");
     match &stored.spec {
-        // New rows are `Mx` (`ADR-0203`): the badge names the Xray MASQUE renderer. `Mu` stays
-        // readable for rows written before iteration 74, and the fold is what upgrades the old form.
-        neko_domain::ServerSpec::Mx(node) => {
+        // New rows are `Masque` (`ADR-0203`, `ADR-0236`): the badge composes `MASQUEx` from the
+        // protocol and the Xray engine. `mx`/`mu` stay readable for older rows; the fold is what
+        // upgrades the old form.
+        neko_domain::ServerSpec::Masque(node) => {
             assert!(node.account.is_usable(), "the credentials are in the spec");
             assert_eq!(&*node.tunnel.host, "192.0.2.10");
         }
-        other => panic!("a MASQUE registration is an `Mx` node, got {other:?}"),
+        other => panic!("a MASQUE registration is a `Masque` node, got {other:?}"),
     }
     assert!(
         !root.paths.warp_account_file().exists(),
@@ -356,7 +357,7 @@ async fn the_fold_turns_the_legacy_account_into_a_node() {
 /// A node whose engine is not installed is refused **by name**, before any process is started.
 ///
 /// The error code is the contract: [`ErrorCode::WarpEngineUnavailable`] is what a connect to a `WGx`
-/// or `Mu` node on a machine without `xray` has to report, and it has to be distinguishable
+/// or `MASQUEx` node on a machine without `xray` has to report, and it has to be distinguishable
 /// from "the tunnel did not come up" — the first is a missing file the user can fix, the second is a
 /// network the user cannot.
 #[tokio::test]
@@ -497,8 +498,8 @@ async fn a_device_and_an_endpoint_become_one_node_and_a_duplicate_is_refused() {
         .await
         .expect("read the node")
         .expect("the node is there");
-    let ServerSpec::Wgx(spec) = stored_node.spec else {
-        panic!("a WireGuard WARP node stores a Wgx spec");
+    let ServerSpec::Wg(spec) = stored_node.spec else {
+        panic!("a WireGuard WARP node stores a Wg spec");
     };
     assert_eq!(
         spec.tunnel.host, "188.114.96.96",

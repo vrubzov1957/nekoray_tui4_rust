@@ -131,6 +131,7 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
         public_key: str_field(item, &["public_key", "pbk"]).as_deref(),
         short_id: str_field(item, &["short_id", "sid"]).as_deref(),
         pin: str_field(item, &["pin_sha256", "pinSHA256"]).as_deref(),
+        ..TlsFields::default()
     });
     let spec = match kind.as_str() {
         "vless" => ServerSpec::Vless(VlessSpec {
@@ -139,6 +140,7 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
                 str_field(item, &["uuid", "id"]).ok_or("legacy VLESS uuid is missing")?,
             ),
             flow: str_field(item, &["flow"]),
+            encryption: str_field(item, &["encryption"]),
             transport,
             tls,
             packet_encoding: str_field(item, &["packet_encoding", "packetEncoding"]),
@@ -190,6 +192,8 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
                 .map(SecretString::new),
             up_mbps: u32_field(item, &["up_mbps", "up"]),
             down_mbps: u32_field(item, &["down_mbps", "down"]),
+            server_ports: structured_server_ports(item),
+            hop_interval: str_field(item, &["hop_interval", "hopinterval"]),
             source: source.clone(),
         }),
         "tuic" => ServerSpec::Tuic(TuicSpec {
@@ -300,7 +304,7 @@ pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<Structure
 }
 
 /// Map a sing-box `endpoints` entry. Only `WireGuard` is modelled, because it is the one endpoint the
-/// product already runs (as `WGx` through the Xray sidecar).
+/// product already runs (as `Wg`, badge `WGx`, through the Xray sidecar).
 fn singbox_endpoint(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
     let kind = str_field(item, &["type"])
         .unwrap_or_default()
@@ -397,7 +401,7 @@ fn clash_wg_reserved(value: Option<&Value>) -> Result<Option<Vec<u8>>, String> {
     Err("Clash WireGuard reserved must be a list of bytes".into())
 }
 
-/// Build the one `WGx` shape every `WireGuard` importer shares.
+/// Build the one `Wg` shape every `WireGuard` importer shares.
 #[allow(clippy::too_many_arguments)]
 fn wireguard_draft(
     name: &str,
@@ -416,7 +420,7 @@ fn wireguard_draft(
 ) -> Result<ParsedDraft, String> {
     finish(
         name,
-        ServerSpec::Wgx(WgWarpSpec {
+        ServerSpec::Wg(WgWarpSpec {
             tunnel: Endpoint { host, port },
             account: WgAccount {
                 private_key: SecretString::new(private_key),
@@ -464,6 +468,7 @@ fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, Str
                 str_field(item, &["uuid", "id"]).ok_or("vless uuid is missing")?,
             ),
             flow: str_field(item, &["flow"]),
+            encryption: str_field(item, &["encryption"]),
             transport: transport_from_singbox(item)?,
             tls: tls_from_singbox(item),
             packet_encoding: str_field(item, &["packet_encoding", "packetEncoding"]),
@@ -518,6 +523,8 @@ fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, Str
                     .map(SecretString::new),
                 up_mbps: u32_field(item, &["up_mbps", "up"]),
                 down_mbps: u32_field(item, &["down_mbps", "down"]),
+                server_ports: structured_server_ports(item),
+                hop_interval: str_field(item, &["hop_interval", "hopinterval"]),
                 source,
             })
         }
@@ -605,6 +612,7 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
             endpoint,
             uuid: SecretString::new(str_field(v, &["uuid"]).ok_or("Clash VLESS uuid is missing")?),
             flow: str_field(v, &["flow"]),
+            encryption: str_field(v, &["encryption", "vless-encryption"]),
             transport,
             tls,
             packet_encoding: str_field(v, &["packet-encoding", "packet_encoding"]),
@@ -648,6 +656,8 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
             obfs_password: str_field(v, &["obfs-password", "obfs_password"]).map(SecretString::new),
             up_mbps: u32_field(v, &["up", "up-mbps"]),
             down_mbps: u32_field(v, &["down", "down-mbps"]),
+            server_ports: structured_server_ports(v),
+            hop_interval: str_field(v, &["hop-interval", "hop_interval"]),
             source,
         }),
         "tuic" => ServerSpec::Tuic(TuicSpec {
@@ -794,7 +804,7 @@ fn xray_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String
         _ => return Err(format!("unsupported Xray outbound protocol: {protocol}")),
     };
     let tls = xray_tls(stream);
-    let (transport, repaired_xray_tcp_http) = xray_transport(stream)?;
+    let transport = xray_transport(stream)?;
     let spec = match protocol.as_str() {
         "vless" => ServerSpec::Vless(VlessSpec {
             endpoint,
@@ -802,6 +812,7 @@ fn xray_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String
                 str_field(&auth, &["id", "uuid"]).ok_or("Xray VLESS id is missing")?,
             ),
             flow: str_field(&auth, &["flow"]),
+            encryption: str_field(&auth, &["encryption"]),
             transport,
             tls,
             packet_encoding: str_field(&auth, &["packetEncoding", "packet_encoding"]),
@@ -851,13 +862,7 @@ fn xray_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String
         }),
         _ => unreachable!(),
     };
-    let mut parsed = finish(&name, spec)?;
-    if repaired_xray_tcp_http {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_xray_tcp_http".into(),
-            message: "mapped Xray TCP HTTP-header transport to sing-box HTTP transport".into(),
-        });
-    }
+    let parsed = finish(&name, spec)?;
     Ok(parsed)
 }
 
@@ -1172,7 +1177,32 @@ fn tls_from_singbox(v: &Value) -> TlsOptions {
                 .unwrap_or_default(),
             short_id: reality.and_then(|r| str_field(r, &["short_id"])),
         }),
+        ech: ech_from_singbox(tls),
+        disable_sni: bool_field(tls, &["disable_sni", "disable-sni"]).unwrap_or(false),
     }
+}
+
+/// Read sing-box's `tls.ech` object back into the raw list the model keeps.
+fn ech_from_singbox(tls: &Value) -> Option<neko_domain::EchConfig> {
+    let ech = tls.get("ech")?;
+    if !bool_field(ech, &["enabled"]).unwrap_or(true) {
+        return None;
+    }
+    let config = ech
+        .get("config")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(Value::as_str)
+        .map(|pem| {
+            pem.lines()
+                .filter(|line| !line.starts_with("-----"))
+                .map(str::trim)
+                .collect::<String>()
+        })
+        .filter(|value| !value.is_empty());
+    Some(neko_domain::EchConfig {
+        config_list: config,
+    })
 }
 
 fn clash_tls(v: &Value) -> TlsOptions {
@@ -1193,6 +1223,8 @@ fn clash_tls(v: &Value) -> TlsOptions {
             .and_then(|r| str_field(r, &["short-id", "short_id"]))
             .as_deref(),
         pin: str_field(v, &["certificate-pin", "pinSHA256"]).as_deref(),
+        ech: str_field(v, &["ech"]).as_deref(),
+        disable_sni: bool_field(v, &["disable-sni", "disable_sni"]).unwrap_or(false),
     })
 }
 
@@ -1296,20 +1328,25 @@ fn xray_tls(stream: Option<&Value>) -> TlsOptions {
         insecure: t
             .and_then(|v| bool_field(v, &["allowInsecure", "insecure"]))
             .unwrap_or(false),
+        ech: t
+            .and_then(|v| str_field(v, &["echConfigList", "ech_config_list"]))
+            .as_deref(),
         ..TlsFields::default()
     })
 }
 
-fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, bool), String> {
+fn xray_transport(stream: Option<&Value>) -> Result<neko_domain::Transport, String> {
     let Some(stream) = stream else {
-        return Ok((neko_domain::Transport::Tcp, false));
+        return Ok(neko_domain::Transport::Tcp);
     };
     let network = str_field(stream, &["network"]).unwrap_or_else(|| "tcp".into());
     let normalized = network.trim().to_ascii_lowercase();
     if matches!(normalized.as_str(), "" | "tcp" | "raw" | "none") {
         let tcp = stream
             .get("tcpSettings")
-            .or_else(|| stream.get("tcp_settings"));
+            .or_else(|| stream.get("tcp_settings"))
+            .or_else(|| stream.get("rawSettings"))
+            .or_else(|| stream.get("raw_settings"));
         let header = tcp.and_then(|value| value.get("header"));
         let header_type = header
             .and_then(|value| str_field(value, &["type"]))
@@ -1317,7 +1354,7 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
             .trim()
             .to_ascii_lowercase();
         match header_type.as_str() {
-            "" | "none" => return Ok((neko_domain::Transport::Tcp, false)),
+            "" | "none" => return Ok(neko_domain::Transport::Tcp),
             "http" => {
                 let request = header.and_then(|value| value.get("request"));
                 let path = request
@@ -1327,11 +1364,22 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
                     .and_then(|value| value.get("headers"))
                     .and_then(|headers| headers.get("Host").or_else(|| headers.get("host")))
                     .and_then(|value| string_list(Some(value)).first().cloned());
-                return transport_from_parts("http", path.as_deref(), host.as_deref(), None, None)
-                    .map(|transport| (transport, true));
+                return Ok(neko_domain::Transport::TcpHttpHeader { path, host });
             }
             other => return Err(format!("unsupported Xray TCP header type: {other}")),
         }
+    }
+    if normalized == "kcp" {
+        let settings = stream
+            .get("kcpSettings")
+            .or_else(|| stream.get("kcp_settings"));
+        let header_type = settings
+            .and_then(|value| value.get("header"))
+            .and_then(|value| str_field(value, &["type"]))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty() && value != "none");
+        let seed = settings.and_then(|value| str_field(value, &["seed"]));
+        return Ok(neko_domain::Transport::Mkcp { header_type, seed });
     }
 
     let key = match normalized.as_str() {
@@ -1358,6 +1406,10 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
         });
     let service = opts.and_then(|o| str_field(o, &["serviceName", "service_name"]));
     let mode = opts.and_then(|o| str_field(o, &["mode"]));
+    let extra = opts
+        .and_then(|o| o.get("extra"))
+        .filter(|value| value.is_object())
+        .and_then(|value| serde_json::to_string(value).ok());
     transport_from_parts(
         &network,
         path.as_deref(),
@@ -1365,7 +1417,17 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
         service.as_deref(),
         mode.as_deref(),
     )
-    .map(|transport| (transport, false))
+    .map(|transport| match transport {
+        neko_domain::Transport::Xhttp {
+            path, host, mode, ..
+        } => neko_domain::Transport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+        },
+        other => other,
+    })
 }
 
 fn ensure_tls(mut tls: TlsOptions) -> TlsOptions {
@@ -1442,6 +1504,33 @@ fn clash_shadowsocks_plugin_opts(v: &Value) -> Result<Option<String>, String> {
         }
     }
     Ok((!encoded.is_empty()).then(|| encoded.join(";")))
+}
+
+/// Read a structured `server_ports` array or a share-link-style `mport` string.
+fn structured_server_ports(v: &Value) -> Vec<String> {
+    if let Some(values) = v.get("server_ports").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|value| value.trim().replace('-', ":"))
+            .filter(|value| !value.is_empty())
+            .collect();
+    }
+    str_field(v, &["mport", "ports"]).map_or_else(Vec::new, |value| {
+        value
+            .split(',')
+            .filter_map(|part| {
+                let part = part.trim();
+                if part.is_empty() {
+                    return None;
+                }
+                Some(
+                    part.split_once('-')
+                        .map_or_else(|| format!("{part}:{part}"), |(a, b)| format!("{a}:{b}")),
+                )
+            })
+            .collect()
+    })
 }
 
 fn str_field(v: &Value, names: &[&str]) -> Option<String> {
@@ -1538,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn xray_tcp_http_header_maps_to_http_transport() {
+    fn xray_tcp_http_header_is_the_typed_transport() {
         let value = serde_json::json!({
             "protocol":"vless",
             "tag":"xray-http",
@@ -1569,13 +1658,13 @@ mod tests {
         };
         assert_eq!(
             spec.transport,
-            neko_domain::Transport::Http {
+            neko_domain::Transport::TcpHttpHeader {
                 path: Some("/probe".into()),
                 host: Some("cdn.example.com".into()),
             }
         );
         assert!(
-            parsed
+            !parsed
                 .warnings
                 .iter()
                 .any(|warning| warning.code == "repair_xray_tcp_http")
@@ -1735,7 +1824,7 @@ mod tests {
         let StructuredItem::Server(parsed) = &items[0] else {
             panic!("expected server");
         };
-        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+        let ServerSpec::Wg(spec) = &parsed.draft.spec else {
             panic!("expected WGx");
         };
         assert_eq!(spec.tunnel.host, "162.159.195.6");
@@ -1770,7 +1859,7 @@ mod tests {
         let StructuredItem::Server(parsed) = &items[0] else {
             panic!("expected server");
         };
-        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+        let ServerSpec::Wg(spec) = &parsed.draft.spec else {
             panic!("expected WGx");
         };
         assert_eq!(spec.account.address_v4, "172.16.0.2");
@@ -1926,7 +2015,7 @@ Endpoint = 198.51.100.7:51820
 ";
 
     /// A container whose `last_config` is **vanilla** `WireGuard` is the node a `.conf` import
-    /// produces: `S = 0` and `H = 1..4`, so it is a `Wgx` on Xray, not an `Awg` on lx.
+    /// produces: `S = 0` and `H = 1..4`, so it is a `Wg` on Xray, not an `Awg` on lx.
     #[test]
     fn a_vanilla_wireguard_container_carries_its_client_config_into_the_same_parser() {
         let text = payload(&serde_json::json!({
@@ -1944,7 +2033,7 @@ Endpoint = 198.51.100.7:51820
             panic!("one server");
         };
         assert_eq!(parsed.draft.name, "host-knz");
-        let ServerSpec::Wgx(node) = &parsed.draft.spec else {
+        let ServerSpec::Wg(node) = &parsed.draft.spec else {
             panic!("WGx");
         };
         assert_eq!(node.tunnel.host, "198.51.100.7");

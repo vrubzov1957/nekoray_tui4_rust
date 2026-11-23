@@ -456,7 +456,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
                 "address": endpoint.host.as_str(),
                 "port": endpoint.port,
                 "id": value.uuid.expose(),
-                "encryption": "none"
+                "encryption": value.encryption_layer().unwrap_or("none")
             });
             if !flow.is_empty() {
                 settings["flow"] = json!(flow);
@@ -527,7 +527,9 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
         ServerSpec::Tuic(_)
         | ServerSpec::Socks(_)
         | ServerSpec::Naive(_)
-        | ServerSpec::AnyTls(_) => {
+        | ServerSpec::AnyTls(_)
+        | ServerSpec::Hysteria(_)
+        | ServerSpec::Http(_) => {
             return Err(unsupported(format!(
                 "protocol {} is not enabled for the Xray sidecar",
                 spec.protocol()
@@ -539,7 +541,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
         // the sidecar subsystem, not by the plan (`ADR-0113`). The arm exists because the match is
         // total, and it refuses rather than emits a config that would dial Cloudflare from this
         // process.
-        ServerSpec::Wgx(_) | ServerSpec::Awg(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
+        ServerSpec::Wg(_) | ServerSpec::Awg(_) | ServerSpec::Masque(_) => {
             return Err(unsupported(format!(
                 "protocol {} is built by its own sidecar, not by the Xray plan",
                 spec.protocol()
@@ -603,7 +605,9 @@ fn stream_settings(
             // XHTTP (formerly `splithttp`) is a native Project X transport. The canonical model only
             // preserves host/path/mode, which are exactly the four fields a share link carries, so
             // nothing here is guessed.
-            Transport::Xhttp { path, host, mode } => {
+            Transport::Xhttp {
+                path, host, mode, ..
+            } => {
                 let mut settings = json!({});
                 if !path.is_empty() {
                     settings["path"] = json!(path);
@@ -618,6 +622,33 @@ fn stream_settings(
                 return Err(unsupported(
                     "legacy HTTP/H2 transport cannot be losslessly mapped to current Xray",
                 ));
+            }
+            Transport::TcpHttpHeader { path, host } => {
+                // Xray's camouflage over raw TCP: the first bytes are an HTTP request, and the
+                // connection is still `raw`. This is not the `http`/H2 transport.
+                let mut request = json!({});
+                if let Some(path) = path.as_deref().filter(|value| !value.is_empty()) {
+                    request["path"] = json!([path]);
+                }
+                if let Some(host) = host.as_deref().filter(|value| !value.is_empty()) {
+                    request["headers"] = json!({"Host": [host]});
+                }
+                let mut settings = json!({});
+                let mut header = json!({"type": "http"});
+                if !request.as_object().is_some_and(serde_json::Map::is_empty) {
+                    header["request"] = request;
+                }
+                settings["header"] = header;
+                ("raw", "rawSettings", settings)
+            }
+            Transport::Mkcp { header_type, seed } => {
+                let mut settings = json!({});
+                let header = header_type.as_deref().unwrap_or("none");
+                settings["header"] = json!({"type": header});
+                if let Some(seed) = seed.as_deref().filter(|value| !value.is_empty()) {
+                    settings["seed"] = json!(seed);
+                }
+                ("kcp", "kcpSettings", settings)
             }
         }
     };
@@ -651,6 +682,11 @@ fn stream_settings(
             // is the authority on that; the only spelling that is certainly accepted is its absence.
             let mut options = json!({});
             append_tls_fields(&mut options, tls);
+            if let Some(ech) = &tls.ech {
+                if let Some(list) = &ech.config_list {
+                    options["echConfigList"] = json!(list);
+                }
+            }
             stream["tlsSettings"] = options;
         }
         TlsMode::Reality => {
@@ -731,7 +767,9 @@ fn redact(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neko_domain::{ImportFormat, SecretString, SourceKind, SourceMeta, TlsOptions, VlessSpec};
+    use neko_domain::{
+        EchConfig, ImportFormat, SecretString, SourceKind, SourceMeta, TlsOptions, VlessSpec,
+    };
 
     fn source() -> SourceMeta {
         SourceMeta {
@@ -751,6 +789,7 @@ mod tests {
             },
             uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
             flow: Some("xtls-rprx-vision-udp443".into()),
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions::default(),
             packet_encoding: None,
@@ -775,6 +814,7 @@ mod tests {
             },
             uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
             flow: None,
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions {
                 mode: TlsMode::Tls,
@@ -842,6 +882,93 @@ mod tests {
             hop_outbound["settings"].get("auth").is_none(),
             "Xray does not read `settings.auth`: {hop_outbound}"
         );
+    }
+
+    #[test]
+    fn vless_encryption_is_rendered_even_without_tls() {
+        let spec = ServerSpec::Vless(VlessSpec {
+            endpoint: Endpoint {
+                host: "enc.example".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
+            flow: None,
+            encryption: Some("mlkem768x25519plus.random.0rtt.AAAA".into()),
+            transport: Transport::Tcp,
+            tls: TlsOptions::default(),
+            packet_encoding: None,
+            source: source(),
+        });
+        let config = generate_config(&spec, 10809, None).expect("Xray 26 accepts a VLESS layer");
+        let outbound = &config["outbounds"][0];
+        assert_eq!(
+            outbound["settings"]["encryption"],
+            "mlkem768x25519plus.random.0rtt.AAAA"
+        );
+        // The layer is the node's security; `security=none` is allowed beside it.
+        assert_eq!(outbound["streamSettings"]["security"], "none");
+    }
+
+    #[test]
+    fn ech_is_the_base64_list_xray_reads() {
+        let mut spec = tls_vless(false);
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.tls.ech = Some(EchConfig {
+            config_list: Some("AHn+DQB1AA==".into()),
+        });
+        let config = generate_config(&spec, 10809, None).expect("Xray accepts echConfigList");
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["tlsSettings"]["echConfigList"],
+            "AHn+DQB1AA=="
+        );
+    }
+
+    #[test]
+    fn a_tcp_http_header_is_raw_tcp_with_an_http_header_not_h2() {
+        let mut spec = tls_vless(false);
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.transport = Transport::TcpHttpHeader {
+            path: Some("/probe".into()),
+            host: Some("cdn.example".into()),
+        };
+        let config = generate_config(&spec, 10809, None).expect("Xray renders the camouflage");
+        let stream = &config["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["method"], "raw");
+        assert_eq!(stream["rawSettings"]["header"]["type"], "http");
+        assert_eq!(
+            stream["rawSettings"]["header"]["request"]["path"],
+            json!(["/probe"])
+        );
+        assert_eq!(
+            stream["rawSettings"]["header"]["request"]["headers"]["Host"],
+            json!(["cdn.example"])
+        );
+        // The distinct H2 transport must not appear: this node is a raw TCP stream.
+        assert!(
+            stream.get("network").is_none(),
+            "the http transport is a different wire protocol: {stream}"
+        );
+    }
+
+    #[test]
+    fn mkcp_renders_the_header_type_and_seed() {
+        let mut spec = tls_vless(false);
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.transport = Transport::Mkcp {
+            header_type: Some("srtp".into()),
+            seed: Some("seed".into()),
+        };
+        let config = generate_config(&spec, 10809, None).expect("Xray renders mKCP");
+        let stream = &config["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["method"], "kcp");
+        assert_eq!(stream["kcpSettings"]["header"]["type"], "srtp");
+        assert_eq!(stream["kcpSettings"]["seed"], "seed");
     }
 
     /// `allowInsecure` has no Xray equivalent, so the node is refused **by name** rather than handed

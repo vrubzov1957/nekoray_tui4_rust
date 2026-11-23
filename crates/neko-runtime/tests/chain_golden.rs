@@ -41,6 +41,7 @@ fn vless(host: &str) -> ServerSpec {
         },
         uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
         flow: Some("xtls-rprx-vision".into()),
+        encryption: None,
         transport: Transport::Tcp,
         tls: TlsOptions {
             mode: TlsMode::Reality,

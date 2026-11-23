@@ -1,7 +1,9 @@
 # ADR-0203 — MASQUE rides the Xray sidecar, and its TLS name is a setting
 
 **Status:** Accepted (iteration 74). Decision 5's one-release rollback is **completed** by
-`ADR-0207` (iteration 76), which removed the second engine, its binary and its settings.
+`ADR-0207` (iteration 76), which removed the second engine, its binary and its settings. Decision 2's
+`Mx`/`Mu` spelling is superseded by `ADR-0236` (iteration 88): one `Masque` protocol, badge
+`MASQUEx`, with `mx`/`mu` kept as read aliases.
 **Date:** 2026-11-18
 **Related:** `ADR-0099` (WireGuard through the Xray sidecar), `ADR-0113` (a WARP node is a
 self-contained row), `ADR-0117` (the profile catalogue is retired), `ADR-0078` (the pinned `usque`
@@ -37,11 +39,12 @@ contractual rather than incidental: **ALPN is exactly one value** (`h3` or `h2`)
 never written (it would skip the key pin), and an address family the account cannot supply is omitted
 rather than written empty.
 
-**2. The badge is `Mx`; `Mu` is a legacy label, not an engine.** New rows are `ServerSpec::Mx`
-(stored as `"mx"` in the same protocol column). `Mu` stays readable forever and runs through Xray
-too. Neither badge is consulted to choose a renderer: the engine is chosen from the configuration
-(the transitional flag) and the transport. The name rule is the stored one — the last letter names
-the backend, `x` = Xray, `u` = the retired `usque`.
+**2. The badge is `MASQUEx`; `Mx`/`Mu` are legacy spellings, not engines.** New rows are
+`ServerSpec::Masque` (stored as `"masque"` in the same protocol column) and the badge composes
+`MASQUE` with the Xray suffix. `mx` and `mu` stay readable forever and run through Xray too. Neither
+spelling is consulted to choose a renderer: the engine is chosen from the configuration (the
+transitional flag) and the transport. The name rule is the stored one — the protocol label first,
+then the backend suffix, `x` = Xray (`ADR-0236`).
 
 **3. The TLS server name has a stated priority, and `auto` walks a list.** The first level is the
 node's own `MasqueWarpSpec::masque_sni` (the per-profile column the guide names lives here, because

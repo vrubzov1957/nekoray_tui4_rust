@@ -83,7 +83,7 @@ pub struct CompileInput {
     /// route never reaches a config that is not compiled while intent is on, so `S-K` holds (a
     /// restart rebuilds no chain).
     pub chain: Option<ChainRoute>,
-    /// The AUX nodes whose plan entry is a **bridge to a sidecar** this process owns — a `WGx`/`Mu`
+    /// The AUX nodes whose plan entry is a **bridge to a sidecar** this process owns — a `WGx`/`MASQUEx`
     /// node (`ADR-0117`). In chain mode these carry no `detour`: the hop is the sidecar's own dial
     /// (`CD-04`), and a `detour` on the bridge would route its loopback dial through the Primary.
     ///
@@ -429,7 +429,7 @@ fn compile_aux(
         let mut out = outbound(spec)?;
         out["tag"] = json!(out_tag);
         out["domain_resolver"] = domain_resolver("local");
-        // `CD-04`: an AUX whose entry is a bridge to a sidecar this process owns (`WGx`/`Mu`) carries
+        // `CD-04`: an AUX whose entry is a bridge to a sidecar this process owns (`WGx`/`MASQUEx`) carries
         // no chain keys. Its WireGuard UDP is the sidecar's own dial, and a `detour` here would send
         // that loopback dial through the Primary and back. The hop lives in the sidecar's config
         // instead (`xray_wg::render`).
@@ -808,6 +808,18 @@ fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> 
             if let Some(flow) = &v.flow {
                 x["flow"] = json!(flow);
             }
+            if let Some(encryption) = v.encryption_layer() {
+                // Stock sing-box rejects the field outright (`unknown field "encryption"`); only
+                // the lx outbound builder may emit it (`ADR-0231`).
+                if !allow_xhttp {
+                    return Err(
+                        "vless encryption cannot be rendered by stock sing-box; it requires the \
+                         sing-box-lx build"
+                            .into(),
+                    );
+                }
+                x["encryption"] = json!(encryption);
+            }
             if let Some(packet) = &v.packet_encoding {
                 x["packet_encoding"] = json!(packet);
             }
@@ -882,6 +894,32 @@ fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> 
             if let Some(down) = v.down_mbps {
                 x["down_mbps"] = json!(down);
             }
+            if !v.server_ports.is_empty() {
+                x["server_ports"] = json!(&v.server_ports);
+            }
+            if let Some(hop) = &v.hop_interval {
+                x["hop_interval"] = json!(hop);
+            }
+            x
+        }
+        ServerSpec::Hysteria(v) => {
+            let mut x = json!({"type":"hysteria","server":v.endpoint.host,"server_port":v.endpoint.port,"auth_str":v.auth.expose()});
+            add_tls(&mut x, &v.tls);
+            if let Some(password) = &v.obfs_password {
+                x["obfs"] = json!(password.expose());
+            }
+            if let Some(up) = v.up_mbps {
+                x["up_mbps"] = json!(up);
+            }
+            if let Some(down) = v.down_mbps {
+                x["down_mbps"] = json!(down);
+            }
+            if !v.server_ports.is_empty() {
+                x["server_ports"] = json!(&v.server_ports);
+            }
+            if let Some(hop) = &v.hop_interval {
+                x["hop_interval"] = json!(hop);
+            }
             x
         }
         ServerSpec::Tuic(v) => {
@@ -910,11 +948,24 @@ fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> 
             }
             x
         }
+        ServerSpec::Http(v) => {
+            let mut x =
+                json!({"type":"http","server":v.endpoint.host,"server_port":v.endpoint.port});
+            if let Some(username) = &v.username {
+                x["username"] = json!(username.expose());
+            }
+            if let Some(password) = &v.password {
+                x["password"] = json!(password.expose());
+            }
+            add_tls(&mut x, &v.tls);
+            x
+        }
         ServerSpec::AnyTls(v) => {
             if v.tls.mode == TlsMode::Disabled {
                 return Err("anytls outbound requires TLS".into());
             }
             let mut x = json!({
+                "type":"anytls",
                 "type":"anytls",
                 "server":v.endpoint.host,
                 "server_port":v.endpoint.port,
@@ -946,7 +997,7 @@ fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> 
         // cannot be read here. The caller bridges the node first —
         // `synthetic_socks_spec(&spec, sidecar_port)` — and compiles **that**; reaching this arm
         // unbridged is a caller bug, refused rather than silently dialled somewhere.
-        ServerSpec::Wgx(_) | ServerSpec::Awg(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => {
+        ServerSpec::Wg(_) | ServerSpec::Awg(_) | ServerSpec::Masque(_) => {
             return Err(
                 "a WARP node must be bridged to its sidecar's SOCKS listener before compilation"
                     .to_owned(),
@@ -998,7 +1049,12 @@ fn add_transport_tls(
         // XHTTP is a Project X transport that only `sing-box-lx` implements (`ADR-0212`). The plan's
         // own binary reaching this arm means the caller skipped the sidecar bridge; falling through
         // would silently emit a raw TCP outbound that cannot connect, so fail closed.
-        Transport::Xhttp { path, host, mode } => {
+        Transport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+        } => {
             if !allow_xhttp {
                 return Err(
                     "xhttp transport cannot be rendered by sing-box; it requires the sing-box-lx \
@@ -1010,11 +1066,169 @@ fn add_transport_tls(
             if let Some(host) = host {
                 xhttp["host"] = json!(host);
             }
+            if let Some(extra) = extra.as_deref().and_then(xhttp_extra_fields) {
+                for (key, value) in extra {
+                    xhttp[key] = value;
+                }
+            }
             x["transport"] = xhttp;
+        }
+        // The two transports only Xray speaks. A config built for stock sing-box or lx must not
+        // pretend to run one: falling through would emit a raw TCP outbound that cannot connect.
+        Transport::TcpHttpHeader { .. } => {
+            return Err(
+                "Xray's TCP HTTP-header transport cannot be rendered by sing-box; the node \
+                 requires the Xray sidecar"
+                    .into(),
+            );
+        }
+        Transport::Mkcp { .. } => {
+            return Err(
+                "the mKCP transport cannot be rendered by sing-box; the node requires the Xray \
+                 sidecar"
+                    .into(),
+            );
         }
     }
     add_tls(x, tls);
     Ok(())
+}
+
+/// Map the Xray XHTTP `extra` object onto the flat fields `sing-box-lx` exposes.
+///
+/// The two speak the same wire shape with different envelopes: Xray nests everything under
+/// `extra`, lx flattens the fields onto the transport with snake_case names. The corpus object also
+/// carries fields neither build has. Returning `None` for an unknown key or an unrepresentable
+/// value is deliberate: the documented defaults match lx's v1 shape, and a half-applied `extra`
+/// would be a different wire shape from both. Keeping the whole object is better than guessing it.
+fn xhttp_extra_fields(raw: &str) -> Option<Vec<(&'static str, Value)>> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let object = value.as_object()?;
+    let mut rendered = Vec::new();
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            // The string-typed XHTTP options. The corpus stores some of them as JSON numbers; lx
+            // decodes those into `string` fields and refuses the config outright.
+            "xPaddingBytes"
+            | "scMaxEachPostBytes"
+            | "scMinPostsIntervalMs"
+            | "scStreamUpServerSecs"
+            | "uplinkChunkSize"
+            | "xPaddingKey"
+            | "xPaddingHeader"
+            | "xPaddingMethod"
+            | "xPaddingPlacement"
+            | "uplinkHTTPMethod"
+            | "path"
+            | "host"
+            | "mode" => {
+                if let Some(value) = json_as_string(value) {
+                    rendered.push((
+                        match key.as_str() {
+                            "xPaddingBytes" => "x_padding_bytes",
+                            "scMaxEachPostBytes" => "sc_max_each_post_bytes",
+                            "scMinPostsIntervalMs" => "sc_min_posts_interval_ms",
+                            "scStreamUpServerSecs" => "sc_stream_up_server_secs",
+                            "uplinkChunkSize" => "uplink_chunk_size",
+                            "xPaddingKey" => "x_padding_key",
+                            "xPaddingHeader" => "x_padding_header",
+                            "xPaddingMethod" => "x_padding_method",
+                            "xPaddingPlacement" => "x_padding_placement",
+                            "uplinkHTTPMethod" => "uplink_http_method",
+                            "path" => "path",
+                            "host" => "host",
+                            "mode" => "mode",
+                            _ => unreachable!(),
+                        },
+                        value,
+                    ));
+                }
+            }
+            "xPaddingObfsMode" | "noGRPCHeader" | "noSSEHeader" => {
+                if let Some(value) = value.as_bool() {
+                    rendered.push((
+                        match key.as_str() {
+                            "xPaddingObfsMode" => "x_padding_obfs_mode",
+                            "noGRPCHeader" => "no_grpc_header",
+                            "noSSEHeader" => "no_sse_header",
+                            _ => unreachable!(),
+                        },
+                        json!(value),
+                    ));
+                }
+            }
+            "scMaxConcurrentPosts" | "scMaxBufferedPosts" | "serverMaxHeaderBytes" => {
+                if let Some(value) = json_as_int(value) {
+                    rendered.push((
+                        match key.as_str() {
+                            "scMaxConcurrentPosts" => "sc_max_concurrent_posts",
+                            "scMaxBufferedPosts" => "sc_max_buffered_posts",
+                            "serverMaxHeaderBytes" => "server_max_header_bytes",
+                            _ => unreachable!(),
+                        },
+                        json!(value),
+                    ));
+                }
+            }
+            "xmux" => {
+                if let Some(value) = xhttp_xmux(value) {
+                    rendered.push(("xmux", value));
+                }
+            }
+            "headers" => {
+                if value.is_object() {
+                    rendered.push(("headers", value.clone()));
+                }
+            }
+            // Everything else (`downloadSettings`, placement details this build does not model)
+            // stays out. The documented defaults match lx's v1 wire shape, and applying only the
+            // fields the engine has is closer to the link than refusing the whole object.
+            _ => {}
+        }
+    }
+    Some(rendered)
+}
+
+fn json_as_string(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(_) => Some(value.clone()),
+        Value::Number(number) => Some(Value::String(number.to_string())),
+        _ => None,
+    }
+}
+
+fn json_as_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64)),
+        Value::String(value) => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn xhttp_xmux(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut rendered = serde_json::Map::new();
+    for (key, value) in object {
+        let mapped = match key.as_str() {
+            "maxConcurrency" => "max_concurrency",
+            "maxConnections" => "max_connections",
+            "cMaxReuseTimes" => "c_max_reuse_times",
+            "hMaxRequestTimes" => "h_max_request_times",
+            "hMaxReusableSecs" => "h_max_reusable_secs",
+            "hKeepAlivePeriod" => "h_keep_alive_period",
+            "cMaxLifetimeMs" => "c_max_lifetime_ms",
+            _ => continue,
+        };
+        if let Some(value) = json_as_int(value) {
+            rendered.insert(mapped.to_owned(), json!(value));
+        }
+    }
+    (!rendered.is_empty()).then(|| Value::Object(rendered))
 }
 
 /// The TLS block a `NaiveProxy` outbound accepts, and nothing else.
@@ -1067,7 +1281,29 @@ fn add_tls_with_pin_policy(x: &mut Value, tls: &neko_domain::TlsOptions, render_
         value["reality"] =
             json!({"enabled":true,"public_key":reality.public_key,"short_id":reality.short_id});
     }
+    if tls.disable_sni {
+        value["disable_sni"] = json!(true);
+    }
+    if let Some(ech) = &tls.ech {
+        let mut block = json!({"enabled":true});
+        if let Some(list) = &ech.config_list {
+            block["config"] = json!([ech_configs_pem(list)]);
+        }
+        value["ech"] = block;
+    }
     x["tls"] = value;
+}
+
+/// The `ECH CONFIGS` PEM block sing-box reads, from the share link's Base64 `ECHConfigList`.
+fn ech_configs_pem(config_list: &str) -> String {
+    let mut out = String::from("-----BEGIN ECH CONFIGS-----\n");
+    for chunk in config_list.as_bytes().chunks(64) {
+        // The value is Base64, so every chunk is ASCII and this conversion cannot fail.
+        out.push_str(&String::from_utf8_lossy(chunk));
+        out.push('\n');
+    }
+    out.push_str("-----END ECH CONFIGS-----\n");
+    out
 }
 
 fn sing_box_server_name(raw: &str) -> String {
@@ -1108,8 +1344,9 @@ fn slot(
 mod tests {
     use super::*;
     use neko_domain::{
-        Endpoint, GroupId, Hysteria2Spec, ImportFormat, NaiveSpec, ProfileId, RealityOptions,
-        RuleId, SecretString, ShadowsocksSpec, SourceKind, SourceMeta, TlsOptions, VlessSpec,
+        EchConfig, Endpoint, GroupId, HttpProxySpec, Hysteria2Spec, HysteriaSpec, ImportFormat,
+        NaiveSpec, ProfileId, RealityOptions, RuleId, SecretString, ShadowsocksSpec, SourceKind,
+        SourceMeta, TlsOptions, VlessSpec, XhttpMode,
     };
 
     /// No exclusions of either kind.
@@ -1161,6 +1398,7 @@ mod tests {
             },
             uuid: SecretString::new("f23bb427c1f94373876c2f43e9f790f3"),
             flow: None,
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions {
                 mode: TlsMode::Tls,
@@ -1280,6 +1518,7 @@ mod tests {
             },
             uuid: SecretString::new("f23bb427c1f94373876c2f43e9f790f3"),
             flow: None,
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions {
                 mode: TlsMode::Tls,
@@ -1557,12 +1796,176 @@ mod tests {
             obfs_password: None,
             up_mbps: None,
             down_mbps: None,
+            server_ports: Vec::new(),
+            hop_interval: None,
             source: source(),
         });
 
         let mapped = outbound(&spec).expect("map hysteria2 outbound");
         assert!(mapped["tls"].get("certificate_public_key_sha256").is_none());
         assert_eq!(mapped["domain_resolver"]["server"], "direct");
+    }
+
+    #[test]
+    fn vless_encryption_is_rendered_only_by_the_lx_builder() {
+        let mut spec = vless_spec("enc.example");
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.encryption = Some("mlkem768x25519plus.random.0rtt.AAAA".into());
+
+        let error = outbound(&spec).expect_err("stock sing-box rejects the field outright");
+        assert!(error.contains("sing-box-lx"), "{error}");
+
+        let mapped = outbound_with(&spec, true).expect("lx renders the security layer");
+        assert_eq!(mapped["encryption"], "mlkem768x25519plus.random.0rtt.AAAA");
+    }
+
+    #[test]
+    fn ech_is_rendered_as_the_pem_block_sing_box_reads() {
+        let mut spec = vless_spec("ech.example");
+        {
+            let ServerSpec::Vless(v) = &mut spec else {
+                unreachable!()
+            };
+            v.tls.ech = Some(EchConfig {
+                config_list: Some("AHn+DQB1AA==".into()),
+            });
+        }
+        let mapped = outbound(&spec).expect("render ech");
+        let config = mapped["tls"]["ech"]["config"]
+            .as_array()
+            .expect("a config list");
+        assert_eq!(config.len(), 1);
+        let pem = config[0].as_str().expect("a pem string");
+        assert!(pem.starts_with("-----BEGIN ECH CONFIGS-----\n"), "{pem}");
+        assert!(pem.contains("AHn+DQB1AA=="), "{pem}");
+        assert!(pem.ends_with("-----END ECH CONFIGS-----\n"), "{pem}");
+
+        // `ech=true` without a list enables ECH through DNS; it must not invent a config.
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.tls.ech = Some(EchConfig { config_list: None });
+        let mapped = outbound(&spec).expect("render ech without a list");
+        assert_eq!(mapped["tls"]["ech"], json!({"enabled": true}));
+    }
+
+    #[test]
+    fn hysteria_v1_renders_auth_obfs_and_port_hopping() {
+        let spec = ServerSpec::Hysteria(HysteriaSpec {
+            endpoint: Endpoint {
+                host: "hy1.example".into(),
+                port: 443,
+            },
+            auth: SecretString::new("auth"),
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                server_name: Some("hy1.example".into()),
+                ..TlsOptions::default()
+            },
+            obfs: Some("xplus".into()),
+            obfs_password: Some(SecretString::new("obfspass")),
+            up_mbps: Some(50),
+            down_mbps: Some(80),
+            server_ports: vec!["6000:6100".into()],
+            hop_interval: Some("30s".into()),
+            source: source(),
+        });
+        let mapped = outbound(&spec).expect("stock sing-box builds hysteria v1");
+        assert_eq!(mapped["type"], "hysteria");
+        assert_eq!(mapped["auth_str"], "auth");
+        assert_eq!(mapped["obfs"], "obfspass");
+        assert_eq!(mapped["server_ports"], json!(["6000:6100"]));
+        assert_eq!(mapped["hop_interval"], "30s");
+        assert_eq!(mapped["tls"]["enabled"], true);
+    }
+
+    #[test]
+    fn an_http_proxy_renders_basic_credentials_and_tls() {
+        for (mode, name) in [(TlsMode::Disabled, "plain"), (TlsMode::Tls, "tls")] {
+            let spec = ServerSpec::Http(HttpProxySpec {
+                endpoint: Endpoint {
+                    host: "proxy.example".into(),
+                    port: 8443,
+                },
+                username: Some(SecretString::new("alice")),
+                password: Some(SecretString::new("s3cret")),
+                tls: TlsOptions {
+                    mode,
+                    server_name: Some("proxy.example".into()),
+                    ..TlsOptions::default()
+                },
+                source: source(),
+            });
+            let mapped = outbound(&spec).expect("stock sing-box builds http");
+            assert_eq!(mapped["type"], "http");
+            assert_eq!(mapped["username"], "alice");
+            assert_eq!(mapped["password"], "s3cret");
+            if mode == TlsMode::Disabled {
+                assert!(mapped.get("tls").is_none(), "{name}: {mapped}");
+            } else {
+                assert_eq!(mapped["tls"]["enabled"], true, "{name}");
+                assert_eq!(mapped["tls"]["server_name"], "proxy.example", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn xray_only_transports_fail_closed_in_every_sing_box_builder() {
+        for transport in [
+            Transport::TcpHttpHeader {
+                path: Some("/x".into()),
+                host: Some("cdn.example".into()),
+            },
+            Transport::Mkcp {
+                header_type: Some("srtp".into()),
+                seed: Some("seed".into()),
+            },
+        ] {
+            let mut spec = vless_spec("t.example");
+            let ServerSpec::Vless(v) = &mut spec else {
+                unreachable!()
+            };
+            v.transport = transport;
+            for allow_xhttp in [false, true] {
+                let error = outbound_with(&spec, allow_xhttp)
+                    .expect_err("no pinned sing-box build speaks these transports");
+                assert!(error.contains("Xray"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn xhttp_extra_is_flattened_onto_the_lx_transport() {
+        let mut spec = vless_spec("x.example");
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.transport = Transport::Xhttp {
+            path: "/x".into(),
+            host: Some("cdn.example".into()),
+            mode: XhttpMode::StreamUp,
+            extra: Some(
+                r#"{"xPaddingBytes":128,"scMaxEachPostBytes":1000000,"scMinPostsIntervalMs":30,"noGRPCHeader":true,"unrepresentable":true}"#
+                    .into(),
+            ),
+        };
+        assert!(outbound(&spec).is_err(), "stock has no xhttp");
+
+        let mapped = outbound_with(&spec, true).expect("lx renders xhttp");
+        let transport = &mapped["transport"];
+        assert_eq!(transport["type"], "xhttp");
+        assert_eq!(transport["mode"], "stream-up");
+        // lx decodes these into `string` fields, so a JSON number is coerced, not passed through.
+        assert_eq!(transport["x_padding_bytes"], "128");
+        assert_eq!(transport["sc_max_each_post_bytes"], "1000000");
+        assert_eq!(transport["sc_min_posts_interval_ms"], "30");
+        assert_eq!(transport["no_grpc_header"], true);
+        assert!(
+            transport.get("unrepresentable").is_none(),
+            "an unknown key is dropped, not copied: {transport}"
+        );
     }
 
     #[test]

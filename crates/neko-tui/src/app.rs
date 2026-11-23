@@ -91,7 +91,7 @@ struct PendingChain {
 ///
 /// The same reason as [`PendingPlane`], and the constant is why it was not obvious that this one
 /// needed it. For an ordinary server the whole call is a compile and an apply, which is
-/// milliseconds, so awaiting it inline was never noticed. A `WGx`/`Mu` node is different: the plan
+/// milliseconds, so awaiting it inline was never noticed. A `WGx`/`MASQUEx` node is different: the plan
 /// dials a loopback SOCKS port that a sidecar process of ours has to be listening on (`ADR-0117`), so
 /// `connect_primary` starts that process first — stop the previous one under `STOP_GRACE`, wait for
 /// the new one to bind under `READY_TIMEOUT`, then prove it tunnels under `PROBE_TIMEOUT`, once per
@@ -205,7 +205,7 @@ struct PendingWarp {
 /// `AppService::connect_primary`, which starts the row's sidecar as a transparent prerequisite and
 /// then moves the Primary through the ordinary `PrimarySwitch`. `Test` — the variant sweep — went
 /// with `ADR-0113`, because it was a **WARP-specific tester** and the maintainer's instruction is
-/// explicit: "не нужны сложные warp-тестеры". A `WGx`/`Mu` node is tested by `l`/`s`, in the group,
+/// explicit: "не нужны сложные warp-тестеры". A `WGx`/`MASQUEx` node is tested by `l`/`s`, in the group,
 /// through the same `test_server` a VLESS row uses; the sweep that walked a profile's transports was
 /// a second, WARP-only notion of "is it reachable" and there is no longer anything for it to decide.
 ///
@@ -256,7 +256,7 @@ struct WarpOutcome {
 /// What to say once a WARP transition lands.
 ///
 /// Two arms, both about the create. The two that went were the sweep's (`ADR-0113`): with the
-/// WARP-specific tester gone there is no variant table to report on, and a `WGx`/`Mu` node's
+/// WARP-specific tester gone there is no variant table to report on, and a `WGx`/`MASQUEx` node's
 /// reachability is the ordinary `l`/`s` result the table already draws.
 #[cfg(feature = "warp")]
 enum WarpMessage {
@@ -344,7 +344,7 @@ struct PendingWork {
     /// result look like a plane transition that moved something it did not.
     chain: Option<PendingChain>,
     /// The runtime-move slot. Not gated, unlike [`Self::warp`]: the keys that fill it exist on every
-    /// build, and a `WGx`/`Mu` node is an ordinary catalogue row rather than a subsystem's private
+    /// build, and a `WGx`/`MASQUEx` node is an ordinary catalogue row rather than a subsystem's private
     /// state.
     connect: Option<PendingConnect>,
     router: Option<PendingRouter>,
@@ -780,7 +780,7 @@ fn run_blocking(
         }
         // The runtime move, polled the same way and for the same reason. Its constant is not fixed:
         // it is milliseconds for an ordinary server and up to the WARP sidecar's own budget for a
-        // `WGx`/`Mu` node, which is why it cannot be awaited inline and why the notice it sets
+        // `WGx`/`MASQUEx` node, which is why it cannot be awaited inline and why the notice it sets
         // distinguishes the two cases.
         let connect_finished = pending
             .connect
@@ -1503,7 +1503,7 @@ impl ConnectIntent {
 
 /// Whether the row `id` names is a WARP node.
 ///
-/// The question the notice has to ask, and the reason the freeze looked intermittent. A `WGx`/`Mu`
+/// The question the notice has to ask, and the reason the freeze looked intermittent. A `WGx`/`MASQUEx`
 /// node carries a **sidecar prerequisite** (`ADR-0117`): the plan dials a loopback SOCKS port that a
 /// process this product owns has to be listening on, so the connect starts that process first. An
 /// ordinary server has no such step — its connect is a compile and an apply — which is why the same
@@ -1516,9 +1516,7 @@ fn is_warp_node(state: &UiState, id: neko_domain::ServerId) -> bool {
     state.catalog.row(id).is_some_and(|row| {
         matches!(
             row.protocol,
-            neko_domain::ProtocolKind::Wgx
-                | neko_domain::ProtocolKind::Mx
-                | neko_domain::ProtocolKind::Mu
+            neko_domain::ProtocolKind::Wg | neko_domain::ProtocolKind::Masque
         )
     })
 }
@@ -3499,7 +3497,7 @@ fn perform_action(
                 let title = details.summary.name.to_string();
                 let body = server_details::format(&details, state.live.get(&id));
                 let amnezia_conf = match &details.spec {
-                    neko_domain::ServerSpec::Wgx(node) => Some(node.to_amnezia_wg_conf()),
+                    neko_domain::ServerSpec::Wg(node) => Some(node.to_amnezia_wg_conf()),
                     // An AWG node's lossless export is its `.conf` too (`ADR-0209`); the action's
                     // hint and the clipboard secret handling are the same ones (`ADR-0206`).
                     neko_domain::ServerSpec::Awg(node) => Some(node.to_awg_conf()),
@@ -7210,7 +7208,9 @@ fn apply_backend_event(
             // here. It used to be written out in this arm and again in the daemon's active catalogue,
             // and the two disagreed: this copy applied every field except `measured_via_chain`, so a
             // row measured through a chain showed no `[C]` mark until something re-installed the whole
-            // catalogue — which is what a group switch does. One applier, one answer.
+            // catalogue — which is what a group switch does. One applier, one answer. (A leading `↠`
+            // was tried in iteration 88 and reverted: the result cell already uses `↓`/`↑`, so a third
+            // arrow read as noise. The mark is still `[C]`; see `table::chain_marker`.)
             let changed = state
                 .catalog
                 .row_mut(id)
@@ -8197,7 +8197,7 @@ mod warp_notice_tests {
 /// with it the test that asserted a landed connect was silent *and* still landed its plan: the
 /// silence was a property of the WARP-specific connect, and the connect is now the ordinary `Enter`,
 /// whose landing is tested where the ordinary path is. The sweep's two endings went with the
-/// WARP-specific tester: a `WGx`/`Mu` node is tested by the ordinary `l`/`s`, whose result lands
+/// WARP-specific tester: a `WGx`/`MASQUEx` node is tested by the ordinary `l`/`s`, whose result lands
 /// through the ordinary tester's path. What is left is the create — and it is the one that answers
 /// "the catalogue moved" rather than "something was said", which is why this function returns a
 /// `bool` at all.
@@ -8478,8 +8478,8 @@ mod connect_intent_tests {
         state.catalog.replace(
             1,
             vec![
-                row(wireguard, ProtocolKind::Wgx),
-                row(masque, ProtocolKind::Mu),
+                row(wireguard, ProtocolKind::Wg),
+                row(masque, ProtocolKind::Masque),
                 row(ordinary, ProtocolKind::Vless),
             ],
             ServerSort::Original,

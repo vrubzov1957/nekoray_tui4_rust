@@ -18,6 +18,7 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
             transport(&mut w, &v.transport);
             tls(&mut w, &v.tls);
             w.field("flow", v.flow.as_deref().unwrap_or(""));
+            w.field("encryption", v.encryption_layer().unwrap_or(""));
         }
         ServerSpec::Vmess(v) => {
             w.field("auth_identity", v.uuid.expose());
@@ -44,6 +45,21 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
                 "obfs_password",
                 v.obfs_password.as_ref().map_or("", |s| s.expose()),
             );
+            w.field("server_ports", &v.server_ports.join(","));
+            w.field("hop_interval", v.hop_interval.as_deref().unwrap_or(""));
+        }
+        ServerSpec::Hysteria(v) => {
+            w.field("auth_identity", v.auth.expose());
+            tls(&mut w, &v.tls);
+            w.field("obfs", v.obfs.as_deref().unwrap_or(""));
+            w.field(
+                "obfs_password",
+                v.obfs_password.as_ref().map_or("", |s| s.expose()),
+            );
+            w.field("up_mbps", &v.up_mbps.unwrap_or(0).to_string());
+            w.field("down_mbps", &v.down_mbps.unwrap_or(0).to_string());
+            w.field("server_ports", &v.server_ports.join(","));
+            w.field("hop_interval", v.hop_interval.as_deref().unwrap_or(""));
         }
         ServerSpec::Tuic(v) => {
             w.field("auth_identity", v.uuid.expose());
@@ -59,6 +75,11 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
             w.field("version", &format!("{:?}", v.version));
             w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
             w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
+        }
+        ServerSpec::Http(v) => {
+            w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
+            w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
+            tls(&mut w, &v.tls);
         }
         ServerSpec::Naive(v) => {
             // The credential pair is the node's identity, and `quic` is part of what the node *is*:
@@ -78,7 +99,7 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
         // same Cloudflare endpoint. An imported node has an empty device id, so its material — the
         // private key — is the discriminator instead. Secrets never enter the hash: the id is
         // public, and the key is hashed rather than written.
-        ServerSpec::Wgx(v) => {
+        ServerSpec::Wg(v) => {
             w.field("device", &v.account.device_id);
             w.field("key_digest", &digest(v.account.private_key.expose()));
             // An imported link has no device id, so the peer and its pre-shared key are what
@@ -108,11 +129,11 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
                     .map_or_else(String::new, |key| digest(key.expose())),
             );
         }
-        // `Mx` and `Mu` are the same kind of node (`ADR-0203`): the badge only records which engine
-        // renders the tunnel, and the tunnel is still one device's key. The transport is part of
-        // the identity because a re-registration may hand back the other one, so it is written
-        // once, next to the key digest.
-        ServerSpec::Mx(v) | ServerSpec::Mu(v) => {
+        // A MASQUE node is one kind (`ADR-0203`): the badge only records which engine renders the
+        // tunnel, and the tunnel is still one device's key. The transport is part of the identity
+        // because a re-registration may hand back the other one, so it is written once, next to the
+        // key digest.
+        ServerSpec::Masque(v) => {
             w.field("device", &v.account.device_id);
             w.field("key_digest", &digest(v.account.private_key.expose()));
             w.field("masque_sni", v.masque_sni.as_deref().unwrap_or_default());
@@ -148,11 +169,27 @@ fn transport(w: &mut CanonicalWriter, value: &Transport) {
             w.field("path", path);
             w.field("host", host.as_deref().unwrap_or(""));
         }
-        Transport::Xhttp { path, host, mode } => {
+        Transport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+        } => {
             w.field("transport", "xhttp");
             w.field("path", path);
             w.field("host", host.as_deref().unwrap_or(""));
             w.field("mode", mode.as_str());
+            w.field("extra", extra.as_deref().unwrap_or(""));
+        }
+        Transport::TcpHttpHeader { path, host } => {
+            w.field("transport", "tcp-http-header");
+            w.field("path", path.as_deref().unwrap_or(""));
+            w.field("host", host.as_deref().unwrap_or(""));
+        }
+        Transport::Mkcp { header_type, seed } => {
+            w.field("transport", "mkcp");
+            w.field("header_type", header_type.as_deref().unwrap_or(""));
+            w.field("seed", seed.as_deref().unwrap_or(""));
         }
     }
 }
@@ -176,6 +213,16 @@ fn tls(w: &mut CanonicalWriter, value: &neko_domain::TlsOptions) {
             reality.short_id.as_deref().unwrap_or(""),
         );
     }
+    if let Some(ech) = &value.ech {
+        w.field(
+            "ech",
+            ech.config_list
+                .as_deref()
+                .map_or_else(|| "enabled".to_owned(), digest)
+                .as_str(),
+        );
+    }
+    w.field("disable_sni", if value.disable_sni { "1" } else { "0" });
 }
 
 struct CanonicalWriter {

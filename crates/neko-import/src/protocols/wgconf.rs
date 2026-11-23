@@ -12,7 +12,7 @@
 //! `parse_wireguard` answers which kind the file is (`ADR-0209`):
 //!
 //! * Vanilla WireGuard — a `wireguard://`-shaped profile, WARP or any plain server — becomes a
-//!   `Wgx` node, rendered by Xray's WireGuard outbound plus its `finalmask` decoy.
+//!   `Wg` node, rendered by Xray's WireGuard outbound plus its `finalmask` decoy.
 //! * AmneziaWG — any `S`/`H`/3.x parameter — becomes an `Awg` node, rendered by the
 //!   `sing-box-lx` sidecar. Refusing it was correct until that engine existed; now the file is the
 //!   one thing this product can carry without loss.
@@ -68,7 +68,7 @@ pub fn parse_amnezia_wg(text: &str, source: &SourceMeta) -> Result<ParsedDraft, 
                 });
             }
             (
-                ServerSpec::Wgx(WgWarpSpec {
+                ServerSpec::Wg(WgWarpSpec {
                     tunnel: Endpoint { host, port },
                     account: import.account,
                     decoy,
@@ -200,7 +200,7 @@ Endpoint = 198.51.100.7:51820
     fn a_conf_becomes_a_wgx_draft_with_its_tunnel_and_decoy() {
         let parsed = parse_amnezia_wg(CONF, &source(Some("sample-awg.conf"))).expect("a WARP conf");
         assert_eq!(parsed.draft.name, "sample-awg");
-        let ServerSpec::Wgx(node) = &parsed.draft.spec else {
+        let ServerSpec::Wg(node) = &parsed.draft.spec else {
             panic!("a `.conf` is a WGx node");
         };
         assert_eq!(node.tunnel.host, "198.51.100.7");
@@ -247,7 +247,7 @@ Endpoint = 198.51.100.7:51820
             .collect::<Vec<_>>()
             .join("\n");
         let parsed = parse_amnezia_wg(&text, &source(None)).expect("parse");
-        let ServerSpec::Wgx(node) = &parsed.draft.spec else {
+        let ServerSpec::Wg(node) = &parsed.draft.spec else {
             panic!("WGx");
         };
         assert!(!node.decoy.is_effectively_empty());
@@ -277,7 +277,7 @@ Endpoint = 198.51.100.7:51820
             .collect::<Vec<_>>()
             .join("\n");
         let parsed = parse_amnezia_wg(&text, &source(None)).expect("parse");
-        let ServerSpec::Wgx(node) = &parsed.draft.spec else {
+        let ServerSpec::Wg(node) = &parsed.draft.spec else {
             panic!("WGx");
         };
         assert!(node.decoy.is_effectively_empty());
@@ -298,7 +298,7 @@ Endpoint = 198.51.100.7:51820
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         );
         let parsed = parse_amnezia_wg(&text, &source(None)).expect("a plain WireGuard profile");
-        let ServerSpec::Wgx(node) = &parsed.draft.spec else {
+        let ServerSpec::Wg(node) = &parsed.draft.spec else {
             panic!("WGx");
         };
         assert_eq!(

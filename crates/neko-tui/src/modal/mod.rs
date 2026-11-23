@@ -4342,7 +4342,7 @@ mod window_render_tests {
         })
     }
 
-    /// `C copy .conf` is a promise: it appears only when the node has a `.conf`, and a `Wgx` row
+    /// `C copy .conf` is a promise: it appears only when the node has a `.conf`, and a `Wg` row
     /// therefore shows one more key than a VLESS row (ADR-0206).
     #[test]
     fn the_conf_key_is_shown_only_when_there_is_something_to_copy() {

@@ -580,9 +580,9 @@ pub enum ModalState {
         title: String,
         body: String,
         canonical_uri: Option<String>,
-        /// The AmneziaWG `.conf` text this node can export, when it is a `Wgx` node.
+        /// The AmneziaWG `.conf` text this node can export, when it is a `Wg` node.
         ///
-        /// Formatted where the details are read, not on the keypress: a `Wgx` spec is
+        /// Formatted where the details are read, not on the keypress: a `Wg` spec is
         /// self-contained and does not change while the window is open, and the title needs to know
         /// whether `C` does anything **before** the user presses it.
         amnezia_conf: Option<String>,
@@ -5325,7 +5325,7 @@ mod warp_group_tests {
         ServerSummary {
             id,
             group_id: group,
-            protocol: neko_domain::ProtocolKind::Wgx,
+            protocol: neko_domain::ProtocolKind::Wg,
             required_backend: neko_domain::RequiredBackend::SingBox,
             address: Arc::from("198.51.100.9"),
             port: 8443,
@@ -5537,7 +5537,7 @@ mod endpoint_cache_tests {
         ServerSummary {
             id,
             group_id: group,
-            protocol: neko_domain::ProtocolKind::Wgx,
+            protocol: neko_domain::ProtocolKind::Wg,
             required_backend: neko_domain::RequiredBackend::SingBox,
             address: Arc::from(address),
             port,

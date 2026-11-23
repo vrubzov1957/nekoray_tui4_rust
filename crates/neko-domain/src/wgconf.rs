@@ -527,7 +527,7 @@ fn parse_flag(text: &str) -> Option<bool> {
 
 /// `host:port` from an `Endpoint` line, keeping an IPv6 literal's brackets out of the host.
 ///
-/// One function for both callers: the importer's `Wgx` draft and this module's AWG branch ask the
+/// One function for both callers: the importer's `Wg` draft and this module's AWG branch ask the
 /// same question, and a second splitter is how the two would come to disagree about `[::1]:51820`.
 #[must_use]
 pub fn split_endpoint(raw: &str) -> Option<(String, u16)> {

@@ -257,6 +257,7 @@ mod tests {
             },
             uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
             flow: flow.map(str::to_owned),
+            encryption: None,
             transport: Transport::Tcp,
             tls: TlsOptions {
                 mode: TlsMode::Reality,
@@ -300,6 +301,8 @@ mod tests {
             obfs_password: None,
             up_mbps: None,
             down_mbps: None,
+            server_ports: Vec::new(),
+            hop_interval: None,
             source: source(),
         })
     }

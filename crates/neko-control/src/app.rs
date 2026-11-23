@@ -4878,10 +4878,10 @@ impl AppService {
             }
             // A WARP node is a SOCKS dial to its own sidecar from the plan's point of view
             // (`ADR-0117`): the sidecar is started first, and the plan receives the **bridged**
-            // loopback spec - the compiler itself refuses an unbridged `WGx`/`Mu`.
+            // loopback spec - the compiler itself refuses an unbridged `WGx`/`MASQUEx`.
             //
             // `cfg`-paired rather than an `if` (`ADR-0084`): with the feature off there is no
-            // `ensure_sidecar_for` and no `WGx`/`Mu` a build could carry, so the honest statement is
+            // `ensure_sidecar_for` and no `WGx`/`MASQUEx` a build could carry, so the honest statement is
             // "the spec goes to the plan unchanged" rather than a branch that cannot be taken. An
             // attribute on an `if`/`else` alternative is not something rustc accepts, which is why
             // this is two `let`s rather than one expression.
@@ -5571,7 +5571,7 @@ impl AppService {
     /// Re-applies the plan when a WARP sidecar that the applied plan runs on has exited **or has
     /// stopped carrying traffic** (`ADR-0134`, `ADR-0144`).
     ///
-    /// A sidecar is the peer of a `WGx`/`Mu` node, and the plan dials it. An exit was noticed only by
+    /// A sidecar is the peer of a `WGx`/`MASQUEx` node, and the plan dials it. An exit was noticed only by
     /// the next connect, so a sidecar that died mid-session left every connection through its node
     /// dead while the snapshot still said the plan was applied; the `try_wait` half of this loop is
     /// the fix for that.
@@ -6396,7 +6396,7 @@ impl AppService {
 ///
 /// Two things live here, and between them they are the whole of what the control layer knows about
 /// WARP (`ADR-0117`): the **acquire** operations the `a` modal, the CLI and the API call, and the
-/// single hook that makes a `WGx`/`Mu` node connectable. Everything else — connect, test, delete,
+/// single hook that makes a `WGx`/`MASQUEx` node connectable. Everything else — connect, test, delete,
 /// reorder, pin — is the ordinary server path, because a WARP node **is** an ordinary server.
 ///
 /// The block is behind the `warp` feature (`ADR-0084`), which is why the attribute sits on the `impl`
@@ -6420,7 +6420,7 @@ impl AppService {
 
     /// Bring the sidecar a **node** is built by up, if it is built by one.
     ///
-    /// The pivot's **transparent prerequisite** (`ADR-0117`): a `WGx`/`Mu` node's peer is a local
+    /// The pivot's **transparent prerequisite** (`ADR-0117`): a `WGx`/`MASQUEx` node's peer is a local
     /// sidecar this product owns, so reaching that node means making sure the sidecar is running.
     /// Doing it here rather than in the interface is what lets the WARP group be an ordinary group:
     /// `Enter`, `+`, `shift+<n>` and `l`/`s` need no WARP branch anywhere, because the only thing they
@@ -6436,7 +6436,7 @@ impl AppService {
     /// # Errors
     ///
     /// Whatever the actor reports — including [`ErrorCode::WarpEngineUnavailable`] when the engine is
-    /// not installed, which is the answer a connect to a `WGx`/`Mu` node on a machine without `xray`
+    /// not installed, which is the answer a connect to a `WGx`/`MASQUEx` node on a machine without `xray`
     /// should give.
     #[cfg(feature = "warp")]
     async fn ensure_sidecar_for(
@@ -7015,9 +7015,7 @@ impl AppService {
 fn is_warp_spec(spec: &neko_domain::ServerSpec) -> bool {
     matches!(
         spec,
-        neko_domain::ServerSpec::Wgx(_)
-            | neko_domain::ServerSpec::Mx(_)
-            | neko_domain::ServerSpec::Mu(_)
+        neko_domain::ServerSpec::Wg(_) | neko_domain::ServerSpec::Masque(_)
     )
 }
 
@@ -8988,7 +8986,7 @@ fn is_single_node_file(source_kind: Option<SourceKind>, servers: usize) -> bool 
     source_kind == Some(SourceKind::File) && servers == 1
 }
 
-/// The destination rule for a preview that carries a `Wgx` draft (ADR-0206).
+/// The destination rule for a preview that carries a `Wg` draft (ADR-0206).
 ///
 /// The WARP group is the acquisition catalogue (`a` writes its rows, with the device identity the
 /// flow registered) and a zapret group is the raw tier's storage partition. A `.conf` or a
@@ -9133,7 +9131,7 @@ mod tests {
     }
 
     /// The WARP and zapret groups refuse an imported WireGuard/AmneziaWG node; an ordinary group
-    /// accepts it (ADR-0206). The rule is about the **destination**, so a preview without a `Wgx`
+    /// accepts it (ADR-0206). The rule is about the **destination**, so a preview without a `Wg`
     /// draft is never refused by this check.
     #[test]
     fn a_wgx_draft_is_refused_only_by_the_warp_and_zapret_groups() {
@@ -9146,7 +9144,7 @@ mod tests {
         let warp = summary_group(GroupKind::Manual, true, "WARP");
         assert!(
             wgx_import_destination_refusal(false, &warp).is_none(),
-            "a preview without a Wgx draft is not refused"
+            "a preview without a Wg draft is not refused"
         );
         let error =
             wgx_import_destination_refusal(true, &warp).expect("the WARP group refuses the node");

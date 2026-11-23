@@ -235,10 +235,12 @@ mod tests {
             },
             uuid: neko_domain::SecretString::new("11111111-1111-4111-8111-111111111111"),
             flow: None,
+            encryption: None,
             transport: neko_domain::Transport::Xhttp {
                 path: "/".into(),
                 host: None,
                 mode: neko_domain::XhttpMode::Auto,
+                extra: None,
             },
             tls: neko_domain::TlsOptions::default(),
             packet_encoding: None,

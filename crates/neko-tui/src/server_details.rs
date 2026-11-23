@@ -107,6 +107,9 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
             if let Some(flow) = value.flow.as_deref().filter(|value| !value.is_empty()) {
                 rows.push(("Flow", flow.to_owned()));
             }
+            if let Some(encryption) = value.encryption_layer() {
+                rows.push(("VLESS encryption", encryption.to_owned()));
+            }
             if let Some(packet) = value
                 .packet_encoding
                 .as_deref()
@@ -153,6 +156,30 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
             if let Some(obfs) = value.obfs.as_deref().filter(|value| !value.is_empty()) {
                 rows.push(("Obfs", obfs.to_owned()));
             }
+            if !value.server_ports.is_empty() {
+                rows.push(("Port hopping", value.server_ports.join(", ")));
+            }
+            if value.up_mbps.is_some() || value.down_mbps.is_some() {
+                rows.push((
+                    "Bandwidth hint",
+                    format!(
+                        "↑{} ↓{} Mbps",
+                        value.up_mbps.map_or("-".to_owned(), |v| v.to_string()),
+                        value.down_mbps.map_or("-".to_owned(), |v| v.to_string())
+                    ),
+                ));
+            }
+        }
+        ServerSpec::Hysteria(value) => {
+            rows.push(("Network", "QUIC/UDP (v1)".to_owned()));
+            rows.push(("Security", tls_label(&value.tls)));
+            append_tls(rows, &value.tls);
+            if let Some(obfs) = value.obfs.as_deref().filter(|value| !value.is_empty()) {
+                rows.push(("Obfs", obfs.to_owned()));
+            }
+            if !value.server_ports.is_empty() {
+                rows.push(("Port hopping", value.server_ports.join(", ")));
+            }
             if value.up_mbps.is_some() || value.down_mbps.is_some() {
                 rows.push((
                     "Bandwidth hint",
@@ -195,6 +222,27 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 },
             ));
         }
+        ServerSpec::Http(value) => {
+            rows.push((
+                "Network",
+                if value.tls.mode == neko_domain::TlsMode::Disabled {
+                    "HTTP (cleartext)"
+                } else {
+                    "HTTPS"
+                }
+                .to_owned(),
+            ));
+            rows.push(("Security", tls_label(&value.tls)));
+            append_tls(rows, &value.tls);
+            rows.push((
+                "Authentication",
+                if value.username.is_some() || value.password.is_some() {
+                    "configured".to_owned()
+                } else {
+                    "none".to_owned()
+                },
+            ));
+        }
         ServerSpec::Naive(value) => {
             rows.push((
                 "Network",
@@ -222,12 +270,12 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
             append_tls(rows, &value.tls);
             rows.push(("Authentication", "configured".to_owned()));
         }
-        // A `WGx`/`Mu` node is self-contained (`ADR-0117`): everything below is public to the row
+        // A `WGx`/`MASQUEx` node is self-contained (`ADR-0117`): everything below is public to the row
         // that owns it — the **secrets** (`private_key`, `access_token`, `pre_shared_key`) are
         // deliberately absent, as on every other protocol. A `WGx` row can now also be an imported
         // plain WireGuard link, so the rows below describe the tunnel and only the WARP-specific
         // ones are conditional.
-        ServerSpec::Wgx(node) => {
+        ServerSpec::Wg(node) => {
             rows.push(("Network", "WireGuard/UDP".to_owned()));
             append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
             rows.push((
@@ -365,17 +413,9 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 },
             ));
         }
-        ServerSpec::Mx(node) | ServerSpec::Mu(node) => {
+        ServerSpec::Masque(node) => {
             rows.push(("Network", "MASQUE/HTTP2+HTTP3".to_owned()));
-            rows.push((
-                "Engine",
-                if matches!(spec, ServerSpec::Mx(_)) {
-                    "Xray (masque)"
-                } else {
-                    "legacy Mu (rendered by Xray)"
-                }
-                .to_owned(),
-            ));
+            rows.push(("Engine", "Xray (MASQUE)".to_owned()));
             append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
             rows.push((
                 "Interface",
@@ -395,7 +435,7 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
     }
 }
 
-/// The tunnel a `WGx`/`Mu` node is about, plus the device it was registered for.
+/// The tunnel a `WGx`/`MASQUEx` node is about, plus the device it was registered for.
 fn append_warp_tunnel(
     rows: &mut Vec<(&'static str, String)>,
     tunnel: &neko_domain::Endpoint,
@@ -501,12 +541,36 @@ fn append_transport(rows: &mut Vec<(&'static str, String)>, transport: &Transpor
                 rows.push(("Host", host.to_owned()));
             }
         }
-        Transport::Xhttp { path, host, mode } => {
+        Transport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+        } => {
             rows.push(("Path", nonempty_or(path, "/").to_owned()));
             if let Some(host) = host.as_deref().filter(|value| !value.is_empty()) {
                 rows.push(("Host", host.to_owned()));
             }
             rows.push(("Mode", mode.as_str().to_owned()));
+            if extra.is_some() {
+                rows.push(("Extra", "preserved".to_owned()));
+            }
+        }
+        Transport::TcpHttpHeader { path, host } => {
+            if let Some(path) = path.as_deref().filter(|value| !value.is_empty()) {
+                rows.push(("Path", path.to_owned()));
+            }
+            if let Some(host) = host.as_deref().filter(|value| !value.is_empty()) {
+                rows.push(("Host", host.to_owned()));
+            }
+        }
+        Transport::Mkcp { header_type, seed } => {
+            if let Some(header_type) = header_type.as_deref().filter(|value| !value.is_empty()) {
+                rows.push(("Header", header_type.to_owned()));
+            }
+            if seed.is_some() {
+                rows.push(("Seed", "configured".to_owned()));
+            }
         }
     }
 }
@@ -519,6 +583,8 @@ fn transport_label(transport: &Transport) -> &'static str {
         Transport::Http { .. } => "HTTP",
         Transport::HttpUpgrade { .. } => "HTTP Upgrade",
         Transport::Xhttp { .. } => "XHTTP",
+        Transport::TcpHttpHeader { .. } => "TCP HTTP-header",
+        Transport::Mkcp { .. } => "mKCP",
     }
 }
 
@@ -655,7 +721,7 @@ mod tests {
             summary: ServerSummary {
                 id,
                 group_id: GroupId::new(),
-                protocol: neko_domain::ProtocolKind::Wgx,
+                protocol: neko_domain::ProtocolKind::Wg,
                 required_backend: neko_domain::RequiredBackend::Xray,
                 address: Arc::from("162.159.192.1"),
                 port: 2408,
@@ -676,7 +742,7 @@ mod tests {
                 test_degree: None,
                 colo: Some("ARN".into()),
             },
-            spec: ServerSpec::Wgx(neko_domain::WgWarpSpec {
+            spec: ServerSpec::Wg(neko_domain::WgWarpSpec {
                 tunnel: Endpoint {
                     host: "162.159.192.1".into(),
                     port: 2408,

@@ -14,6 +14,9 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
             if let Some(flow) = &v.flow {
                 q.push(("flow", flow.clone()));
             }
+            if let Some(encryption) = v.encryption_layer() {
+                q.push(("encryption", encryption.to_owned()));
+            }
             Some(format!(
                 "vless://{}@{}:{}{}#{}",
                 v.uuid.expose(),
@@ -91,9 +94,48 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
             if let Some(pass) = &v.obfs_password {
                 q.push(("obfs-password", pass.expose().to_owned()));
             }
+            if !v.server_ports.is_empty() {
+                q.push(("mport", ports_to_link(&v.server_ports)));
+            }
+            if let Some(hop) = &v.hop_interval {
+                q.push(("hopinterval", hop.clone()));
+            }
             Some(format!(
                 "hysteria2://{}@{}:{}{}#{}",
                 utf8_percent_encode(v.password.expose(), NON_ALPHANUMERIC),
+                host_for_uri(&v.endpoint.host),
+                v.endpoint.port,
+                query(q),
+                fragment
+            ))
+        }
+        ServerSpec::Hysteria(v) => {
+            let mut q = Vec::new();
+            push_tls(&mut q, &v.tls);
+            if let Some(obfs) = &v.obfs {
+                q.push(("obfs", obfs.clone()));
+            }
+            if let Some(pass) = &v.obfs_password {
+                q.push(("obfsParam", pass.expose().to_owned()));
+            }
+            if let Some(up) = v.up_mbps {
+                q.push(("upmbps", up.to_string()));
+            }
+            if let Some(down) = v.down_mbps {
+                q.push(("downmbps", down.to_string()));
+            }
+            if !v.server_ports.is_empty() {
+                q.push(("mport", ports_to_link(&v.server_ports)));
+            }
+            if let Some(hop) = &v.hop_interval {
+                q.push(("hopinterval", hop.clone()));
+            }
+            q.push((
+                "auth",
+                utf8_percent_encode(v.auth.expose(), NON_ALPHANUMERIC).to_string(),
+            ));
+            Some(format!(
+                "hysteria://{}:{}{}#{}",
                 host_for_uri(&v.endpoint.host),
                 v.endpoint.port,
                 query(q),
@@ -145,6 +187,36 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
                 fragment
             ))
         }
+        ServerSpec::Http(v) => {
+            let scheme = if v.tls.mode == TlsMode::Disabled {
+                "http"
+            } else {
+                "https"
+            };
+            let auth = match (&v.username, &v.password) {
+                (Some(username), Some(password)) => format!(
+                    "{}:{}@",
+                    utf8_percent_encode(username.expose(), NON_ALPHANUMERIC),
+                    utf8_percent_encode(password.expose(), NON_ALPHANUMERIC)
+                ),
+                (Some(username), None) => {
+                    format!(
+                        "{}@",
+                        utf8_percent_encode(username.expose(), NON_ALPHANUMERIC)
+                    )
+                }
+                _ => String::new(),
+            };
+            let mut q = Vec::new();
+            push_tls(&mut q, &v.tls);
+            Some(format!(
+                "{scheme}://{auth}{}:{}{}#{}",
+                host_for_uri(&v.endpoint.host),
+                v.endpoint.port,
+                query(q),
+                fragment
+            ))
+        }
         ServerSpec::Naive(v) => {
             let scheme = if v.quic { "naive+quic" } else { "naive+https" };
             let auth = match (&v.username, &v.password) {
@@ -181,7 +253,7 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         // the shape a share link can carry. A generated WARP node has a device id and usually a
         // measured decoy; those are deliberately not representable, because the link would either
         // lose the device identity or the masking recipe. `None` is the honest answer there.
-        ServerSpec::Wgx(v) if v.account.device_id.is_empty() && v.decoy.is_effectively_empty() => {
+        ServerSpec::Wg(v) if v.account.device_id.is_empty() && v.decoy.is_effectively_empty() => {
             let mut addresses = Vec::new();
             if !v.account.address_v4.is_empty() {
                 addresses.push(format!("{}/32", v.account.address_v4));
@@ -232,7 +304,7 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         // `wireguard://` form would keep the keys and silently drop `Jc`/`S*`/`H*`, producing a link
         // that imports as a tunnel which never comes up. The projection that *is* lossless is the
         // `.conf` ([`neko_domain::AwgSpec::to_awg_conf`]), which is what the details window copies.
-        ServerSpec::Awg(_) | ServerSpec::Wgx(_) | ServerSpec::Mx(_) | ServerSpec::Mu(_) => None,
+        ServerSpec::Awg(_) | ServerSpec::Wg(_) | ServerSpec::Masque(_) => None,
     }
 }
 
@@ -275,6 +347,15 @@ fn push_tls(out: &mut Vec<(&'static str, String)>, tls: &neko_domain::TlsOptions
             out.push(("sid", sid.clone()));
         }
     }
+    if let Some(ech) = &tls.ech {
+        match &ech.config_list {
+            Some(value) => out.push(("ech", value.clone())),
+            None => out.push(("ech", "true".into())),
+        }
+    }
+    if tls.disable_sni {
+        out.push(("disable_sni", "1".into()));
+    }
 }
 fn push_transport(out: &mut Vec<(&'static str, String)>, transport: &Transport) {
     match transport {
@@ -306,7 +387,12 @@ fn push_transport(out: &mut Vec<(&'static str, String)>, transport: &Transport) 
                 out.push(("host", h.clone()));
             }
         }
-        Transport::Xhttp { path, host, mode } => {
+        Transport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+        } => {
             out.push(("type", "xhttp".into()));
             out.push(("path", path.clone()));
             if let Some(h) = host {
@@ -316,6 +402,28 @@ fn push_transport(out: &mut Vec<(&'static str, String)>, transport: &Transport) 
             // canonical URI. Omitting it round-trips to the same value.
             if *mode != XhttpMode::Auto {
                 out.push(("mode", mode.as_str().into()));
+            }
+            if let Some(extra) = extra {
+                out.push(("extra", extra.clone()));
+            }
+        }
+        Transport::TcpHttpHeader { path, host } => {
+            out.push(("type", "tcp".into()));
+            out.push(("headerType", "http".into()));
+            if let Some(p) = path {
+                out.push(("path", p.clone()));
+            }
+            if let Some(h) = host {
+                out.push(("host", h.clone()));
+            }
+        }
+        Transport::Mkcp { header_type, seed } => {
+            out.push(("type", "kcp".into()));
+            if let Some(header_type) = header_type {
+                out.push(("headerType", header_type.clone()));
+            }
+            if let Some(seed) = seed {
+                out.push(("seed", seed.clone()));
             }
         }
     }
@@ -340,7 +448,25 @@ fn transport_fields(t: &Transport) -> (&'static str, String, String) {
         Transport::Xhttp { path, host, .. } => {
             ("xhttp", path.clone(), host.clone().unwrap_or_default())
         }
+        Transport::TcpHttpHeader { path, host } => (
+            "tcp",
+            path.clone().unwrap_or_default(),
+            host.clone().unwrap_or_default(),
+        ),
+        Transport::Mkcp { .. } => ("kcp", String::new(), String::new()),
     }
+}
+
+/// `server_ports` is sing-box's `start:end`; the share-link spelling is `start-end`.
+fn ports_to_link(ports: &[String]) -> String {
+    ports
+        .iter()
+        .map(|port| {
+            port.split_once(':')
+                .map_or_else(|| port.clone(), |(start, end)| format!("{start}-{end}"))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// One `zapret://` link for a strategy — the single-strategy transfer channel (handbook §14.5).

@@ -15,6 +15,10 @@ const URI_SCHEMES: &[&str] = &[
     "hysteria://",
     "wireguard://",
     "anytls://",
+    // Plain forward proxies. The URI parser requires an explicit port, so a web URL is not
+    // mistaken for a node.
+    "http://",
+    "https://",
     // NaiveProxy has two scheme spellings, and the bare form is accepted by some clients.
     "naive://",
     "naive+https://",

@@ -389,7 +389,7 @@ pub fn attempts_for(
 /// not for a different port.
 pub const MASQUE_DIAL_PORT: u16 = 443;
 
-/// The endpoint a profile's tunnel is built to — the address a `WGx`/`Mu` node is *about*.
+/// The endpoint a profile's tunnel is built to — the address a `WGx`/`MASQUEx` node is *about*.
 ///
 /// This is the function behind `ServerSpec::endpoint()` for a WARP node (`ADR-0113`): the `address`
 /// column, the `search_key`, the geo lookup and the `WarpNodeSpec::tunnel` all read its answer. The

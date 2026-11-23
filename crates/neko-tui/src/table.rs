@@ -56,13 +56,12 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             neko_domain::ProtocolKind::Shadowsocks => Style::default().fg(theme::PEACH),
             neko_domain::ProtocolKind::Vless => Style::default().fg(theme::BLUE),
             neko_domain::ProtocolKind::Vmess => Style::default().fg(theme::PURPLE),
-            // A `WGx`/`Mu` node wears one colour for both transports (`ADR-0113`): the badge text is
+            // A `WGx`/`MASQUEx` node wears one colour for both transports (`ADR-0113`): the badge text is
             // the distinction, and the column reads this straight off `ProtocolKind` — the same match
             // that paints a VLESS row, with no branch anywhere about where the node came from.
-            neko_domain::ProtocolKind::Wgx
+            neko_domain::ProtocolKind::Wg
             | neko_domain::ProtocolKind::Awg
-            | neko_domain::ProtocolKind::Mx
-            | neko_domain::ProtocolKind::Mu => Style::default().fg(theme::BROWN),
+            | neko_domain::ProtocolKind::Masque => Style::default().fg(theme::BROWN),
             _ => Style::default().fg(theme::YELLOW),
         };
         let (result, result_style) = test_result_display(s);
@@ -455,20 +454,20 @@ fn protocol_badge(server: &neko_domain::ServerSummary) -> String {
     // lx. There is no second decision here, which is the point — the badge, the log and the running
     // process all read one stored field.
     //
-    // WARP is not an ordinary protocol that this function badges. `Wgx` is **WireGuard through the
-    // Xray sidecar**, `Mx` is **MASQUE through it**, and `Mu` is the read-only legacy spelling of the
-    // same MASQUE path (`ADR-0203`). The label is already the pair "protocol + the engine that will
-    // run it", and the engine is fixed: `SidecarJob::Warp` picks Xray by construction, which is also
-    // why `required_backend` for those rows is `SingBox` — nothing is selected from it. The stored
-    // backend therefore must not relabel them: `lx` would claim an engine WARP does not run on, and
-    // `x` would double the letter into `WGxx`.
-    let is_a_warp_pair = matches!(
+    // WARP is not an ordinary protocol that this function badges from `required_backend`. `Wg` and
+    // `Masque` are **WireGuard/MASQUE through the Xray sidecar**: their protocol labels are `WG` and
+    // `MASQUE`, and the `x` is added by the same convention every Xray-backed node uses, even though
+    // the stored backend is `SingBox` (the plan dials a loopback SOCKS bridge) (`ADR-0236`).
+    if matches!(
         server.protocol,
-        neko_domain::ProtocolKind::Wgx
-            | neko_domain::ProtocolKind::Mx
-            | neko_domain::ProtocolKind::Mu
-    );
-    if !is_a_warp_pair {
+        neko_domain::ProtocolKind::Wg | neko_domain::ProtocolKind::Masque
+    ) {
+        // `WG`/`MASQUE` is the protocol; `x` is the engine suffix, and the engine is Xray by
+        // construction. The stored backend for a WARP row is `SingBox` (the plan dials a loopback
+        // SOCKS bridge), so the suffix cannot be read from it without lying about where the node
+        // runs.
+        label.push('x');
+    } else {
         match server.required_backend {
             neko_domain::RequiredBackend::SingBox => {}
             neko_domain::RequiredBackend::Xray => label.push('x'),
@@ -554,6 +553,13 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
 /// reader comparing two rows needs to see *why* two numbers for the same node differ, and a colour
 /// would say "different" without saying "chained" — the one word that explains it. `ADR-0037`'s rule
 /// is the same rule read the other way: the mark must be nameable, not merely visible.
+///
+/// **A leading `↠` was tried in iteration 88 and reverted.** It saved three cells, but the result
+/// cell already carries `↓`/`↑` around its speed numbers, and a third arrow-shaped glyph made the row
+/// read as a line of dashes rather than a verdict. `[C]` at the end stays: it is four cells the
+/// column already has, and it is a word-like tag instead of another arrow. A future marker can try
+/// again once the result cell is redesigned; the requirement it must meet is that the mark is
+/// distinguishable from the arrows in the value and does not add visual noise.
 ///
 /// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and
 /// `" [C]"` on an otherwise blank cell would claim a measurement that never happened — the
@@ -920,7 +926,7 @@ mod tests {
     /// differs from the saved one. MASQUE has no endpoint in its label, so it keeps the saved value.
     #[test]
     fn a_live_wireguard_endpoint_replaces_the_saved_address_with_a_marker() {
-        let mut summary = badge_row(ProtocolKind::Wgx, RequiredBackend::Xray);
+        let mut summary = badge_row(ProtocolKind::Wg, RequiredBackend::Xray);
         summary.address = Arc::from("162.159.192.10");
         summary.port = 2408;
         let moved = ServerLive {
@@ -1033,17 +1039,13 @@ mod tests {
         );
     }
 
-    /// `WGx` is not a protocol with a suffix: it is **WireGuard through the Xray sidecar**, and `Mx`
-    /// is **MASQUE through the same sidecar** (`Mu` is the read-only legacy spelling). WARP's engine
-    /// is fixed by the job, not by `required_backend`, so the stored value must never relabel the
-    /// badge — neither to an `lx` pair the product does not have, nor to a doubled `WGxx`.
+    /// `WGx` and `MASQUEx` are **composed** badges: the protocol is `WG`/`MASQUE`, and `x` is the
+    /// engine suffix every Xray-backed node gets. WARP's engine is fixed by the job, not by
+    /// `required_backend`, so the stored value must never relabel the badge — neither to an `lx`
+    /// pair the product does not have, nor to a doubled `WGxx`.
     #[test]
-    fn wgx_and_mx_are_wireguard_and_masque_over_xray() {
-        for (protocol, badge) in [
-            (ProtocolKind::Wgx, "WGx"),
-            (ProtocolKind::Mx, "Mx"),
-            (ProtocolKind::Mu, "Mu"),
-        ] {
+    fn wg_and_masque_are_wireguard_and_masque_over_xray() {
+        for (protocol, badge) in [(ProtocolKind::Wg, "WGx"), (ProtocolKind::Masque, "MASQUEx")] {
             // A real WARP row stores `SingBox`: no sidecar is selected from that field.
             assert_eq!(
                 protocol_badge(&badge_row(protocol, RequiredBackend::SingBox)),
@@ -1056,7 +1058,7 @@ mod tests {
                 badge
             );
             // And `lx` is not an engine WARP runs on in this build, so a stray value cannot create
-            // a `WGlx`/`Mxlx` badge that no process would back.
+            // a `WGlx`/`MASQUElx` badge that no process would back.
             assert_eq!(
                 protocol_badge(&badge_row(protocol, RequiredBackend::SingBoxLx)),
                 badge
@@ -1068,10 +1070,14 @@ mod tests {
             protocol_badge(&badge_row(ProtocolKind::Awg, RequiredBackend::SingBoxLx)),
             "AWGlx"
         );
-        // The widest badge is what the protocol column must fit: `TROJANlx!` is nine cells.
+        // The widest badge is what the protocol column must fit: `TROJANlx!` is nine cells, and a
+        // marked MASQUE row is one cell narrower.
         let mut widest = badge_row(ProtocolKind::Trojan, RequiredBackend::SingBoxLx);
         widest.unencrypted = true;
         assert_eq!(protocol_badge(&widest), "TROJANlx!");
+        let mut masque = badge_row(ProtocolKind::Masque, RequiredBackend::SingBox);
+        masque.unencrypted = true;
+        assert_eq!(protocol_badge(&masque), "MASQUEx!");
     }
 
     /// The last mark is the one that matters before sending traffic (`ADR-0214`): no encryption at
@@ -1114,7 +1120,7 @@ mod tests {
         assert_eq!(range, 99_975..100_000);
     }
 
-    // ── the `[C]` mark (`§7.4`'s last line, `CD-14`) ─────────────────────────────────────────
+    // ── the `[C]` mark (`§7.4`'s last line, `CD-14`; `↠` was tried and reverted) ─────────────
 
     /// A row whose last measurement ran through a chain says so, and one that did not is untouched.
     ///
@@ -1155,9 +1161,10 @@ mod tests {
         assert_eq!(chain_marker(&server, chained), "42ms [C]");
     }
 
-    /// A row with no measurement has nothing to qualify. `" · chain"` on an empty cell would claim a
+    /// A row with no measurement has nothing to qualify. `" [C]"` on an empty cell would claim a
     /// measurement that never happened — and a `Running` row is the case that reaches this in
-    /// practice, because a test in flight is exactly when the cell is otherwise blank.
+    /// practice, because a test in flight is exactly when the cell is otherwise blank. (A leading
+    /// `↠` was tried and reverted; see `chain_marker`.)
     #[test]
     fn a_blank_result_is_never_marked() {
         let server = ServerSummary {
