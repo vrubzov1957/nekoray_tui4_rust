@@ -1338,8 +1338,32 @@ fn xhttp_extra_fields(raw: &str) -> Option<Vec<(&'static str, Value)>> {
 fn json_as_string(value: &Value) -> Option<Value> {
     match value {
         Value::String(_) => Some(value.clone()),
-        Value::Number(number) => Some(Value::String(number.to_string())),
+        Value::Number(number) => Some(Value::String(number_as_engine_string(number))),
         _ => None,
+    }
+}
+
+/// A JSON number as the string a string-typed engine option expects.
+///
+/// Formatting a `serde_json::Number` directly gives `"1000000.0"` for a value the corpus wrote as
+/// `1000000.0`, and `sing-box-lx` decodes these fields with `strconv.Atoi`: the engine exits at
+/// start with `parse sc_max_each_post_bytes: strconv.Atoi: parsing "1000000.0": invalid syntax`,
+/// and the row is reported as a node failure for a config we built. An integral value is therefore
+/// rendered as an integer; a genuinely fractional one keeps its decimal form, because inventing an
+/// integer there would be a different wire shape.
+fn number_as_engine_string(number: &serde_json::Number) -> String {
+    if let Some(integer) = number.as_i64() {
+        return integer.to_string();
+    }
+    if let Some(integer) = number.as_u64() {
+        return integer.to_string();
+    }
+    match number.as_f64() {
+        Some(float) if float.is_finite() && float.fract() == 0.0 => {
+            format!("{:0}", float.trunc())
+        }
+        Some(float) => float.to_string(),
+        None => number.to_string(),
     }
 }
 
@@ -2079,6 +2103,38 @@ mod tests {
                 assert!(error.contains("Xray"), "{error}");
             }
         }
+    }
+
+    /// The corpus writes these options as JSON numbers, and some of them are floats. A string-typed
+    /// engine field decoded with `strconv.Atoi` refuses `"1000000.0"` at start; an integral number is
+    /// an integer string, and a fractional one keeps its decimals (it is a different wire shape, not
+    /// a formatting choice).
+    #[test]
+    fn an_integral_xhttp_option_is_rendered_without_a_decimal_point() {
+        let mut spec = vless_spec("x.example");
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.transport = Transport::Xhttp {
+            path: "/x".into(),
+            host: None,
+            mode: XhttpMode::Auto,
+            extra: Some(
+                r#"{"scMaxEachPostBytes":1000000.0,"scMinPostsIntervalMs":30.0,"xPaddingBytes":1.5}"#
+                    .into(),
+            ),
+        };
+        let mapped = outbound_with(&spec, true).expect("lx renders xhttp");
+        let transport = &mapped["transport"];
+        assert_eq!(
+            transport["sc_max_each_post_bytes"], "1000000",
+            "an integral float is the integer the engine parses"
+        );
+        assert_eq!(transport["sc_min_posts_interval_ms"], "30");
+        assert_eq!(
+            transport["x_padding_bytes"], "1.5",
+            "a fractional value is not invented into an integer"
+        );
     }
 
     #[test]

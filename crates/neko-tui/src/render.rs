@@ -1117,11 +1117,14 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
                 .total
                 .map_or_else(|| "?".to_owned(), |value| value.to_string());
             let prefix = format!(" {kind} {}/{total} · ", operation.completed);
-            // A sweep counts *strategies* and reports one verdict each, so it shows the backend's own
-            // running tally. It never fills `test_progress`, and rendering the pair below for it would
-            // print `light 0 · full 0` — a measurement the sweep did not make, which is worse than
-            // showing no number at all.
-            if operation.kind == OperationKind::ZapretTest {
+            // `light`/`full` are a **sweep's** tally, and `test_progress` is what says an operation
+            // has one. A zapret sweep reports strategy verdicts through its own message; a snapshot
+            // restore reports a phase through the same field. Rendering the pair for either printed
+            // `light 0 · full 0` — a measurement the operation never made, which is worse than
+            // showing no number at all (`ADR-0245`). The strip therefore prints the counts only when
+            // the operation carries them, and its own message otherwise, so a future operation kind
+            // cannot inherit a zeroed counter by accident.
+            if operation.test_progress.is_none() {
                 let detail = operation.message.clone().unwrap_or_default();
                 let suffix = "  ";
                 let item_width = unicode_width::UnicodeWidthStr::width(prefix.as_str())
@@ -2224,6 +2227,8 @@ mod zapret_group_bar_tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }];
         with_groups.status.current_group_id = with_groups.groups.first().map(|group| group.id);
         with_groups.zapret_view = true;
@@ -2307,6 +2312,8 @@ mod zapret_group_bar_tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         };
         state.groups = vec![group.clone()];
         state.status.current_group_id = Some(group.id);
@@ -2455,6 +2462,63 @@ mod chain_footer_render_tests {
             .filter_map(|x| buffer.cell((x, 0)).map(|cell| cell.fg))
             .collect();
         (line, backgrounds, foregrounds)
+    }
+
+    /// A snapshot restore reports its **phase**, not a sweep's tally (`ADR-0245`).
+    ///
+    /// `LayerRestore` shares the strip with the testers and never fills `test_progress`; the first
+    /// version of this renderer printed `light 0 · full 0` for it — a measurement the restore never
+    /// made, sitting beside its progress.
+    #[test]
+    fn a_restore_strip_prints_its_phase_and_no_zeroed_measurement() {
+        use neko_domain::{OperationId, OperationKind, OperationSnapshot, OperationState};
+
+        let mut state = test_state();
+        state.status.operations = vec![OperationSnapshot {
+            id: OperationId::new(),
+            kind: OperationKind::LayerRestore,
+            state: OperationState::Running,
+            scope: None,
+            completed: 3,
+            total: Some(6),
+            message: Some("applied".into()),
+            error: None,
+            test_progress: None,
+        }];
+        let (line, _, _) = footer_line(&state);
+        assert!(line.contains("snapshot 3/6"), "{line}");
+        assert!(line.contains("applied"), "{line}");
+        assert!(!line.contains("light"), "no zeroed tally: {line}");
+        assert!(!line.contains("full"), "no zeroed tally: {line}");
+    }
+
+    /// A latency sweep still prints the pair it does carry, so the guard above is not "never show
+    /// the counters".
+    #[test]
+    fn a_sweep_still_prints_its_light_and_full_counts() {
+        use neko_domain::{
+            OperationId, OperationKind, OperationSnapshot, OperationState, TestProgressSummary,
+        };
+
+        let mut state = test_state();
+        state.status.operations = vec![OperationSnapshot {
+            id: OperationId::new(),
+            kind: OperationKind::LatencyTest,
+            state: OperationState::Running,
+            scope: Some("group:x".into()),
+            completed: 4,
+            total: Some(10),
+            message: None,
+            error: None,
+            test_progress: Some(TestProgressSummary {
+                reachable: 2,
+                available: 1,
+                ..TestProgressSummary::default()
+            }),
+        }];
+        let (line, _, _) = footer_line(&state);
+        assert!(line.contains("latency 4/10"), "{line}");
+        assert!(line.contains("light 2 · full 1"), "{line}");
     }
 
     /// An applied chain with one AUX channel on `2082`, and the mode armed on it (`ADR-0243`).

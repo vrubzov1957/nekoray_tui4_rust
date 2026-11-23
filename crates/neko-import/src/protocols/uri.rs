@@ -2676,21 +2676,63 @@ mod tests {
         assert!(error.contains("explicit port"), "{error}");
     }
 
+    /// Xray's rule, mirrored: a **private** endpoint (a private/loopback IP, `localhost`, or a
+    /// dotless/private domain such as `myserver`) is accepted without transport security, so the node
+    /// is an ordinary Xray row and must be measurable (`ADR-0233`, amended).
+    ///
+    /// The engine's private-domain matcher is the source
+    /// (`Xray-core/common/geodata/consts.go`); `xray run -test` confirms each case below.
     #[test]
-    fn an_xray_tcp_http_header_without_vless_security_is_marked_unrenderable() {
-        let parsed = parse_uri_with_warnings(
-            "vless://11111111-1111-4111-8111-111111111111@example.com:80?type=tcp&headerType=http&host=cdn.example.com",
-            source(),
-        )
-        .expect("the link is imported for export");
-        assert!(matches!(
-            parsed.draft.spec.required_backend(),
-            neko_domain::RequiredBackend::Xray
-        ));
-        assert!(matches!(
-            parsed.draft.compatibility,
-            neko_domain::RuntimeCompatibility::Unsupported { .. }
-        ));
+    fn an_xray_tcp_http_header_without_vless_security_runs_on_a_private_address() {
+        let link = |host: &str| {
+            format!(
+                "vless://11111111-1111-4111-8111-111111111111@{host}:80?type=tcp&headerType=http&host=cdn.example.com"
+            )
+        };
+        for host in [
+            "10.0.0.5",
+            "127.0.0.1",
+            "localhost",
+            "myserver",
+            "foo.local",
+        ] {
+            let parsed =
+                parse_uri_with_warnings(&link(host), source()).expect("the link is imported");
+            assert!(matches!(
+                parsed.draft.spec.required_backend(),
+                neko_domain::RequiredBackend::Xray
+            ));
+            assert!(
+                matches!(
+                    parsed.draft.compatibility,
+                    neko_domain::RuntimeCompatibility::Supported
+                ),
+                "{host} is in Xray's private set: {:?}",
+                parsed.draft.compatibility
+            );
+        }
+    }
+
+    /// The subset no pinned engine can run: no TLS, no VLESS encryption, and an endpoint **outside**
+    /// Xray's private set — a public IP or a normal provider domain. Xray refuses the config by policy
+    /// and neither sing-box build has the transport, so the link is **dropped at import** with the
+    /// reason rather than stored as a row that can only fail (`ADR-0244`).
+    ///
+    /// The domain half is measured, not read off the refusal message: `xray run -test` refuses
+    /// `cdn.example.com` exactly as it refuses `203.0.113.10` (the message's wording, "private IP or
+    /// domain", describes the matcher rather than every domain).
+    #[test]
+    fn an_xray_tcp_http_header_without_vless_security_outside_the_private_set_is_dropped() {
+        let link = |host: &str| {
+            format!(
+                "vless://11111111-1111-4111-8111-111111111111@{host}:80?type=tcp&headerType=http&host=cdn.example.com"
+            )
+        };
+        for host in ["203.0.113.10", "cdn.example.com", "a.b"] {
+            let error = parse_uri_with_warnings(&link(host), source())
+                .expect_err("no pinned engine can run this node");
+            assert!(error.contains("Xray-only transport"), "{host}: {error}");
+        }
     }
 
     #[test]

@@ -138,6 +138,54 @@ fn observed_colo(report: &neko_domain::WarpProbeReport) -> Option<String> {
 /// machine: two sweeps over two groups would still be restarting the same engine under each other,
 /// so scoping this per group would let exactly the interference through that the scope exists to
 /// prevent.
+/// The server ids a test sweep is **currently measuring** (`ADR-0244`).
+///
+/// A probe's engine is needed only while that probe runs. Without this set the sweep kept every
+/// per-node sidecar alive until the whole operation ended — a 1829-row group left up to 390
+/// `xray`/`sing-box-lx` processes running at once, and the starts that then failed were written to
+/// the rows as node verdicts. With it, the sweep releases each engine as its probe finishes and the
+/// live count is bounded by the probe parallelism.
+#[derive(Clone, Default)]
+struct TestInFlight(std::sync::Arc<Mutex<HashSet<ServerId>>>);
+
+impl TestInFlight {
+    async fn enter(&self, id: ServerId) {
+        self.0.lock().await.insert(id);
+    }
+
+    async fn leave(&self, id: ServerId) {
+        self.0.lock().await.remove(&id);
+    }
+
+    /// The **node keys** of the probes still running, the same spelling `retain` keeps.
+    async fn keys(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .await
+            .iter()
+            .map(ServerId::to_string)
+            .collect()
+    }
+}
+
+/// The sidecar keys a per-probe release must keep: the applied plan's own, plus every probe still
+/// running (`ADR-0244`).
+///
+/// Kept as a named function rather than inlined into [`AppService::release_test_sidecars`] because it
+/// is the one line that decides what survives: dropping a plan key stops a tunnel the user is using,
+/// and dropping an in-flight key stops the engine a probe is about to dial. Both are silent until the
+/// next failed request, so the union is pinned by a test.
+#[must_use]
+fn sidecar_keep_set(plan: Vec<String>, in_flight: Vec<String>) -> Vec<String> {
+    let mut keep = plan;
+    for key in in_flight {
+        if !keep.contains(&key) {
+            keep.push(key);
+        }
+    }
+    keep
+}
+
 const ZAPRET_SWEEP_SCOPE: &str = "zapret:sweep";
 
 /// The strategies a sweep will walk: `start_strategy` and everything after it in catalog order.
@@ -3319,6 +3367,7 @@ impl AppService {
         let this = self.clone();
         let id = snapshot.id;
         tokio::spawn(async move {
+            let in_flight = TestInFlight::default();
             let mut completed = 0u64;
             let mut summary = TestProgressSummary::default();
             let mut published_completed = 0u64;
@@ -3337,7 +3386,14 @@ impl AppService {
                     let mut probes = stream::iter(batch.into_iter().map(|row| {
                         let this = this.clone();
                         let cancellation = cancellation.clone();
-                        async move { this.probe_latency_row(row, cancellation).await }
+                        let in_flight = in_flight.clone();
+                        async move {
+                            let id = row.id;
+                            in_flight.enter(id).await;
+                            let status = this.probe_latency_row(row, cancellation).await;
+                            in_flight.leave(id).await;
+                            status
+                        }
                     }))
                     .buffer_unordered(LATENCY_TEST_PARALLELISM);
                     while let Some(status) = probes.next().await {
@@ -3348,6 +3404,11 @@ impl AppService {
                         if let Some(status) = status {
                             summary.record(status);
                         }
+                        // `ADR-0244`: the engine of the row that just finished is no longer needed
+                        // unless the plan runs it, so it goes now. Keeping every sidecar until the
+                        // sweep ends is what made a large group exhaust the machine.
+                        #[cfg(feature = "warp")]
+                        this.release_test_sidecars(&in_flight).await;
                         if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                             || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                         {
@@ -3366,7 +3427,14 @@ impl AppService {
                 let mut probes = stream::iter(rows.into_iter().map(|row| {
                     let this = this.clone();
                     let cancellation = cancellation.clone();
-                    async move { this.probe_latency_row(row, cancellation).await }
+                    let in_flight = in_flight.clone();
+                    async move {
+                        let id = row.id;
+                        in_flight.enter(id).await;
+                        let status = this.probe_latency_row(row, cancellation).await;
+                        in_flight.leave(id).await;
+                        status
+                    }
                 }))
                 .buffer_unordered(LATENCY_TEST_PARALLELISM);
                 while let Some(status) = probes.next().await {
@@ -3377,6 +3445,8 @@ impl AppService {
                     if let Some(status) = status {
                         summary.record(status);
                     }
+                    #[cfg(feature = "warp")]
+                    this.release_test_sidecars(&in_flight).await;
                     if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                         || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                     {
@@ -3444,9 +3514,19 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_latency_result(row.id, TestStatus::Error, None, None)
-                .await;
-            return Some(TestStatus::Error);
+            // A row this build cannot run is not a row that **failed** (`ADR-0244`). The catalogue
+            // already badges it `!` and the details pane names the reason; writing `error` here
+            // painted the corpus of valid-but-unrunnable links red on every sweep, and it made the
+            // surviving count look like a measurement of the nodes. No packet was sent, so the row
+            // keeps whatever it last earned — usually nothing.
+            //
+            // One exception: an `error` already written by the old path is exactly the red mark the
+            // fix exists to remove, and no future sweep would ever overwrite it. It is cleared to
+            // "never measured" here, without claiming a test.
+            if previous_status == TestStatus::Error {
+                self.clear_stale_refusal(row.id).await;
+            }
+            return None;
         }
         // `S-I`/`S-I′`: how this measurement reaches its node, decided before any process is touched.
         // A refusal here is the policy table's, and it leaves the row's mark alone (`None`): no probe
@@ -3676,6 +3756,34 @@ impl AppService {
             test_status: Some(status),
             latency_ms: Some(latency_ms),
             measured_via_chain,
+            ..ServerPatch::default()
+        };
+        self.inner
+            .catalog
+            .patch(server_id, rev, patch.clone())
+            .await;
+        self.inner
+            .events
+            .emit(Event::ServerPatched {
+                id: server_id,
+                update_rev: rev,
+                patch,
+            })
+            .await;
+    }
+
+    /// Forget an `error` this build wrote before `ADR-0244` for a row it now refuses to probe.
+    ///
+    /// No measurement is claimed: the status becomes `unknown` and the latency `None`, while the
+    /// database's own `last_test_at` and the group's mark are left alone. The catalogue and the
+    /// event stream follow so the table repaints immediately.
+    async fn clear_stale_refusal(&self, server_id: ServerId) {
+        let Ok(rev) = self.inner.db.clear_stale_error(server_id).await else {
+            return;
+        };
+        let patch = ServerPatch {
+            test_status: Some(TestStatus::Unknown),
+            latency_ms: Some(None),
             ..ServerPatch::default()
         };
         self.inner
@@ -3931,6 +4039,7 @@ impl AppService {
         let this = self.clone();
         let id = snapshot.id;
         tokio::spawn(async move {
+            let in_flight = TestInFlight::default();
             let mut completed = 0u64;
             let mut summary = TestProgressSummary::default();
             let mut published_completed = 0u64;
@@ -3948,8 +4057,13 @@ impl AppService {
                     let mut probes = stream::iter(batch.into_iter().map(|server_id| {
                         let this = this.clone();
                         let cancellation = cancellation.clone();
+                        let in_flight = in_flight.clone();
                         async move {
-                            match this.probe_speed_server(server_id, cancellation).await {
+                            in_flight.enter(server_id).await;
+                            let status = match this
+                                .probe_speed_server(server_id, cancellation)
+                                .await
+                            {
                                 Ok(status) => status,
                                 Err(error) => {
                                     this.inner
@@ -3964,7 +4078,9 @@ impl AppService {
                                         .await;
                                     Some(TestStatus::Error)
                                 }
-                            }
+                            };
+                            in_flight.leave(server_id).await;
+                            status
                         }
                     }))
                     .buffer_unordered(SPEED_TEST_PARALLELISM);
@@ -3976,6 +4092,8 @@ impl AppService {
                         if let Some(status) = status {
                             summary.record(status);
                         }
+                        #[cfg(feature = "warp")]
+                        this.release_test_sidecars(&in_flight).await;
                         if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                             || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                         {
@@ -3992,8 +4110,10 @@ impl AppService {
                 let mut probes = stream::iter(ids.into_iter().map(|server_id| {
                     let this = this.clone();
                     let cancellation = cancellation.clone();
+                    let in_flight = in_flight.clone();
                     async move {
-                        match this.probe_speed_server(server_id, cancellation).await {
+                        in_flight.enter(server_id).await;
+                        let status = match this.probe_speed_server(server_id, cancellation).await {
                             Ok(status) => status,
                             Err(error) => {
                                 this.inner
@@ -4008,7 +4128,9 @@ impl AppService {
                                     .await;
                                 Some(TestStatus::Error)
                             }
-                        }
+                        };
+                        in_flight.leave(server_id).await;
+                        status
                     }
                 }))
                 .buffer_unordered(SPEED_TEST_PARALLELISM);
@@ -4020,6 +4142,8 @@ impl AppService {
                     if let Some(status) = status {
                         summary.record(status);
                     }
+                    #[cfg(feature = "warp")]
+                    this.release_test_sidecars(&in_flight).await;
                     if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                         || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                     {
@@ -4080,15 +4204,24 @@ impl AppService {
     ) -> Result<usize, PublicError> {
         let count = rows.len();
         let this = self.clone();
-        stream::iter(rows.into_iter().map(move |row| {
+        let in_flight = TestInFlight::default();
+        // The one-shot path (`latency_current` / `latency_all`) has no operation strip, but it
+        // starts the same per-node engines and owes the machine the same release (`ADR-0244`).
+        let mut probes = stream::iter(rows.into_iter().map(|row| {
             let this = this.clone();
+            let in_flight = in_flight.clone();
             async move {
+                let id = row.id;
+                in_flight.enter(id).await;
                 let _ = this.probe_latency_row(row, CancellationToken::new()).await;
+                in_flight.leave(id).await;
             }
         }))
-        .buffer_unordered(32)
-        .collect::<Vec<_>>()
-        .await;
+        .buffer_unordered(32);
+        while probes.next().await.is_some() {
+            #[cfg(feature = "warp")]
+            this.release_test_sidecars(&in_flight).await;
+        }
         Ok(count)
     }
 
@@ -4116,20 +4249,13 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_speed_result(
-                server_id,
-                SpeedSample {
-                    status: TestStatus::Error,
-                    latency_ms: None,
-                    down_mbps: None,
-                    up_mbps: None,
-                    geo_country_code: None,
-                    geo_city: None,
-                    measured_via_chain: None,
-                },
-            )
-            .await?;
-            return Ok(Some(TestStatus::Error));
+            // The same contract as the latency arm (`ADR-0244`): a policy refusal is the
+            // catalogue's `!`, not a measurement, and it must not be written to the row. A stale
+            // `error` from the old path is cleared for the same reason as there.
+            if previous_status == TestStatus::Error {
+                self.clear_stale_refusal(server_id).await;
+            }
+            return Ok(None);
         }
         // The same `S-I`/`S-I′` decision the latency path makes, for the same reason and with the same
         // sentence: a speed measurement is traffic too, and the policy table answers for both.
@@ -6848,6 +6974,26 @@ impl AppService {
     /// Best-effort: a sidecar that refuses to stop is logged, not raised. It holds no port anybody
     /// else can want (the ports are OS-chosen), so the honest answer is a warning rather than a failed
     /// connect.
+    /// Release the engines of probes that have finished, keeping the plan's and the running ones'
+    /// (`ADR-0244`).
+    ///
+    /// Called by a sweep after every completion. The raw `retain` rather than
+    /// [`Self::retain_warp_sidecars`]: the overlay sync behind that helper is about the **published**
+    /// sidecars a user connects through, and a measurement's ephemeral engine is not one of them.
+    #[cfg(feature = "warp")]
+    async fn release_test_sidecars(&self, in_flight: &TestInFlight) {
+        let keep = sidecar_keep_set(self.plan_sidecar_keys(), in_flight.keys().await);
+        if let Err(error) = self.inner.warp.retain(keep).await {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!("a finished probe's sidecar did not stop: {}", error.message),
+                )
+                .await;
+        }
+    }
+
     #[cfg(feature = "warp")]
     async fn retain_warp_sidecars(&self, keep: &[String]) {
         if let Err(error) = self.inner.warp.retain(keep.to_vec()).await {
@@ -9165,19 +9311,27 @@ fn chain_reserved_ports(desired: &DesiredRuntime, base: u16) -> Vec<u16> {
 /// * [`ErrorCode::RuntimeBusy`] — the actor was still working on another command, so **no probe
 ///   ran**. `None` leaves the row's mark alone, the same contract a refused chained measurement
 ///   has: the failure is the queue's, not the node's.
+/// * [`ErrorCode::ExternalProcessFailed`], [`ErrorCode::Timeout`], [`ErrorCode::IoError`] — the
+///   engine did not come up. Nothing was dialled, so there is no evidence about the node; a large
+///   sweep produces these under memory pressure or a lost port race, and writing `error` for them
+///   turned a machine's bad minute into a corpus of "broken" nodes (`ADR-0244`). `None` keeps the
+///   row's last verdict, and the operation reports the failure in its own log.
 /// * every other code — the engine binary is missing ([`ErrorCode::SidecarEngineUnavailable`]), the
 ///   node cannot be rendered (an `allowInsecure` refusal, an AWG endpoint that is not a literal IP),
-///   the config failed validation, or the start timed out before a listener appeared. All of those are
-///   properties of this installation or of the node's configuration, and `error` is the honest word.
+///   or the config failed validation. Those are refusals of **this build** and `error` is the
+///   honest word: retrying will not help, and the detail says which field.
 ///
 /// The distinction is the whole reason `ensure_sidecar_for` keeps the actor's [`ErrorCode`] instead
 /// of flattening to one status: the row is evidence about the node, and "unreachable", "the engine
-/// was busy" and "misconfigured" are three different pieces of evidence.
+/// was busy", "the engine never started" and "misconfigured" are four different pieces of evidence.
 #[must_use]
 fn verdict_after_a_sidecar_failure(error: &PublicError) -> Option<TestStatus> {
     match error.code {
         ErrorCode::SidecarUnreachable => Some(TestStatus::Unavailable),
-        ErrorCode::RuntimeBusy => None,
+        ErrorCode::RuntimeBusy
+        | ErrorCode::ExternalProcessFailed
+        | ErrorCode::Timeout
+        | ErrorCode::IoError => None,
         _ => Some(TestStatus::Error),
     }
 }
@@ -9347,6 +9501,8 @@ mod tests {
             warp_label,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
             traffic_up_total: 0,
             traffic_down_total: 0,
             last_update_at_ms: None,
@@ -9489,6 +9645,21 @@ mod tests {
     /// configuration or installation this build refused before any packet could be sent. Conflating
     /// the two makes the user debug a config that is fine.
     #[test]
+    /// A per-probe release keeps the plan **and** the probes still running (`ADR-0244`).
+    #[test]
+    fn a_release_keeps_the_plan_and_every_probe_still_running() {
+        let keep = sidecar_keep_set(
+            vec!["plan-a".into(), "plan-b".into()],
+            vec!["plan-a".into(), "probe-c".into()],
+        );
+        assert_eq!(keep, vec!["plan-a", "plan-b", "probe-c"]);
+        assert_eq!(
+            sidecar_keep_set(Vec::new(), Vec::new()),
+            Vec::<String>::new(),
+            "nothing in the plan and nothing running releases everything"
+        );
+    }
+
     fn a_sidecar_that_never_reached_the_tunnel_is_unavailable_not_error() {
         let unreachable = PublicError::new(
             ErrorCode::SidecarUnreachable,
@@ -9511,13 +9682,27 @@ mod tests {
             "queue contention must not paint a node that was never dialled"
         );
 
-        // Every refusal that names a configuration or an installation stays `error`.
+        // An engine that never came up leaves the row alone: nothing was dialled, and a sweep can
+        // produce these from memory pressure or a lost port race (`ADR-0244`).
+        for code in [
+            ErrorCode::ExternalProcessFailed,
+            ErrorCode::Timeout,
+            ErrorCode::IoError,
+        ] {
+            let error = PublicError::new(code, "the engine did not start");
+            assert_eq!(
+                verdict_after_a_sidecar_failure(&error),
+                None,
+                "{code:?} is the machine's, not the node's: no probe ran"
+            );
+        }
+
+        // A refusal that names this build's own limit stays `error`: retrying will not help, and the
+        // detail is what the user acts on.
         for code in [
             ErrorCode::SidecarEngineUnavailable,
             ErrorCode::UnsupportedProtocol,
             ErrorCode::SingBoxCheckFailed,
-            ErrorCode::ExternalProcessFailed,
-            ErrorCode::Timeout,
         ] {
             let error = PublicError::new(code, "refused");
             assert_eq!(

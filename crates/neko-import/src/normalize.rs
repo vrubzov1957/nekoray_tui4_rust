@@ -120,7 +120,9 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
     normalize_endpoint(&mut spec);
     validate_endpoint(spec.endpoint().host.as_str(), spec.endpoint().port)?;
 
-    let mut compatibility = RuntimeCompatibility::Supported;
+    // Every arm below either repairs the node or returns `Err`; there is no longer an arm that
+    // preserves a row no engine can run (`ADR-0244`).
+    let compatibility = RuntimeCompatibility::Supported;
     match &mut spec {
         ServerSpec::Vless(v) => {
             validate_uuid("vless uuid", v.uuid.expose())?;
@@ -253,16 +255,13 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                         // with a plugin sing-box can run (`ADR-0210`).
                         v.plugin = Some(canonical.to_owned());
                     } else {
-                        v.plugin = Some(plugin.clone());
-                        compatibility = RuntimeCompatibility::Unsupported {
-                            reason_code: "shadowsocks_sip003_plugin".into(),
-                            message: format!(
-                                "SIP003 plugin '{plugin}' is preserved for export but is not supported by the pinned sing-box runtime; Xray has no lossless SIP003 plugin field"
-                            ),
-                        };
-                        warnings.push(warn(
-                            "unsupported_shadowsocks_plugin",
-                            "unknown Shadowsocks SIP003 plugin was preserved for export but marked runtime-incompatible",
+                        // No pinned engine can run an unknown SIP003 plugin, and Xray has no
+                        // lossless SIP003 field at all: there is nothing to normalize and no
+                        // backend to hand the node to, so it is **dropped** here rather than stored
+                        // as a row that can only ever fail (`ADR-0244`).
+                        return Err(format!(
+                            "SIP003 plugin '{plugin}' is not supported by any pinned engine: \
+                             sing-box has no such plugin and Xray has no SIP003 field"
                         ));
                     }
                 }
@@ -457,38 +456,53 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                     return Err("NaiveProxy username and password must be present together".into());
                 }
             }
-            // sing-box's naive outbound rejects these fields outright rather than ignoring them
-            // (`protocol/naive/outbound.go`). Dropping a security decision such as `allowInsecure`
-            // would silently change what the user asked for, so the profile is kept for export and
-            // marked runtime-incompatible with the exact reason.
-            let mut unsupported = Vec::new();
-            if v.tls.mode == TlsMode::Reality {
-                unsupported.push("Reality");
-            }
+            // sing-box's naive outbound rejects several TLS fields outright rather than ignoring
+            // them (`protocol/naive/outbound.go`), and no other pinned engine speaks NaiveProxy at
+            // all. The importer's job is to make the node runnable, so the two kinds are treated
+            // differently (`ADR-0244`):
+            //
+            // * a **client preference with no wire meaning for cronet** — `allowInsecure`, `alpn`,
+            //   a uTLS fingerprint — is dropped with a warning, and the node runs. The alternative
+            //   is a row that cannot start at all;
+            // * **REALITY** and a **certificate pin** are security decisions with no expression in
+            //   this engine, and dropping either would silently weaken what the user asked for, so
+            //   the node is dropped at import rather than stored as a row that can only fail.
+            let mut dropped = Vec::new();
             if v.tls.allow_insecure {
-                unsupported.push("allowInsecure");
+                v.tls.allow_insecure = false;
+                dropped.push("allowInsecure");
             }
             if !v.tls.alpn.is_empty() {
-                unsupported.push("alpn");
+                v.tls.alpn.clear();
+                dropped.push("alpn");
             }
-            if v.tls.utls_fingerprint.is_some() {
-                unsupported.push("uTLS fingerprint");
+            if v.tls.utls_fingerprint.take().is_some() {
+                dropped.push("uTLS fingerprint");
+            }
+            if !dropped.is_empty() {
+                let fields = dropped.join(", ");
+                warnings.push(warn(
+                    "repair_naive_tls_fields",
+                    &format!(
+                        "dropped NaiveProxy TLS field(s) that the pinned sing-box outbound cannot \
+                         represent: {fields}"
+                    ),
+                ));
+            }
+            if v.tls.mode == TlsMode::Reality {
+                return Err(
+                    "NaiveProxy over REALITY has no pinned engine: sing-box's naive outbound has \
+                     no REALITY and Xray has no NaiveProxy outbound"
+                        .into(),
+                );
             }
             if v.tls.certificate_pin_sha256.is_some() {
-                unsupported.push("pinSHA256");
-            }
-            if !unsupported.is_empty() {
-                let fields = unsupported.join(", ");
-                compatibility = RuntimeCompatibility::Unsupported {
-                    reason_code: "naive_tls_option_unsupported".into(),
-                    message: format!(
-                        "NaiveProxy in the pinned sing-box cannot represent {fields}; the profile was preserved for export but marked runtime-incompatible"
-                    ),
-                };
-                warnings.push(warn(
-                    "naive_tls_option_unsupported",
-                    "NaiveProxy TLS option has no sing-box outbound field; server was preserved but marked runtime-incompatible",
-                ));
+                return Err(
+                    "NaiveProxy with a certificate pin cannot run on the pinned sing-box: its \
+                     naive outbound has no pin field, and dropping the pin would weaken the \
+                     certificate the link asked to enforce"
+                        .into(),
+                );
             }
         }
         // A `Wg` node is now importable from a `wireguard://` link as well as from WARP. The
@@ -529,7 +543,7 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
     }
 
     apply_transport_host_as_sni(&mut spec, &mut warnings);
-    mark_unrenderable_xray_transport(&spec, &mut compatibility, &mut warnings);
+    mark_unrenderable_xray_transport(&spec)?;
 
     Ok(MappingOutcome {
         name: normalize_name(name),
@@ -654,33 +668,129 @@ fn transport_host(transport: &Transport) -> Option<&str> {
     }
 }
 
-/// A node whose transport only Xray speaks is imported, but a no-TLS VLESS node has no engine at
-/// all: Xray refuses VLESS without TLS **or another encryption layer**, and neither sing-box build
-/// has the transport. Marking it unsupported keeps it for export and says why, instead of mapping
-/// it to a transport that cannot connect.
-fn mark_unrenderable_xray_transport(
-    spec: &ServerSpec,
-    compatibility: &mut RuntimeCompatibility,
-    warnings: &mut Vec<ImportWarning>,
-) {
-    let ServerSpec::Vless(vless) = spec else {
-        return;
+/// A node whose transport only Xray speaks is imported, and a no-TLS VLESS node is kept exactly
+/// when Xray will accept it.
+///
+/// Xray refuses VLESS without TLS **or another encryption layer** — but only when the endpoint is a
+/// **public IP address**. Its own check (`infra/conf/xray.go::requiresTransportSecurity`) lets a
+/// private or loopback IP, and *any* domain, through. A domain-addressed node therefore runs on the
+/// pinned Xray, and marking it unsupported was a defect: 54 of the 110 rows flagged by the first
+/// version of this rule were domain-addressed and could be measured.
+///
+/// Neither sing-box build has either transport, so there is no second engine to fall back to: the
+/// remaining subset — a public IP with no TLS and no encryption layer — has no engine at all, and is
+/// kept for export with the reason. (`ADR-0233`, amended.)
+fn mark_unrenderable_xray_transport(spec: &ServerSpec) -> Result<(), String> {
+    // Xray refuses a plaintext VLESS **and a plaintext Trojan** unless the address is in its private
+    // set (`validateOutboundTransportSecurity` in `infra/conf/xray.go`). Both are checked here for
+    // the same reason: an Xray-only transport plus a refused security shape is a node no pinned
+    // engine can start.
+    let (transport, tls_mode, encrypted_layer) = match spec {
+        ServerSpec::Vless(vless) => (
+            &vless.transport,
+            vless.tls.mode,
+            vless.encryption_layer().is_some(),
+        ),
+        ServerSpec::Trojan(trojan) => (&trojan.transport, trojan.tls.mode, false),
+        _ => return Ok(()),
     };
     let xray_only = matches!(
-        vless.transport,
+        transport,
         Transport::TcpHttpHeader { .. } | Transport::Mkcp { .. }
     );
-    if !xray_only || vless.tls.mode != TlsMode::Disabled || vless.encryption_layer().is_some() {
-        return;
+    if !xray_only || tls_mode != TlsMode::Disabled || encrypted_layer {
+        return Ok(());
     }
-    *compatibility = RuntimeCompatibility::Unsupported {
-        reason_code: "xray_transport_requires_vless_security".into(),
-        message: "the transport is implemented only by Xray, and Xray refuses VLESS without TLS or the VLESS encryption layer; the profile is preserved for export but cannot run on any pinned engine".into(),
+    if !xray_refuses_without_transport_security(spec.endpoint().host.as_str()) {
+        // An address in Xray's private set: the config is accepted, so the node is a normal Xray row
+        // and must be measured like one.
+        return Ok(());
+    }
+    // Nothing can run this: Xray refuses it by policy, and neither sing-box build has the transport.
+    // A stored row would only ever surface as a red `error` at test or connect time, so the link is
+    // dropped here and the import reports why (`ADR-0244`).
+    let label = match transport {
+        Transport::TcpHttpHeader { .. } => "TCP HTTP-header",
+        _ => "mKCP",
     };
-    warnings.push(warn(
-        "unsupported_xray_transport_without_vless_security",
-        "no pinned engine can run this no-TLS VLESS node with an Xray-only transport; preserved but marked runtime-incompatible",
-    ));
+    let protocol = match spec {
+        ServerSpec::Trojan(_) => "Trojan",
+        _ => "VLESS",
+    };
+    Err(format!(
+        "{label} is an Xray-only transport, and Xray refuses {protocol} without TLS unless the \
+         server address is a private address or a private domain; neither sing-box build has the \
+         transport, so no pinned engine can run this node"
+    ))
+}
+
+/// Xray's own `requiresTransportSecurity`, mirrored field for field.
+///
+/// The engine's rule is **not** "IP versus domain": it asks whether the address belongs to its
+/// private set (`infra/conf/xray.go`). For an IP that is `IsPrivate`, `IsLoopback` or
+/// `IsLinkLocalUnicast`; for a domain it is the bundled private-domain matcher
+/// (`common/geodata/consts.go`): `lan`, `localdomain`, `example`, `invalid`, `localhost`, `test`,
+/// `local`, `home.arpa`, `internal`, and any **dotless** name (`myserver`).
+///
+/// This distinction was measured, not assumed: `xray run -test` with VLESS `security=none` and
+/// `type=tcp&headerType=http` accepts `10.0.0.5`, `localhost` and `myserver`, and refuses both
+/// `203.0.113.10` and `cdn.example.com`. It is the reason a normal provider domain is **dropped**
+/// at import rather than sent to Xray: the engine would refuse the config at start, which is exactly
+/// the red `error` this policy exists to prevent (`ADR-0244`).
+fn xray_refuses_without_transport_security(host: &str) -> bool {
+    let host = host.trim();
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    match unbracketed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local())
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            !(v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local())
+        }
+        Err(_) => {
+            let domain = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+            !xray_private_domain(&domain)
+        }
+    }
+}
+
+/// The private half of Xray's `privateDomainMatcher`.
+///
+/// `Domain_Domain` rules match the name and its subdomains, which is why `foo.local` and
+/// `home.arpa` are accepted while `cdn.example.com` is not. The dotless arm is the engine's own
+/// regexp (`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`) rather than "anything without a dot", so a name with
+/// an underscore is still refused — the same answer the engine gives.
+fn xray_private_domain(domain: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "lan",
+        "localdomain",
+        "example",
+        "invalid",
+        "localhost",
+        "test",
+        "local",
+        "home.arpa",
+        "internal",
+    ];
+    if SUFFIXES
+        .iter()
+        .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")))
+    {
+        return true;
+    }
+    let bytes = domain.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 || bytes.contains(&b'.') {
+        return false;
+    }
+    let first = bytes[0].is_ascii_lowercase();
+    let last = bytes[bytes.len() - 1].is_ascii_alphanumeric();
+    let body = bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-');
+    first && last && body
 }
 
 /// Validate Hysteria's `server_ports` list and warn when a range enumerates many ports.
@@ -1382,18 +1492,61 @@ mod tests {
         );
     }
 
+    /// Xray's `requiresTransportSecurity`, pinned against the engine's own two matchers
+    /// (`infra/conf/xray.go`, `common/geodata/consts.go`).
     #[test]
-    fn unknown_sip003_plugin_remains_preserved_but_unsupported() {
-        let mapped = normalize_for_sing_box(
+    fn xray_needs_transport_security_outside_its_private_set() {
+        for host in [
+            "10.0.0.5",
+            "172.16.4.2",
+            "192.168.1.2",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "localhost",
+            "myserver",
+            "foo.local",
+            "home.arpa",
+            "printer.internal",
+        ] {
+            assert!(
+                !super::xray_refuses_without_transport_security(host),
+                "{host} is private on Xray and needs no TLS"
+            );
+        }
+        for host in [
+            "203.0.113.10",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "cdn.example.com",
+            "a.b",
+            "my_server",
+        ] {
+            assert!(
+                super::xray_refuses_without_transport_security(host),
+                "{host} is outside Xray's private set and needs TLS"
+            );
+        }
+        // The engine lowercases and strips a trailing dot before matching.
+        assert!(!super::xray_refuses_without_transport_security(
+            "LOCALHOST."
+        ));
+        assert!(super::xray_refuses_without_transport_security(
+            "CDN.Example.COM."
+        ));
+    }
+
+    /// No pinned engine runs an unknown SIP003 plugin, and Xray has no SIP003 field at all, so the
+    /// node is dropped at import rather than stored as a row that can only fail (`ADR-0244`).
+    #[test]
+    fn an_unknown_sip003_plugin_is_dropped_at_import() {
+        let error = normalize_for_sing_box(
             "ss",
             ss_spec("aes-128-gcm", Some("mystery-plugin;mode=test"), None),
         )
-        .expect("preserve unknown plugin");
-        assert!(matches!(
-            mapped.compatibility,
-            RuntimeCompatibility::Unsupported { ref reason_code, .. }
-                if reason_code == "shadowsocks_sip003_plugin"
-        ));
+        .expect_err("no pinned engine runs this plugin");
+        assert!(error.contains("mystery-plugin"), "{error}");
     }
 
     /// The reported link: `plugin=simple-obfs;obfs=http;obfs-host=…`.
@@ -1552,11 +1705,14 @@ mod tests {
         );
     }
 
-    /// sing-box's naive outbound rejects each of these fields at startup, so the server is kept for
-    /// export and marked incompatible rather than silently losing the security decision.
+    /// `ADR-0244`: a naive node must be **made runnable**, not stored as a row that can only fail.
+    ///
+    /// A client preference cronet has no field for (`allowInsecure`, `alpn`, a uTLS fingerprint) is
+    /// dropped with a warning and the node runs. The two that are security decisions with no
+    /// expression in any pinned engine — REALITY and a certificate pin — are refused at import.
     #[test]
-    fn naive_tls_fields_the_sing_box_outbound_rejects_are_marked_unsupported() {
-        let cases = [
+    fn naive_tls_preferences_are_dropped_and_the_node_stays_runnable() {
+        for tls in [
             neko_domain::TlsOptions {
                 mode: TlsMode::Tls,
                 allow_insecure: true,
@@ -1572,11 +1728,32 @@ mod tests {
                 utls_fingerprint: Some("chrome".into()),
                 ..neko_domain::TlsOptions::default()
             },
-            neko_domain::TlsOptions {
-                mode: TlsMode::Tls,
-                certificate_pin_sha256: Some("AAAA".into()),
-                ..neko_domain::TlsOptions::default()
-            },
+        ] {
+            let mapped = normalize_for_sing_box("naive", naive_spec(tls.clone()))
+                .expect("a droppable preference still yields a node");
+            assert!(
+                matches!(mapped.compatibility, RuntimeCompatibility::Supported),
+                "expected a runnable node for {tls:?}"
+            );
+            assert!(
+                mapped
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "repair_naive_tls_fields"),
+                "the drop is reported: {tls:?}"
+            );
+            let ServerSpec::Naive(spec) = mapped.spec else {
+                panic!("expected Naive");
+            };
+            assert!(!spec.tls.allow_insecure);
+            assert!(spec.tls.alpn.is_empty());
+            assert!(spec.tls.utls_fingerprint.is_none());
+        }
+    }
+
+    #[test]
+    fn naive_reality_and_a_certificate_pin_are_dropped_at_import() {
+        for tls in [
             neko_domain::TlsOptions {
                 mode: TlsMode::Reality,
                 reality: Some(neko_domain::RealityOptions {
@@ -1585,17 +1762,15 @@ mod tests {
                 }),
                 ..neko_domain::TlsOptions::default()
             },
-        ];
-        for tls in cases {
-            let mapped = normalize_for_sing_box("naive", naive_spec(tls.clone()))
-                .expect("preserve unsupported naive profile");
+            neko_domain::TlsOptions {
+                mode: TlsMode::Tls,
+                certificate_pin_sha256: Some("AAAA".into()),
+                ..neko_domain::TlsOptions::default()
+            },
+        ] {
             assert!(
-                matches!(
-                    mapped.compatibility,
-                    RuntimeCompatibility::Unsupported { ref reason_code, .. }
-                        if reason_code == "naive_tls_option_unsupported"
-                ),
-                "expected a named refusal for {tls:?}"
+                normalize_for_sing_box("naive", naive_spec(tls.clone())).is_err(),
+                "no pinned engine can express {tls:?}"
             );
         }
     }
@@ -1726,5 +1901,48 @@ mod tests {
                 matches!(&mapped.spec, ServerSpec::Vless(v) if v.flow.as_deref() == Some("xtls-rprx-vision"))
             );
         }
+    }
+
+    fn trojan_spec(host: &str, tls: TlsMode) -> ServerSpec {
+        ServerSpec::Trojan(neko_domain::TrojanSpec {
+            endpoint: neko_domain::Endpoint {
+                host: host.into(),
+                port: 80,
+            },
+            password: neko_domain::SecretString::new("secret"),
+            transport: Transport::TcpHttpHeader {
+                path: Some("/".into()),
+                host: Some("cdn.example.com".into()),
+            },
+            tls: neko_domain::TlsOptions {
+                mode: tls,
+                ..neko_domain::TlsOptions::default()
+            },
+            source: neko_domain::SourceMeta {
+                source_kind: neko_domain::SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: neko_domain::ImportFormat::Uri,
+            },
+        })
+    }
+
+    /// Xray refuses a plaintext Trojan on an address outside its private set, and neither sing-box
+    /// build speaks the Xray-only transport. A structured import (an Xray JSON profile) can still
+    /// produce this shape, so the same drop-at-import rule applies as for VLESS (`ADR-0244`).
+    #[test]
+    fn a_plaintext_trojan_with_an_xray_only_transport_is_dropped_outside_the_private_set() {
+        assert!(
+            normalize_for_sing_box("t", trojan_spec("cdn.example.com", TlsMode::Disabled)).is_err(),
+            "Xray refuses a plaintext Trojan on a public domain, and no other engine has the transport"
+        );
+        assert!(
+            normalize_for_sing_box("t", trojan_spec("10.0.0.5", TlsMode::Disabled)).is_ok(),
+            "a private address is in Xray's set and runs"
+        );
+        assert!(
+            normalize_for_sing_box("t", trojan_spec("cdn.example.com", TlsMode::Tls)).is_ok(),
+            "Trojan over TLS is what the protocol expects"
+        );
     }
 }

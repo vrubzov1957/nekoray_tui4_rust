@@ -272,6 +272,10 @@ enum DbMsg {
         measured_via_chain: Option<bool>,
         reply: Reply<u64>,
     },
+    ClearStaleError {
+        server_id: ServerId,
+        reply: Reply<u64>,
+    },
     PatchSpeed {
         server_id: ServerId,
         sample: SpeedSample,
@@ -1047,6 +1051,17 @@ impl DbHandle {
             status,
             latency_ms,
             measured_via_chain,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Forget an `error` that was never a measurement (see [`clear_stale_error`]).
+    pub async fn clear_stale_error(&self, server_id: ServerId) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ClearStaleError {
+            server_id,
             reply: tx,
         })
         .await?;
@@ -1847,6 +1862,9 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
             patch_latency(conn, server_id, status, latency_ms, measured_via_chain),
         ),
+        DbMsg::ClearStaleError { server_id, reply } => {
+            send_reply(reply, clear_stale_error(conn, server_id));
+        }
         DbMsg::PatchSpeed {
             server_id,
             sample,
@@ -2199,6 +2217,13 @@ fn row_group(row: &Row<'_>) -> rusqlite::Result<GroupSummary> {
             .get::<_, Option<String>>(12)?
             .as_deref()
             .and_then(group_test_kind_from_db),
+        // `0032`: the subscription's last valid count and the group's last opening. Both are
+        // nullable in the schema and read straight through: `NULL` is "not known", and clamping it
+        // to zero would turn "never refreshed since the column existed" into a measurement.
+        subscription_valid: row
+            .get::<_, Option<i64>>(13)?
+            .and_then(|value| u32::try_from(value).ok()),
+        last_opened_at_ms: row.get(14)?,
     })
 }
 
@@ -2220,7 +2245,7 @@ fn group_test_kind_to_db(kind: GroupTestKind) -> &'static str {
 // `zapret_strategy_count` is a correlated subquery rather than another join: joining both `servers`
 // and `zapret_strategies` would multiply the counts of whichever side had more rows, and the two
 // sides are mutually exclusive by the group-kind invariant anyway.
-const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),(SELECT COUNT(1) FROM zapret_strategies zs WHERE zs.group_id=g.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.warp_label,g.last_test_at,g.last_test_kind FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at,g.warp_label,g.last_test_at,g.last_test_kind";
+const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),(SELECT COUNT(1) FROM zapret_strategies zs WHERE zs.group_id=g.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.warp_label,g.last_test_at,g.last_test_kind,sub.valid_count,g.last_opened_at FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at,g.warp_label,g.last_test_at,g.last_test_kind,sub.valid_count,g.last_opened_at";
 
 fn list_groups(conn: &Connection) -> Result<Vec<GroupSummary>, PublicError> {
     let mut stmt = conn
@@ -3329,7 +3354,11 @@ fn replace_subscription(
         params![now_ms(), group_id.to_string()],
     )
     .map_err(db_error)?;
-    tx.execute("UPDATE subscriptions SET etag=?1,last_modified=?2,last_update_at=?3,last_error=NULL,updated_at=?3 WHERE group_id=?4", params![etag,last_modified,now_ms(),group_id.to_string()]).map_err(db_error)?;
+    // `0032`: the number the refresh *offered*, after the importer's deduplication and rejection.
+    // It is recorded in the same transaction as the rows themselves, so the denominator can never
+    // describe a different refresh than the surviving count beside it.
+    let valid = i64::try_from(servers.len()).unwrap_or(i64::MAX);
+    tx.execute("UPDATE subscriptions SET etag=?1,last_modified=?2,last_update_at=?3,last_error=NULL,valid_count=?4,updated_at=?3 WHERE group_id=?5", params![etag,last_modified,now_ms(),valid,group_id.to_string()]).map_err(db_error)?;
     let revision: i64 = tx
         .query_row(
             "SELECT revision FROM groups WHERE id=?1",
@@ -3490,6 +3519,17 @@ fn set_current_group(conn: &Connection, group_id: GroupId) -> Result<(), PublicE
     conn.execute(
         "UPDATE app_state SET current_group_id=?1,updated_at=?2 WHERE id=1",
         params![group_id.to_string(), now_ms()],
+    )
+    .map_err(db_error)?;
+    // `0032`: the group remembers that it was looked at, which is what the "tested and not read"
+    // mark is measured against. The write is **coarse on purpose**: flipping through groups with
+    // `[`/`]` is a burst of small reads, and a timestamp that lags by at most half a minute keeps the
+    // mark honest without turning every keystroke into a disk write. A group whose stored value is
+    // already fresh is left alone, and so is one whose timestamps cannot be compared.
+    let opened = now_ms();
+    conn.execute(
+        "UPDATE groups SET last_opened_at=?2          WHERE id=?1 AND (last_opened_at IS NULL OR last_opened_at < ?3)",
+        params![group_id.to_string(), opened, opened.saturating_sub(30_000)],
     )
     .map_err(db_error)?;
     Ok(())
@@ -3949,6 +3989,39 @@ fn clear_runtime_desired(conn: &Connection, generation: u64) -> Result<(), Publi
         params![i64::try_from(generation).unwrap_or(i64::MAX), now_ms()],
     ).map_err(db_error)?;
     Ok(())
+}
+
+/// Clear an `error` that this build wrote for a row it simply refuses to probe.
+///
+/// Before `ADR-0244`, a sweep painted `RuntimeCompatibility::Unsupported` as a node failure. The
+/// cause is fixed, but the marks it already wrote would otherwise be permanent: no sweep will ever
+/// probe such a row again, so nothing would overwrite them. This clears **only** `error`, so a real
+/// verdict is never erased, and it deliberately leaves `last_test_at` alone — no test ran, and the
+/// group-row mark must not claim one did.
+fn clear_stale_error(conn: &Connection, server_id: ServerId) -> Result<u64, PublicError> {
+    conn.execute(
+        "UPDATE servers SET test_status=?1, update_rev=update_rev+1, updated_at=?2 \
+         WHERE id=?3 AND test_status='error'",
+        params![
+            test_status_to_db(TestStatus::Unknown),
+            now_ms(),
+            server_id.to_string()
+        ],
+    )
+    .map_err(db_error)?;
+    let rev: i64 = conn
+        .query_row(
+            "SELECT update_rev FROM servers WHERE id=?1",
+            [server_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                PublicError::new(ErrorCode::NotFound, "server not found")
+            }
+            other => db_error(other),
+        })?;
+    Ok(u64::try_from(rev).unwrap_or_default())
 }
 
 fn patch_latency(
@@ -5163,6 +5236,117 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// `0032`: a refresh records the number it **offered**, and the group row reads it back.
+    ///
+    /// The number is the import's own output — the rows that survived deduplication and rejection —
+    /// and it is deliberately not the surviving `server_count`: the whole reason to keep it is that
+    /// the two differ once the user prunes the group by hand.
+    #[tokio::test]
+    async fn a_refresh_records_the_count_it_offered_and_the_group_row_returns_it() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-valid-count-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group(
+                "Remote".into(),
+                GroupKind::Subscription,
+                Some("https://example.com/nodes.txt".into()),
+            )
+            .await
+            .expect("create the subscription group");
+        let listed = db
+            .list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("the new group is listed");
+        assert_eq!(
+            listed.subscription_valid, None,
+            "never refreshed: unknown, not zero"
+        );
+
+        let subscription = db
+            .subscription_for_group(group.id)
+            .await
+            .expect("subscription")
+            .expect("subscription exists");
+        db.replace_subscription(
+            group.id,
+            subscription.source_rev,
+            vec![
+                test_stored_server(group.id, 1080),
+                test_stored_server(group.id, 1081),
+                test_stored_server(group.id, 1082),
+            ],
+            None,
+            None,
+        )
+        .await
+        .expect("refresh");
+
+        let listed = db
+            .list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("the group is listed");
+        assert_eq!(listed.subscription_valid, Some(3));
+        assert_eq!(
+            listed.server_count, 3,
+            "the two numbers agree after a refresh"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0032`: opening a group records when, coarsely. A second opening inside the debounce window
+    /// does not rewrite the row, which is what keeps `[`/`]` from turning into a write per press.
+    #[tokio::test]
+    async fn opening_a_group_records_the_time_once_per_window() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-opened-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+        assert_eq!(group.last_opened_at_ms, None, "never opened");
+
+        db.set_current_group(group.id)
+            .await
+            .expect("open the group");
+        let opened = db
+            .list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("the group is listed")
+            .last_opened_at_ms
+            .expect("the opening is recorded");
+        assert!(opened > 0);
+
+        // Inside the window the stored value is left alone, so the second press is a read.
+        db.set_current_group(group.id).await.expect("open it again");
+        let again = db
+            .list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("the group is listed")
+            .last_opened_at_ms
+            .expect("the opening is recorded");
+        assert_eq!(again, opened, "the debounce kept the row untouched");
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn group_settings_switch_manual_and_subscription_atomically() {
         let path = std::env::temp_dir().join(format!(
@@ -5366,6 +5550,59 @@ mod tests {
         assert_eq!(row.latency_ms, Some(33));
         assert_eq!(row.geo_country_code.as_deref(), Some("JP"));
         assert_eq!(row.geo_city.as_deref(), Some("Tokyo"));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// An `error` written for a row we now refuse to probe can be cleared, and clearing it claims no
+    /// measurement: the status and latency go, the group's `last_test_at` stays (`ADR-0244`).
+    #[tokio::test]
+    async fn clearing_a_stale_error_claims_no_measurement() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-clear-stale-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+        let server = test_stored_server(group.id, 1085);
+        let server_id = server.summary.id;
+        db.apply_import(group.id, group.revision, vec![server])
+            .await
+            .expect("seed server");
+
+        db.patch_latency(server_id, TestStatus::Error, None, None)
+            .await
+            .expect("write the stale error");
+        let after_error = db.list_groups().await.expect("groups").remove(0);
+        assert!(after_error.last_test_at_ms.is_some());
+
+        let rev = db
+            .clear_stale_error(server_id)
+            .await
+            .expect("clear the stale error");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        let row = rows.iter().find(|row| row.id == server_id).expect("server");
+        assert_eq!(row.test_status, TestStatus::Unknown);
+        assert_eq!(row.latency_ms, None);
+        let after_clear = db.list_groups().await.expect("groups").remove(0);
+        assert_eq!(
+            after_clear.last_test_at_ms, after_error.last_test_at_ms,
+            "no test ran, so the group's stamp must not move"
+        );
+
+        // The clear is a no-op on a row with no `error`, and a real verdict survives it.
+        db.patch_latency(server_id, TestStatus::Available, Some(7), None)
+            .await
+            .expect("write a real verdict");
+        db.clear_stale_error(server_id)
+            .await
+            .expect("clear does nothing here");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        let row = rows.iter().find(|row| row.id == server_id).expect("server");
+        assert_eq!(row.test_status, TestStatus::Available);
+        assert_eq!(row.latency_ms, Some(7));
+        assert!(rev > 0);
 
         drop(db);
         let _ = std::fs::remove_file(path);

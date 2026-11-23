@@ -1,6 +1,6 @@
 use crate::{state::UiState, theme};
 use ratatui::{
-    layout::{Constraint, Rect},
+    layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Cell, Row, Table},
@@ -18,6 +18,55 @@ pub(crate) fn visible_projection_range(
     start..end
 }
 
+/// The width of every column the table is about to draw, computed the way [`Table`] computes it.
+///
+/// The table is rendered into `area` with a block whose left and right borders are drawn, so the
+/// usable width is two cells narrower than the rectangle the constraints were chosen for. Asking
+/// `Layout` rather than re-deriving the arithmetic is deliberate: `Min` columns and `Flex::Start`
+/// are the widget's own rules, and a second implementation here would drift the moment one of them
+/// changed — the symptom being a cell truncated one character too early or too late.
+fn table_columns(widths: &[Constraint], area: Rect) -> Vec<u16> {
+    if area.width <= 2 {
+        return widths.iter().map(|_| 0).collect();
+    }
+    let columns = Layout::horizontal(widths.to_vec())
+        .flex(Flex::Start)
+        .spacing(1)
+        .split(Rect::new(0, 0, area.width - 2, 1));
+    columns.iter().map(|column| column.width).collect()
+}
+
+/// `text` fitted to `width` display cells, with the last visible cell replaced by `…`.
+///
+/// A `Table` clips a cell that is too wide by simply stopping at the edge, which reads as a value
+/// that happens to end there: `birchbark.gerqix.online:` looks like a host whose name ends in a
+/// colon. The ellipsis is the row saying "there is more" in the one cell the user is reading.
+///
+/// The width is in display cells, not chars, because a CJK or emoji name would otherwise be cut at
+/// the wrong place. A cell that fits is returned untouched — the mark must never appear on a value
+/// the user can read in full.
+fn fit_cell(text: &str, width: u16) -> String {
+    let width = usize::from(width);
+    if width == 0 {
+        return String::new();
+    }
+    if unicode_width::UnicodeWidthStr::width(text) <= width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width - 1 {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
 #[must_use]
 pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     // Two separate WARP-group extras: `colo` belongs to the group, the service-suite badge is a
@@ -30,6 +79,10 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         state.viewport_start,
         area.height,
     );
+    let widths = responsive_widths(area.width, in_warp, show_svc);
+    let columns = table_columns(&widths, area);
+    let address_width = columns.get(5).copied().unwrap_or(0);
+    let name_width = columns.get(6).copied().unwrap_or(0);
     let mut rows = Vec::with_capacity(visible.len());
     for projected in visible {
         let Some(s) = state.catalog.row_by_projection(projected) else {
@@ -91,11 +144,17 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             Cell::from(marker),
             Cell::from(format!("{:>5}", projected + 1)),
             Cell::from(Line::from(Span::styled(protocol_badge(s), proto_style))),
-            Cell::from(address_cell(s, state.live.get(&s.id))),
-            Cell::from(stable_table_display_name(
-                s.name.as_ref(),
-                s.geo_country_code.as_deref(),
-                s.geo_city.as_deref(),
+            Cell::from(fit_cell(
+                &address_cell(s, state.live.get(&s.id)),
+                address_width,
+            )),
+            Cell::from(fit_cell(
+                &stable_table_display_name(
+                    s.name.as_ref(),
+                    s.geo_country_code.as_deref(),
+                    s.geo_city.as_deref(),
+                ),
+                name_width,
             )),
         ];
         if let Some((badge, badge_style)) = badge {
@@ -120,7 +179,6 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         rows.push(Row::new(cells).style(style));
     }
     let formatted = rows.len();
-    let widths = responsive_widths(area.width, in_warp, show_svc);
     let mut header_cells = vec!["", "s", "c", "#", "proto", "address", "name"];
     if show_svc {
         header_cells.push("svc");
@@ -154,6 +212,9 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     let visible =
         visible_projection_range(strategies.len(), state.zapret_viewport_start, area.height);
     let cursor = state.zapret_cursor_pos();
+    let widths = zapret_widths(area.width);
+    let columns = table_columns(&widths, area);
+    let name_width = columns.get(3).copied().unwrap_or(0);
     let mut rows = Vec::with_capacity(visible.len());
     for position in visible {
         let Some(strategy) = strategies.get(position).copied() else {
@@ -181,7 +242,7 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
                 Cell::from(if on_cursor { ">" } else { " " }),
                 Cell::from(marker),
                 Cell::from(format!("{:>5}", position + 1)),
-                Cell::from(strategy_name_cell(strategy)),
+                Cell::from(fit_cell(&strategy_name_cell(strategy), name_width)),
                 // No `platforms` column: since ADR-0044 the strategy runs in a Linux container on
                 // **every** host, so the mask is no longer a fact about where this row can run — it
                 // would be a column of constants, and a reader would infer a choice that no longer
@@ -199,9 +260,7 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             .add_modifier(Modifier::BOLD),
     );
     (
-        Table::new(rows, zapret_widths(area.width))
-            .header(header)
-            .column_spacing(1),
+        Table::new(rows, widths).header(header).column_spacing(1),
         formatted,
     )
 }
@@ -1588,5 +1647,153 @@ mod role_mark_tests {
         assert_eq!(connection_marker(Some(&aux), true), "^");
         let lan = connection(false, true);
         assert_eq!(connection_marker(Some(&lan), true), "=");
+    }
+}
+
+/// A clipped cell says it is clipped, on the **rendered** row (iteration 93, item 1).
+///
+/// The first version of the table let ratatui stop at the edge, and a host that ended in `:` read as
+/// a complete value. The property is therefore a pixel fact — which display column the `…` lands in,
+/// and whether the full value is gone — so it is asserted on a `TestBackend` buffer. The widths come
+/// from `responsive_widths`, the same vector the real table uses, at one width on each side of a
+/// breakpoint.
+#[cfg(test)]
+mod cell_fit_tests {
+    use super::{fit_cell, responsive_widths, server_table, table_columns};
+    use crate::state::{ServerSort, UiState, test_state};
+    use neko_domain::{
+        GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
+    };
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        layout::Rect,
+        widgets::{Block, Borders},
+    };
+    use std::sync::Arc;
+
+    fn state_with(address: &str, name: &str) -> UiState {
+        let mut state = test_state();
+        let row = ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Vless,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from(address),
+            port: 443,
+            name: Arc::from(name),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("key"),
+            update_rev: 1,
+            measured_via_chain: false,
+            unencrypted: false,
+            test_degree: None,
+            colo: None,
+        };
+        state.install_catalog(1, vec![row], ServerSort::Original, None, Vec::new());
+        state
+    }
+
+    fn draw(state: &UiState, width: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, width, 6);
+        let (table, _) = server_table(state, area);
+        let mut terminal = Terminal::new(TestBackend::new(width, 6)).expect("a test terminal");
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    table.block(
+                        Block::default().borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM),
+                    ),
+                    area,
+                );
+            })
+            .expect("draw the table");
+        let buffer = terminal.backend().buffer();
+        (0..6)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_value_that_fits_is_untouched() {
+        assert_eq!(fit_cell("edge.example.net:443", 24), "edge.example.net:443");
+        assert_eq!(fit_cell("short", 5), "short");
+        // Exactly the width is a fit, not a truncation.
+        assert_eq!(fit_cell("exact", 5), "exact");
+        assert_eq!(fit_cell("anything", 0), "");
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_uses_its_last_cell_for_the_ellipsis() {
+        let fitted = fit_cell("very-long-subdomain.example-provider.net:443", 15);
+        assert!(fitted.ends_with('…'), "{fitted}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(fitted.as_str()), 15);
+        assert!(!fitted.contains("443"), "the cut value is gone: {fitted}");
+    }
+
+    #[test]
+    fn the_fit_counts_display_cells_not_chars() {
+        // Four CJK glyphs are eight cells wide; a sixth would not fit before the ellipsis.
+        let fitted = fit_cell("日本語のサーバー", 7);
+        assert!(fitted.ends_with('…'), "{fitted}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(fitted.as_str()), 7);
+    }
+
+    /// The column widths the renderer truncates against are the widths the widget lays out.
+    #[test]
+    fn the_computed_columns_fill_the_inner_width_without_overflow() {
+        for width in [40u16, 70, 77, 78, 95, 96, 119, 120, 200] {
+            let widths = responsive_widths(width, false, false);
+            let columns = table_columns(&widths, Rect::new(0, 0, width, 20));
+            let used: u16 = columns.iter().sum::<u16>();
+            let gaps = u16::try_from(columns.len() - 1).unwrap();
+            assert_eq!(
+                used + gaps,
+                width - 2,
+                "width {width}: columns {columns:?} plus spacing must fit the inner area"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_address_ends_in_an_ellipsis_on_a_narrow_row() {
+        let state = state_with("very-long-subdomain.example-provider.net", "node");
+        let screen = draw(&state, 70);
+        let row = screen
+            .iter()
+            .find(|line| line.contains("very-long-subd"))
+            .unwrap_or_else(|| panic!("the row is on screen: {screen:#?}"));
+        assert!(row.contains('…'), "the clipped address says so: {row}");
+    }
+
+    #[test]
+    fn a_long_name_ends_in_an_ellipsis_and_a_short_one_does_not() {
+        let long = state_with("edge.example.net", &"a-name-longer-than-the-name-column");
+        let screen = draw(&long, 70);
+        let row = screen
+            .iter()
+            .find(|line| line.contains("a-name-long"))
+            .unwrap_or_else(|| panic!("the row is on screen: {screen:#?}"));
+        assert!(row.contains('…'), "the clipped name says so: {row}");
+
+        let short = state_with("edge.net", "short-name");
+        let screen = draw(&short, 70);
+        assert!(screen.iter().any(|line| line.contains("short-name")));
+        assert!(
+            !screen.iter().any(|line| line.contains('…')),
+            "a value that fits carries no mark: {screen:#?}"
+        );
     }
 }

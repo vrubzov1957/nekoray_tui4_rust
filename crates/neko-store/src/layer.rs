@@ -404,7 +404,9 @@ mod tests {
              DROP TABLE IF EXISTS warp_devices; DROP TABLE IF EXISTS warp_endpoints;\
              ALTER TABLE zapret_strategies DROP COLUMN test_reason;\
              ALTER TABLE groups DROP COLUMN last_test_kind;\
-             ALTER TABLE groups DROP COLUMN last_test_at;",
+             ALTER TABLE groups DROP COLUMN last_test_at;\
+             ALTER TABLE groups DROP COLUMN last_opened_at;\
+             ALTER TABLE subscriptions DROP COLUMN valid_count;",
         )
         .expect("drop the tables and the column the later steps create");
         conn.execute("DELETE FROM schema_migrations WHERE version>=20", [])
@@ -453,7 +455,9 @@ mod tests {
              DROP TABLE IF EXISTS warp_devices; DROP TABLE IF EXISTS warp_endpoints;\
              ALTER TABLE zapret_strategies DROP COLUMN test_reason;\
              ALTER TABLE groups DROP COLUMN last_test_kind;\
-             ALTER TABLE groups DROP COLUMN last_test_at;",
+             ALTER TABLE groups DROP COLUMN last_test_at;\
+             ALTER TABLE groups DROP COLUMN last_opened_at;\
+             ALTER TABLE subscriptions DROP COLUMN valid_count;",
         )
         .expect("drop the new table and the later column");
         conn.execute("DELETE FROM schema_migrations WHERE version>=21", [])
@@ -502,7 +506,12 @@ mod tests {
     /// widen `masque`'s engine set (`ADR-0203`). Its `CREATE TABLE` text necessarily differs from
     /// `0015`'s; the column-superset assertion is what proves the rebuild lost nothing, and
     /// `migrations::migration_23_rebuilds_the_profile_catalogue` owns the rows and indexes.
-    const CHANGED_BY_A_LATER_STEP: &[&str] = &["zapret_strategies", "warp_profiles", "groups"];
+    const CHANGED_BY_A_LATER_STEP: &[&str] = &[
+        "zapret_strategies",
+        "warp_profiles",
+        "groups",
+        "subscriptions",
+    ];
 
     /// Every column of `table`, in declaration order.
     fn columns(conn: &Connection, table: &str) -> Vec<String> {

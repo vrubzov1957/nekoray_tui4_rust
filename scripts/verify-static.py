@@ -737,6 +737,20 @@ def check_architecture_constants() -> None:
             and "detail.contains(\"bind:\")" in read("crates/neko-control/src/warp.rs"),
         ),
         (
+            "a sweep releases each engine as its probe finishes and never invents a verdict (ADR-0244)",
+            # The bound is the release call **inside** the completion loop, not `retain` at the end:
+            # the old shape kept every per-node engine alive until the last row and turned a large
+            # group into 390 concurrent processes. Three call sites: latency, speed and one-shot.
+            control.count("this.release_test_sidecars(&in_flight).await;") >= 3
+            and control.count("let in_flight = TestInFlight::default();") == 3
+            and "fn sidecar_keep_set(plan: Vec<String>, in_flight: Vec<String>) -> Vec<String>" in control
+            and "let keep = sidecar_keep_set(self.plan_sidecar_keys(), in_flight.keys().await);" in control
+            # No verdict without a probe: the engine-failure table and the skip for `Unsupported`.
+            and "ErrorCode::ExternalProcessFailed\n        | ErrorCode::Timeout\n        | ErrorCode::IoError => None" in control
+            and "return None;" in control
+            and 'reason_code: "xray_transport_requires_vless_security"' not in control,
+        ),
+        (
             "source re-import updates imported shape without losing observed telemetry",
             "existing_rows_for_group" in actor
             and "preserve_observed_server_state" in actor
@@ -838,7 +852,7 @@ def check_architecture_constants() -> None:
             and "GraphMode::All => GraphMode::Off" in reducer,
         ),
         (
-            "Shadowsocks SIP003 support is lossless for sing-box whitelist and fail-closed otherwise",
+            "Shadowsocks SIP003 support is lossless for the whitelist and an unknown plugin is dropped",
             # The alias table has ONE home (`neko-domain`), because the importer and the compiler must
             # agree on it; a second copy is a second answer whose failure mode is a server the importer
             # accepts and the compiler rejects, or the reverse (ADR-0061). The three alias arms are
@@ -852,7 +866,10 @@ def check_architecture_constants() -> None:
             and "requires the tcp transport" in normalize
             and 'requires TLS, REALITY or the VLESS encryption layer' in normalize
             and "neko_domain::canonical_sip003_plugin" in compiler
-            and 'reason_code: "shadowsocks_sip003_plugin"' in normalize
+            # Iteration 93 (`ADR-0244`): no pinned engine runs an unknown plugin and Xray has no
+            # SIP003 field, so the importer drops the node instead of storing a row that can only fail.
+            and "is not supported by any pinned engine" in normalize
+            and 'reason_code: "shadowsocks_sip003_plugin"' not in normalize
             # Iteration 78 retired the one conflict this arm used to report: chacha aliases are the
             # `-ietf-` AEAD under another name, so the cipher no longer sends the node to Xray and
             # cannot conflict with a sing-box plugin (`ADR-0210`).

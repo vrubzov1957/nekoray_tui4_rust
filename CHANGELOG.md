@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — iteration 93
+
+### The group row and the sweep tell the truth
+
+Seven reports against the running bundle, five of them one complaint in different places: the screen
+showed a number or a value it had not measured.
+
+- **A clipped table cell now ends in `…`** on its last visible display cell, for the address, the
+  name and the strategy name. The width is computed with the same `Layout` the table uses, so the cut
+  and the widget agree; a value that fits is untouched.
+- **The group list prints a subscription's refresh yield**: `Subscription (325)` is the number of
+  valid servers the last refresh produced, so the surviving `srv` count has a denominator. The number
+  is the import's yield after deduplication and rejection (`ADR-0245`).
+- **A yellow `•` marks a group tested and not opened since**; `last_opened_at` is written by
+  `set_current_group` at most once per 30 seconds.
+- **The virtual `Zapret` row's strategy count is yellow**, like every group's `srv`.
+- **The `a` modal has a body** while its input is empty: the accepted link schemes, the
+  one-node-or-a-list rule and the keys. A typed link replaces the hint; `request_import` is unchanged.
+- **A snapshot restore's footer prints its phase, not `light 0 · full 0`.** The light/full pair is
+  drawn only when the operation carries a test tally.
+- **A failed engine start is no longer a node verdict.** A sweep releases each per-node engine as its
+  probe finishes, so the live count is bounded by the probe parallelism, not the group size. A probe
+  that never ran (`RuntimeBusy`, `ExternalProcessFailed`, `Timeout`, `IoError`) leaves the row's mark
+  alone; only a refused configuration is `error`. An `Unsupported` row is skipped, and the `error`
+  an old sweep wrote on one is cleared to "never measured" — no measurement is claimed.
+- **An unknown SIP003 plugin, a NaiveProxy REALITY/pinned certificate and the no-TLS Xray-only
+  subset (VLESS or Trojan) outside Xray's private set are dropped at import**, with the reason in the invalid list,
+  instead of being stored as rows that can only fail. The engine's "private" set was measured: a
+  public IP and a normal provider domain are both refused by Xray, while a private IP and a
+  dotless/`local`/`internal` name are accepted. NaiveProxy's droppable TLS preferences are removed with a
+  warning and the node keeps running. `ADR-0233` and `ADR-0061` are amended.
+- **XHTTP's integral numeric options are rendered as integers**, so `1000000.0` reaches lx as
+  `"1000000"` and no longer fails `strconv.Atoi`.
+
 ## Unreleased — iteration 92
 
 ### The mega-chain mode reaches the screen

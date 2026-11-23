@@ -77,6 +77,21 @@ pub struct GroupSummary {
     pub last_test_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test_kind: Option<GroupTestKind>,
+    /// The number of servers the subscription's **last refresh** produced after the importer's own
+    /// deduplication and rejection (`Option` because a group that is manual, or a subscription never
+    /// refreshed since the column existed, has no such number).
+    ///
+    /// It is deliberately not `server_count`: the row prints both, and the surviving count is what a
+    /// reader compares against the one the source offered, to judge which sources are worth keeping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_valid: Option<u32>,
+    /// When the user last opened this group, at a coarse resolution (see `set_current_group`).
+    ///
+    /// The group list puts a mark on a row whose last measurement is newer than this — "tested, and
+    /// the result has not been read". `None` means the group has not been opened since the column
+    /// existed, which is the same state the first open will move it out of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_opened_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -104,8 +104,11 @@ plugins this build runs. The compiler's own check remains as the backstop for sp
 through the importer.
 
 **Negative.** A plugin that is genuinely not `obfs-local` or `v2ray-plugin` — `kcptun`, `shadow-tls` — is
-still `unsupported`, and that is correct: sing-box does not implement it, and Xray has no lossless SIP003
-plugin field. The message for that case is unchanged and still true.
+`unsupported`, and that is correct: sing-box does not implement it, and Xray has no lossless SIP003
+plugin field. Since iteration 93 such a link is **dropped at import** rather than stored with an
+`Unsupported` mark, because no pinned engine can start it and the stored row could only ever surface
+as a red `error` (`ADR-0244`). The reason is reported in the import's invalid list, and the canonical
+name table is unchanged.
 
 **Neutral.** No change to the stored schema or to the exported share link: the canonical name is what
 sing-box takes, and the original spelling was only ever needed for the message.

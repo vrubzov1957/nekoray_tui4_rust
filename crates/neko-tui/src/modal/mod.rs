@@ -171,13 +171,12 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow>
         );
         row.push(format!(" {:>2}. ", 1), muted);
         row.push("Zapret", name);
-        row.push(
-            format!(
-                " · Zapret · {} strategies · virtual",
-                state.zapret_strategies().len()
-            ),
-            muted,
-        );
+        // The strategy count is the row's number, and every other row's count is yellow: the eye
+        // scans this column, and a grey number here read as a property of the view rather than as
+        // the size of the catalogue.
+        row.push(" · Zapret · ", muted);
+        row.push(state.zapret_strategies().len().to_string(), count);
+        row.push(" strategies · virtual", muted);
         rows.push(GroupRow {
             text: row.text,
             spans: row.spans,
@@ -197,7 +196,15 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow>
         row.push(format!(" {:>2}. ", position + 1), muted);
         row.push(g.name.clone(), name);
         row.push(" · ", muted);
-        row.push(format!("{:?}", g.kind), muted);
+        // `0032`: a subscription's last refresh produced a number, and the row keeps it beside the
+        // kind because that is where the reader already looks for "what is this group". The
+        // surviving `srv` count follows on the same line, and the pair is the whole comparison.
+        if let Some(valid) = g.subscription_valid {
+            row.push("Subscription", muted);
+            row.push(format!(" ({valid})"), count);
+        } else {
+            row.push(format!("{:?}", g.kind), muted);
+        }
         row.push(" · ", muted);
         row.push(g.server_count.to_string(), count);
         row.push(" srv · ", muted);
@@ -208,6 +215,7 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow>
             g.id,
             g.last_test_at_ms,
             g.last_test_kind,
+            g.last_opened_at_ms,
             muted,
             count,
         );
@@ -239,6 +247,7 @@ fn push_test_mark(
     group_id: neko_domain::GroupId,
     last_at_ms: Option<i64>,
     last_kind: Option<neko_domain::GroupTestKind>,
+    last_opened_at_ms: Option<i64>,
     muted: Style,
     active: Style,
 ) {
@@ -279,6 +288,12 @@ fn push_test_mark(
             format!(" {}", crate::local_time::format_local_datetime(at)),
             muted,
         );
+        // `0032`: a measurement newer than the last opening is a result the user has not read. The
+        // glyph is the separator dot the row already uses, painted in the count's yellow, so the mark
+        // reads as "there is a number here" rather than as a fourth tester.
+        if last_opened_at_ms.is_none_or(|opened| at > opened) {
+            row.push(" •", active);
+        }
     } else {
         row.push(" never", muted);
     }
@@ -445,8 +460,43 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
             );
             frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
         }
-        ModalState::AddServers { input, title, .. } => frame.render_widget(
-            Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter/F2 preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
+        ModalState::AddServers { input, title, .. } => {
+            // An empty `a` drew an empty box, which reads as a broken modal rather than as "waiting
+            // for a paste" (iteration 93, item 5). The input already goes through the one
+            // import → normalize → parse path; the body only has to say what that path accepts, so
+            // this is a hint and no second mechanism (`ADR-0245`).
+            let body = if input.trim().is_empty() {
+                Text::from(vec![
+                    Line::from(" Paste one share link, or a list with one link per line."),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " Links",
+                        Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(
+                        "   vless · vmess · trojan · ss · hysteria · hysteria2 · tuic",
+                    ),
+                    Line::from("   anytls · naive · socks · http(s) · wireguard"),
+                    Line::from("   also: base64 subscription, Clash YAML, sing-box/Xray JSON, .conf file"),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " Keys",
+                        Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from("   Ctrl+V paste clipboard · Ctrl+Enter/F2 preview and import · Esc cancel"),
+                ])
+            } else {
+                Text::from(input.as_str())
+            };
+            frame.render_widget(
+                Paragraph::new(body)
+                    .block(block.title(format!(
+                        " {title} · Ctrl+Enter/F2 preview · Esc cancel "
+                    )))
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         ModalState::ServerDetails {
             title,
             body,
@@ -1788,6 +1838,7 @@ mod tests {
         zapret_exit_rows,
     };
     use crate::state::{ROUTER_UNAVAILABLE_STRIKES, RouterProbe, test_state, test_zapret_catalog};
+    use crate::theme;
     use std::net::Ipv4Addr;
 
     /// `ADR-0169`: the window says **which** channel the TUN leaves through.
@@ -2001,6 +2052,8 @@ mod tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }];
         state.catalog.summaries = vec![
             summary(primary, group, "edge.example.com", "PL", Some("Warsaw")),
@@ -2413,6 +2466,8 @@ mod tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }];
         state.status.current_group_id = state.groups.first().map(|group| group.id);
         state
@@ -2476,6 +2531,8 @@ mod tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }
     }
 
@@ -2497,6 +2554,8 @@ mod tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }
     }
 
@@ -2532,6 +2591,85 @@ mod tests {
             !rows.iter().any(|row| row.contains("22 strategies")),
             "the catalog is not counted a second time by a stored row: {rows:?}"
         );
+    }
+
+    /// The virtual row's strategy count is the row's number, so it wears the count's yellow — the
+    /// same colour every stored group's `srv` count already had.
+    #[test]
+    fn the_virtual_rows_strategy_count_is_yellow_like_every_other_count() {
+        let state = armed(with_group());
+        let rows = group_manager_rows(&state, 0);
+        let count = rows[0]
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "1")
+            .expect("the strategy count is its own span");
+        assert_eq!(count.style.fg, Some(theme::YELLOW), "{:?}", rows[0].spans);
+    }
+
+    /// A subscription's last refresh produced a number, and the row keeps it beside the kind
+    /// (`0032`): `Subscription (325)` is the denominator the surviving `srv` count is read against.
+    #[test]
+    fn a_subscription_row_names_the_count_its_last_refresh_offered() {
+        let mut state = armed(with_group());
+        let mut group = named("sub", 190);
+        group.kind = neko_domain::GroupKind::Subscription;
+        group.subscription_valid = Some(325);
+        state.set_groups(vec![group]);
+
+        let rows = group_manager_rows(&state, 0);
+        assert!(
+            rows[1].contains("Subscription (325) · 190 srv"),
+            "{}",
+            rows[1]
+        );
+        let count = rows[1]
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == " (325)")
+            .expect("the offered count is its own span");
+        assert_eq!(count.style.fg, Some(theme::YELLOW), "{:?}", rows[1].spans);
+    }
+
+    /// A measurement newer than the group's last opening is a result the user has not read, and the
+    /// row says so with the separator dot in the count's yellow (`0032`).
+    #[test]
+    fn a_group_tested_and_not_opened_since_wears_the_yellow_dot() {
+        let mut state = armed(with_group());
+        let mut group = named("late", 3);
+        group.last_test_at_ms = Some(1_800_000);
+        group.last_opened_at_ms = Some(1_700_000);
+        state.set_groups(vec![group]);
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[1].ends_with(" •"), "{}", rows[1]);
+        let dot = rows[1].spans.last().expect("a trailing span");
+        assert_eq!(dot.content.as_ref(), " •");
+        assert_eq!(dot.style.fg, Some(theme::YELLOW), "{:?}", rows[1].spans);
+
+        // Opening the group after the measurement is what clears it.
+        let mut group = named("read", 3);
+        group.last_test_at_ms = Some(1_800_000);
+        group.last_opened_at_ms = Some(1_900_000);
+        state.set_groups(vec![group]);
+        let rows = group_manager_rows(&state, 0);
+        assert!(!rows[1].contains(" •"), "{}", rows[1]);
+    }
+
+    /// A group that has never been measured has no dot, and neither has one opened before the
+    /// column existed (`None`): the mark is about an unread **result**, and nothing was measured.
+    #[test]
+    fn the_dot_needs_a_measurement_to_point_at() {
+        let state = armed(with_group());
+        let rows = group_manager_rows(&state, 0);
+        assert!(!rows[1].contains(" •"), "{}", rows[1]);
+
+        let mut state = armed(with_group());
+        let mut group = named("open", 3);
+        group.last_test_at_ms = Some(1_800_000);
+        group.last_opened_at_ms = None;
+        state.set_groups(vec![group]);
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[1].ends_with(" •"), "{}", rows[1]);
     }
 
     /// The modal lists the **walk** order, not the database's: the sort permutes the stored half, the
@@ -2765,6 +2903,66 @@ mod tests {
     }
 }
 
+/// The `a` modal, asserted on a rendered buffer.
+///
+/// Iteration 93's report was "the modal is empty", which is a statement about **pixels**, not about
+/// a value: the body was `input.as_str()` and the string was empty, so only a draw can show whether
+/// the hint is there. The second test is the guard against "always draw the hint", which would hide
+/// the link the user is typing.
+#[cfg(test)]
+mod add_modal_render_tests {
+    use super::render;
+    use crate::state::{ModalState, UiState, test_state};
+    use neko_domain::SourceKind;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 100;
+    const HEIGHT: u16 = 30;
+
+    fn draw_with_input(input: &str) -> String {
+        let mut state: UiState = test_state();
+        state.modal = Some(ModalState::AddServers {
+            input: input.to_owned(),
+            source_kind: SourceKind::Manual,
+            title: "Add servers · URI / config / URL / file path".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut state, None))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn an_empty_add_modal_explains_what_it_accepts() {
+        let screen = draw_with_input("");
+        assert!(screen.contains("Paste one share link"), "{screen}");
+        assert!(screen.contains("vless"), "the schemes are listed: {screen}");
+        assert!(
+            screen.contains("Ctrl+V"),
+            "the paste key is named: {screen}"
+        );
+    }
+
+    #[test]
+    fn a_typed_link_is_drawn_instead_of_the_hint() {
+        let screen = draw_with_input("vless://example");
+        assert!(screen.contains("vless://example"), "{screen}");
+        assert!(
+            !screen.contains("Paste one share link"),
+            "the hint must not cover the input: {screen}"
+        );
+    }
+}
+
 /// The `Groups` modal, asserted on a rendered buffer: the full-width cursor and the three colours
 /// are draw-time facts, and a span-level test cannot prove that the padding reached the panel edge
 /// or that the terminal received the intended foregrounds.
@@ -2795,6 +2993,8 @@ mod group_modal_render_tests {
                 warp_label: false,
                 last_test_at_ms: None,
                 last_test_kind: None,
+                subscription_valid: None,
+                last_opened_at_ms: None,
             })
             .collect();
         state
@@ -2849,6 +3049,8 @@ mod group_modal_render_tests {
             warp_label: false,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }];
         state.modal = Some(ModalState::GroupManager {
             index: 0,

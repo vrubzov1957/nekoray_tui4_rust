@@ -1,7 +1,8 @@
 # ADR-0233 — Xray-only transports are typed and fail closed, never emulated
 
 **Status:** Accepted (iteration 88). Amends `ADR-0212` (XHTTP on lx) by widening the transport set
-it covers.
+it covers. Decision 4 is amended by `ADR-0244` (iteration 93): the impossible subset is now dropped
+at import, and only an address in Xray's private set is a runnable Xray row.
 **Date:** 2026-11-23
 **Related:** `ADR-0230` (engine order), `ADR-0231` (VLESS encryption),
 `crates/neko-domain/src/server.rs::Transport`,
@@ -37,18 +38,35 @@ mKCP transport. Neither sing-box build has the transport, and Xray refuses the n
 emit a raw-TCP outbound that cannot connect. Xray writes `rawSettings.header.type = http` with the
 request path/Host arrays, and `kcpSettings.header.type` plus `seed`.
 
-**4. The impossible subset is imported as runtime-incompatible.** `mark_unrenderable_xray_transport`
-sets `RuntimeCompatibility::Unsupported` with reason
-`xray_transport_requires_vless_security` for a no-TLS VLESS node whose transport is Xray-only. The
-row is preserved for export and the details pane says why; it is not refused, because the link is
-valid and a future engine may run it.
+**4. The impossible subset is dropped at import.** `mark_unrenderable_xray_transport` refuses a
+no-TLS, no-encryption VLESS node whose transport is Xray-only **when the endpoint is outside Xray's
+private set**, because Xray refuses exactly that (`requiresTransportSecurity` in
+`infra/conf/xray.go`). The entry is reported in the import's invalid list with the transport named;
+it is not stored as a row, because no pinned engine can start it and a stored row could only ever be
+a red `error` (`ADR-0244`, iteration 93).
+
+> **Amendment (iteration 93).** The original decision marked these rows `Unsupported` and kept them
+> for export. Two facts changed the conclusion: (a) Xray's refusal is about the **address**, not
+> about VLESS as such; (b) a stored row no engine can start is exactly the red `error` the maintainer
+> asked to remove. The subset outside Xray's private set is therefore dropped with a message, and the
+> subset inside it is a normal `Supported` Xray row. `xray_refuses_without_transport_security` is the
+> one predicate both the importer and the test read.
+>
+> **What "private" means here was measured, not inferred from the message.** The engine's text says
+> "unless the server address is a private IP or domain", but `requiresTransportSecurity` asks its
+> bundled matcher, not "is this a domain": `10.0.0.5`, `127.0.0.1`, `localhost`, `myserver` and
+> `foo.local` pass; `203.0.113.10`, `cdn.example.com` and `a.b` are refused. Our own
+> `xray run -test` with `security=none&type=tcp&headerType=http` reproduces every one. The predicate
+> mirrors `common/geodata/consts.go`'s private-domain rules (including the dotless-name regexp) and
+> the IP rules in `infra/conf/xray.go`. A normal provider domain is therefore **dropped**, not sent
+> to Xray to fail at start.
 
 ## Consequences
 
 - No node is ever mapped to a different wire protocol. The failure mode of an unrenderable transport
   is a named refusal at render time, not a connection that silently speaks HTTP/2.
 - A VMess/Trojan node with mKCP is a normal Xray node and runs; only the VLESS-without-security
-  subset is marked unsupported.
+  public-IP subset is refused — at import, not at test time.
 - `Transport::Http` stays for links whose `type` really is HTTP/H2; the existing refusal for mapping
   it to modern Xray is unchanged.
 - The canonical URI and dedupe key now distinguish `tcp-http-header` and `kcp` from `http` and

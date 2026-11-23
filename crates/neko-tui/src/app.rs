@@ -9692,6 +9692,8 @@ mod group_manager_tests {
             warp_label,
             last_test_at_ms: None,
             last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
         }
     }
 
