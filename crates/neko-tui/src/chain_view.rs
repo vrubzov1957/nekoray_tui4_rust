@@ -382,12 +382,36 @@ impl ChainPrompt {
     pub fn for_press(snapshot: &RuntimeSnapshot, protocols: ProtocolLookup<'_>) -> Self {
         let chain = &snapshot.chain;
         if chain.applied {
+            let mut body = "Turn chain mode off?\n\n\
+                            Every AUX server disconnects. The primary keeps working as usual."
+                .to_owned();
+            // A third level hangs off an AUX channel, so turning the chain off takes it with the
+            // channel it enters through (`ADR-0243`). Saying only "every AUX server" would leave the
+            // exits and a TUN riding one of them to disappear unannounced.
+            if !chain.mega.is_empty() {
+                let chains = if chain.mega.len() == 1 {
+                    "The third-level chain that enters through them disconnects too.".to_owned()
+                } else {
+                    format!(
+                        "The {} third-level chains that enter through them disconnect too.",
+                        chain.mega.len()
+                    )
+                };
+                body.push_str("\n\n");
+                body.push_str(&chains);
+            }
+            let tun_on_mega = snapshot
+                .desired
+                .as_ref()
+                .and_then(neko_domain::DesiredRuntime::tun_aux_target)
+                .is_some_and(|port| chain.mega.iter().any(|mega| mega.port == port));
+            if tun_on_mega {
+                body.push_str("\n\nThe TUN exits through one of those third-level chains, so it stops as well.");
+            }
             return Self {
                 enable: false,
                 title: " Disable chain mode? ",
-                body: "Turn chain mode off?\n\n\
-                       Every AUX server disconnects. The primary keeps working as usual."
-                    .to_owned(),
+                body,
             };
         }
         let has_primary = snapshot
@@ -1090,6 +1114,43 @@ mod tests {
             prompt.body.contains("keeps working as usual"),
             "{}",
             prompt.body
+        );
+    }
+
+    /// Turning the chain off takes the third level with it, and the prompt says so — once, with the
+    /// count, and with the TUN only when the TUN actually rides one of those exits (`ADR-0243`).
+    #[test]
+    fn the_disable_prompt_names_the_third_level_it_also_stops() {
+        let primary = ServerId::new();
+        let parent = ServerId::new();
+        let exit = ServerId::new();
+        let mut chain = applied(primary, vec![parent]);
+        chain.mega = vec![ChainMegaMember {
+            parent,
+            parent_port: 2081,
+            server: exit,
+            port: 3081,
+        }];
+        let plain = ChainPrompt::for_press(&snapshot(chain.clone(), None), &protocols(&[]));
+        assert!(
+            plain
+                .body
+                .contains("The third-level chain that enters through them"),
+            "{}",
+            plain.body
+        );
+        assert!(!plain.body.contains("TUN"), "no TUN is up: {}", plain.body);
+
+        let mut desired = plan(None);
+        desired.tun_enabled = true;
+        desired.tun_aux_port = Some(3081);
+        let with_tun = ChainPrompt::for_press(&snapshot(chain, Some(desired)), &protocols(&[]));
+        assert!(
+            with_tun
+                .body
+                .contains("The TUN exits through one of those third-level chains"),
+            "{}",
+            with_tun.body
         );
     }
 

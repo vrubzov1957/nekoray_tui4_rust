@@ -570,6 +570,15 @@ warp-check:
 warp-live:
     cargo test -p neko-runtime --locked --features warp --test warp_live -- --ignored --nocapture
 
+# The live **three-node mega-chain** run (`ADR-0243`): four real `sing-box` processes — three
+# `shadowsocks` servers on loopback and the product's own Primary/AUX/third-level — and a real HTTP
+# request through the third-level port. Opt-in and never in CI: it starts processes and binds ports.
+# No internet is needed, because the destination is a local one-request server; the hops are real
+# protocols over real sockets, so a mis-wired hop fails the request rather than passing as a config.
+# WARP as a hop is `ADR-0244`'s scope and is not part of this run.
+mega-live:
+    cargo test -p neko-control --locked --test mega_live -- --ignored --nocapture
+
 # The chain gates (chain handbook §3.1, §10): `chain_live.rs` against the **pinned** engines. `upstreams`
 # first, because every gate is a claim about what sing-box 1.14.3 or Xray 26.3.27 accepts and a claim
 # measured against another build is not evidence. The test itself refuses to run quietly without a

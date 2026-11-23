@@ -22,6 +22,17 @@
 - **The table marks a third-level row `^`** (`*` Primary, `-` AUX, `=` LAN).
 - **Replacing an AUX that carries chains warns** with the count before the act: the channel keeps its
   port, so the children survive and are rebuilt against the incoming node (`ADR-0243`).
+- **A third-level row is connected when its own chain is**, not when the aggregate says so: one
+  failed chain no longer blanks its healthy sibling in the table, the `m` window or the header count.
+- **The mode also ends when a window opens from the backend path** (the `m` window was the missing
+  case) and when the `Zapret` view is entered, because the number keys mean strategies there.
+- **`Enter` on a third-level row is refused** with a notice naming `shift+m`: promoting an exit to
+  the Primary would dismantle its chain, and the confirmation describes an AUX switch.
+- **Turning the chain off names the third level** it also stops, and says so when the TUN rides one
+  of those exits; `shift+o` on an exit refuses a chain that did not start.
+- **A real three-node run is now a recipe**, `just mega-live`: four real `sing-box` processes —
+  three loopback `shadowsocks` servers and the product's own Primary/AUX/third-level — carrying a
+  real HTTP request through the third-level port (`crates/neko-control/tests/mega_live.rs`).
 
 ## Unreleased — iteration 91
 

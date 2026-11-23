@@ -70,13 +70,22 @@ Every branch clears `mega_control` and says so — a flash when the gesture is o
 that combines the reason with the way back when it could not act. This is the maintainer's "one
 press, one act": a confirmation does not keep the mode armed behind it.
 
-### 4. Four ways out, and all of them are visible
+### 4. Five ways out, and all of them are visible
 
-The mode ends on `Esc`, on a second `shift+m`, on any number, and on any window opening (a modal
-swallows keys, so a chip claiming a mode that cannot be used would be the lie `ADR-0037` forbids).
-`UiState::reconcile_mega_control`, called once per tick beside `reconcile_zapret_view`, also ends it
-when the channel it named is no longer in the plan — chain off, parent disconnected, or a restore
-that replaced the runtime. Since nothing is persisted, a restart cannot leave a mode behind.
+The mode ends on `Esc`, on a second `shift+m`, on any number, on any window opening, and on entering
+the **`Zapret` view**. A modal swallows keys, and that view maps `shift+<n>` onto a strategy while
+`cursor_id` still names a server row the user cannot see — so a mode armed on a server's channel
+cannot be used in either place, and a chip claiming otherwise would be the lie `ADR-0037` forbids.
+
+`UiState::reconcile_mega_control`, called once per tick beside `reconcile_zapret_view`, is where the
+exits that are not a key press converge: a window opened from `perform_action` (the `m` window, the
+help screen) never passes through `reduce_local`'s own clear, a chain turned off, a parent
+disconnected and a restore that replaced the plan all arrive through the runtime snapshot, and the
+`Zapret` view is a local flag. Each names its reason in the notice, followed by the key that arms
+the mode again. The `Zapret` view is also guarded a second time in the `shift+<n>` dispatch, so the
+number can never reach the gesture with an invisible row selected.
+
+Since nothing is persisted, a restart cannot leave a mode behind.
 
 ### 5. The screen: yellow only for the mode
 
@@ -105,9 +114,22 @@ destination sees. The `m` window's channel list labels a third-level row `MEGA`,
 
 The server table marks the roles `*` Primary, `-` AUX, `^` third-level, `=` LAN-shared. The role is
 read from the **plan** (`RuntimeConnection::parent_port`): an `AppliedConnection` carries only
-`primary`, so a child and an AUX channel are indistinguishable in the snapshot. Readiness is gated on
-`RuntimeSlot::Mega` for the same reason — reading the AUX slot for a child paints a row connected
-while its own process is dead.
+`primary`, so a child and an AUX channel are indistinguishable in the snapshot.
+
+Readiness is the child's **own** chain, not the `RuntimeSlot::Mega` aggregate. `SlotStates.mega` is
+`Degraded` as soon as one of several planned chains failed, and reading it per row would blank the
+sibling that did start — exactly the row a user needs after a partial failure. `UiState::
+connection_ready` therefore asks `ChainSnapshot.mega` for a third-level row (server and port), the
+Primary slot for the Primary and the AUX slot for a channel. That is also why a `^` row and its `m`
+window line disappear together when its process does.
+
+The same per-chain fact gates `shift+o`: pointing the machine's system proxy at a third-level exit
+whose chain did not start is refused with "the third-level chain is not observed ready", rather than
+writing the OS proxy at a port nothing answers.
+
+`Enter` on a third-level row is **refused**, with a notice naming `shift+m`. `Enter` makes a row the
+Primary, and one server holds one role, so promoting an exit would dismantle its chain — with a
+confirmation that talks about an AUX switch. The mode is where a third-level role moves or ends.
 
 ### 7. Replacing an AUX says what it rebuilds
 
@@ -116,6 +138,14 @@ while its own process is dead.
 port, the port keeps its number, and the next apply rebuilds each child against the incoming node;
 an exit that cannot sit behind it is refused by the daemon and stays down. `M-10`'s QUIC warning and
 the ordinary AUX confirmations are checked after it, because it is the sharper fact.
+
+Two existing prompts learned about the third level, because a warning that lists only the second one
+is now incomplete:
+
+- turning the chain off (`shift+c`) names the exits that hang off the AUX set, once with their
+  count, and adds the TUN only when the TUN actually rides one of those exits;
+- `+` and `shift+<n>` outside the mode still leave a third-level row alone: the AUX key refuses it
+  (`ServerHoldsMegaRole`, naming `shift+m`) rather than silently dismantling a working chain.
 
 ## Consequences
 
@@ -131,8 +161,16 @@ the ordinary AUX confirmations are checked after it, because it is the sharper f
 - Not decided here: a QUIC caveat for an **attach** (`mega_support` warns, but the attach has no
   modal to put it in; the daemon still refuses an unsupported child). A later iteration may add one
   to the confirmation.
-- Not decided here: a live three-node run. This iteration has the screen and the service; the run
-  needs two real nodes and is recorded in the report as not performed.
+- Verified live: `crates/neko-control/tests/mega_live.rs` (recipe `just mega-live`) starts four real
+  `sing-box` processes — three `shadowsocks` servers on loopback and the product's own
+  Primary/AUX/third-level — builds the chain through the real `AppService`, and carries a real HTTP
+  request through the third-level port. Removing the chain closes the port and leaves the AUX
+  channel running. The destination is local, so the run needs no internet; the hops are real
+  protocols over real sockets, so a mis-wired hop fails the request. WARP as a hop is `ADR-0244`'s
+  scope and is not part of this run.
+- Not decided here: live per-chain traffic and flow attribution. Each chain has its own clash
+  controller, and `runtime_flows` still reads only the Primary, the AUX and the TUN controllers, so
+  a third level's flows are absent from the `m` window and from the traffic totals.
 
 ## Alternatives considered
 

@@ -1941,6 +1941,23 @@ mod tests {
             }],
             chain: None,
         });
+        // The row is drawn from the **per-chain** fact, not the aggregate (`ADR-0243`): a child is
+        // connected when its own chain started, which is what `ChainSnapshot.mega` names.
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(state.runtime.applied.connections[0].server_id),
+            members: vec![neko_domain::ChainMember {
+                server: parent,
+                port: 2081,
+            }],
+            mega: vec![neko_domain::ChainMegaMember {
+                parent,
+                parent_port: 2081,
+                server: exit,
+                port: 3081,
+            }],
+        };
 
         let rows = connection_rows(&state, None);
         let mega = rows

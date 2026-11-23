@@ -94,14 +94,16 @@ gesture, the API route and the snapshot (`01d62a4`). The maintainer's request, i
 
 | Date and time | Command | Result | Notes |
 |---|---|---|---|
-| 2026-11-23 | `cargo test -p neko-tui` | passed | 425 unit tests, including the mode, the badge and the map |
-| 2026-11-23 | `cargo test --workspace --exclude neko-runtime` | passed | 28 binaries, 0 failures |
+| 2026-11-23 | `cargo test -p neko-tui` | passed | 433 unit tests, including the mode, the badge, the map and the per-chain readiness |
+| 2026-11-23 | `cargo test -p neko-control` | passed | 265 tests (202 lib + 63 across 7 binaries); `mega_live` shows `1 ignored, 0.00 s` |
+| 2026-11-23 | `cargo test --workspace --exclude neko-runtime` | passed | 29 binaries, 0 failures |
 | 2026-11-23 | `cargo test -p neko-runtime --test chain_golden` | passed | 15 tests; the compiler is unchanged |
 | 2026-11-23 | `cargo test -p neko-runtime --lib` | 525 passed, 4 failed | the four pre-existing `lan_relay` failures on this host (`os error 49`) |
 | 2026-11-23 | `cargo fmt --all -- --check` | passed | |
 | 2026-11-23 | `cargo clippy -p neko-tui --all-targets` | passed for this change | three new warnings were fixed; none remains on a line added here |
 | 2026-11-23 | `python3 scripts/verify-static.py` | passed | 307 passed, 0 failed, 1 pre-existing warning |
-| 2026-11-23 | live three-node run | not run | needs two real nodes; recorded in the report |
+| 2026-11-23 | `cargo test -p neko-control --test mega_live -- --ignored` | passed | the live three-node run: 4 real `sing-box` processes, a real request through `25081`, removal closes it; ≈1.1 s |
+| 2026-11-23 | incremental build of `mega_live` | ≈2 s | the only cost of keeping it; ordinary runs pay 0.00 s |
 
 ## 9. Step log
 
@@ -113,3 +115,8 @@ gesture, the API route and the snapshot (`01d62a4`). The maintainer's request, i
 - 2026-11-23 — View: `(N+M)`, `mega_badge_text`, the five-node map, the `MEGA` rows, the `^` mark;
   6 view tests.
 - 2026-11-23 — ADR-0243, CHANGELOG, version `0.1.92`, two static checks, report.
+- 2026-11-23 — Final audit: per-chain readiness (`ChainSnapshot.mega` instead of the aggregate),
+  modal/Zapret-view exits from the mode, `Enter` refused on an exit row, the chain-off and reset
+  prompts learned about the third level, system proxy gated on the exit's own chain; 8 tests.
+- 2026-11-23 — Live run added as `crates/neko-control/tests/mega_live.rs` + `just mega-live`; measured
+  its cost and kept it (0.00 s in ordinary runs, ≈2 s build, ≈1.1 s when run).

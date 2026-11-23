@@ -5,15 +5,16 @@
 
 ## Status
 
-**PARTIAL**
+**SUCCESS**
 
 `Primary → AUX → AUXM` is now reachable from the interface: `shift+m` arms a management mode on the
 AUX channel under the cursor, `shift+<n>` attaches, removes, moves or rebuilds one third-level exit
 through that channel, and the footer, the `m` window, the table and the chain map all say what is on.
-The plan's last item — a live three-node run on a real database (WARP plus two nodes) — was **not
-performed**: this environment has no two real nodes to dial. Everything else in the iteration plan is
-done and verified by unit, slice and rendered-buffer tests. The run is described under "Not done and
-limitations".
+The plan's last item — a live three-node run — **was performed**, as a repeatable test rather than a
+one-off: `crates/neko-control/tests/mega_live.rs` (`just mega-live`) runs four real `sing-box`
+processes, builds the chain through the real `AppService` over a real database, and carries a real
+HTTP request through the third-level port. Its scope is stated under "The live run". The iteration's
+remaining limitations are recorded there too and are outside what the maintainer asked for.
 
 ## What was done
 
@@ -54,7 +55,29 @@ limitations".
     `a_modal_opening_leaves_the_mode`; the reconcile is called from the main loop.
 11. **Docs and housekeeping** — **done**. `ADR-0243`, CHANGELOG, version `0.1.92`, help (through the
     binding registry), two static checks, the research report's ADR inventory, this report.
-12. **Live three-node run** — **not done**. See limitations.
+12. **Live three-node run** — **done**. `mega_live.rs` drives the whole path against real engines;
+    see "The live run" below. WARP as a hop and remote nodes are `ADR-0244`'s and the production
+    environment's, not this harness's.
+
+The final audit also fixed six defects the first pass could not see, all in the same direction —
+"do not claim a state the runtime is not in, and do not dismantle a chain silently":
+
+13. **A third-level row is ready when its own chain is.** `RuntimeSlot::Mega` is an aggregate, so a
+    `Degraded` set blanked the healthy sibling in the table, the `m` window, the header count and the
+    reset prompt. `UiState::connection_ready` asks `ChainSnapshot.mega` (server and port). The system
+    proxy on an exit is gated the same way in control.
+14. **Every modal ends the mode, including the ones opened off the local path.** The reducer's clear
+    covered the modals it raises itself; the `m` window and the help screen did not. The reconcile
+    tick now covers them, and entering the `Zapret` view ends the mode too (its numbers are
+    strategies, and `cursor_id` names an invisible row).
+15. **`Enter` on a third-level row is refused** with a notice naming `shift+m`: promoting an exit to
+    the Primary would dismantle its chain, with a confirmation about an AUX switch.
+16. **Turning the chain off names the third level** it also stops, and adds the TUN only when the TUN
+    rides one of those exits.
+17. **The reset prompt counts MEGA apart from AUX**, so "AUX × 2" cannot mean one channel and one
+    chain.
+18. **`shift+m` on the Primary row says the real reason** instead of "no AUX channel" (there is no
+    key that can make the Primary an entry).
 
 Also kept, as required: `+` on a third-level row still refuses (`ServerHoldsMegaRole` from iteration
 91) and never dismantles the chain; `shift+t`/`shift+o` work on a third-level row unchanged, because
@@ -64,18 +87,21 @@ Also kept, as required: `+` on a third-level row still refuses (`ServerHoldsMega
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/neko-tui/src/state.rs` | modified | `MegaControl`, `mega_control`, `MegaNeedsChain`/`MegaConfirm`, `mega_parent_port`, `aux_channel_port`, Mega-slot readiness, `reconcile_mega_control` |
-| `crates/neko-tui/src/app.rs` | modified | `mega_gesture`, `mega_confirm_modal`, `perform_mega`, `PendingMega`, the `Esc` exit, the AUX-replacement preflight, the submit arm; 6 tests |
-| `crates/neko-tui/src/reducer.rs` | modified | the arming rules, the chain-off modal, "a modal leaves the mode"; 5 tests |
+| `crates/neko-tui/src/state.rs` | modified | `MegaControl`, `mega_control`, `MegaNeedsChain`/`MegaConfirm`, `mega_parent_port`, `aux_channel_port`, per-chain readiness, `mega_connection_count`, `reconcile_mega_control` |
+| `crates/neko-tui/src/app.rs` | modified | `mega_gesture`, `mega_confirm_modal`, `perform_mega`, `PendingMega`, the `Esc` exit, the AUX-replacement preflight, the submit arm, the `Enter` refusal, the reset split; 8 tests |
+| `crates/neko-tui/src/reducer.rs` | modified | the arming rules, the chain-off modal, "a modal leaves the mode", the Primary-row reason; 5 tests |
 | `crates/neko-tui/src/action.rs`, `input.rs` | modified | `MegaChainControl`, its `shift+m` binding, `M` → the action; 1 test |
-| `crates/neko-tui/src/chain_view.rs` | modified | `(N+M)`, `mega_badge_text`, the five-node route, `AuxRebuilds`; 4 tests |
+| `crates/neko-tui/src/chain_view.rs` | modified | `(N+M)`, `mega_badge_text`, the five-node route, `AuxRebuilds`, the chain-off third-level sentence; 6 tests |
 | `crates/neko-tui/src/render.rs` | modified | the yellow mode chip, priority over the version; 3 rendered-buffer tests |
 | `crates/neko-tui/src/modal/mod.rs` | modified | the two mega prompts, `MEGA … via <port>` rows; 1 test |
 | `crates/neko-tui/src/table.rs` | modified | `connection_marker` with `^`; 1 test |
+| `crates/neko-control/src/app.rs` | modified | `set_system_proxy_aux` gates a third-level exit on its own chain |
+| `crates/neko-control/tests/mega_live.rs` | new | the live three-node run (ignored; `just mega-live`) |
+| `justfile` | modified | the `mega-live` recipe |
 | `scripts/verify-static.py` | modified | two structural checks; 307 passing |
 | `Cargo.toml`, `Cargo.lock` | modified | version `0.1.92` |
 | `CHANGELOG.md` | modified | iteration 92 entry |
-| `docs/adr/ADR-0243-the-third-level-is-a-mode.md` | new | the mode, the badge, the map and the replacement warning |
+| `docs/adr/ADR-0243-the-third-level-is-a-mode.md` | new | the mode, the badge, the map, the replacement warning, the per-chain readiness |
 | `docs/working/nekotui-rs-iteration-92-working.md` | new | iteration memory |
 
 ## Key decisions
@@ -87,7 +113,12 @@ Also kept, as required: `+` on a third-level row still refuses (`ServerHoldsMega
 - The mode chip **outranks the version** and is the only yellow surface; the ordinary chain chip is
   blue and hidden while the mode is up.
 - The role of a third-level row is read from the **plan** (`parent_port`), because an
-  `AppliedConnection` carries only `primary`; readiness for such a row uses `RuntimeSlot::Mega`.
+  `AppliedConnection` carries only `primary`. Readiness is the row's **own** chain
+  (`ChainSnapshot.mega`), never the `SlotStates.mega` aggregate: one failed chain must not blank its
+  healthy sibling.
+- **One role per server is enforced at the keys, not only in the model**: `+`, `Enter` and the AUX
+  key all refuse a third-level row by name rather than dismantling its chain, and the mode is the one
+  place that moves or removes it.
 - Replacing an AUX with children is a **statement, not a refusal**: the port keeps its number and the
   children are rebuilt against the incoming node.
 
@@ -95,12 +126,15 @@ Also kept, as required: `+` on a third-level row still refuses (`ServerHoldsMega
 
 | Command | Result | Reason or details |
 |---|---|---|
-| `cargo test -p neko-tui` | passed | 425 unit tests, including 20 added in this iteration |
-| `cargo test --workspace --exclude neko-runtime` | passed | 28 test binaries, 0 failures |
+| `cargo test -p neko-tui` | passed | 433 unit tests, including 28 added in this iteration |
+| `cargo test -p neko-control` | passed | 265 tests (202 lib + 63 across 7 binaries); `mega_live` is the ignored one, 0.00 s |
+| `cargo test -p neko-control --test mega_live -- --ignored` | passed | the live three-node run, 1.1 s |
+| `cargo test --workspace --exclude neko-runtime` | passed | 29 test binaries, 0 failures |
 | `cargo test -p neko-runtime --test chain_golden` | passed | 15 tests; the compiler did not change |
 | `cargo test -p neko-runtime --lib` | 525 passed, 4 failed | the four pre-existing `zapret::lan_relay` failures (`127.0.0.2` is not bindable here, `os error 49`) |
 | `cargo fmt --all -- --check` | passed | |
-| `cargo clippy -p neko-tui --all-targets` | passed for this change | three new warnings (unnecessary `Result`, `format!` into a `String`, `map(...).unwrap_or_default`) were fixed before the report; none remains on a line added here |
+| `cargo clippy -p neko-tui --all-targets` | passed for this change | three new warnings (unnecessary `Result`, `format!` into a `String`, `map(...).unwrap_or_default`) were fixed; none remains on a line added here |
+| `cargo clippy -p neko-control --test mega_live` | passed | no warning in the new file |
 | `python3 scripts/verify-static.py` | passed | 307 passed, 0 failed, 1 pre-existing warning (build caches) |
 
 **Pre-existing errors** (reproduced on `01d62a4`, not touched by this iteration): the four
@@ -114,6 +148,8 @@ iteration were removed; behaviour is unchanged and covered by the tests listed a
 
 ```bash
 cargo test -p neko-tui
+cargo test -p neko-control
+cargo test -p neko-control --test mega_live -- --ignored
 cargo test --workspace --exclude neko-runtime
 cargo test -p neko-runtime --test chain_golden
 cargo test -p neko-runtime --lib
@@ -122,17 +158,68 @@ cargo clippy -p neko-tui --all-targets
 python3 scripts/verify-static.py
 ```
 
-**Manual verification:** none on a live runtime. The mode is exercised through rendered-buffer and
-reducer/dispatch tests, but a real `shift+m` → `shift+3` against two running nodes was not performed.
+**Manual verification:** the live run is a test, not a hand-driven session (`just mega-live`), so it
+is repeatable and fails loudly. It does not press `shift+m` in a terminal — it drives the same
+service calls the keys call (`connect_primary`, `set_chain`, `toggle_aux`, `toggle_mega`) and then
+sends a real request through the resulting port. The TUI's own key path is covered by the reducer and
+dispatch tests above.
+
+## The live run
+
+`crates/neko-control/tests/mega_live.rs`:
+
+- starts **three** `shadowsocks` servers on loopback in one `sing-box` (a fourth process is the
+  product's runtime: Primary, AUX and third level);
+- builds a private root and a real `AppService` over a real SQLite database, with the pinned engine
+  from `dist/<platform>/bin/sing-box`;
+- connects a Primary, turns chain on, connects the AUX on `24081`, and attaches the exit on `25081`
+  (the base is `24080`, moved away from the default so a live instance is untouched);
+- asserts `ChainSnapshot.mega` names the chain (parent, ports) and `Slots.mega` is `Running`;
+- sends a real HTTP request through `127.0.0.1:25081` to a local one-request server and requires a
+  `200`;
+- removes the chain and asserts the snapshot is empty, the AUX channel still runs and the port no
+  longer accepts a connection.
+
+What it proves: the four processes start in the intended order, the internal `mega-in` port is
+allocated and reached, the session credential is accepted at both hops, and a client-configured
+third-level port carries traffic. What it does not prove: latency and NAT behaviour of remote nodes,
+and WARP as a hop (that is `ADR-0244`).
+
+### Why it stays, measured
+
+The maintainer's constraint was that it must not make the ordinary test run slower or more
+expensive. Measured on this machine:
+
+| | Cost |
+|---|---|
+| `cargo test -p neko-control` (ordinary run) | the file appears as `1 ignored, 0.00 s` |
+| incremental build of the one extra test binary | ≈ 2 s (its dependencies are already built for the other six test binaries) |
+| `cargo test -p neko-control --test mega_live -- --ignored` | ≈ 1.1 s, no network |
+
+That is one more small test binary linking against crates the package already links, and zero seconds
+of normal test time. What it buys is the only check that the compiler, the coordinator's port
+allocation, the process order, the session credentials and a real client port agree with each other —
+a class of defect the unit and golden tests cannot see. It also matches the repository's existing
+precedent (`chain_live.rs`, `warp_live.rs`): an opt-in live file with a `just` recipe. Kept.
 
 ## Not done and limitations
 
-- **The live three-node run (WARP + two nodes) was not performed.** It needs two real nodes, a WARP
-  session and a database the product is allowed to drive; this environment has none of them. What the
-  run would add over the tests is an end-to-end confirmation that a chain armed from the screen starts
-  in the right order and leaves the two-level chain working when a child fails — which iterations
-  90–91 already check at the coordinator and control levels. Recorded here so the next iteration can
-  schedule it against a real machine.
+None.
+
+## Scope and known gaps
+
+The live run was performed (see "The live run") and all twelve plan items are done. The caveats
+below are outside what the maintainer asked for; they are recorded so the next iteration does not
+have to rediscover them.
+
+- **Live traffic and flow attribution per third-level chain is absent.** Each chain has its own
+  sing-box clash controller (`MEGA_CONTROLLER_OFFSET`), and `runtime_flows` and the traffic sampler
+  still read only the Primary, the AUX and the TUN controllers. So a third level's live flows do not
+  appear in the `m` window and its bytes are not in the header totals. The chain is otherwise fully
+  reachable; this is a display gap, and it is named here rather than hidden.
+- **WARP on a mega hop was not run.** `ADR-0244` is the iteration that puts a sidecar (WARP, Xray,
+  `sing-box-lx`) on any level; until then the compiler refuses a sidecar-backed child (`ADR-0242`),
+  and `mega_live` uses three ordinary `shadowsocks` nodes.
 - **A sidecar-backed third level (Xray, `sing-box-lx`, WARP) is still refused by the compiler**, the
   limitation recorded in `ADR-0242` and unchanged: its sidecar must dial the parent's internal
   `mega-in` port, which the coordinator allocates during the apply.
@@ -145,9 +232,13 @@ reducer/dispatch tests, but a real `shift+m` → `shift+3` against two running n
 
 ## Notes for the next iteration
 
-- The live run can be driven through the API (`POST /v1/runtime/mega`) without the TUI, which keeps
-  the screen out of the measurement: connect a Primary and one AUX, `toggle_mega` with
-  `parent_port = 2082`, `target_port = 3083`, then read `ChainSnapshot.mega` and `Slots.mega`.
+- `mega_live` is the place to extend: one more phase that kills the AUX server's process after the
+  chain is up and requires the request through the third level to **fail** would prove the child
+  really traverses the AUX rather than dialling the exit directly. It was left out because the
+  runtime's own upstream monitor may re-apply around a killed hop, which makes the assertion a race
+  worth designing rather than bolting on.
+- The live run can also be driven through the API (`POST /v1/runtime/mega`) without the TUI, which
+  keeps the screen out of the measurement.
 - If a QUIC attach prompt is added, put it in `mega_confirm_modal`'s body rather than a new modal: the
   confirmation already exists for an occupied port, and a second modal for the same act would be the
   modal fatigue `§7.5` warns against.

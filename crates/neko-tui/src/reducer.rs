@@ -98,6 +98,20 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 );
                 return;
             }
+            // The Primary is a channel, but not one a third level may enter through: a child enters
+            // a *second-level* channel, and `+` on the Primary is refused by the model as well. Saying
+            // "no AUX channel" here would send the user to a key that will not help.
+            if state
+                .primary_connection()
+                .is_some_and(|connection| connection.server_id == id)
+            {
+                state.set_notice(
+                    "the primary is not a channel a third level enters through · arm the mode on \
+                     an AUX row"
+                        .to_owned(),
+                );
+                return;
+            }
             let Some(port) = state.aux_channel_port(id) else {
                 state.set_notice(
                     "this server has no AUX channel · `+` or `shift+<n>` connects one first"

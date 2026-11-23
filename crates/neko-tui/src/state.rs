@@ -2275,26 +2275,32 @@ impl UiState {
     #[must_use]
     pub fn effective_connection(&self, server_id: ServerId) -> Option<&AppliedConnection> {
         self.runtime.applied.connections.iter().find(|connection| {
-            connection.server_id == server_id
-                && runtime_slot_ready(&self.runtime, self.connection_slot(connection))
+            connection.server_id == server_id && self.connection_ready(connection)
         })
     }
 
-    /// The third-level plane a connection belongs to, for readiness (`ADR-0243`).
+    /// Whether an applied connection is a **running** channel (`ADR-0243`).
     ///
-    /// `AppliedConnection` carries no role beyond `primary`, and a third-level member is not an AUX
-    /// channel: it has its own process and its own slot (`ADR-0240`). Reading the AUX slot for it
-    /// would paint a row connected while its own process is dead — and a row blank while the AUX it
-    /// enters through is up but the child is not. The **plan** is where the role lives
-    /// (`RuntimeConnection::parent_port`), so it is the fact this reads.
-    fn connection_slot(&self, connection: &AppliedConnection) -> RuntimeSlot {
+    /// The Primary and the AUX set are read from their slots. A third-level row is deliberately not:
+    /// [`RuntimeSlot::Mega`] is an **aggregate** — `Degraded` as soon as one of several planned
+    /// chains failed (`ADR-0240`) — so reading it per row would blank the healthy siblings exactly
+    /// when the user most needs to see which one survived. `ChainSnapshot::mega` is the per-chain
+    /// fact (`ADR-0241`): presence there means that child's own process started and its listeners
+    /// bound, and the port match keeps the answer tied to the listener this connection describes.
+    fn connection_ready(&self, connection: &AppliedConnection) -> bool {
         if connection.primary {
-            RuntimeSlot::Primary
-        } else if self.mega_parent_port(connection.server_id).is_some() {
-            RuntimeSlot::Mega
-        } else {
-            RuntimeSlot::Aux
+            return runtime_slot_ready(&self.runtime, RuntimeSlot::Primary);
         }
+        if self.mega_parent_port(connection.server_id).is_some() {
+            let port = connection.socks_addr.port();
+            return self
+                .runtime
+                .chain
+                .mega
+                .iter()
+                .any(|mega| mega.server == connection.server_id && mega.port == port);
+        }
+        runtime_slot_ready(&self.runtime, RuntimeSlot::Aux)
     }
 
     /// The AUX channel a server enters through when it is a **third-level** member (`ADR-0243`).
@@ -2339,8 +2345,26 @@ impl UiState {
             .applied
             .connections
             .iter()
+            .filter(|connection| self.connection_ready(connection))
+            .count()
+    }
+
+    /// How many of the ready channels are **third-level** exits (`ADR-0243`).
+    ///
+    /// Its own number because the reset prompt names what it stops, and a third level is not an AUX
+    /// channel: adding it to the AUX count would tell the user two channels are going down when one
+    /// of them is a chain. `effective_connection_count` includes both, so a caller that wants the
+    /// second level subtracts this one and the Primary.
+    #[must_use]
+    pub fn mega_connection_count(&self) -> usize {
+        self.runtime
+            .applied
+            .connections
+            .iter()
             .filter(|connection| {
-                runtime_slot_ready(&self.runtime, self.connection_slot(connection))
+                !connection.primary
+                    && self.mega_parent_port(connection.server_id).is_some()
+                    && self.connection_ready(connection)
             })
             .count()
     }
@@ -2357,10 +2381,7 @@ impl UiState {
             .applied
             .connections
             .iter()
-            .filter(|connection| {
-                connection.share_lan
-                    && runtime_slot_ready(&self.runtime, self.connection_slot(connection))
-            })
+            .filter(|connection| connection.share_lan && self.connection_ready(connection))
             .count()
     }
 
@@ -2382,21 +2403,39 @@ impl UiState {
             .then_some(control.parent_port)
     }
 
-    /// Leave the mode when the channel it named is gone, and say why.
+    /// Leave the mode when what it named is gone, and say why.
     ///
     /// Called once per tick from the main loop, the way [`Self::reconcile_zapret_view`] is: a chain
     /// turned off, a parent disconnected, or a restore that replaced the plan all arrive through the
-    /// runtime snapshot, and this is the one place every source converges. Returns whether something
-    /// changed, which is what asks for a repaint.
+    /// runtime snapshot, and this is the one place every source converges. The `Zapret` view is the
+    /// fourth source: its numbers mean strategies, and `cursor_id` still names a server row the user
+    /// cannot see, so a mode armed on a server's channel is not a mode that can be used there.
+    ///
+    /// Returns whether something changed, which is what asks for a repaint.
     pub fn reconcile_mega_control(&mut self) -> bool {
-        if self.mega_control.is_some() && self.mega_control_parent_port().is_none() {
-            self.mega_control = None;
-            self.set_notice(
-                "mega-chain management off · its AUX channel is no longer connected".to_owned(),
-            );
-            return true;
+        if self.mega_control.is_none() {
+            return false;
         }
-        false
+        let reason = if self.zapret_view {
+            Some("the zapret view is not a server row · `]` back to a group, then `shift+m`")
+        } else if self.mega_control_parent_port().is_none() {
+            Some("its AUX channel is no longer connected")
+        } else if self.modal.is_some() {
+            // A window swallows the numbers, so a mode armed behind one cannot be used. The reducer
+            // clears the mode for the windows it raises itself; this branch is the other half — the
+            // `m` window, the help screen and every other modal opened from `perform_action`.
+            Some("a window is open, so its number keys are not free")
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
+            return false;
+        };
+        self.mega_control = None;
+        self.set_notice(format!(
+            "mega-chain management off · {reason} · press shift+m to arm it again"
+        ));
+        true
     }
 
     /// How many zapret exits are serving as SOCKS channels right now.
@@ -6247,5 +6286,210 @@ mod mega_channel_tests {
         }];
         assert_eq!(state.aux_channel_port(exit), Some(3081));
         assert_eq!(state.aux_channel_port(ServerId::new()), None);
+    }
+}
+
+/// Readiness of a third-level row is its **own** chain, not the aggregate (`ADR-0243`).
+///
+/// `Slots.mega` answers "are all planned chains up" in one word, and `Degraded` is the truth for a
+/// set with one failure. Reading it per row would blank the sibling that did start — the one fact
+/// the user needs after a partial failure.
+#[cfg(test)]
+mod mega_readiness_tests {
+    use super::*;
+    use crate::state::test_state;
+
+    #[test]
+    fn a_healthy_third_level_survives_a_failed_sibling() {
+        let mut state = test_state();
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        let healthy = ServerId::new();
+        let failed = ServerId::new();
+        let connection =
+            |server_id: ServerId, port: u16, parent: Option<u16>| neko_domain::RuntimeConnection {
+                group_id: neko_domain::GroupId::new(),
+                server_id,
+                profile_id: neko_domain::ProfileId::new(),
+                socks_port: Some(port),
+                primary: false,
+                share_lan: false,
+                parent_port: parent,
+            };
+        state.runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 2,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![
+                neko_domain::RuntimeConnection {
+                    primary: true,
+                    parent_port: None,
+                    ..connection(primary, 2080, None)
+                },
+                connection(aux, 2081, None),
+                connection(healthy, 3081, Some(2081)),
+                connection(failed, 3082, Some(2081)),
+            ],
+            chain: Some(neko_domain::ChainSession {
+                port: 20_417,
+                password: neko_domain::SecretString::new("session-secret"),
+                generation: 2,
+            }),
+        });
+        let applied = |server_id: ServerId, port: u16| AppliedConnection {
+            server_id,
+            socks_addr: format!("127.0.0.1:{port}")
+                .parse()
+                .expect("a loopback address"),
+            primary: false,
+            share_lan: false,
+        };
+        state.runtime.applied.connections = vec![
+            AppliedConnection {
+                primary: true,
+                ..applied(primary, 2080)
+            },
+            applied(aux, 2081),
+            applied(healthy, 3081),
+            applied(failed, 3082),
+        ];
+        // One chain started, one did not: the aggregate is `Degraded`.
+        state.runtime.applied.slots.mega = neko_domain::RuntimeStatus::Degraded;
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: vec![neko_domain::ChainMember {
+                server: aux,
+                port: 2081,
+            }],
+            mega: vec![neko_domain::ChainMegaMember {
+                parent: aux,
+                parent_port: 2081,
+                server: healthy,
+                port: 3081,
+            }],
+        };
+
+        assert!(
+            state.effective_connection(healthy).is_some(),
+            "the chain that started is connected"
+        );
+        assert!(
+            state.effective_connection(failed).is_none(),
+            "the chain that did not start is not"
+        );
+        assert_eq!(state.mega_connection_count(), 1);
+    }
+}
+
+/// The mode follows its **channel**, not its node — and leaves when the channel does (`ADR-0243`).
+#[cfg(test)]
+mod mega_reconcile_tests {
+    use super::*;
+    use crate::state::test_state;
+
+    fn connection(
+        server_id: ServerId,
+        port: u16,
+        parent: Option<u16>,
+    ) -> neko_domain::RuntimeConnection {
+        neko_domain::RuntimeConnection {
+            group_id: neko_domain::GroupId::new(),
+            server_id,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_port: Some(port),
+            primary: false,
+            share_lan: false,
+            parent_port: parent,
+        }
+    }
+
+    /// A state with an applied chain, `aux` on `2082`, and the mode armed on that port.
+    fn armed(aux: ServerId) -> UiState {
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(ServerId::new()),
+            members: vec![neko_domain::ChainMember {
+                server: aux,
+                port: 2082,
+            }],
+            mega: Vec::new(),
+        };
+        state.runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 2,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![connection(aux, 2082, None)],
+            chain: Some(neko_domain::ChainSession {
+                port: 20_417,
+                password: neko_domain::SecretString::new("session-secret"),
+                generation: 2,
+            }),
+        });
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        state
+    }
+
+    /// The gesture the mode exists to survive: another node takes the channel, the port stays, and
+    /// the mode stays armed on it.
+    #[test]
+    fn replacing_the_node_keeps_the_mode_on_the_same_channel() {
+        let aux = ServerId::new();
+        let mut state = armed(aux);
+        let plan = state.runtime.desired.as_mut().expect("a plan");
+        plan.connections[0].server_id = ServerId::new();
+        assert!(!state.reconcile_mega_control());
+        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
+    }
+
+    /// The channel leaving the plan — chain off, the AUX disconnected, a restore that dropped it —
+    /// ends the mode with a notice naming the reason and the way back.
+    #[test]
+    fn a_channel_leaving_the_plan_ends_the_mode() {
+        let aux = ServerId::new();
+        let mut state = armed(aux);
+        state
+            .runtime
+            .desired
+            .as_mut()
+            .expect("a plan")
+            .connections
+            .clear();
+        assert!(state.reconcile_mega_control());
+        assert_eq!(state.mega_control, None);
+        let notice = state.flash.clone().expect("a notice");
+        assert!(notice.contains("no longer connected"), "{notice}");
+        assert!(notice.contains("shift+m"), "{notice}");
+    }
+
+    /// A window raised off the local path — the `m` window is the one that matters, because it is
+    /// where the user reads which channel is which — takes the numbers, so the mode ends.
+    #[test]
+    fn a_window_opened_from_the_backend_path_ends_the_mode() {
+        let aux = ServerId::new();
+        let mut state = armed(aux);
+        state.modal = Some(ModalState::Help { scroll: 0 });
+        assert!(state.reconcile_mega_control());
+        assert_eq!(state.mega_control, None);
+    }
+
+    /// The `Zapret` view maps the numbers to strategies, so the mode cannot mean anything there.
+    #[test]
+    fn the_zapret_view_ends_the_mode() {
+        let aux = ServerId::new();
+        let mut state = armed(aux);
+        state.zapret_view = true;
+        assert!(state.reconcile_mega_control());
+        assert_eq!(state.mega_control, None);
+        let notice = state.flash.clone().expect("a notice");
+        assert!(notice.contains("zapret view"), "{notice}");
     }
 }

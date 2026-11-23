@@ -3563,9 +3563,15 @@ fn reset_confirmation_body(state: &UiState) -> Option<String> {
     if let Some(connection) = primary {
         stops.push(format!("Primary  {}", connection.server_id));
     }
-    let aux = state.effective_connection_count() - usize::from(primary.is_some());
+    // The third level is its own line (`ADR-0243`): a chain is not an AUX channel, and folding the
+    // two would say two channels are going down when one of them is an exit hanging off the other.
+    let mega = state.mega_connection_count();
+    let aux = state.effective_connection_count() - usize::from(primary.is_some()) - mega;
     if aux > 0 {
         stops.push(format!("AUX      × {aux}"));
+    }
+    if mega > 0 {
+        stops.push(format!("MEGA     × {mega}"));
     }
     if state.tun_active() {
         stops.push("TUN".to_owned());
@@ -3642,6 +3648,18 @@ fn perform_action(
             let Some(id) = state.cursor_id else {
                 return Ok(());
             };
+            // `Enter` makes a row the Primary, and a third-level exit holds one role (`ADR-0243`):
+            // promoting it would dismantle the chain it is part of, one keypress away and with the
+            // confirmation describing an AUX switch. The mode is where a third-level role is moved
+            // or dropped, and the notice names it — the same answer `+` gives.
+            if state.mega_parent_port(id).is_some() {
+                state.set_notice(
+                    "this row is a third-level exit · press shift+m on its AUX channel to move or \
+                     remove it, then Enter can make it the primary"
+                        .to_owned(),
+                );
+                return Ok(());
+            }
             if state.selected_id == Some(id) {
                 // Enter changes the Primary role and nothing else. It used to fall through to
                 // `stop_runtime` when the cursor server was the sole active Primary — which made the
@@ -3718,15 +3736,22 @@ fn perform_action(
             }
         }
         Action::ToggleAuxPinned(digit) => {
+            // The `Zapret` view answers first, and not out of politeness: `shift+<n>` there means the
+            // strategy under the cursor, while `cursor_id` still names a server row the user cannot
+            // see. The mode is armed on a *server's* channel, so a number in this view must never
+            // reach `mega_gesture` — it would attach a third level to an invisible row.
+            //
+            // The mode is cleared when this view is entered (`reconcile_mega_control`), so this is
+            // the second barrier rather than the only one.
+            if state.zapret_view {
+                zapret_aux_toggle(client, rt, state, pending, Some(digit));
+                return Ok(());
+            }
             // The mega-chain mode takes the number **before** the AUX meaning does (`ADR-0243`). The
             // order is the whole guard: `shift+<n>` is an AUX key by default, and a branch below this
             // one would add an AUX channel where the user asked for a third-level exit.
             if let Some(control) = state.mega_control {
                 mega_gesture(client, rt, state, pending, control.parent_port, digit);
-                return Ok(());
-            }
-            if state.zapret_view {
-                zapret_aux_toggle(client, rt, state, pending, Some(digit));
                 return Ok(());
             }
             if let Some(id) = state.cursor_id {
@@ -7896,6 +7921,50 @@ mod reset_tests {
         assert!(!body.contains("AUX      × 3"), "{body}");
     }
 
+    /// A third level is its own line (`ADR-0243`): it is a chain hanging off an AUX channel, not a
+    /// second copy of it, and a prompt that folded the two would report one channel too many.
+    #[test]
+    fn the_reset_prompt_counts_a_third_level_apart_from_the_aux_channels() {
+        let (mut state, primary_id) = running(1);
+        let aux_id = state.runtime.applied.connections[1].server_id;
+        let exit_id = ServerId::new();
+        let mut desired = state.runtime.desired.clone().expect("desired");
+        desired.connections.push(RuntimeConnection {
+            parent_port: Some(2081),
+            ..connection(exit_id, Some(3081), false)
+        });
+        state.runtime.desired = Some(desired);
+        state
+            .runtime
+            .applied
+            .connections
+            .push(applied_conn(exit_id, 3081, false));
+        // One chain started, so the aggregate is `Running`; the point of the test is the split, not
+        // the aggregate, and a `Running` slot is the state where counting both would be easiest to
+        // get wrong.
+        state.runtime.applied.slots.mega = RuntimeStatus::Running;
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary_id),
+            members: vec![neko_domain::ChainMember {
+                server: aux_id,
+                port: 2081,
+            }],
+            mega: vec![neko_domain::ChainMegaMember {
+                parent: aux_id,
+                parent_port: 2081,
+                server: exit_id,
+                port: 3081,
+            }],
+        };
+
+        let body = reset_confirmation_body(&state).expect("the runtime is up");
+        assert!(body.contains("AUX      × 1"), "{body}");
+        assert!(body.contains("MEGA     × 1"), "{body}");
+        assert!(!body.contains("AUX      × 2"), "{body}");
+    }
+
     /// Nothing running → no modal at all. A confirmation whose only content is "this will do
     /// nothing" is noise, and the caller turns `None` into a notice instead.
     #[test]
@@ -11121,6 +11190,40 @@ mod mega_mode_tests {
             "{:?}",
             state.flash
         );
+    }
+
+    /// `Enter` on a third-level row is refused, because promoting it to the Primary would dismantle
+    /// the chain it belongs to — and the confirmation it would raise describes an AUX switch.
+    #[tokio::test]
+    async fn enter_on_a_third_level_row_names_the_mode_instead_of_promoting_it() {
+        let primary = ServerId::new();
+        let parent = ServerId::new();
+        let exit = ServerId::new();
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.runtime.chain = applied(primary);
+        state.runtime.desired = Some(plan(vec![
+            connection(primary, true, None, None),
+            connection(parent, false, Some(2081), None),
+            connection(exit, false, Some(3081), Some(2081)),
+        ]));
+        state.cursor_id = Some(exit);
+        let mut pending = PendingWork::default();
+
+        perform_action(
+            &unreachable_client(),
+            &tokio::runtime::Handle::current(),
+            &mut state,
+            &mut pending,
+            Action::SelectConnect,
+        )
+        .expect("a notice is not an error");
+
+        assert!(state.modal.is_none(), "no confirmation is raised");
+        assert!(pending.connect.is_none(), "nothing is sent");
+        let notice = state.flash.clone().expect("a notice");
+        assert!(notice.contains("third-level exit"), "{notice}");
+        assert!(notice.contains("shift+m"), "{notice}");
     }
 
     /// Attaching a fresh row on a free port needs no confirmation: the gesture is the confirmation,

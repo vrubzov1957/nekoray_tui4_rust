@@ -2729,10 +2729,32 @@ impl AppService {
                  a named one — and press `shift+o` again",
             ));
         };
-        if !runtime_slot_is_ready(&runtime, RuntimeSlot::Aux) {
+        // The channel has to be **this** one, not merely "an AUX channel": a third-level exit is its
+        // own process (`ADR-0240`), and the aggregate `Slots.mega` cannot answer for a single chain.
+        // `ChainSnapshot.mega` can, and it is the same per-chain fact the table and the `m` window
+        // read (`ADR-0243`) — so a system proxy pointed at an exit whose process never started is
+        // refused here instead of being written to a port nothing answers.
+        let third_level = runtime
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.mega().any(|child| child.server_id == server_id));
+        let ready = if third_level {
+            runtime
+                .chain
+                .mega
+                .iter()
+                .any(|mega| mega.port == channel.socks_addr.port())
+        } else {
+            runtime_slot_is_ready(&runtime, RuntimeSlot::Aux)
+        };
+        if !ready {
             return Err(PublicError::new(
                 ErrorCode::RuntimeConflict,
-                "the AUX channel is not observed ready",
+                if third_level {
+                    "the third-level chain is not observed ready"
+                } else {
+                    "the AUX channel is not observed ready"
+                },
             ));
         }
         let host = if channel.socks_addr.ip().is_unspecified() {
