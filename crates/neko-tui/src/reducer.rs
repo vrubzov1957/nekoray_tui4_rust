@@ -46,6 +46,67 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             };
             state.modal = Some(ModalState::Chain(prompt));
         }
+        // `shift+m` — arm or disarm the third-level management mode (`ADR-0243`). Local, because
+        // arming changes nothing: it records the channel and paints the chip. The **number** is the
+        // gesture, and it is routed in `perform_action` because it calls the backend.
+        Action::MegaChainControl => {
+            if state.mega_control.is_some() {
+                state.mega_control = None;
+                state.set_flash(
+                    "mega-chain management off · press shift+m to arm it again".to_owned(),
+                );
+                return;
+            }
+            if !state.runtime.chain.intent {
+                state.modal = Some(ModalState::MegaNeedsChain {
+                    title: " Chain mode is off ".to_owned(),
+                    body: "Third-level chains run through an AUX channel of a chain, so the mode \
+                           needs chain mode first.\n\nPress `shift+c` to turn chain mode on, connect \
+                           the primary and an AUX channel, then press `shift+m` on that AUX row."
+                        .to_owned(),
+                    hint: " Enter / Esc  close ".to_owned(),
+                });
+                return;
+            }
+            if !state.runtime.chain.applied {
+                state.modal = Some(ModalState::MegaNeedsChain {
+                    title: " Chain mode is not running yet ".to_owned(),
+                    body: "Chain mode is on as a plan, but nothing is applied: a third-level chain \
+                           enters through a live AUX channel, and there is none yet.\n\nConnect the \
+                           primary and an AUX channel (Enter and `+`), then press `shift+m` on that \
+                           AUX row."
+                        .to_owned(),
+                    hint: " Enter / Esc  close ".to_owned(),
+                });
+                return;
+            }
+            if state.zapret_view {
+                state.set_notice(
+                    "a zapret strategy is not a channel · `]` back to a server group first"
+                        .to_owned(),
+                );
+                return;
+            }
+            let Some(id) = state.cursor_id else {
+                state.set_notice("no server under the cursor".to_owned());
+                return;
+            };
+            if state.mega_parent_port(id).is_some() {
+                state.set_notice(
+                    "this row is a third-level exit · press shift+m on the AUX row it enters through"
+                        .to_owned(),
+                );
+                return;
+            }
+            let Some(port) = state.aux_channel_port(id) else {
+                state.set_notice(
+                    "this server has no AUX channel · `+` or `shift+<n>` connects one first"
+                        .to_owned(),
+                );
+                return;
+            };
+            state.mega_control = Some(crate::state::MegaControl { parent_port: port });
+        }
         Action::SwitchPanel => {
             state.focus = if state.focus == FocusPanel::Servers {
                 FocusPanel::Log
@@ -167,6 +228,12 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             state.modal = Some(ModalState::ProfileManager { index });
         }
         _ => {}
+    }
+    // Any window leaves the mode (`ADR-0243`): a mode is a statement about what the **next** key
+    // does, and a modal swallows every key. Leaving it here — after the match, so every arm that
+    // raises one is covered — is what keeps the footer chip from naming a mode that cannot be used.
+    if state.modal.is_some() {
+        state.mega_control = None;
     }
 }
 
@@ -625,5 +692,138 @@ mod chain_key_tests {
             "the help screen survived: {:?}",
             state.modal
         );
+    }
+}
+
+/// `shift+m` — the mega-chain management mode (`ADR-0243`).
+///
+/// The mode is local state: arming changes no runtime fact, so its whole contract is "which row may
+/// arm it, and what takes it away". These tests are that contract.
+#[cfg(test)]
+mod mega_key_tests {
+    use super::*;
+    use crate::state::{MegaControl, test_state};
+    use neko_domain::{
+        AppliedConnection, ChainSession, ChainSnapshot, DesiredRuntime, ProfileId, SecretString,
+        ServerId,
+    };
+
+    const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };
+
+    /// A state holding an applied chain with one AUX channel on `2082`, and the cursor on it.
+    fn armed_state() -> (UiState, ServerId) {
+        let mut state = test_state();
+        state.base_port = 2080;
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        state.runtime.chain = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: Vec::new(),
+            mega: Vec::new(),
+        };
+        state.runtime.applied.connections = vec![AppliedConnection {
+            server_id: aux,
+            socks_addr: "127.0.0.1:2082".parse().expect("a loopback address"),
+            primary: false,
+            share_lan: false,
+        }];
+        state.runtime.desired = Some(DesiredRuntime {
+            generation: 2,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![neko_domain::RuntimeConnection {
+                group_id: neko_domain::GroupId::new(),
+                server_id: aux,
+                profile_id: ProfileId::new(),
+                socks_port: Some(2082),
+                primary: false,
+                share_lan: false,
+                parent_port: None,
+            }],
+            chain: Some(ChainSession {
+                port: 20_417,
+                password: SecretString::new("session-secret"),
+                generation: 2,
+            }),
+        });
+        state.cursor_id = Some(aux);
+        (state, aux)
+    }
+
+    /// The key arms on a connected AUX channel, and a second press leaves it. The channel — not the
+    /// server — is what the mode names, which is what lets the node be replaced under it.
+    #[test]
+    fn the_key_arms_on_a_connected_aux_and_a_second_press_disarms() {
+        let (mut state, _aux) = armed_state();
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
+        assert!(state.modal.is_none(), "arming opens nothing");
+
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert_eq!(state.mega_control, None);
+    }
+
+    /// Without chain mode the key is a **warning**, and it names the key that fixes it. No mode is
+    /// entered, because a third level without a chain is a direct listener (`R2`).
+    #[test]
+    fn without_chain_mode_the_key_names_shift_c_and_arms_nothing() {
+        let (mut state, _aux) = armed_state();
+        state.runtime.chain = ChainSnapshot::default();
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert_eq!(state.mega_control, None);
+        match &state.modal {
+            Some(ModalState::MegaNeedsChain { body, .. }) => {
+                assert!(body.contains("shift+c"), "{body}");
+            }
+            other => panic!("expected the chain-mode warning, got {other:?}"),
+        }
+    }
+
+    /// A plan that is not applied is not a chain: the mode says the chain is not running yet rather
+    /// than pretending there is an entry to dial.
+    #[test]
+    fn a_plan_without_a_running_chain_does_not_arm() {
+        let (mut state, _aux) = armed_state();
+        state.runtime.chain.applied = false;
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert_eq!(state.mega_control, None);
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::MegaNeedsChain { .. })
+        ));
+    }
+
+    /// A row with no channel cannot be a parent: arming needs an AUX row, and the notice says how to
+    /// make one.
+    #[test]
+    fn a_row_without_a_channel_does_not_arm() {
+        let (mut state, _aux) = armed_state();
+        state.cursor_id = Some(ServerId::new());
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert_eq!(state.mega_control, None);
+        assert!(
+            state
+                .flash
+                .as_deref()
+                .is_some_and(|text| text.contains("no AUX channel")),
+            "{:?}",
+            state.flash
+        );
+    }
+
+    /// Any window leaves the mode: a modal swallows the numbers, so a chip claiming the mode while it
+    /// cannot be used would be the one lie `ADR-0037` forbids.
+    #[test]
+    fn a_modal_opening_leaves_the_mode() {
+        let (mut state, _aux) = armed_state();
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert!(state.mega_control.is_some());
+        reduce_local(&mut state, Action::Help, ROWS);
+        assert!(state.modal.is_some());
+        assert_eq!(state.mega_control, None);
     }
 }

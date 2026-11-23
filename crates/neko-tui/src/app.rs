@@ -86,6 +86,18 @@ struct PendingChain {
     enable: bool,
 }
 
+/// One third-level gesture (`ADR-0243`), running off the render thread.
+///
+/// `toggle_mega` compiles and applies one process per child plus the parent's `mega-in` listener, so
+/// it is a runtime move like any other. The slot is separate from [`PendingChain`] because its
+/// success is a **child**, not the mode: the chain itself is untouched, and a flash that said
+/// "chain mode on" over an attached exit would name the wrong subject.
+struct PendingMega {
+    handle: tokio::task::JoinHandle<Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>>,
+    /// What the landed gesture did, in the words the flash prints.
+    success: String,
+}
+
 /// A runtime move — a Primary connect, an AUX toggle, or a LAN share — running on the Tokio runtime
 /// instead of the render thread.
 ///
@@ -343,6 +355,9 @@ struct PendingWork {
     /// and the plane slot carries a whole [`PlaneOutcome`], so sharing one would make the chain's
     /// result look like a plane transition that moved something it did not.
     chain: Option<PendingChain>,
+    /// The third-level gesture slot (`ADR-0243`). Ungated like [`Self::connect`]: `shift+<n>` in the
+    /// mega mode exists on every build.
+    mega: Option<PendingMega>,
     /// The runtime-move slot. Not gated, unlike [`Self::warp`]: the keys that fill it exist on every
     /// build, and a `WGx`/`MASQUEx` node is an ordinary catalogue row rather than a subsystem's private
     /// state.
@@ -381,6 +396,14 @@ impl PendingWork {
     /// is about to replace.
     fn chain_in_flight(&self) -> bool {
         self.chain.is_some()
+    }
+
+    /// Whether a third-level gesture is in flight.
+    ///
+    /// A read-modify-write of the plan like the chain toggle, so the same rule applies: a second one
+    /// issued into it would be applied against the snapshot this one is about to replace.
+    fn mega_in_flight(&self) -> bool {
+        self.mega.is_some()
     }
 
     /// Whether an exit operation is in flight.
@@ -720,6 +743,9 @@ fn run_blocking(
                 if let Some(chain) = pending.chain.take() {
                     chain.handle.abort();
                 }
+                if let Some(mega) = pending.mega.take() {
+                    mega.handle.abort();
+                }
                 // Bounded: `stop_runtime` restores the proxy and stops every plane, and a backend
                 // busy with a sweep must not make `q` wait forever. Ten seconds is enough for every
                 // ordinary stop and short enough that a wedged one is reported rather than suffered.
@@ -776,6 +802,16 @@ fn run_blocking(
         if chain_finished {
             let finished = pending.chain.take().expect("checked finished above");
             apply_pending_chain(&mut state, rt.block_on(finished.handle), finished.enable);
+            dirty = true;
+        }
+        // The third-level gesture, polled the same way.
+        let mega_finished = pending
+            .mega
+            .as_ref()
+            .is_some_and(|mega| mega.handle.is_finished());
+        if mega_finished {
+            let finished = pending.mega.take().expect("checked finished above");
+            apply_pending_mega(&mut state, rt.block_on(finished.handle), &finished.success);
             dirty = true;
         }
         // The runtime move, polled the same way and for the same reason. Its constant is not fixed:
@@ -906,6 +942,12 @@ fn run_blocking(
         // the user can retry it (ADR-0160). Reconcile here rather than at each transition: this is
         // the one place every source of the change converges (ADR-0037 decision 2).
         if state.reconcile_zapret_view() {
+            dirty = true;
+        }
+        // The mega-chain mode follows its channel (`ADR-0243`): a chain turned off, a parent
+        // disconnected or a restore that replaced the plan all arrive through the runtime snapshot,
+        // and this is the one place every source converges.
+        if state.reconcile_mega_control() {
             dirty = true;
         }
         // There is nothing to reconcile for the `WARP` group any more (`ADR-0112`). It is a real group
@@ -1609,6 +1651,35 @@ fn aux_intercept(
     None
 }
 
+/// The confirmation a pinned AUX key must pass when the channel it takes carries third-level chains
+/// (`ADR-0243`).
+///
+/// `shift+<n>` on another row **replaces the node**, not the channel: the port keeps its number and
+/// every child enters by port (`ADR-0237`), so the children survive and are rebuilt against the new
+/// node. That is what makes this a statement rather than a refusal, and the count is the one fact the
+/// user cannot see from the row they are on.
+///
+/// `None` when nothing would be rebuilt — no chain intent, no channel on that port, the row already
+/// on it, or no children — because a confirmation over an ordinary AUX connect is the modal fatigue
+/// `§7.5` warns against.
+fn aux_replace_intercept(state: &UiState, id: ServerId, port: u16) -> Option<ChainIntercept> {
+    if !state.runtime.chain.intent {
+        return None;
+    }
+    let plan = state.runtime.desired.as_ref()?;
+    let occupant = plan.aux().find(|conn| conn.socks_port == Some(port))?;
+    if occupant.server_id == id {
+        return None;
+    }
+    let children = plan.mega_children(port).count();
+    (children > 0).then(|| ChainIntercept::AuxRebuilds {
+        id,
+        port,
+        name: server_name_or(state, id, "this server"),
+        children,
+    })
+}
+
 /// A row's name, or `fallback` when the catalogue does not hold it.
 fn server_name_or(state: &UiState, id: neko_domain::ServerId, fallback: &str) -> String {
     state
@@ -2089,6 +2160,33 @@ fn apply_pending_chain(
     }
 }
 
+/// Land one third-level gesture's answer.
+///
+/// The success flash is the one the request composed — add, remove or rebuild — because the reply is
+/// a runtime snapshot and cannot say which of the four it was. A refusal is shown the way every
+/// other runtime refusal is: the error modal, with the daemon's sentence.
+fn apply_pending_mega(
+    state: &mut UiState,
+    joined: Result<
+        Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>,
+        tokio::task::JoinError,
+    >,
+    success: &str,
+) {
+    match joined {
+        Ok(Ok(runtime)) => {
+            state.replace_runtime(runtime);
+            state.set_flash(success.to_owned());
+        }
+        Ok(Err(error)) => show_error(state, error),
+        Err(join_error) => show_error(
+            state,
+            neko_domain::PublicError::new(ErrorCode::Internal, "third-level change task failed")
+                .detail(join_error.to_string()),
+        ),
+    }
+}
+
 /// How often the container router is probed while the tier is on or the strategy list is open.
 ///
 /// Five seconds is about how long it takes a user to act on a screen they just opened, so a change
@@ -2450,22 +2548,6 @@ fn describe_dns_line(dns: &neko_domain::DnsSnapshot) -> String {
 }
 
 // ── `shift+t`: the TUN's AUX target (`ADR-0169`) ────────────────────────────────────────────────
-
-/// The port of the AUX channel `server_id` holds, or `None` when it holds none.
-///
-/// Read from the **applied** snapshot, and that is the whole point: "this server has an AUX
-/// connection" is a fact about a bound listener, not about an intent. A server whose enable is still
-/// in flight has no port yet, and the honest answer for it is the same one a server with no channel
-/// gets — try again once the channel is up.
-fn aux_channel_port(state: &UiState, server_id: ServerId) -> Option<u16> {
-    state
-        .runtime
-        .applied
-        .connections
-        .iter()
-        .find(|connection| !connection.primary && connection.server_id == server_id)
-        .map(|connection| connection.socks_addr.port())
-}
 
 /// The row's name, cut to 24 **characters** — the width the maintainer asked the prompt to hold.
 ///
@@ -3245,6 +3327,10 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
         state.set_notice("a chain change is already in progress…".to_owned());
         return true;
     }
+    if pending.mega_in_flight() {
+        state.set_notice("a third-level change is already in progress…".to_owned());
+        return true;
+    }
     if pending.exit_in_flight() {
         state.set_notice("an exit change is already in progress…".to_owned());
         return true;
@@ -3263,6 +3349,204 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
         return true;
     }
     false
+}
+
+/// The third-level gesture a number performs while the mega-chain mode is armed (`ADR-0243`).
+///
+/// The number **always** leaves the mode, and that is the maintainer's rule: one press, one act. The
+/// meaning of the act is [`neko_domain::DesiredRuntime::mega_key_intent`]'s, the same function the
+/// daemon's `toggle_mega` asks — the TUI reads it here only to decide between an immediate call and a
+/// confirmation, never to choose a different outcome.
+///
+/// A refusal from the model is said as a notice rather than raised as an error modal: the user has
+/// just left a mode and the row is still under the cursor, so the fix is the next key.
+fn mega_gesture(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    parent_port: u16,
+    digit: u8,
+) {
+    // Before anything else, because every branch below leaves it: the mode is a statement about the
+    // next key, and this is that key.
+    state.mega_control = None;
+
+    let Some(server_id) = state.cursor_id else {
+        mega_mode_off_notice(state, "no server under the cursor");
+        return;
+    };
+    let Some(target_port) = neko_domain::ports::mega_port(state.base_port, u16::from(digit)) else {
+        mega_mode_off_notice(state, &format!("shift+{digit} is not a third-level slot"));
+        return;
+    };
+    let Some(plan) = state.runtime.desired.clone() else {
+        mega_mode_off_notice(state, "there is no runtime plan to attach a third level to");
+        return;
+    };
+    match plan.mega_key_intent(parent_port, target_port, server_id) {
+        neko_domain::MegaKeyIntent::RefuseParentMissing => {
+            mega_mode_off_notice(state, &format!("the AUX channel :{parent_port} is gone"));
+        }
+        neko_domain::MegaKeyIntent::RefusePrimaryRole => mega_mode_off_notice(
+            state,
+            "this row is the primary · a third-level exit is neither the primary nor an AUX channel",
+        ),
+        neko_domain::MegaKeyIntent::RefuseAuxRole => mega_mode_off_notice(
+            state,
+            "this row is an AUX channel · move it out of its AUX slot before using it as an exit",
+        ),
+        neko_domain::MegaKeyIntent::Remove { .. } | neko_domain::MegaKeyIntent::Add => {
+            mega_mode_off_flash(state);
+            perform_mega(
+                client,
+                rt,
+                state,
+                pending,
+                server_id,
+                parent_port,
+                target_port,
+            );
+        }
+        neko_domain::MegaKeyIntent::Move { .. } => {
+            if let Some(occupant) = plan.mega_occupant(target_port) {
+                // Move + rebuild is one act and one confirmation (`ADR-0243`). The row leaves its
+                // current chain and takes over the target channel; the chain already there is
+                // rebuilt on this row rather than lost.
+                mega_mode_off_flash(state);
+                state.modal = Some(mega_confirm_modal(
+                    state,
+                    server_id,
+                    parent_port,
+                    target_port,
+                    Some(occupant.server_id),
+                ));
+            } else {
+                mega_mode_off_flash(state);
+                perform_mega(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    server_id,
+                    parent_port,
+                    target_port,
+                );
+            }
+        }
+        neko_domain::MegaKeyIntent::Replace { .. } => {
+            // `Replace` is answered only when the port is held by **another** row's chain, so the
+            // occupant exists; passing it through keeps the modal's sentence truthful if it does not.
+            let occupant = plan.mega_occupant(target_port).map(|conn| conn.server_id);
+            mega_mode_off_flash(state);
+            state.modal = Some(mega_confirm_modal(
+                state,
+                server_id,
+                parent_port,
+                target_port,
+                occupant,
+            ));
+        }
+    }
+}
+
+/// Say that the mode is off, with the key that arms it again.
+///
+/// The maintainer asked for exactly this sentence on every numeric exit, and it is a **flash** rather
+/// than a notice because the gesture succeeded: the mode is what ended, not the gesture.
+fn mega_mode_off_flash(state: &mut UiState) {
+    state.set_flash("mega-chain management off · press shift+m to arm it again".to_owned());
+}
+
+/// The same fact for a press that could not act: the reason first, the way back last.
+fn mega_mode_off_notice(state: &mut UiState, detail: &str) {
+    state.set_notice(format!(
+        "{detail} · mega-chain management off · press shift+m to arm it again"
+    ));
+}
+
+/// Raise the one confirmation the mega mode can ask (`ADR-0243`).
+///
+/// `parent_port` is named in the body because the mode was armed on it and a row can be moved between
+/// channels: "through the AUX channel, on :3083" is the whole of what the user chose.
+fn mega_confirm_modal(
+    state: &UiState,
+    server_id: ServerId,
+    parent_port: u16,
+    target_port: u16,
+    occupant: Option<ServerId>,
+) -> ModalState {
+    use std::fmt::Write as _;
+    let name = server_name_or(state, server_id, "this server");
+    let mut body = format!(
+        "Attach \"{name}\" as a third-level exit through the AUX channel :{parent_port}, dialled on \
+         127.0.0.1:{target_port}?\n\nThe chain restarts, and the exit's traffic leaves through the \
+         AUX first."
+    );
+    if let Some(occupant) = occupant {
+        let occupant = server_name_or(state, occupant, "another row");
+        let _ = write!(
+            body,
+            "\n\nThe chain already on :{target_port} (\"{occupant}\") is replaced and rebuilt for \
+             this row."
+        );
+    }
+    if state.mega_parent_port(server_id).is_some() {
+        body.push_str(
+            "\n\nThis row is already a third-level exit elsewhere: it moves, and the AUX channel \
+             it leaves keeps its other chains.",
+        );
+    }
+    ModalState::MegaConfirm {
+        server_id,
+        parent_port,
+        target_port,
+        title: " Third-level chain: Confirmation ".to_owned(),
+        body,
+        hint: " Enter applies · Esc cancels ".to_owned(),
+    }
+}
+
+/// Hand one third-level gesture to the backend, and say what it will do.
+///
+/// The success sentence is composed here because the reply is a runtime snapshot: it carries the new
+/// chains, not the verb that made them. The intent is read once more from the plan, which is the same
+/// answer `toggle_mega` will reach — a modal left open while the plan moved releases the user's
+/// choice, not a stale command (`§5.4`).
+fn perform_mega(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    server_id: ServerId,
+    parent_port: u16,
+    target_port: u16,
+) {
+    if refuse_while_switching(state, pending) {
+        return;
+    }
+    let success = match state
+        .runtime
+        .desired
+        .as_ref()
+        .map(|plan| plan.mega_key_intent(parent_port, target_port, server_id))
+    {
+        Some(neko_domain::MegaKeyIntent::Remove { .. }) => {
+            format!("third-level chain removed · :{target_port} is free")
+        }
+        Some(
+            neko_domain::MegaKeyIntent::Move { .. } | neko_domain::MegaKeyIntent::Replace { .. },
+        ) => format!("third-level chain rebuilt on :{target_port}"),
+        _ => format!("third-level chain attached on :{target_port}"),
+    };
+    let client = client.clone();
+    let handle = rt.spawn(async move {
+        client
+            .toggle_mega(server_id, parent_port, target_port)
+            .await
+    });
+    pending.mega = Some(PendingMega { handle, success });
+    state.set_notice(format!("applying the third-level chain on :{target_port}…"));
 }
 
 /// The body of the reset confirmation, or `None` when a reset would stop nothing.
@@ -3434,6 +3718,13 @@ fn perform_action(
             }
         }
         Action::ToggleAuxPinned(digit) => {
+            // The mega-chain mode takes the number **before** the AUX meaning does (`ADR-0243`). The
+            // order is the whole guard: `shift+<n>` is an AUX key by default, and a branch below this
+            // one would add an AUX channel where the user asked for a third-level exit.
+            if let Some(control) = state.mega_control {
+                mega_gesture(client, rt, state, pending, control.parent_port, digit);
+                return Ok(());
+            }
             if state.zapret_view {
                 zapret_aux_toggle(client, rt, state, pending, Some(digit));
                 return Ok(());
@@ -3448,6 +3739,14 @@ fn perform_action(
                     state.set_notice(format!("shift+{digit} is not an AUX slot"));
                     return Ok(());
                 };
+                // `ADR-0243`: replacing a node on a channel that carries third-level chains says so
+                // before the act. It is checked before the QUIC warning because it is the sharper
+                // fact — the QUIC line is a caveat about one node, this is a statement about a chain
+                // that will be dialled again.
+                if let Some(intercept) = aux_replace_intercept(state, id, port) {
+                    state.modal = Some(ModalState::ChainIntercept(intercept));
+                    return Ok(());
+                }
                 // The same warning as the unpinned key's: the slot a QUIC member lands in does not
                 // change what may go wrong with it.
                 if let Some(intercept) = aux_intercept(state, id, Some(port)) {
@@ -3674,7 +3973,7 @@ fn perform_action(
                 state.set_flash("system proxy restored".into());
                 return Ok(());
             }
-            let Some(port) = aux_channel_port(state, server_id) else {
+            let Some(port) = state.aux_channel_port(server_id) else {
                 state.modal = Some(system_proxy_aux_needs_aux_modal(state, server_id));
                 return Ok(());
             };
@@ -3716,7 +4015,7 @@ fn perform_action(
                 request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
                 return Ok(());
             }
-            let Some(port) = aux_channel_port(state, server_id) else {
+            let Some(port) = state.aux_channel_port(server_id) else {
                 state.modal = Some(tun_aux_needs_aux_modal(state, server_id));
                 return Ok(());
             };
@@ -3829,6 +4128,16 @@ fn perform_action(
             request_layer(client, rt, state, pending, LayerIntent::Preview);
         }
         Action::Cancel => {
+            // `Esc` leaves the mega-chain mode before it means anything else (`ADR-0243`): the mode
+            // owns the numbers, and leaving it is the only way back to the ordinary AUX keys. Said
+            // out loud because the footer chip disappears with the mode, and a state that vanishes
+            // silently is the one thing `ADR-0037` forbids.
+            if state.mega_control.take().is_some() {
+                state.set_flash(
+                    "mega-chain management off · press shift+m to arm it again".to_owned(),
+                );
+                return Ok(());
+            }
             // `F-16`: `Esc` on the main screen cancels a restore that is still cancellable. Which
             // stage the transaction is in is the daemon's fact, so the answer — `Cancelled`, or
             // `RuntimeBusy` once the apply has begun — is read from the refusal rather than guessed.
@@ -5309,6 +5618,8 @@ fn handle_modal_key(
                     // `shift+t`'s confirmation is the same shape: one subject, no fields, so plain
                     // `Enter` is its confirm.
                     | ModalState::TunAuxConfirm { .. }
+                    // The mega mode's one confirmation (`ADR-0243`) is the same shape again.
+                    | ModalState::MegaConfirm { .. }
             ));
     // The `WARP` add modal is **not** in this generic submit list: plain `Enter` activates the row
     // under the cursor, which is what the cursor list is for, and the row that creates is a row the
@@ -6246,7 +6557,45 @@ fn handle_modal_key(
                     state.chain_quic_warned.insert(id);
                     request_connect(client, rt, state, pending, ConnectIntent::Aux { id, port });
                 }
+                // `ADR-0243`: the channel keeps its port and its children, and the new node takes
+                // both. The gesture is the ordinary pinned AUX connect, because the chains enter by
+                // port and the next apply rebuilds each of them against this row.
+                ChainIntercept::AuxRebuilds { id, port, .. } => {
+                    request_connect(
+                        client,
+                        rt,
+                        state,
+                        pending,
+                        ConnectIntent::Aux {
+                            id,
+                            port: Some(port),
+                        },
+                    );
+                }
             }
+            return Ok(true);
+        }
+        // The mega mode's two prompts (`ADR-0243`). The confirmation re-issues the gesture from the
+        // three facts it was raised with; the warning has nothing to release and `Enter` closes it,
+        // exactly as the refusal intercepts do.
+        ModalState::MegaConfirm {
+            server_id,
+            parent_port,
+            target_port,
+            ..
+        } if submit || key.code == KeyCode::Enter => {
+            perform_mega(
+                client,
+                rt,
+                state,
+                pending,
+                *server_id,
+                *parent_port,
+                *target_port,
+            );
+            return Ok(true);
+        }
+        ModalState::MegaNeedsChain { .. } if submit || key.code == KeyCode::Enter => {
             return Ok(true);
         }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
@@ -10554,5 +10903,258 @@ mod warp_panel_key_tests {
         assert_eq!(index(&state), 1, "[ walks back");
         press(&client, &rt, &mut state, &mut pending, KeyCode::Right);
         assert_eq!(index(&state), 0, "the arrows still do the same");
+    }
+}
+
+/// The mega-chain management mode's dispatch (`ADR-0243`).
+///
+/// The mode itself is local state and is tested in `reducer`; what is tested here is the part that
+/// cannot be: which branch a number takes — an immediate gesture, a confirmation, or a refusal said
+/// as a notice — and the rule that **every** number leaves the mode.
+#[cfg(test)]
+mod mega_mode_tests {
+    use super::*;
+    use crate::state::{MegaControl, test_state};
+    use neko_domain::{
+        ChainSession, ChainSnapshot, DesiredRuntime, ProfileId, SecretString, ServerId,
+    };
+
+    /// A client that would answer if anything called it. Every path these tests reach returns before
+    /// the backend, and `127.0.0.1:1` is a port nothing listens on, so a call would fail loudly rather
+    /// than silently pass.
+    fn unreachable_client() -> Client {
+        Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "token".to_owned())
+                .expect("a remote client builds without dialling"),
+        )
+    }
+
+    fn connection(
+        server_id: ServerId,
+        primary: bool,
+        port: Option<u16>,
+        parent: Option<u16>,
+    ) -> neko_domain::RuntimeConnection {
+        neko_domain::RuntimeConnection {
+            group_id: neko_domain::GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: port,
+            primary,
+            share_lan: false,
+            parent_port: parent,
+        }
+    }
+
+    fn plan(connections: Vec<neko_domain::RuntimeConnection>) -> DesiredRuntime {
+        DesiredRuntime {
+            generation: 2,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections,
+            chain: Some(ChainSession {
+                port: 20_417,
+                password: SecretString::new("session-secret"),
+                generation: 2,
+            }),
+        }
+    }
+
+    fn applied(primary: ServerId) -> ChainSnapshot {
+        ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: Vec::new(),
+            mega: Vec::new(),
+        }
+    }
+
+    /// Replacing the node on a channel that carries a chain warns, with the count; replacing one
+    /// that carries nothing does not, and replacing a channel with its own row is not a replacement.
+    #[test]
+    fn replacing_a_channel_warns_only_when_a_chain_hangs_off_it() {
+        let primary = ServerId::new();
+        let parent = ServerId::new();
+        let child = ServerId::new();
+        let other = ServerId::new();
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.runtime.chain = applied(primary);
+        state.runtime.desired = Some(plan(vec![
+            connection(primary, true, None, None),
+            connection(parent, false, Some(2082), None),
+            connection(child, false, Some(3081), Some(2082)),
+        ]));
+
+        let Some(ChainIntercept::AuxRebuilds { children, port, .. }) =
+            aux_replace_intercept(&state, other, 2082)
+        else {
+            panic!("a channel with a chain must warn");
+        };
+        assert_eq!(port, 2082);
+        assert_eq!(children, 1);
+
+        assert!(
+            aux_replace_intercept(&state, parent, 2082).is_none(),
+            "the row already on the channel replaces nothing"
+        );
+        let mut unoccupied = state.clone();
+        if let Some(plan) = unoccupied.runtime.desired.as_mut() {
+            plan.connections.retain(|conn| conn.server_id != child);
+        }
+        assert!(
+            aux_replace_intercept(&unoccupied, other, 2082).is_none(),
+            "a channel with no chain needs no warning"
+        );
+        let mut no_intent = state.clone();
+        no_intent.runtime.chain.intent = false;
+        assert!(aux_replace_intercept(&no_intent, other, 2082).is_none());
+    }
+
+    /// A number that cannot act — no row under the cursor — still leaves the mode, and says so.
+    /// This is the maintainer's "one press, one act" in its smallest form.
+    #[tokio::test]
+    async fn a_number_always_leaves_the_mode() {
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        state.cursor_id = None;
+        let mut pending = PendingWork::default();
+        mega_gesture(
+            &unreachable_client(),
+            &tokio::runtime::Handle::current(),
+            &mut state,
+            &mut pending,
+            2082,
+            3,
+        );
+        assert_eq!(state.mega_control, None);
+        assert!(pending.mega.is_none(), "nothing was sent");
+        assert!(
+            state
+                .flash
+                .as_deref()
+                .is_some_and(|text| text.contains("shift+m to arm it again")),
+            "{:?}",
+            state.flash
+        );
+    }
+
+    /// Move + rebuild is one confirmation. The row is a child of another channel, the target is held
+    /// by a second row, and the modal names both facts before anything moves.
+    #[tokio::test]
+    async fn a_move_onto_an_occupied_port_asks_once_and_names_both_chains() {
+        let primary = ServerId::new();
+        let old_parent = ServerId::new();
+        let new_parent = ServerId::new();
+        let row = ServerId::new();
+        let occupant = ServerId::new();
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.runtime.chain = applied(primary);
+        state.runtime.desired = Some(plan(vec![
+            connection(primary, true, None, None),
+            connection(old_parent, false, Some(2081), None),
+            connection(new_parent, false, Some(2082), None),
+            connection(row, false, Some(3085), Some(2081)),
+            connection(occupant, false, Some(3081), Some(2082)),
+        ]));
+        state.cursor_id = Some(row);
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        let mut pending = PendingWork::default();
+
+        mega_gesture(
+            &unreachable_client(),
+            &tokio::runtime::Handle::current(),
+            &mut state,
+            &mut pending,
+            2082,
+            1,
+        );
+
+        assert_eq!(state.mega_control, None, "the number left the mode");
+        assert!(pending.mega.is_none(), "nothing is sent before the confirm");
+        match &state.modal {
+            Some(ModalState::MegaConfirm {
+                server_id,
+                parent_port,
+                target_port,
+                body,
+                ..
+            }) => {
+                assert_eq!(*server_id, row);
+                assert_eq!(*parent_port, 2082);
+                assert_eq!(*target_port, 3081);
+                assert!(body.contains("replaced and rebuilt"), "{body}");
+                assert!(
+                    body.contains("already a third-level exit elsewhere"),
+                    "{body}"
+                );
+            }
+            other => panic!("expected the mega confirmation, got {other:?}"),
+        }
+    }
+
+    /// `Esc` leaves the mode before it can mean anything else, and says so.
+    #[tokio::test]
+    async fn esc_leaves_the_mode() {
+        let mut state = test_state();
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        let mut pending = PendingWork::default();
+        perform_action(
+            &unreachable_client(),
+            &tokio::runtime::Handle::current(),
+            &mut state,
+            &mut pending,
+            Action::Cancel,
+        )
+        .expect("leaving a mode is not a backend call");
+        assert_eq!(state.mega_control, None);
+        assert!(
+            state
+                .flash
+                .as_deref()
+                .is_some_and(|text| text.contains("shift+m to arm it again")),
+            "{:?}",
+            state.flash
+        );
+    }
+
+    /// Attaching a fresh row on a free port needs no confirmation: the gesture is the confirmation,
+    /// as it is for an AUX channel.
+    #[tokio::test]
+    async fn an_attach_on_a_free_port_goes_straight_to_the_backend() {
+        let primary = ServerId::new();
+        let parent = ServerId::new();
+        let row = ServerId::new();
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.runtime.chain = applied(primary);
+        state.runtime.desired = Some(plan(vec![
+            connection(primary, true, None, None),
+            connection(parent, false, Some(2082), None),
+        ]));
+        state.cursor_id = Some(row);
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        let mut pending = PendingWork::default();
+
+        mega_gesture(
+            &unreachable_client(),
+            &tokio::runtime::Handle::current(),
+            &mut state,
+            &mut pending,
+            2082,
+            3,
+        );
+
+        assert!(state.modal.is_none(), "no confirmation for a free port");
+        assert_eq!(state.mega_control, None);
+        assert!(
+            pending.mega.is_some(),
+            "the call was issued; the flash lands when it answers"
+        );
     }
 }

@@ -95,6 +95,17 @@ pub enum Action {
     /// There is no Cargo feature for chain (`CD-20`): the emergency switch is the `ChainSupport`
     /// table, and a key that disappeared with a build flag would be a second, undocumented switch.
     Chain,
+    /// The `Shift+M` key: arm (or disarm) the **mega-chain management mode** on the AUX channel
+    /// under the cursor (`ADR-0243`).
+    ///
+    /// A local action, because arming changes nothing: it records the channel the next `shift+<n>`
+    /// will enter through and paints the footer's chip yellow. The **gesture** is the number, and it
+    /// is routed in `perform_action` because it calls the backend.
+    ///
+    /// The key is `shift+m` rather than a mode of `m`: `m` opens the connection window, and the two
+    /// are different subjects — one shows what is running, the other changes what will run. The
+    /// Russian layout's `Ь` is the same physical key and reaches it through `normalize_russian_layout`.
+    MegaChainControl,
     /// The `w` key: show or hide the `WARP` group (`ADR-0104`, `ADR-0112`).
     ///
     /// It used to be `WarpToggle` — the emergency channel's on/off — and the meaning moved rather than
@@ -437,6 +448,18 @@ pub const BINDINGS: &[Binding] = &[
         "shift+c",
         "chain",
         Action::Chain,
+        HotkeyContext::Runtime,
+        true
+    ),
+    // `shift+m` arms the third-level management mode on the AUX channel under the cursor
+    // (`ADR-0243`). A footer row because the mode is the only route to the third level: a user who
+    // never sees the key would have no reason to suspect a chain can be two hops deep. The label is
+    // short — the footer's own chip spells the armed state out at length — and `M` is the uppercase
+    // form beside `m pipes`, which is the shape `shift+c`/`c`-family keys already have.
+    bind!(
+        "shift+m",
+        "mega chain",
+        Action::MegaChainControl,
         HotkeyContext::Runtime,
         true
     ),

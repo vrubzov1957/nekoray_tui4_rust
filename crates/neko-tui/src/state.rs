@@ -555,6 +555,24 @@ impl WarpBusy {
     }
 }
 
+/// The **mega-chain management mode** (`ADR-0243`, the maintainer's `shift+m`).
+///
+/// One field, holding the AUX channel the mode was armed on. Nothing else is needed: the exit node
+/// is the row under the cursor when a number is pressed, and the third-level port is the number
+/// (`mega_port(base, n)`). Both are decided by the gesture, so a stored copy would be a second
+/// answer that could disagree with the plan.
+///
+/// # Why the *port* and not the server
+///
+/// The parent is a **channel**, not a node (`ADR-0237`): replacing the AUX with another server keeps
+/// the chain, and the mode stays armed on the same channel. A `ServerId` would go stale the moment
+/// the user swapped the node, which is exactly the gesture the mode exists to survive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MegaControl {
+    /// The public SOCKS port of the AUX channel the mode was armed on, e.g. `2082`.
+    pub parent_port: u16,
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalState {
     /// The `?` screen: every binding this build has, grouped by context.
@@ -950,6 +968,30 @@ pub enum ModalState {
     /// confirm time, so a modal left open while the plan moved cannot release a stale command
     /// (`§5.4`: the modal remembers the intent, not the command).
     ChainIntercept(ChainIntercept),
+    /// `shift+m` was pressed while chain mode is off (`ADR-0243`).
+    ///
+    /// A warning and not a notice: the key the user needs is `shift+c`, and a one-second footer line
+    /// is not where a three-key prerequisite belongs. The body names it, and there is nothing to
+    /// confirm — `Enter` and `Esc` both close it.
+    MegaNeedsChain {
+        title: String,
+        body: String,
+        hint: String,
+    },
+    /// One third-level gesture waiting for a confirmation (`ADR-0243`).
+    ///
+    /// Raised when the number's port is occupied (move + rebuild) or when the gesture would replace
+    /// another chain. The three facts are all `toggle_mega` needs, so `Enter` re-issues the gesture
+    /// exactly as the number described it; the flag that is **not** stored is the intent — the daemon
+    /// re-derives add/remove/move/replace from the plan at call time (`mega_key_intent`).
+    MegaConfirm {
+        server_id: ServerId,
+        parent_port: u16,
+        target_port: u16,
+        title: String,
+        body: String,
+        hint: String,
+    },
     QuitRuntime,
     /// The snapshot layer's four modals (snapshot handbook §13.5).
     ///
@@ -1189,6 +1231,17 @@ pub struct UiState {
     /// every warning after the first. Not persisted, like every other field here: `R1` keeps chain out
     /// of storage, and a restart re-asks a question the user answered in a different session.
     pub chain_quic_warned: HashSet<ServerId>,
+    /// The AUX channel the mega-chain management mode is armed on (`ADR-0243`), or `None`.
+    ///
+    /// TUI-local and never persisted: the mode is a **gesture**, not a runtime state — nothing changes
+    /// until a number is pressed, and a restart re-asks a question the user answered in a session they
+    /// have left. Cleared by `Esc`, by a second `shift+m`, by any number (the gesture is one press),
+    /// by any modal, and by [`Self::reconcile_mega_control`] when the channel it named is gone.
+    ///
+    /// While it is set the footer's chain chip turns yellow and names the channel, which is the whole
+    /// of the visible difference: `ADR-0037` forbids a state shown only as a colour, so the chip's
+    /// text carries the state too.
+    pub mega_control: Option<MegaControl>,
     pub sort: ServerSort,
     /// The order the group list is shown in. A view order — see [`GroupSort`].
     pub group_sort: GroupSort,
@@ -1521,6 +1574,7 @@ impl UiState {
             // a restart, which is the reported defect; a machine that has none has no row to hide.
             warp_hidden: false,
             chain_quic_warned: HashSet::new(),
+            mega_control: None,
             sort: ServerSort::Original,
             group_sort: GroupSort::Original,
             selected_id: b.status.selected_primary_server_id,
@@ -2222,15 +2276,61 @@ impl UiState {
     pub fn effective_connection(&self, server_id: ServerId) -> Option<&AppliedConnection> {
         self.runtime.applied.connections.iter().find(|connection| {
             connection.server_id == server_id
-                && runtime_slot_ready(
-                    &self.runtime,
-                    if connection.primary {
-                        RuntimeSlot::Primary
-                    } else {
-                        RuntimeSlot::Aux
-                    },
-                )
+                && runtime_slot_ready(&self.runtime, self.connection_slot(connection))
         })
+    }
+
+    /// The third-level plane a connection belongs to, for readiness (`ADR-0243`).
+    ///
+    /// `AppliedConnection` carries no role beyond `primary`, and a third-level member is not an AUX
+    /// channel: it has its own process and its own slot (`ADR-0240`). Reading the AUX slot for it
+    /// would paint a row connected while its own process is dead — and a row blank while the AUX it
+    /// enters through is up but the child is not. The **plan** is where the role lives
+    /// (`RuntimeConnection::parent_port`), so it is the fact this reads.
+    fn connection_slot(&self, connection: &AppliedConnection) -> RuntimeSlot {
+        if connection.primary {
+            RuntimeSlot::Primary
+        } else if self.mega_parent_port(connection.server_id).is_some() {
+            RuntimeSlot::Mega
+        } else {
+            RuntimeSlot::Aux
+        }
+    }
+
+    /// The AUX channel a server enters through when it is a **third-level** member (`ADR-0243`).
+    ///
+    /// Read from the **plan**, because that is where the role lives: an applied connection carries
+    /// only `primary`, so a third-level row and an AUX row are indistinguishable in the snapshot. A
+    /// `None` means "an ordinary connection" — Primary or second-level AUX — and is the answer for
+    /// every row before the third level existed.
+    #[must_use]
+    pub fn mega_parent_port(&self, server_id: ServerId) -> Option<u16> {
+        self.runtime
+            .desired
+            .as_ref()?
+            .connections
+            .iter()
+            .find(|connection| connection.server_id == server_id)?
+            .parent_port
+    }
+
+    /// The public SOCKS port `server_id` holds as a **channel**, or `None`.
+    ///
+    /// "Channel" is deliberately wider than "AUX": a third-level exit is a listener too, and
+    /// `shift+t` / `shift+o` on such a row must work exactly as they do one level up (`ADR-0243`).
+    /// The role the row holds is the caller's business — [`Self::mega_parent_port`] answers it.
+    ///
+    /// Read from the **applied** snapshot, and that is the point: "this server has a channel" is a
+    /// fact about a bound listener, not about an intent. A server whose enable is still in flight has
+    /// no port yet, and the honest answer for it is the same one a server with no channel gets.
+    #[must_use]
+    pub fn aux_channel_port(&self, server_id: ServerId) -> Option<u16> {
+        self.runtime
+            .applied
+            .connections
+            .iter()
+            .find(|connection| !connection.primary && connection.server_id == server_id)
+            .map(|connection| connection.socks_addr.port())
     }
 
     #[must_use]
@@ -2240,14 +2340,7 @@ impl UiState {
             .connections
             .iter()
             .filter(|connection| {
-                runtime_slot_ready(
-                    &self.runtime,
-                    if connection.primary {
-                        RuntimeSlot::Primary
-                    } else {
-                        RuntimeSlot::Aux
-                    },
-                )
+                runtime_slot_ready(&self.runtime, self.connection_slot(connection))
             })
             .count()
     }
@@ -2266,16 +2359,44 @@ impl UiState {
             .iter()
             .filter(|connection| {
                 connection.share_lan
-                    && runtime_slot_ready(
-                        &self.runtime,
-                        if connection.primary {
-                            RuntimeSlot::Primary
-                        } else {
-                            RuntimeSlot::Aux
-                        },
-                    )
+                    && runtime_slot_ready(&self.runtime, self.connection_slot(connection))
             })
             .count()
+    }
+
+    /// The AUX channel the mega-chain mode is armed on, if the channel is still there (`ADR-0243`).
+    ///
+    /// `None` is the answer for three different reasons that all mean the same thing to the screen:
+    /// the mode is off, the chain intent is gone, or that channel is no longer in the plan. Reading
+    /// the plan rather than a stored flag is what makes replacing the AUX node keep the mode and
+    /// disconnecting it drop the mode, with no second bookkeeping value to keep in step.
+    #[must_use]
+    pub fn mega_control_parent_port(&self) -> Option<u16> {
+        let control = self.mega_control?;
+        if !self.runtime.chain.applied {
+            return None;
+        }
+        let plan = self.runtime.desired.as_ref()?;
+        plan.aux()
+            .any(|connection| connection.socks_port == Some(control.parent_port))
+            .then_some(control.parent_port)
+    }
+
+    /// Leave the mode when the channel it named is gone, and say why.
+    ///
+    /// Called once per tick from the main loop, the way [`Self::reconcile_zapret_view`] is: a chain
+    /// turned off, a parent disconnected, or a restore that replaced the plan all arrive through the
+    /// runtime snapshot, and this is the one place every source converges. Returns whether something
+    /// changed, which is what asks for a repaint.
+    pub fn reconcile_mega_control(&mut self) -> bool {
+        if self.mega_control.is_some() && self.mega_control_parent_port().is_none() {
+            self.mega_control = None;
+            self.set_notice(
+                "mega-chain management off · its AUX channel is no longer connected".to_owned(),
+            );
+            return true;
+        }
+        false
     }
 
     /// How many zapret exits are serving as SOCKS channels right now.
@@ -6100,5 +6221,31 @@ mod warp_colo_tests {
                 .collect::<Vec<_>>(),
             ["1.1.1.1", "4.4.4.4", "2.2.2.2", "3.3.3.3"]
         );
+    }
+}
+
+/// The third-level row's channel port (`ADR-0243`).
+///
+/// `shift+t` and `shift+o` take a **port** and hand it to the TUN and the system proxy, which do not
+/// care which level owns it. The property worth pinning is that a third-level listener is not
+/// filtered out of that lookup: excluding it would make the two keys silently do nothing on exactly
+/// the row a user just created.
+#[cfg(test)]
+mod mega_channel_tests {
+    use super::*;
+    use crate::state::test_state;
+
+    #[test]
+    fn a_third_level_row_offers_its_port_to_tun_and_system_proxy() {
+        let mut state = test_state();
+        let exit = ServerId::new();
+        state.runtime.applied.connections = vec![AppliedConnection {
+            server_id: exit,
+            socks_addr: "127.0.0.1:3081".parse().expect("a loopback address"),
+            primary: false,
+            share_lan: false,
+        }];
+        assert_eq!(state.aux_channel_port(exit), Some(3081));
+        assert_eq!(state.aux_channel_port(ServerId::new()), None);
     }
 }

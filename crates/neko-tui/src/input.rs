@@ -141,6 +141,10 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // form, like `shift+h`, and the Russian layout's `'С'` reaches it through
         // `normalize_russian_layout` (`CD-17` names that explicitly).
         KeyCode::Char('C') => Some(Action::Chain),
+        // `shift+m` arms the third-level management mode (`ADR-0243`). Uppercase because plain `m`
+        // opens the connection window, and the two are different subjects. The Russian layout's `Ь`
+        // reaches this arm through `normalize_russian_layout`.
+        KeyCode::Char('M') => Some(Action::MegaChainControl),
         // `w` shows or hides the WARP group beside `z`/`Z`, the other subsystem controls. The Russian
         // layout's `ц` reaches it through `normalize_russian_layout`; uppercase `W` has no WARP UI.
         //
@@ -704,5 +708,19 @@ mod tests {
             .expect("Action::Chain is not in the binding registry");
         assert_eq!(binding.key, "shift+c");
         assert!(binding.footer, "the chain key is hidden from the footer");
+    }
+}
+
+#[cfg(test)]
+mod mega_key_tests {
+    use super::*;
+
+    /// `shift+m` arms the mode, and the Russian layout's `Ь` is the same physical key (`ADR-0243`).
+    #[test]
+    fn shift_m_arms_the_mega_chain_mode() {
+        let key = KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(key, false), Some(Action::MegaChainControl));
+        let key = KeyEvent::new(KeyCode::Char('Ь'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(key, false), Some(Action::MegaChainControl));
     }
 }

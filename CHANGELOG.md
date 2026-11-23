@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased — iteration 92
+
+### The mega-chain mode reaches the screen
+
+`Primary → AUX → AUXM` can now be built from the interface, seen and left without a manual.
+
+- **`shift+m` arms a management mode on the AUX channel under the cursor.** The footer's chain chip
+  turns yellow and reads `MEGA-CHAIN MANAGEMENT MODE FOR :2082 (Esc to exit)`; nothing else changes
+  until a number is pressed. Without chain mode the key raises a warning that names `shift+c`, and a
+  plan that is not applied says so instead of pretending there is an entry to dial.
+- **`shift+<n>` inside the mode** attaches, removes, moves or rebuilds a third-level exit through
+  that channel, then **leaves the mode** with a flash naming `shift+m`. An occupied port asks first:
+  one confirmation covers the move and the rebuild, and it names the chain it replaces.
+- **`+` on a third-level row still refuses** rather than dismantling the chain (`ServerHoldsMegaRole`,
+  iteration 91). `Esc` leaves the mode; so does any window, or the channel disappearing.
+- **The footer counts both levels.** `CHAIN ACTIVE (N+M)`: `M` is the applied third-level chains, and
+  a chain with none keeps the old `(N)`.
+- **The `m` window** lists third-level exits as `MEGA … · via 2082` rows and draws five nodes
+  (`You → primary → AUX → AUXM → destination`), with a note naming which node the destination sees.
+- **The table marks a third-level row `^`** (`*` Primary, `-` AUX, `=` LAN).
+- **Replacing an AUX that carries chains warns** with the count before the act: the channel keeps its
+  port, so the children survive and are rebuilt against the incoming node (`ADR-0243`).
+
 ## Unreleased — iteration 91
 
 ### The third level gets a gesture and a snapshot

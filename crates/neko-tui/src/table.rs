@@ -40,15 +40,13 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         // A persisted/applied plan is not proof of a live connection. Mark a row connected only
         // when the matching runtime plane is also observed ready.
         let applied = state.effective_connection(s.id);
-        let marker = if applied.is_some_and(|c| c.share_lan) {
-            "="
-        } else if applied.is_some_and(|c| c.primary) {
-            "*"
-        } else if applied.is_some() {
-            "-"
-        } else {
-            " "
-        };
+        // The role marks, and the third level gets its own (`ADR-0243`): `*` Primary, `-` AUX,
+        // `^` a third-level exit. The role is read from the **plan**, because an applied connection
+        // carries only `primary` — a child and an AUX channel are indistinguishable in the snapshot.
+        // A row whose chain did not start has no `applied` connection and therefore no mark, which is
+        // the same answer an unconnected row gets: the table marks listeners, not intentions.
+        let mega = state.mega_parent_port(s.id).is_some();
+        let marker = connection_marker(applied, mega);
         let cursor_mark = if cursor { ">" } else { " " };
         let selected_mark = if selected { "+" } else { " " };
         let proto_style = match s.protocol {
@@ -564,6 +562,22 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
 /// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and a
 /// bare mark on an otherwise blank cell would claim a measurement that never happened — the
 /// "interface showing a state the runtime is not in" failure the whole chain track is about.
+/// The role mark in the table's third column (`ADR-0243`).
+///
+/// `*` Primary, `-` AUX, `^` a third-level exit, `=` a LAN-shared channel, and a blank for a row that
+/// is not serving. A **pure** function so the mark can be asserted without building a whole table:
+/// the four roles are one decision, and the third level is the one that had to be added without
+/// changing what the other three mean.
+fn connection_marker(applied: Option<&neko_domain::AppliedConnection>, mega: bool) -> &'static str {
+    match applied {
+        Some(connection) if connection.share_lan => "=",
+        Some(connection) if connection.primary => "*",
+        Some(_) if mega => "^",
+        Some(_) => "-",
+        None => " ",
+    }
+}
+
 fn chain_marker(server: &neko_domain::ServerSummary, result: String) -> String {
     if server.measured_via_chain && !result.is_empty() {
         format!("{result} ⇉")
@@ -1542,5 +1556,37 @@ mod zapret_table_tests {
             group_badge(&[String::new()], &[String::new(), "YouTube".to_owned()]),
             "y"
         );
+    }
+}
+
+/// The table's role marks (`ADR-0243`).
+///
+/// Four states and one blank, and the property worth pinning is that adding the third level did not
+/// change what the other three mean: a LAN channel is still `=`, and it wins over the role because it
+/// is the more specific claim a row can make.
+#[cfg(test)]
+mod role_mark_tests {
+    use super::connection_marker;
+    use neko_domain::AppliedConnection;
+
+    fn connection(primary: bool, share_lan: bool) -> AppliedConnection {
+        AppliedConnection {
+            server_id: neko_domain::ServerId::new(),
+            socks_addr: "127.0.0.1:2081".parse().expect("a loopback address"),
+            primary,
+            share_lan,
+        }
+    }
+
+    #[test]
+    fn each_role_has_its_own_mark_and_the_third_level_is_a_caret() {
+        assert_eq!(connection_marker(None, false), " ");
+        let primary = connection(true, false);
+        assert_eq!(connection_marker(Some(&primary), false), "*");
+        let aux = connection(false, false);
+        assert_eq!(connection_marker(Some(&aux), false), "-");
+        assert_eq!(connection_marker(Some(&aux), true), "^");
+        let lan = connection(false, true);
+        assert_eq!(connection_marker(Some(&lan), true), "=");
     }
 }

@@ -121,8 +121,9 @@ pub enum ChainFooter {
     Pending,
     /// Applied, with no AUX member: `chain-in` is up and nothing is going through it.
     Ready,
-    /// Applied with `chains` AUX members: one route per member is carrying traffic.
-    Active { chains: usize },
+    /// Applied with `chains` AUX members: one route per member is carrying traffic. `mega` is how
+    /// many of those routes are two hops deep (`Primary → AUX → AUXM`, `ADR-0243`).
+    Active { chains: usize, mega: usize },
 }
 
 impl ChainFooter {
@@ -140,11 +141,12 @@ impl ChainFooter {
         if !chain.applied {
             return Self::Pending;
         }
-        if chain.members.is_empty() {
+        if chain.members.is_empty() && chain.mega.is_empty() {
             Self::Ready
         } else {
             Self::Active {
                 chains: chain.members.len(),
+                mega: chain.mega.len(),
             }
         }
     }
@@ -163,7 +165,15 @@ impl ChainFooter {
             Self::Off => None,
             Self::Pending => Some("CHAIN PENDING".to_owned()),
             Self::Ready => Some("CHAIN READY".to_owned()),
-            Self::Active { chains } => Some(format!("CHAIN ACTIVE ({chains})")),
+            Self::Active { chains, mega } => Some(if *mega == 0 {
+                format!("CHAIN ACTIVE ({chains})")
+            } else {
+                // `ADR-0243`: the count in front of the plus is the second level, the one behind it is
+                // the third. `CHAIN ACTIVE (2+1)` reads as "two AUX channels, one of them with a
+                // third-level exit", which is the one number the label can carry that the footer has
+                // no room to explain.
+                format!("CHAIN ACTIVE ({chains}+{mega})")
+            }),
         }
     }
 
@@ -225,6 +235,16 @@ pub const fn chain_control(chain: &ChainSnapshot) -> ChainControl {
     }
 }
 
+/// The footer chip while the mega-chain management mode is armed (`ADR-0243`).
+///
+/// One function so the footer, the help screen and the tests read the same sentence. The text names
+/// the **channel** rather than a server: the mode follows the port (`ADR-0237`), and the row can be
+/// replaced without leaving the mode.
+#[must_use]
+pub fn mega_badge_text(parent_port: u16) -> String {
+    format!("MEGA-CHAIN MANAGEMENT MODE FOR :{parent_port} (Esc to exit)")
+}
+
 /// The chain map the `m` window draws (handbook §7.4).
 ///
 /// `None` when intent is off: there is no chain to draw a map of, and an empty box would be this
@@ -284,11 +304,38 @@ impl ChainMap {
                 // where the traffic begins, which is the one thing a chain's map must not imply.
                 format!("You → {primary} → {hop} → destination")
             })
+            .chain(chain.mega.iter().map(|child| {
+                // A third-level chain is the same path with one more hop (`ADR-0243`). The map is
+                // drawn from the applied snapshot, so these are chains that started; a child that
+                // failed is not in this list, and a route that did not come up must not be drawn as
+                // though it had.
+                let parent = endpoints(child.parent).map_or_else(
+                    || "unknown".to_owned(),
+                    |(host, port)| format!("{host}:{port}"),
+                );
+                let exit = endpoints(child.server).map_or_else(
+                    || "unknown".to_owned(),
+                    |(host, port)| format!("{host}:{port}"),
+                );
+                format!("You → {primary} → {parent} → {exit} → destination")
+            }))
             .collect();
         Some(Self {
             headline: "Chain: active".to_owned(),
             routes,
-            note: Some("The remote server sees the primary's IP, not yours.".to_owned()),
+            note: Some(
+                if chain.mega.is_empty() {
+                    "The remote server sees the primary's IP, not yours."
+                } else {
+                    // One extra sentence only while there is a third level, because it is the only
+                    // state in which the last hop is not the AUX channel: the destination sees the
+                    // **exit** node's address, and a user reading five nodes deserves to know which
+                    // of them the far side can name.
+                    "The destination sees the third-level exit's IP; the primary still sees your \
+                     traffic as its own."
+                }
+                .to_owned(),
+            ),
         })
     }
 
@@ -465,6 +512,19 @@ pub enum ChainIntercept {
         /// The pinned AUX slot, when the key named one.
         port: Option<u16>,
     },
+    /// `shift+<n>` on a row while the AUX channel it will take carries third-level chains
+    /// (`ADR-0243`). Replacing the node keeps the chains — they enter by **port** — so the modal is
+    /// not a refusal but a statement of what will be rebuilt.
+    AuxRebuilds {
+        /// The row that would take the channel.
+        id: ServerId,
+        /// The channel's public SOCKS port.
+        port: u16,
+        /// The row's own name, spelled for the screen.
+        name: String,
+        /// How many third-level chains enter through the channel.
+        children: usize,
+    },
 }
 
 impl ChainIntercept {
@@ -485,6 +545,7 @@ impl ChainIntercept {
             Self::DisconnectPrimary { .. } => " Disconnect the primary? ",
             Self::AuxIsPrimary { .. } => " This server is the primary ",
             Self::QuicInChain { .. } => " QUIC through a chain ",
+            Self::AuxRebuilds { .. } => " Replace this AUX channel? ",
         }
     }
 
@@ -547,6 +608,23 @@ impl ChainIntercept {
                                          tunnel — especially when the primary is QUIC as well.\n\nThe \
                                          connection may drop or be slow.\n\nConnect it anyway?"
                 .to_owned(),
+            Self::AuxRebuilds {
+                name,
+                port,
+                children,
+                ..
+            } => {
+                let chains = if *children == 1 {
+                    "The third-level chain that enters".to_owned()
+                } else {
+                    format!("The {children} third-level chains that enter")
+                };
+                format!(
+                    "Put \"{name}\" on the AUX channel 127.0.0.1:{port}?\n\n{chains} through this \
+                     channel are rebuilt through the new node, and their exits are dialled again. An \
+                     exit that cannot sit behind it is refused and stays down."
+                )
+            }
         }
     }
 
@@ -566,6 +644,7 @@ impl ChainIntercept {
                 and_delete: true, ..
             } => Some("delete"),
             Self::DisconnectPrimary { .. } => Some("disconnect"),
+            Self::AuxRebuilds { .. } => Some("replace"),
             Self::AuxNeedsPrimary | Self::Unsupported { .. } | Self::AuxIsPrimary { .. } => None,
         }
     }
@@ -584,8 +663,8 @@ impl ChainIntercept {
 mod tests {
     use super::*;
     use neko_domain::{
-        ChainMember, ChainSession, DesiredRuntime, GroupId, ProfileId, RuntimeConnection,
-        SecretString,
+        ChainMegaMember, ChainMember, ChainSession, DesiredRuntime, GroupId, ProfileId,
+        RuntimeConnection, SecretString,
     };
 
     /// An endpoint lookup over a fixed table, keyed by server id. Owns its strings, so the returned
@@ -732,7 +811,7 @@ mod tests {
             applied(primary, vec![ServerId::new()]),
             Some(plan(Some(primary))),
         ));
-        assert_eq!(one, ChainFooter::Active { chains: 1 });
+        assert_eq!(one, ChainFooter::Active { chains: 1, mega: 0 });
         assert_eq!(one.text().as_deref(), Some("CHAIN ACTIVE (1)"));
         assert!(one.is_running());
 
@@ -741,6 +820,35 @@ mod tests {
             Some(plan(Some(primary))),
         ));
         assert_eq!(two.text().as_deref(), Some("CHAIN ACTIVE (2)"));
+    }
+
+    /// A third-level chain is counted after the plus (`ADR-0243`): the first number is the AUX
+    /// channels, the second the exits that hang off them.
+    #[test]
+    fn a_third_level_is_counted_after_the_plus() {
+        let primary = ServerId::new();
+        let parent = ServerId::new();
+        let exit = ServerId::new();
+        let mut chain = applied(primary, vec![parent]);
+        chain.mega = vec![ChainMegaMember {
+            parent,
+            parent_port: 2081,
+            server: exit,
+            port: 3081,
+        }];
+        let state = ChainFooter::of(&snapshot(chain, None));
+        assert_eq!(state, ChainFooter::Active { chains: 1, mega: 1 });
+        assert_eq!(state.text().as_deref(), Some("CHAIN ACTIVE (1+1)"));
+    }
+
+    /// The armed-mode chip names the **channel** and the way out, in one sentence the footer can
+    /// paint without a second line (`ADR-0243`).
+    #[test]
+    fn the_mega_badge_names_the_channel_and_the_way_out() {
+        assert_eq!(
+            mega_badge_text(2082),
+            "MEGA-CHAIN MANAGEMENT MODE FOR :2082 (Esc to exit)"
+        );
     }
 
     /// The four labels are four different strings. A state the interface shows as a label has to be
@@ -847,6 +955,45 @@ mod tests {
             Some("The remote server sees the primary's IP, not yours.")
         );
         assert_eq!(map.lines().len(), 4, "{:?}", map.lines());
+    }
+
+    /// A third-level chain is the same path with one more hop (`ADR-0243`), and the note says which
+    /// node the destination can name — the exit, not the AUX.
+    #[test]
+    fn a_third_level_route_has_five_nodes() {
+        let primary = ServerId::new();
+        let parent = ServerId::new();
+        let exit = ServerId::new();
+        let mut chain = applied(primary, vec![parent]);
+        chain.mega = vec![ChainMegaMember {
+            parent,
+            parent_port: 2081,
+            server: exit,
+            port: 3081,
+        }];
+        let map = ChainMap::of(
+            &snapshot(chain, Some(plan(Some(primary)))),
+            &endpoints(&[
+                (primary, "203.0.113.10", 443),
+                (parent, "198.51.100.7", 8443),
+                (exit, "192.0.2.44", 443),
+            ]),
+        )
+        .expect("an applied chain is a map");
+        assert_eq!(
+            map.routes,
+            vec![
+                "You → 203.0.113.10:443 → 198.51.100.7:8443 → destination",
+                "You → 203.0.113.10:443 → 198.51.100.7:8443 → 192.0.2.44:443 → destination"
+            ]
+        );
+        assert!(
+            map.note
+                .as_deref()
+                .is_some_and(|note| note.contains("third-level exit's IP")),
+            "{:?}",
+            map.note
+        );
     }
 
     /// A hop the catalogue does not hold prints `unknown` and is **not** dropped: a route with a hole
@@ -977,7 +1124,7 @@ mod tests {
         let states = [
             ChainFooter::Pending,
             ChainFooter::Ready,
-            ChainFooter::Active { chains: 2 },
+            ChainFooter::Active { chains: 2, mega: 0 },
         ];
         for state in states {
             let text = state.text().expect("a state names itself");

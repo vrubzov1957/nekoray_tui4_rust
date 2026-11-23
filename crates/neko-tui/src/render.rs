@@ -1234,16 +1234,49 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     // be two ways of saying "this is a badge". The padding spaces are part of the string rather than
     // part of the span's style because the width is computed from the string, and a chip whose measured
     // width disagreed with its painted width is how a footer loses its right edge.
-    let chain_line = chain.text().map(|text| format!(" {text} "));
+    // The armed mega-chain mode replaces the chain chip (`ADR-0243`), and it is **yellow** — the one
+    // place in this footer where a colour is not the chain's blue. The maintainer asked for exactly
+    // that: the mode is a *state over* the chain, and a chip that kept the chain's colour would read
+    // as one more chain label rather than as "the next digit attaches a third level".
+    //
+    // It outranks the version, which is the opposite of the chain chip's rule (`§7.3`): the versions
+    // are what a bug report needs, but they are also static for the session, while an armed mode is
+    // one keystroke away from changing the plan. A footer that hid the mode to keep the version
+    // visible would hide the explanation of the very key the user is about to press.
+    let armed = state
+        .mega_control_parent_port()
+        .map(|port| format!(" {} ", crate::chain_view::mega_badge_text(port)));
+    let armed_width = armed
+        .as_deref()
+        .map_or(0, unicode_width::UnicodeWidthStr::width);
+    let armed = armed.filter(|_| armed_width <= budget);
+    let chain_line = if armed.is_some() {
+        None
+    } else {
+        chain.text().map(|text| format!(" {text} "))
+    };
     let chain_width = chain_line
         .as_deref()
         .map_or(0, unicode_width::UnicodeWidthStr::width);
-    let fits_both = version_width.saturating_add(chain_width) <= budget;
-    let chain_line = if fits_both { chain_line } else { None };
-    let right_width = if fits_both {
-        version_width.saturating_add(chain_width)
+    let (right_width, show_version) = if let Some(_badge) = &armed {
+        (
+            armed_width.saturating_add(if armed_width.saturating_add(version_width) <= budget {
+                version_width
+            } else {
+                0
+            }),
+            armed_width.saturating_add(version_width) <= budget,
+        )
     } else {
-        version_width
+        let fits_both = version_width.saturating_add(chain_width) <= budget;
+        (
+            if fits_both {
+                version_width.saturating_add(chain_width)
+            } else {
+                version_width
+            },
+            true,
+        )
     };
     let left_budget = budget.saturating_sub(right_width.saturating_add(1));
     for binding in bindings().filter(|b| b.footer) {
@@ -1263,7 +1296,15 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             " ".repeat(budget.saturating_sub(used.saturating_add(right_width))),
             Style::default().bg(surface),
         ));
-        if let Some(text) = chain_line {
+        if let Some(text) = armed {
+            spans.push(Span::styled(
+                text,
+                Style::default()
+                    .bg(theme::YELLOW)
+                    .fg(theme::BASE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if let Some(text) = chain_line {
             spans.push(Span::styled(
                 text,
                 Style::default()
@@ -1272,10 +1313,12 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        spans.push(Span::styled(
-            version,
-            Style::default().bg(surface).fg(theme::MUTED),
-        ));
+        if show_version {
+            spans.push(Span::styled(
+                version,
+                Style::default().bg(surface).fg(theme::MUTED),
+            ));
+        }
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(surface)),
@@ -2392,22 +2435,128 @@ mod chain_footer_render_tests {
     /// a chip of their own, so a `(0, 0)` check would be asserting the first hint rather than the
     /// property under test — which is exactly what the first draft of this test got wrong.
     fn footer_line(state: &UiState) -> (String, Vec<Color>, Vec<Color>) {
-        let area = Rect::new(0, 0, WIDTH, 1);
-        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 1)).expect("a test terminal");
+        footer_line_at(state, WIDTH)
+    }
+
+    fn footer_line_at(state: &UiState, width: u16) -> (String, Vec<Color>, Vec<Color>) {
+        let area = Rect::new(0, 0, width, 1);
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).expect("a test terminal");
         terminal
             .draw(|frame| render_footer(frame, state, area))
             .expect("draw the footer");
         let buffer = terminal.backend().buffer();
-        let line: String = (0..WIDTH)
+        let line: String = (0..width)
             .filter_map(|x| buffer.cell((x, 0)).map(|cell| cell.symbol().to_owned()))
             .collect();
-        let backgrounds = (0..WIDTH)
+        let backgrounds = (0..width)
             .filter_map(|x| buffer.cell((x, 0)).map(|cell| cell.bg))
             .collect();
-        let foregrounds = (0..WIDTH)
+        let foregrounds = (0..width)
             .filter_map(|x| buffer.cell((x, 0)).map(|cell| cell.fg))
             .collect();
         (line, backgrounds, foregrounds)
+    }
+
+    /// An applied chain with one AUX channel on `2082`, and the mode armed on it (`ADR-0243`).
+    fn armed_state() -> UiState {
+        use crate::state::MegaControl;
+        use neko_domain::{
+            ChainSession, ChainSnapshot, DesiredRuntime, ProfileId, RuntimeConnection,
+            SecretString, ServerId,
+        };
+
+        let mut state = test_state();
+        state.base_port = 2080;
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        state.runtime.chain = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: Vec::new(),
+            mega: Vec::new(),
+        };
+        state.runtime.desired = Some(DesiredRuntime {
+            generation: 2,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![RuntimeConnection {
+                group_id: neko_domain::GroupId::new(),
+                server_id: aux,
+                profile_id: ProfileId::new(),
+                socks_port: Some(2082),
+                primary: false,
+                share_lan: false,
+                parent_port: None,
+            }],
+            chain: Some(ChainSession {
+                port: 20_417,
+                password: SecretString::new("session-secret"),
+                generation: 2,
+            }),
+        });
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        state
+    }
+
+    /// The armed mode is a **yellow** chip naming the channel and the way out, and the ordinary chain
+    /// chip is gone while it is up (`ADR-0243`).
+    #[test]
+    fn the_armed_mode_paints_one_yellow_chip_naming_its_channel() {
+        let (line, backgrounds, _) = footer_line(&armed_state());
+        assert!(
+            line.contains("MEGA-CHAIN MANAGEMENT MODE FOR :2082 (Esc to exit)"),
+            "{line}"
+        );
+        assert!(
+            backgrounds.contains(&theme::YELLOW),
+            "the mode is the one yellow chip: {backgrounds:?}"
+        );
+        assert!(
+            !line.contains("CHAIN PENDING") && !line.contains("CHAIN ACTIVE"),
+            "the ordinary chain chip yields to the mode: {line}"
+        );
+    }
+
+    /// The mode outranks the version: when both cannot fit, the versions go and the mode stays,
+    /// because it explains the key the user is about to press (`ADR-0243`).
+    #[test]
+    fn the_mode_takes_the_footer_over_the_version() {
+        let state = armed_state();
+        let (line, _, _) = footer_line_at(&state, 70);
+        assert!(line.contains("MEGA-CHAIN"), "{line}");
+        assert!(
+            !line.contains("sing-box"),
+            "the version yields to the mode: {line}"
+        );
+    }
+
+    /// The count names both levels (`ADR-0243`): the applied third-level chains behind the plus.
+    #[test]
+    fn the_footer_counts_the_third_level_after_the_plus() {
+        use neko_domain::{ChainMegaMember, ChainMember};
+        let mut state = test_state();
+        let primary = neko_domain::ServerId::new();
+        let aux = neko_domain::ServerId::new();
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: vec![ChainMember {
+                server: aux,
+                port: 2082,
+            }],
+            mega: vec![ChainMegaMember {
+                parent: aux,
+                parent_port: 2082,
+                server: neko_domain::ServerId::new(),
+                port: 3082,
+            }],
+        };
+        let (line, ..) = footer_line(&state);
+        assert!(line.contains("CHAIN ACTIVE (1+1)"), "{line}");
     }
 
     /// Intent off is the ordinary footer: the ordinary surface, no chain line, and **no blue block** —

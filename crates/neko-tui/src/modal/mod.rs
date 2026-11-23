@@ -359,7 +359,11 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         | ModalState::TunAuxNeedsAux { .. }
         | ModalState::TunAuxZapret { .. }
         | ModalState::SystemProxyAuxConfirm { .. }
-        | ModalState::SystemProxyAuxNeedsAux { .. } => (74, 50),
+        | ModalState::SystemProxyAuxNeedsAux { .. }
+        // `shift+m`'s warning and its one confirmation (`ADR-0243`) are the same shape: a heading, a
+        // paragraph or two and one pinned key row.
+        | ModalState::MegaNeedsChain { .. }
+        | ModalState::MegaConfirm { .. } => (74, 50),
         // A preview is a report before it is an action: the rejected entry's reason is a sentence or
         // two, and a default-height box would cut the footer off the one screen that has to explain
         // why nothing will be imported.
@@ -1245,7 +1249,11 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         | ModalState::TunAuxNeedsAux { title, body, hint, .. }
         | ModalState::TunAuxZapret { title, body, hint, .. }
         | ModalState::SystemProxyAuxConfirm { title, body, hint, .. }
-        | ModalState::SystemProxyAuxNeedsAux { title, body, hint, .. } => {
+        | ModalState::SystemProxyAuxNeedsAux { title, body, hint, .. }
+        // The mega-chain mode's two prompts (`ADR-0243`): one warning and one confirmation, both
+        // with the verdict in the contour and the keys on a pinned line.
+        | ModalState::MegaNeedsChain { title, body, hint }
+        | ModalState::MegaConfirm { title, body, hint, .. } => {
             // One arm for the three, because they are one **shape** — and the shape is the one every
             // other modal in this file has: the verdict is the **border title** (`AUX TUN:
             // Confirmation`, like `Restore the snapshot?` and `Active connections / live flows`), the
@@ -1525,11 +1533,25 @@ fn connection_rows(state: &UiState, lan_ip: Option<Ipv4Addr>) -> String {
         .iter()
         .filter(|connection| state.effective_connection(connection.server_id).is_some())
         .map(|connection| {
-            let role = if connection.primary { "PRIMARY" } else { "AUX" };
+            // The third level gets its own label (`ADR-0243`): a user looking for the port a
+            // third-level exit answers on must be able to tell it from an AUX channel at a glance,
+            // and the two differ by exactly that — one enters *through* the other.
+            let parent_port = state.mega_parent_port(connection.server_id);
+            let role = if connection.primary {
+                "PRIMARY"
+            } else if parent_port.is_some() {
+                "MEGA"
+            } else {
+                "AUX"
+            };
             let endpoint = dialable(&connection.socks_addr, lan_ip);
             let designation = slot_designation(state, connection.server_id)
                 .map_or_else(String::new, |label| format!(" → {label}"));
             let shared = if connection.share_lan { " · LAN" } else { "" };
+            // Where a third-level chain enters: the AUX channel it hops through. The public port is
+            // what the user recognises from the chain map, and it is the identity the plan uses
+            // (`ADR-0237`).
+            let via = parent_port.map_or_else(String::new, |port| format!(" · via {port}"));
             // `TUN` marks the **channel**, not the port the kernel dials: for a Primary TUN that is
             // the bridge, which is an internal number the user never types. What the row has to
             // answer is "which of these exits is the machine's traffic leaving through".
@@ -1538,7 +1560,7 @@ fn connection_rows(state: &UiState, lan_ip: Option<Ipv4Addr>) -> String {
             } else {
                 ""
             };
-            format!("{role} {endpoint}{designation}{shared}{tun}")
+            format!("{role} {endpoint}{via}{designation}{shared}{tun}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1876,6 +1898,57 @@ mod tests {
             test_degree: None,
             colo: None,
         }
+    }
+
+    /// A third-level exit is a row of its own (`ADR-0243`): `MEGA`, its own local port — the one a
+    /// client dials — and the AUX channel it enters through. All three are asserted together, because
+    /// the row is what tells the user which of two indistinguishable listeners is the far end.
+    #[test]
+    fn a_third_level_row_names_its_own_port_and_the_channel_it_enters_through() {
+        use neko_domain::{
+            AppliedConnection, DesiredRuntime, ObservedSlot, ProfileId, RuntimeConnection,
+            RuntimeSlot, RuntimeStatus, ServerId,
+        };
+        let mut state = with_slots();
+        let parent = state.runtime.applied.connections[1].server_id;
+        let exit = ServerId::new();
+        state.runtime.applied.slots.mega = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: RuntimeSlot::Mega,
+            pid: Some(43),
+            ready: true,
+        });
+        state.runtime.applied.connections.push(AppliedConnection {
+            server_id: exit,
+            socks_addr: "127.0.0.1:3081".parse().expect("a literal address"),
+            primary: false,
+            share_lan: false,
+        });
+        state.runtime.desired = Some(DesiredRuntime {
+            generation: 2,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![RuntimeConnection {
+                group_id: neko_domain::GroupId::new(),
+                server_id: exit,
+                profile_id: ProfileId::new(),
+                socks_port: Some(3081),
+                primary: false,
+                share_lan: false,
+                parent_port: Some(2081),
+            }],
+            chain: None,
+        });
+
+        let rows = connection_rows(&state, None);
+        let mega = rows
+            .lines()
+            .find(|line| line.starts_with("MEGA"))
+            .expect("a MEGA row");
+        assert!(mega.contains("127.0.0.1:3081"), "{rows}");
+        assert!(mega.contains("· via 2081"), "{rows}");
     }
 
     /// A state with one primary and one LAN-shared AUX channel, both ready, and the catalog that

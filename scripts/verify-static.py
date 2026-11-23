@@ -3155,6 +3155,33 @@ def check_chain_invariants() -> None:
         "the layer schema is not 3 or it cannot carry `mega`",
     )
 
+    # `ADR-0243` (iteration 92): the management mode is one key, one piece of state and one sentence
+    # the footer paints. The three facts are asserted together because each alone is satisfiable by a
+    # stub — a key with no mode, a mode with no state, or a badge with no channel — and the mode is
+    # what makes the third level reachable from the product at all.
+    tui_action = (ROOT / "crates/neko-tui/src/action.rs").read_text(encoding="utf-8")
+    tui_input = (ROOT / "crates/neko-tui/src/input.rs").read_text(encoding="utf-8")
+    tui_state = (ROOT / "crates/neko-tui/src/state.rs").read_text(encoding="utf-8")
+    tui_chain = (ROOT / "crates/neko-tui/src/chain_view.rs").read_text(encoding="utf-8")
+    require(
+        "chain: the mega mode is one key over one channel and one badge (ADR-0243)",
+        "MegaChainControl," in tui_action
+        and '\n        "shift+m",' in tui_action
+        and "KeyCode::Char('M') => Some(Action::MegaChainControl)," in tui_input
+        and "pub mega_control: Option<MegaControl>," in tui_state
+        and "pub fn reconcile_mega_control(" in tui_state
+        and "pub fn mega_badge_text(parent_port: u16) -> String {" in tui_chain
+        and '"MEGA-CHAIN MANAGEMENT MODE FOR :{parent_port} (Esc to exit)"' in tui_chain,
+        "the key, its state, its reconcile or its badge text is missing",
+    )
+    require(
+        "chain: the footer counts the third level and the map draws it (ADR-0243)",
+        "Active { chains: usize, mega: usize }" in tui_chain
+        and 'format!("CHAIN ACTIVE ({chains}+{mega})")' in tui_chain
+        and "chain.mega.iter().map(|child| {" in tui_chain,
+        "the footer count or the five-node map is missing",
+    )
+
     policies = [
         p.relative_to(ROOT).as_posix()
         for p in sorted((ROOT / "crates").rglob("*.rs"))
