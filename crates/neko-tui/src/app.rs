@@ -7207,10 +7207,10 @@ fn apply_backend_event(
             // The mapping lives on `ServerSummary` (`neko_domain::ServerSummary::apply_patch`), not
             // here. It used to be written out in this arm and again in the daemon's active catalogue,
             // and the two disagreed: this copy applied every field except `measured_via_chain`, so a
-            // row measured through a chain showed no `[C]` mark until something re-installed the whole
-            // catalogue — which is what a group switch does. One applier, one answer. (A leading `↠`
-            // was tried in iteration 88 and reverted: the result cell already uses `↓`/`↑`, so a third
-            // arrow read as noise. The mark is still `[C]`; see `table::chain_marker`.)
+            // row measured through a chain showed no mark until something re-installed the whole
+            // catalogue — which is what a group switch does. One applier, one answer. (The mark was
+            // `[C]`; a leading `↠` was tried in iteration 88 and reverted, and the suffix is now `⇶`.
+            // See `table::chain_marker`.)
             let changed = state
                 .catalog
                 .row_mut(id)

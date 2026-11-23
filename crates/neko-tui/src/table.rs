@@ -546,27 +546,27 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
     }
 }
 
-/// The `[C]` suffix a result cell carries when its last measurement ran through an applied chain
+/// The `⇶` suffix a result cell carries when its last measurement ran through an applied chain
 /// (`§7.4`'s last line, `CD-14`, `ADR-0133`).
 ///
-/// A suffix rather than a colour or a glyph of its own, and the reason is what the column is for: a
-/// reader comparing two rows needs to see *why* two numbers for the same node differ, and a colour
-/// would say "different" without saying "chained" — the one word that explains it. `ADR-0037`'s rule
-/// is the same rule read the other way: the mark must be nameable, not merely visible.
+/// A suffix rather than a colour, and the reason is what the column is for: a reader comparing two
+/// rows needs to see *why* two numbers for the same node differ, and a colour would say "different"
+/// without saying "chained" — the one word that explains it. `ADR-0037`'s rule is the same rule read
+/// the other way: the mark must be nameable, not merely visible.
 ///
-/// **A leading `↠` was tried in iteration 88 and reverted.** It saved three cells, but the result
-/// cell already carries `↓`/`↑` around its speed numbers, and a third arrow-shaped glyph made the row
-/// read as a line of dashes rather than a verdict. `[C]` at the end stays: it is four cells the
-/// column already has, and it is a word-like tag instead of another arrow. A future marker can try
-/// again once the result cell is redesigned; the requirement it must meet is that the mark is
-/// distinguishable from the arrows in the value and does not add visual noise.
+/// **The glyph has been through two experiments.** Iteration 49 shipped `[C]` at the end; iteration
+/// 88 tried a leading `↠` (three cells saved) and reverted it because the cell already carries
+/// `↓`/`↑` and a third arrow made the row read as a line of dashes. The current mark is `⇶` at the
+/// end: three heads on one shaft say "through more than one hop" without moving the mark into the
+/// numbers. It is one cell instead of four, but its font coverage is narrower than `[C]` — if a
+/// terminal shows a fallback box, revert to `[C]` rather than ship a tofu.
 ///
-/// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and
-/// `" [C]"` on an otherwise blank cell would claim a measurement that never happened — the
+/// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and a
+/// bare mark on an otherwise blank cell would claim a measurement that never happened — the
 /// "interface showing a state the runtime is not in" failure the whole chain track is about.
 fn chain_marker(server: &neko_domain::ServerSummary, result: String) -> String {
     if server.measured_via_chain && !result.is_empty() {
-        format!("{result} [C]")
+        format!("{result} ⇶")
     } else {
         result
     }
@@ -1120,7 +1120,7 @@ mod tests {
         assert_eq!(range, 99_975..100_000);
     }
 
-    // ── the `[C]` mark (`§7.4`'s last line, `CD-14`; `↠` was tried and reverted) ─────────────
+    // ── the `⇶` mark (`§7.4`'s last line, `CD-14`; `[C]` and leading `↠` were the earlier shapes) ──
 
     /// A row whose last measurement ran through a chain says so, and one that did not is untouched.
     ///
@@ -1158,13 +1158,15 @@ mod tests {
 
         server.measured_via_chain = true;
         let (chained, _) = test_result_display(&server);
-        assert_eq!(chain_marker(&server, chained), "42ms [C]");
+        assert_eq!(chain_marker(&server, chained), "42ms ⇶");
+        // The suffix is what makes it fit a narrow column: `⇶` is one cell, `[C]` was four.
+        assert_eq!(unicode_width::UnicodeWidthStr::width("⇶"), 1);
     }
 
-    /// A row with no measurement has nothing to qualify. `" [C]"` on an empty cell would claim a
+    /// A row with no measurement has nothing to qualify. `" ⇶"` on an empty cell would claim a
     /// measurement that never happened — and a `Running` row is the case that reaches this in
-    /// practice, because a test in flight is exactly when the cell is otherwise blank. (A leading
-    /// `↠` was tried and reverted; see `chain_marker`.)
+    /// practice, because a test in flight is exactly when the cell is otherwise blank. (The mark was
+    /// `[C]`; a leading `↠` was tried and reverted; see `chain_marker`.)
     #[test]
     fn a_blank_result_is_never_marked() {
         let server = ServerSummary {
@@ -1199,7 +1201,7 @@ mod tests {
         let mut running = server;
         running.test_status = TestStatus::Running;
         let (text, _) = test_result_display(&running);
-        assert_eq!(chain_marker(&running, text), "testing… [C]");
+        assert_eq!(chain_marker(&running, text), "testing… ⇶");
     }
 }
 

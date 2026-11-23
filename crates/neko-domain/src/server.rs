@@ -201,14 +201,15 @@ impl ServerSummary {
     /// A row is cached in two places that must agree field for field: the daemon's active catalogue
     /// (`neko_control::catalog`) and the interface's own copy. They did not agree. `measured_via_chain`
     /// was applied by one and dropped by the other, so a row whose measurement really did run through a
-    /// chain showed no `[C]` mark until something re-installed the whole catalogue — a group switch —
-    /// and a user reasonably concluded the measurements were leaving directly. The lesson is not
-    /// "remember the new field": it is that a hand-written copy of the mapping is a second, disagreeing
-    /// answer to the same question. The mapping is stated once, here, on the type it is about.
+    /// chain showed no mark until something re-installed the whole catalogue — a group switch — and a
+    /// user reasonably concluded the measurements were leaving directly. The lesson is not "remember
+    /// the new field": it is that a hand-written copy of the mapping is a second, disagreeing answer
+    /// to the same question. The mapping is stated once, here, on the type it is about.
     ///
-    /// The mark's shape was revisited in iteration 88: a leading `↠` saved three cells and was
-    /// reverted because the result cell already carries `↓`/`↑`, so it read as another dash. `[C]`
-    /// stays; `table::chain_marker` records the experiment and the requirement for a future marker.
+    /// The mark's shape was revisited in iteration 88: `[C]` was replaced by a suffix `⇶` after a
+    /// leading `↠` was tried and reverted (the result cell already carries `↓`/`↑`, so a third arrow
+    /// read as another dash). `table::chain_marker` records the experiment, the current glyph and the
+    /// font-coverage caveat.
     ///
     /// # The tri-state, and why `None` is not `false`
     ///
