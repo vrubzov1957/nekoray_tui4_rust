@@ -377,7 +377,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         | ModalState::SystemProxyAuxNeedsAux { .. }
         // `shift+m`'s warning and its one confirmation (`ADR-0243`) are the same shape: a heading, a
         // paragraph or two and one pinned key row.
-        | ModalState::MegaNeedsChain { .. }
+        | ModalState::MegaWarning { .. }
         | ModalState::MegaConfirm { .. } => (74, 50),
         // A preview is a report before it is an action: the rejected entry's reason is a sentence or
         // two, and a default-height box would cut the footer off the one screen that has to explain
@@ -1302,7 +1302,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         | ModalState::SystemProxyAuxNeedsAux { title, body, hint, .. }
         // The mega-chain mode's two prompts (`ADR-0243`): one warning and one confirmation, both
         // with the verdict in the contour and the keys on a pinned line.
-        | ModalState::MegaNeedsChain { title, body, hint }
+        | ModalState::MegaWarning { title, body, hint }
         | ModalState::MegaConfirm { title, body, hint, .. } => {
             // One arm for the three, because they are one **shape** — and the shape is the one every
             // other modal in this file has: the verdict is the **border title** (`AUX TUN:

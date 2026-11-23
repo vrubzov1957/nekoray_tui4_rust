@@ -38,6 +38,12 @@ pub const HEADER_CHANNEL_SURFACE: Color = Color::Rgb(54, 57, 76);
 pub const HEADER_SOCKS_SURFACE: Color = Color::Rgb(41, 64, 57);
 pub const HEADER_SYSTEM_SURFACE: Color = Color::Rgb(41, 59, 82);
 pub const HEADER_TUN_SURFACE: Color = Color::Rgb(74, 45, 56);
+/// The title bar while the mega-chain management mode is armed (`ADR-0246`).
+///
+/// A dark yellow rather than the palette's light [`YELLOW`]: every other header surface is a tint of
+/// its mode colour (red for the TUN, blue for the system proxy, green for SOCKS), and a bright field
+/// would make the white controls unreadable. The accent drawn on it is [`YELLOW`].
+pub const HEADER_MEGA_SURFACE: Color = Color::Rgb(78, 69, 32);
 pub const HEADER_TEXT: Color = Color::Rgb(242, 244, 255);
 pub const HEADER_MUTED: Color = Color::Rgb(190, 196, 216);
 

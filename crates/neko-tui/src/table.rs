@@ -83,6 +83,17 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     let columns = table_columns(&widths, area);
     let address_width = columns.get(5).copied().unwrap_or(0);
     let name_width = columns.get(6).copied().unwrap_or(0);
+    // The last two columns are always `test result` and `traffic`, whatever optional columns were
+    // inserted before them. Reading them from the end is what keeps this correct when `svc`/`colo`
+    // shift the indices (`ADR-0246`): the measurement cell is the one that carries `⇉`, and a clipped
+    // cell that lost its arrow was the reported "the chain mark is never visible".
+    let result_width = columns
+        .len()
+        .checked_sub(2)
+        .and_then(|index| columns.get(index))
+        .copied()
+        .unwrap_or(0);
+    let traffic_width = columns.last().copied().unwrap_or(0);
     let mut rows = Vec::with_capacity(visible.len());
     for projected in visible {
         let Some(s) = state.catalog.row_by_projection(projected) else {
@@ -116,17 +127,20 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             _ => Style::default().fg(theme::YELLOW),
         };
         let (result, result_style) = test_result_display(s);
-        let result = chain_marker(s, result);
+        let result = fit_result_cell(s, result, result_width);
         // A WARP group's rows can carry a second measurement: what the row's **own tunnel** carried
         // on its last speed test (`ADR-0215`). It is compiled out by default (`ADR-0223`) and, even
         // when enabled, rendered only in that group — an ordinary node's `test result` is the whole
         // story, and a second empty column would be a column of blanks.
         let badge = show_svc.then(|| service_badge_display(s.test_degree.as_ref()));
         let traffic = if s.traffic_up_total + s.traffic_down_total > 0 {
-            format!(
-                "↑{} ↓{}",
-                human_bytes(s.traffic_up_total),
-                human_bytes(s.traffic_down_total)
+            fit_cell(
+                &format!(
+                    "↑{} ↓{}",
+                    human_bytes(s.traffic_up_total),
+                    human_bytes(s.traffic_down_total)
+                ),
+                traffic_width,
             )
         } else {
             String::new()
@@ -637,12 +651,30 @@ fn connection_marker(applied: Option<&neko_domain::AppliedConnection>, mega: boo
     }
 }
 
+#[cfg(test)]
 fn chain_marker(server: &neko_domain::ServerSummary, result: String) -> String {
     if server.measured_via_chain && !result.is_empty() {
         format!("{result} ⇉")
     } else {
         result
     }
+}
+
+/// The `test result` cell, fitted so the chain mark survives the cut (`ADR-0246`).
+///
+/// A plain [`fit_cell`] over `result ⇉` lost the mark on every row long enough to need the cut — the
+/// arrow sat in the cell the ellipsis replaced, so the one column that says "this measurement ran
+/// through a chain" was invisible exactly where it mattered. The suffix is therefore reserved: the
+/// measurement gets `width - 2` cells and the ` ⇉` is always printed, with an ellipsis when the
+/// measurement itself was cut. A row that is not chained uses the ordinary fit.
+fn fit_result_cell(server: &neko_domain::ServerSummary, result: String, width: u16) -> String {
+    if !server.measured_via_chain || result.is_empty() {
+        return fit_cell(&result, width);
+    }
+    if width < 2 {
+        return fit_cell(&format!("{result} ⇉"), width);
+    }
+    format!("{} ⇉", fit_cell(&result, width - 2))
 }
 
 // Emoji presentation width is terminal-dependent even when unicode-width reports a stable
@@ -1673,8 +1705,7 @@ mod cell_fit_tests {
     use std::sync::Arc;
 
     fn state_with(address: &str, name: &str) -> UiState {
-        let mut state = test_state();
-        let row = ServerSummary {
+        state_with_row(ServerSummary {
             id: ServerId::new(),
             group_id: GroupId::new(),
             protocol: ProtocolKind::Vless,
@@ -1697,7 +1728,11 @@ mod cell_fit_tests {
             unencrypted: false,
             test_degree: None,
             colo: None,
-        };
+        })
+    }
+
+    fn state_with_row(row: ServerSummary) -> UiState {
+        let mut state = test_state();
         state.install_catalog(1, vec![row], ServerSort::Original, None, Vec::new());
         state
     }
@@ -1776,6 +1811,49 @@ mod cell_fit_tests {
             .find(|line| line.contains("very-long-subd"))
             .unwrap_or_else(|| panic!("the row is on screen: {screen:#?}"));
         assert!(row.contains('…'), "the clipped address says so: {row}");
+    }
+
+    /// The tester's report is a cell like any other, and the `⇉` chain mark is why this one is special
+    /// (`ADR-0246`). A long measurement is cut with an ellipsis **and keeps the mark**: the arrow is
+    /// reserved two cells, so a row that says "this ran through a chain" does not lose that fact at
+    /// the same moment its numbers are abbreviated.
+    #[test]
+    fn a_long_test_result_is_cut_with_an_ellipsis_and_keeps_the_chain_mark() {
+        let state = state_with_row(ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Vless,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("edge.example.net"),
+            port: 443,
+            name: Arc::from("node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Available,
+            latency_ms: Some(1234),
+            speed_down_mbps: Some(56.7),
+            speed_up_mbps: Some(8.9),
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("key"),
+            update_rev: 1,
+            measured_via_chain: true,
+            unencrypted: false,
+            test_degree: None,
+            colo: None,
+        });
+        let screen = draw(&state, 96);
+        let row = screen
+            .iter()
+            .find(|line| line.contains("1234ms"))
+            .unwrap_or_else(|| panic!("the row is on screen: {screen:#?}"));
+        assert!(row.contains('…'), "the cut report says so: {row}");
+        assert!(row.contains('⇉'), "the chain mark survives the cut: {row}");
+        assert!(
+            !row.contains("↑8.9"),
+            "the part that did not fit is gone: {row}"
+        );
     }
 
     #[test]

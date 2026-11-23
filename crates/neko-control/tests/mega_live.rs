@@ -93,6 +93,21 @@ fn free_port() -> u16 {
         .expect("a free loopback port")
 }
 
+/// A free port that the product's own plan will not try to bind.
+///
+/// The kernel's ephemeral range contains `BASE` and `BASE + 1`, and the first version of the farm
+/// drew from it blindly: when a farm inbound landed on `BASE`, the service saw a **foreign process**
+/// holding its Primary port and the run failed before the chain existed. The collision is rare but
+/// real, so the farm now refuses the slots and the controller the plan owns.
+fn free_port_outside(reserved: &[u16]) -> u16 {
+    loop {
+        let port = free_port();
+        if !reserved.contains(&port) {
+            return port;
+        }
+    }
+}
+
 /// Three `shadowsocks` inbounds in one real `sing-box`, each egressing `direct`.
 struct ServerFarm {
     child: Child,
@@ -102,7 +117,15 @@ struct ServerFarm {
 
 impl ServerFarm {
     fn start(binary: &Path) -> Self {
-        let ports = [free_port(), free_port(), free_port()];
+        let mut reserved = vec![BASE, CONTROLLER];
+        reserved.extend(BASE..BASE.saturating_add(16));
+        reserved.extend(CONTROLLER..CONTROLLER.saturating_add(16));
+        let mut ports = [0u16; 3];
+        for slot in &mut ports {
+            let port = free_port_outside(&reserved);
+            reserved.push(port);
+            *slot = port;
+        }
         let dir =
             std::env::temp_dir().join(format!("nekotui-mega-live-farm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -451,6 +474,46 @@ async fn the_third_level_carries_a_real_request() {
     );
     destination.join().expect("the destination thread finishes");
 
+    // LAN sharing is a property of the **connection**, not of a level (`ADR-0246`): the same `_`
+    // move that opens an AUX channel opens a third-level exit, the process restarts with the
+    // listener on `0.0.0.0`, and the chain still carries a request afterwards.
+    let snapshot = service
+        .toggle_lan(exit)
+        .await
+        .expect("the third-level exit can be shared with the LAN");
+    let shared = snapshot
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.server_id == exit)
+        .expect("the exit is applied");
+    assert!(shared.share_lan, "the exit is flagged as shared");
+    assert!(
+        shared.socks_addr.ip().is_unspecified(),
+        "the listener moved off loopback: {}",
+        shared.socks_addr
+    );
+    // A destination serves one request, so the LAN leg gets its own.
+    let (lan_destination_port, lan_destination) = start_destination();
+    let response = http_via_socks(target, lan_destination_port)
+        .expect("a request through the LAN-shared third level");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    lan_destination
+        .join()
+        .expect("the LAN destination finishes");
+
+    let snapshot = service
+        .toggle_lan(exit)
+        .await
+        .expect("LAN sharing can be turned off");
+    let unshared = snapshot
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.server_id == exit)
+        .expect("the exit is applied");
+    assert!(!unshared.share_lan, "the exit is loopback-only again");
+
     // The two-level chain is untouched by the third level coming down.
     let snapshot = service
         .toggle_mega(exit, parent_port, target)
@@ -473,4 +536,12 @@ async fn the_third_level_carries_a_real_request() {
         .is_err(),
         "the third-level port is closed"
     );
+
+    // The temporary root has no daemon to own the children, so the test that started them stops
+    // them: without this a rerun finds `24080` held by the previous run's Primary and fails at the
+    // first `PortBusy`, which is a defect of the harness rather than of the chain.
+    service
+        .stop_runtime()
+        .await
+        .expect("the live runtime stops");
 }

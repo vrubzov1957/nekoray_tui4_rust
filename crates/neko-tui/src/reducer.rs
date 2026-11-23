@@ -58,7 +58,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 return;
             }
             if !state.runtime.chain.intent {
-                state.modal = Some(ModalState::MegaNeedsChain {
+                state.modal = Some(ModalState::MegaWarning {
                     title: " Chain mode is off ".to_owned(),
                     body: "Third-level chains run through an AUX channel of a chain, so the mode \
                            needs chain mode first.\n\nPress `shift+c` to turn chain mode on, connect \
@@ -69,7 +69,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 return;
             }
             if !state.runtime.chain.applied {
-                state.modal = Some(ModalState::MegaNeedsChain {
+                state.modal = Some(ModalState::MegaWarning {
                     title: " Chain mode is not running yet ".to_owned(),
                     body: "Chain mode is on as a plan, but nothing is applied: a third-level chain \
                            enters through a live AUX channel, and there is none yet.\n\nConnect the \
@@ -81,21 +81,29 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 return;
             }
             if state.zapret_view {
-                state.set_notice(
-                    "a zapret strategy is not a channel · `]` back to a server group first"
-                        .to_owned(),
-                );
+                state.modal = Some(mega_arm_warning(
+                    " The Zapret view has no AUX channel ",
+                    "A strategy is not a channel a third level can enter through.\n\nPress `]` \
+                     back to a server group, put the cursor on the connected AUX row, then press \
+                     `shift+m`.",
+                ));
                 return;
             }
             let Some(id) = state.cursor_id else {
-                state.set_notice("no server under the cursor".to_owned());
+                state.modal = Some(mega_arm_warning(
+                    " No server under the cursor ",
+                    "Arming the mode names the AUX channel it enters through, and there is no row \
+                     under the cursor to read one from.\n\nMove the cursor onto the connected AUX \
+                     row of the chain, then press `shift+m`.",
+                ));
                 return;
             };
             if state.mega_parent_port(id).is_some() {
-                state.set_notice(
-                    "this row is a third-level exit · press shift+m on the AUX row it enters through"
-                        .to_owned(),
-                );
+                state.modal = Some(mega_arm_warning(
+                    " A third-level exit is not a channel ",
+                    "This row is a third-level exit, so it has no AUX channel of its own.\n\nPut \
+                     the cursor on the AUX row the exit enters through and press `shift+m` there.",
+                ));
                 return;
             }
             // The Primary is a channel, but not one a third level may enter through: a child enters
@@ -105,18 +113,21 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 .primary_connection()
                 .is_some_and(|connection| connection.server_id == id)
             {
-                state.set_notice(
-                    "the primary is not a channel a third level enters through · arm the mode on \
-                     an AUX row"
-                        .to_owned(),
-                );
+                state.modal = Some(mega_arm_warning(
+                    " The primary is not a channel ",
+                    "A third-level chain enters through a second-level AUX channel, and the primary \
+                     is one level above it.\n\nPress `+` or `shift+<n>` on this row while it is the \
+                     primary to make an AUX channel, then press `shift+m` on that AUX row.",
+                ));
                 return;
             }
             let Some(port) = state.aux_channel_port(id) else {
-                state.set_notice(
-                    "this server has no AUX channel · `+` or `shift+<n>` connects one first"
-                        .to_owned(),
-                );
+                state.modal = Some(mega_arm_warning(
+                    " This server has no AUX channel ",
+                    "Only a connected AUX channel can carry a third-level chain.\n\nPress `+` or \
+                     `shift+<n>` on this row to connect it as an AUX channel, then press `shift+m` \
+                     again.",
+                ));
                 return;
             };
             state.mega_control = Some(crate::state::MegaControl { parent_port: port });
@@ -243,11 +254,18 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
         }
         _ => {}
     }
-    // Any window leaves the mode (`ADR-0243`): a mode is a statement about what the **next** key
-    // does, and a modal swallows every key. Leaving it here — after the match, so every arm that
-    // raises one is covered — is what keeps the footer chip from naming a mode that cannot be used.
-    if state.modal.is_some() {
-        state.mega_control = None;
+}
+
+/// The modal a failed `shift+m` raises (`ADR-0246`).
+///
+/// A warning rather than a footer notice, because every refusal names a prerequisite — chain mode,
+/// an AUX row, the way out of the `Zapret` view — and a one-second line is not where a sequence of
+/// keys belongs. `Enter` and `Esc` both close it; nothing is to be confirmed.
+fn mega_arm_warning(title: &str, body: &str) -> ModalState {
+    ModalState::MegaWarning {
+        title: title.to_owned(),
+        body: body.to_owned(),
+        hint: " Enter / Esc  close ".to_owned(),
     }
 }
 
@@ -792,7 +810,7 @@ mod mega_key_tests {
         reduce_local(&mut state, Action::MegaChainControl, ROWS);
         assert_eq!(state.mega_control, None);
         match &state.modal {
-            Some(ModalState::MegaNeedsChain { body, .. }) => {
+            Some(ModalState::MegaWarning { body, .. }) => {
                 assert!(body.contains("shift+c"), "{body}");
             }
             other => panic!("expected the chain-mode warning, got {other:?}"),
@@ -807,39 +825,54 @@ mod mega_key_tests {
         state.runtime.chain.applied = false;
         reduce_local(&mut state, Action::MegaChainControl, ROWS);
         assert_eq!(state.mega_control, None);
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::MegaNeedsChain { .. })
-        ));
+        assert!(matches!(state.modal, Some(ModalState::MegaWarning { .. })));
     }
 
-    /// A row with no channel cannot be a parent: arming needs an AUX row, and the notice says how to
-    /// make one.
+    /// A row with no channel cannot be a parent: arming needs an AUX row, and the warning is a
+    /// **modal** naming how to make one (`ADR-0246`) — not a footer line that is gone before the
+    /// three-key prerequisite can be read.
     #[test]
-    fn a_row_without_a_channel_does_not_arm() {
+    fn a_row_without_a_channel_raises_a_modal_warning() {
         let (mut state, _aux) = armed_state();
         state.cursor_id = Some(ServerId::new());
         reduce_local(&mut state, Action::MegaChainControl, ROWS);
         assert_eq!(state.mega_control, None);
-        assert!(
-            state
-                .flash
-                .as_deref()
-                .is_some_and(|text| text.contains("no AUX channel")),
-            "{:?}",
-            state.flash
-        );
+        match &state.modal {
+            Some(ModalState::MegaWarning { title, body, .. }) => {
+                assert!(title.contains("no AUX channel"), "{title}");
+                assert!(body.contains("shift+<n>"), "{body}");
+            }
+            other => panic!("expected the arming warning, got {other:?}"),
+        }
     }
 
-    /// Any window leaves the mode: a modal swallows the numbers, so a chip claiming the mode while it
-    /// cannot be used would be the one lie `ADR-0037` forbids.
+    /// The `Zapret` view is not a channel, and the warning says how to get back to one.
     #[test]
-    fn a_modal_opening_leaves_the_mode() {
+    fn the_zapret_view_raises_a_modal_warning() {
+        let (mut state, _aux) = armed_state();
+        state.zapret_view = true;
+        reduce_local(&mut state, Action::MegaChainControl, ROWS);
+        assert_eq!(state.mega_control, None);
+        match &state.modal {
+            Some(ModalState::MegaWarning { body, .. }) => {
+                assert!(body.contains("`]`"), "{body}");
+            }
+            other => panic!("expected the arming warning, got {other:?}"),
+        }
+    }
+
+    /// A window does **not** leave the mode (`ADR-0246`): opening the help or a manager keeps the
+    /// channel armed, and it is still armed when the window closes.
+    #[test]
+    fn a_modal_opening_keeps_the_mode_armed() {
         let (mut state, _aux) = armed_state();
         reduce_local(&mut state, Action::MegaChainControl, ROWS);
         assert!(state.mega_control.is_some());
         reduce_local(&mut state, Action::Help, ROWS);
         assert!(state.modal.is_some());
-        assert_eq!(state.mega_control, None);
+        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
+        state.modal = None;
+        reduce_local(&mut state, Action::Down, ROWS);
+        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
     }
 }

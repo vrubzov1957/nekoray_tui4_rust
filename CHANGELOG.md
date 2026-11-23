@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — iteration 94
+
+### The mega-chain mode is a context, and the tester's report fits
+
+Four reports from a live run of the three-level chain, and one table cell that never learned to
+clip.
+
+- **The mega-chain mode stays armed.** A number, a group switch (`[`/`]` or the manager), a
+  confirmation, the help screen and every other window leave it on; `Esc` and a second `shift+m` —
+  on any row — are the manual exits, and a refused number says which channel it is still armed on.
+  Two facts still end it by themselves and now say so in one footer flash: entering the `Zapret`
+  view (its numbers are strategies) and the named AUX channel leaving the plan. The message is
+  `third-level chain arming off · <reason> · press shift+m to arm it again`, so the stage that was
+  turned off and the reason are both named (`ADR-0246`).
+- **The whole title bar turns yellow while the mode is armed**, and it outranks every other state
+  colour — TUN red, system-proxy blue, SOCKS green, the channel and idle greys. The footer's yellow
+  chip with the channel number stays (`ADR-0246`).
+- **A failed `shift+m` is a warning modal, not a footer notice.** Each body names the sequence that
+  fixes it: chain mode, an applied plan, `]` out of the Zapret view, the AUX row, `+`/`shift+<n>` on
+  a row with no channel. `MegaWarning` is the old `MegaNeedsChain`, now that "chain mode is off" is
+  one of its five subjects (`ADR-0246`).
+- **A long tester's report is cut with `…` and keeps its `⇉`.** The `test result` and `traffic`
+  cells are fitted against the columns the table actually lays out, and the chain mark is reserved
+  two cells so `1234ms ↓56.… ⇉` still says the measurement ran through a chain (`ADR-0243`,
+  `ADR-0246`).
+- **LAN sharing on a third-level exit is pinned.** `_` moves its listener to `0.0.0.0` like any
+  other connection, the row's mark changes from `^` to `=`, and the live three-node run toggles it,
+  carries a request through it and turns it off again. A compiler test pins the emitted `listen`
+  (`ADR-0246`).
+- The `mega_live` harness now stops the runtime it starts and keeps its farm out of the plan's own
+  port windows, so the ignored test is repeatable instead of failing on the previous run's leftovers.
+
 ## Unreleased — iteration 93
 
 ### The group row and the sweep tell the truth

@@ -3351,15 +3351,21 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
     false
 }
 
-/// The third-level gesture a number performs while the mega-chain mode is armed (`ADR-0243`).
+/// The third-level gesture a number performs while the mega-chain mode is armed (`ADR-0243`,
+/// `ADR-0246`).
 ///
-/// The number **always** leaves the mode, and that is the maintainer's rule: one press, one act. The
-/// meaning of the act is [`neko_domain::DesiredRuntime::mega_key_intent`]'s, the same function the
-/// daemon's `toggle_mega` asks — the TUI reads it here only to decide between an immediate call and a
-/// confirmation, never to choose a different outcome.
+/// The mode **stays armed** across the gesture. Arming once and then adding `shift+1`, `shift+2`,
+/// `shift+3` is one session, not three: the maintainer's report was that the mode left after every
+/// number, so a chain of exits meant re-arming between each one. Only `shift+m` and `Esc` end it, and
+/// the two facts that genuinely invalidate it — the `Zapret` view and a channel that left the plan —
+/// are [`UiState::reconcile_mega_control`]'s.
 ///
-/// A refusal from the model is said as a notice rather than raised as an error modal: the user has
-/// just left a mode and the row is still under the cursor, so the fix is the next key.
+/// The meaning of the act is [`neko_domain::DesiredRuntime::mega_key_intent`]'s, the same function
+/// the daemon's `toggle_mega` asks — the TUI reads it here only to decide between an immediate call
+/// and a confirmation, never to choose a different outcome.
+///
+/// A refusal from the model is said as a notice rather than raised as an error modal: the row is
+/// still under the cursor and the mode is still armed, so the fix is the next key.
 fn mega_gesture(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -3368,36 +3374,45 @@ fn mega_gesture(
     parent_port: u16,
     digit: u8,
 ) {
-    // Before anything else, because every branch below leaves it: the mode is a statement about the
-    // next key, and this is that key.
-    state.mega_control = None;
-
     let Some(server_id) = state.cursor_id else {
-        mega_mode_off_notice(state, "no server under the cursor");
+        mega_still_armed_notice(state, "no server under the cursor", parent_port);
         return;
     };
     let Some(target_port) = neko_domain::ports::mega_port(state.base_port, u16::from(digit)) else {
-        mega_mode_off_notice(state, &format!("shift+{digit} is not a third-level slot"));
+        mega_still_armed_notice(
+            state,
+            &format!("shift+{digit} is not a third-level slot"),
+            parent_port,
+        );
         return;
     };
     let Some(plan) = state.runtime.desired.clone() else {
-        mega_mode_off_notice(state, "there is no runtime plan to attach a third level to");
+        mega_still_armed_notice(
+            state,
+            "there is no runtime plan to attach a third level to",
+            parent_port,
+        );
         return;
     };
     match plan.mega_key_intent(parent_port, target_port, server_id) {
         neko_domain::MegaKeyIntent::RefuseParentMissing => {
-            mega_mode_off_notice(state, &format!("the AUX channel :{parent_port} is gone"));
+            mega_still_armed_notice(
+                state,
+                &format!("the AUX channel :{parent_port} is gone"),
+                parent_port,
+            );
         }
-        neko_domain::MegaKeyIntent::RefusePrimaryRole => mega_mode_off_notice(
+        neko_domain::MegaKeyIntent::RefusePrimaryRole => mega_still_armed_notice(
             state,
             "this row is the primary · a third-level exit is neither the primary nor an AUX channel",
+            parent_port,
         ),
-        neko_domain::MegaKeyIntent::RefuseAuxRole => mega_mode_off_notice(
+        neko_domain::MegaKeyIntent::RefuseAuxRole => mega_still_armed_notice(
             state,
             "this row is an AUX channel · move it out of its AUX slot before using it as an exit",
+            parent_port,
         ),
         neko_domain::MegaKeyIntent::Remove { .. } | neko_domain::MegaKeyIntent::Add => {
-            mega_mode_off_flash(state);
             perform_mega(
                 client,
                 rt,
@@ -3413,7 +3428,6 @@ fn mega_gesture(
                 // Move + rebuild is one act and one confirmation (`ADR-0243`). The row leaves its
                 // current chain and takes over the target channel; the chain already there is
                 // rebuilt on this row rather than lost.
-                mega_mode_off_flash(state);
                 state.modal = Some(mega_confirm_modal(
                     state,
                     server_id,
@@ -3422,7 +3436,6 @@ fn mega_gesture(
                     Some(occupant.server_id),
                 ));
             } else {
-                mega_mode_off_flash(state);
                 perform_mega(
                     client,
                     rt,
@@ -3438,7 +3451,6 @@ fn mega_gesture(
             // `Replace` is answered only when the port is held by **another** row's chain, so the
             // occupant exists; passing it through keeps the modal's sentence truthful if it does not.
             let occupant = plan.mega_occupant(target_port).map(|conn| conn.server_id);
-            mega_mode_off_flash(state);
             state.modal = Some(mega_confirm_modal(
                 state,
                 server_id,
@@ -3450,18 +3462,15 @@ fn mega_gesture(
     }
 }
 
-/// Say that the mode is off, with the key that arms it again.
+/// Say that a number could not act, and that the mode is still armed on its channel
+/// (`ADR-0246`).
 ///
-/// The maintainer asked for exactly this sentence on every numeric exit, and it is a **flash** rather
-/// than a notice because the gesture succeeded: the mode is what ended, not the gesture.
-fn mega_mode_off_flash(state: &mut UiState) {
-    state.set_flash("mega-chain management off · press shift+m to arm it again".to_owned());
-}
-
-/// The same fact for a press that could not act: the reason first, the way back last.
-fn mega_mode_off_notice(state: &mut UiState, detail: &str) {
+/// The mode is **not** the thing that changed: the reason comes first and the channel it is still
+/// armed on comes last, so the next key is not a mystery. Sticky on purpose — a refusal about one row
+/// must not cost the user the arming of the channel.
+fn mega_still_armed_notice(state: &mut UiState, detail: &str, parent_port: u16) {
     state.set_notice(format!(
-        "{detail} · mega-chain management off · press shift+m to arm it again"
+        "{detail} · the mode is still armed on :{parent_port} · Esc leaves it"
     ));
 }
 
@@ -6620,7 +6629,7 @@ fn handle_modal_key(
             );
             return Ok(true);
         }
-        ModalState::MegaNeedsChain { .. } if submit || key.code == KeyCode::Enter => {
+        ModalState::MegaWarning { .. } if submit || key.code == KeyCode::Enter => {
             return Ok(true);
         }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
@@ -11085,10 +11094,10 @@ mod mega_mode_tests {
         assert!(aux_replace_intercept(&no_intent, other, 2082).is_none());
     }
 
-    /// A number that cannot act — no row under the cursor — still leaves the mode, and says so.
-    /// This is the maintainer's "one press, one act" in its smallest form.
+    /// A number that cannot act — no row under the cursor — leaves the mode **armed** and says so
+    /// (`ADR-0246`). A refusal about one row must not cost the user the arming of the channel.
     #[tokio::test]
-    async fn a_number_always_leaves_the_mode() {
+    async fn a_refused_number_keeps_the_mode_armed() {
         let mut state = test_state();
         state.base_port = 2080;
         state.mega_control = Some(MegaControl { parent_port: 2082 });
@@ -11102,13 +11111,14 @@ mod mega_mode_tests {
             2082,
             3,
         );
-        assert_eq!(state.mega_control, None);
+        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
         assert!(pending.mega.is_none(), "nothing was sent");
         assert!(
             state
                 .flash
                 .as_deref()
-                .is_some_and(|text| text.contains("shift+m to arm it again")),
+                .is_some_and(|text| text.contains("no server under the cursor")
+                    && text.contains("still armed on :2082")),
             "{:?}",
             state.flash
         );
@@ -11146,7 +11156,11 @@ mod mega_mode_tests {
             1,
         );
 
-        assert_eq!(state.mega_control, None, "the number left the mode");
+        assert_eq!(
+            state.mega_control,
+            Some(MegaControl { parent_port: 2082 }),
+            "the confirmation does not disarm the channel it acts on"
+        );
         assert!(pending.mega.is_none(), "nothing is sent before the confirm");
         match &state.modal {
             Some(ModalState::MegaConfirm {
@@ -11256,7 +11270,11 @@ mod mega_mode_tests {
         );
 
         assert!(state.modal.is_none(), "no confirmation for a free port");
-        assert_eq!(state.mega_control, None);
+        assert_eq!(
+            state.mega_control,
+            Some(MegaControl { parent_port: 2082 }),
+            "the mode stays armed for the next number"
+        );
         assert!(
             pending.mega.is_some(),
             "the call was issued; the flash lands when it answers"

@@ -1,11 +1,20 @@
 # ADR-0243 — The third level is a mode, and the screen says which channel it is on
 
-**Status:** Accepted (iteration 92).
+**Status:** Accepted (iteration 92); decisions 2–5 amended by `ADR-0246` (iteration 94).
 **Date:** 2026-11-23
 **Related:** `ADR-0237` (the third level enters by port), `ADR-0238` (its port run), `ADR-0239` (the
 four gestures), `ADR-0240` (one process per chain), `ADR-0241` (order and partial failure),
 `ADR-0242` (the service gesture and the snapshot), `crates/neko-tui/src/state.rs::MegaControl`,
 `crates/neko-tui/src/app.rs::mega_gesture`, `crates/neko-tui/src/chain_view.rs::mega_badge_text`.
+
+> **Amendment (iteration 94, `ADR-0246`).** The mode is **sticky**: a number, a group switch, any
+> modal and a confirmation no longer end it. Only `Esc` and a second `shift+m` end it by hand, and
+> exactly two facts end it automatically — entering the `Zapret` view and the named AUX channel
+> leaving the plan — each with a footer flash that says the arming is off and why. The armed mode now
+> paints the whole title bar yellow, outranking every other header state colour. A failed arming is a
+> warning **modal** (`MegaWarning`, formerly `MegaNeedsChain`), not a footer notice. Read decision 4
+> below as "two ways out by hand, two facts that invalidate it", and decision 5 as "yellow title bar
+> plus the footer chip".
 
 ---
 

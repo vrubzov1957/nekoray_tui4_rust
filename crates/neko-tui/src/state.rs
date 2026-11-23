@@ -968,12 +968,12 @@ pub enum ModalState {
     /// confirm time, so a modal left open while the plan moved cannot release a stale command
     /// (`§5.4`: the modal remembers the intent, not the command).
     ChainIntercept(ChainIntercept),
-    /// `shift+m` was pressed while chain mode is off (`ADR-0243`).
+    /// `shift+m` was pressed where it cannot arm the mode (`ADR-0243`, `ADR-0246`).
     ///
-    /// A warning and not a notice: the key the user needs is `shift+c`, and a one-second footer line
-    /// is not where a three-key prerequisite belongs. The body names it, and there is nothing to
-    /// confirm — `Enter` and `Esc` both close it.
-    MegaNeedsChain {
+    /// A warning and not a notice: the key the user needs is `shift+c`, `+`, `shift+<n>` or `]`, and
+    /// a one-second footer line is not where a prerequisite belongs. The body names it, and there is
+    /// nothing to confirm — `Enter` and `Esc` both close it.
+    MegaWarning {
         title: String,
         body: String,
         hint: String,
@@ -1235,12 +1235,15 @@ pub struct UiState {
     ///
     /// TUI-local and never persisted: the mode is a **gesture**, not a runtime state — nothing changes
     /// until a number is pressed, and a restart re-asks a question the user answered in a session they
-    /// have left. Cleared by `Esc`, by a second `shift+m`, by any number (the gesture is one press),
-    /// by any modal, and by [`Self::reconcile_mega_control`] when the channel it named is gone.
+    /// have left. Cleared only by `Esc`, by a second `shift+m`, and by
+    /// [`Self::reconcile_mega_control`] when the channel it named is gone or the `Zapret` view takes
+    /// the numbers (`ADR-0246`). A number, a group switch and a modal all leave it armed: arming once
+    /// has to survive adding several exits and reading a window.
     ///
-    /// While it is set the footer's chain chip turns yellow and names the channel, which is the whole
-    /// of the visible difference: `ADR-0037` forbids a state shown only as a colour, so the chip's
-    /// text carries the state too.
+    /// While it is set the **whole title bar turns yellow** and the footer's chain chip names the
+    /// channel. `ADR-0037` forbids a state shown only as a colour, so the chip's text carries the
+    /// state too; the yellow is what makes the mode the context of the screen rather than one more
+    /// badge on it.
     pub mega_control: Option<MegaControl>,
     pub sort: ServerSort,
     /// The order the group list is shown in. A view order — see [`GroupSort`].
@@ -2407,24 +2410,28 @@ impl UiState {
     ///
     /// Called once per tick from the main loop, the way [`Self::reconcile_zapret_view`] is: a chain
     /// turned off, a parent disconnected, or a restore that replaced the plan all arrive through the
-    /// runtime snapshot, and this is the one place every source converges. The `Zapret` view is the
-    /// fourth source: its numbers mean strategies, and `cursor_id` still names a server row the user
+    /// runtime snapshot, and this is the one place those facts converge. The `Zapret` view is the
+    /// other source: its numbers mean strategies, and `cursor_id` still names a server row the user
     /// cannot see, so a mode armed on a server's channel is not a mode that can be used there.
+    ///
+    /// **A window is deliberately not a source** (`ADR-0246`): a modal swallows keys, but the mode
+    /// survives it and is still armed when the window closes. That is what lets an import preview, a
+    /// confirmation or the group manager be opened mid-session without losing the channel.
     ///
     /// Returns whether something changed, which is what asks for a repaint.
     pub fn reconcile_mega_control(&mut self) -> bool {
         if self.mega_control.is_none() {
             return false;
         }
+        // Two facts take the mode away, and neither is a window: the `Zapret` view maps the numbers
+        // to strategies, and a channel that left the plan has nothing left to enter through. A group
+        // switch, a modal, a confirmation and a finished number all leave the mode armed — the
+        // maintainer's report was that arming once and adding several exits meant arming again after
+        // every one of them (`ADR-0246`).
         let reason = if self.zapret_view {
             Some("the zapret view is not a server row · `]` back to a group, then `shift+m`")
         } else if self.mega_control_parent_port().is_none() {
             Some("its AUX channel is no longer connected")
-        } else if self.modal.is_some() {
-            // A window swallows the numbers, so a mode armed behind one cannot be used. The reducer
-            // clears the mode for the windows it raises itself; this branch is the other half — the
-            // `m` window, the help screen and every other modal opened from `perform_action`.
-            Some("a window is open, so its number keys are not free")
         } else {
             None
         };
@@ -2433,7 +2440,7 @@ impl UiState {
         };
         self.mega_control = None;
         self.set_notice(format!(
-            "mega-chain management off · {reason} · press shift+m to arm it again"
+            "third-level chain arming off · {reason} · press shift+m to arm it again"
         ));
         true
     }
@@ -6465,9 +6472,9 @@ mod mega_reconcile_tests {
     }
 
     /// The channel leaving the plan — chain off, the AUX disconnected, a restore that dropped it —
-    /// ends the mode with a notice naming the reason and the way back.
+    /// ends the mode with a footer flash that says the arming is off **and** why (`ADR-0246`).
     #[test]
-    fn a_channel_leaving_the_plan_ends_the_mode() {
+    fn a_channel_leaving_the_plan_ends_the_mode_and_says_why() {
         let aux = ServerId::new();
         let mut state = armed(aux);
         state
@@ -6480,30 +6487,34 @@ mod mega_reconcile_tests {
         assert!(state.reconcile_mega_control());
         assert_eq!(state.mega_control, None);
         let notice = state.flash.clone().expect("a notice");
+        assert!(notice.contains("third-level chain arming off"), "{notice}");
         assert!(notice.contains("no longer connected"), "{notice}");
         assert!(notice.contains("shift+m"), "{notice}");
     }
 
-    /// A window raised off the local path — the `m` window is the one that matters, because it is
-    /// where the user reads which channel is which — takes the numbers, so the mode ends.
+    /// A window raised off the local path — the `m` window, the help screen, a manager — does **not**
+    /// end the mode (`ADR-0246`). Arming once survives the windows a session opens and closes.
     #[test]
-    fn a_window_opened_from_the_backend_path_ends_the_mode() {
+    fn a_window_opened_from_the_backend_path_keeps_the_mode_armed() {
         let aux = ServerId::new();
         let mut state = armed(aux);
         state.modal = Some(ModalState::Help { scroll: 0 });
-        assert!(state.reconcile_mega_control());
-        assert_eq!(state.mega_control, None);
+        assert!(!state.reconcile_mega_control());
+        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
     }
 
-    /// The `Zapret` view maps the numbers to strategies, so the mode cannot mean anything there.
+    /// The `Zapret` view maps the numbers to strategies, so the mode cannot mean anything there. It
+    /// ends, and the flash names both the fact and the way back (`ADR-0246`).
     #[test]
-    fn the_zapret_view_ends_the_mode() {
+    fn the_zapret_view_ends_the_mode_and_says_why() {
         let aux = ServerId::new();
         let mut state = armed(aux);
         state.zapret_view = true;
         assert!(state.reconcile_mega_control());
         assert_eq!(state.mega_control, None);
         let notice = state.flash.clone().expect("a notice");
+        assert!(notice.contains("third-level chain arming off"), "{notice}");
         assert!(notice.contains("zapret view"), "{notice}");
+        assert!(notice.contains("shift+m"), "{notice}");
     }
 }

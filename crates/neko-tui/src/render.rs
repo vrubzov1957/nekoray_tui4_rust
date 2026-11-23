@@ -433,7 +433,17 @@ impl HeaderMode {
 // header repeating the table. Both keep the idle-family surface and the muted accent, which is what
 // "no proxy server owns the runtime" looks like.
 fn header_mode(state: &UiState) -> HeaderMode {
-    if state.tun_active() {
+    // The mega-chain management mode outranks every plane (`ADR-0246`). It is not a way of serving
+    // the current mode: it is the one state in which a digit changes the plan, so a header that kept
+    // saying "TUN" or "SYSTEM" would leave the next key unexplained. The maintainer asked for the
+    // background itself to turn yellow, and for it to win over the other state colours.
+    if state.mega_control.is_some() {
+        HeaderMode {
+            accent: theme::YELLOW,
+            surface: theme::HEADER_MEGA_SURFACE,
+            neutral: false,
+        }
+    } else if state.tun_active() {
         HeaderMode {
             accent: theme::RED,
             surface: theme::HEADER_TUN_SURFACE,
@@ -2153,6 +2163,65 @@ mod tests {
             header_text(&state).ends_with("| 2 SOCKS"),
             "the count names both channels: {}",
             header_text(&state)
+        );
+    }
+
+    /// The armed mega-chain mode paints the **whole title bar** yellow and outranks every other state
+    /// colour (`ADR-0246`). The TUN is the strongest of the ordinary rungs, so it is the one the test
+    /// puts underneath the mode.
+    #[test]
+    fn the_armed_mode_paints_the_title_bar_yellow_over_every_other_rung() {
+        use crate::state::MegaControl;
+        use crate::state::test_state;
+        use neko_domain::{AppliedConnection, ObservedSlot, RuntimeSlot, RuntimeStatus, ServerId};
+
+        let mut state = test_state();
+        state.runtime.applied.slots.primary = RuntimeStatus::Running;
+        state.runtime.applied.slots.tun = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: RuntimeSlot::Primary,
+            pid: Some(1),
+            ready: true,
+        });
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: RuntimeSlot::Tun,
+            pid: Some(2),
+            ready: true,
+        });
+        state.runtime.applied.connections.push(AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: "0.0.0.0:2080".parse().expect("a literal address"),
+            primary: true,
+            share_lan: false,
+        });
+        assert!(state.tun_active(), "the premise: the TUN rung is held");
+        assert_eq!(
+            header_mode(&state).surface,
+            theme::HEADER_TUN_SURFACE,
+            "the TUN owns the bar before the mode is armed"
+        );
+
+        state.mega_control = Some(MegaControl { parent_port: 2082 });
+        let header = header_mode(&state);
+        assert_eq!(
+            header.surface,
+            theme::HEADER_MEGA_SURFACE,
+            "the mode wins over the TUN"
+        );
+        assert_eq!(header.accent, theme::YELLOW);
+        assert_ne!(
+            theme::HEADER_MEGA_SURFACE,
+            theme::HEADER_TUN_SURFACE,
+            "yellow is a surface of its own, not a red repaint"
+        );
+
+        let (line, background) = header_line(400, &state);
+        assert_eq!(background, theme::HEADER_MEGA_SURFACE);
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(theme::HEADER_MEGA_SURFACE)),
+            "every span of the bar sits on the yellow field"
         );
     }
 }

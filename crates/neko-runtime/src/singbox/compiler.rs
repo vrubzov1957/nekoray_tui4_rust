@@ -2838,6 +2838,72 @@ mod tests {
         );
     }
 
+    /// A third-level exit is a connection like any other, so `share_lan` moves its listener to
+    /// `0.0.0.0` exactly as it does one level up (`ADR-0246`). The published port does not change:
+    /// the row's `^` becoming `=` is the table's reading of this one field.
+    #[test]
+    fn a_third_level_exit_moves_its_listener_to_the_lan() {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let child_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, vless_spec("primary.example"));
+        specs.insert(aux_id, vless_spec("aux.example"));
+        specs.insert(child_id, vless_spec("child.example"));
+        let route = ChainRoute {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+        };
+        let mut child = runtime_connection(child_id, 3081, false);
+        child.parent_port = Some(2081);
+        child.share_lan = true;
+        let mut mega_in_ports = HashMap::new();
+        mega_in_ports.insert(3081, 40_081);
+
+        let plan = compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: false,
+                tun_aux_port: None,
+                connections: vec![
+                    runtime_connection(primary_id, 2080, true),
+                    runtime_connection(aux_id, 2081, false),
+                    child,
+                ],
+                chain: Some(neko_domain::ChainSession {
+                    port: 20_417,
+                    password: SecretString::new("session-secret"),
+                    generation: 1,
+                }),
+            },
+            specs,
+            profile: global_profile(),
+            split_rules: Vec::new(),
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: Some(route),
+            sidecar_nodes: Vec::new(),
+            mega_in_ports,
+        })
+        .expect("a shared third-level plan");
+
+        let mega = plan.mega.first().expect("the third-level slot");
+        let inbound = mega.config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|inbound| inbound["tag"] == "auxm-in")
+            .expect("the third-level inbound");
+        assert_eq!(inbound["listen"], "0.0.0.0");
+        assert_eq!(inbound["listen_port"], 3081);
+    }
+
     /// An AUX-only runtime with a TUN on it is legal: the capture's exit is the AUX channel, and no
     /// Primary is needed for a listener that already exists. Before `ADR-0169` this plan was refused
     /// by name, which is why the assertion is on the TUN slot existing rather than on an error.
