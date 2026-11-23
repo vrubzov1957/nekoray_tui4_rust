@@ -28,7 +28,7 @@ is still refused by name.
 | 12 | mKCP transport | typed transport on Xray for the shapes Xray accepts | done | model, parser, Xray compiler, ADR |
 | 13 | XHTTP `extra` | preserved and rendered where `sing-box-lx` has the typed fields; otherwise the documented defaults stand | done | model, parser, lx compiler |
 | 14 | ADRs, CHANGELOG, working document, report, checks | one ADR per decision that changes a contract; old ADRs amended where their rule is widened | done | §7 |
-| 15 | Chained tester results | `[C]` suffix replaced by `⇶` at the end; a leading `↠` was tried and reverted because the result cell already uses `↓`/`↑` | done | `table::chain_marker` |
+| 15 | Chained tester results | `[C]` suffix replaced by `⇉` at the end; a leading `↠` was tried and reverted because the result cell already uses `↓`/`↑` | done | `table::chain_marker` |
 
 ## 2. Initial repository state
 
@@ -122,16 +122,21 @@ is still refused by name.
   aliases now. The serialized spellings `wgx`, `mx` and `mu` remain readable, so no saved row is
   lost. `MASQUEx` is 7 cells and `MASQUEx!` is 8, inside the current 9-cell protocol column whose
   widest badge is `TROJANlx!`; the full name costs no layout change. `ADR-0236`.
-- **Decision:** the chained-result mark is the one-cell `⇶` at the end of the cell. It replaces the
+- **Decision:** the chained-result mark is the one-cell `⇉` at the end of the cell. It replaces the
   four-cell `[C]` without moving into the numbers; a leading `↠` was tried and rejected because the
-  cell already carries `↓`/`↑`. `⇶` has narrower font coverage than `[C]`, so the comment names
-  reverting to `[C]` if a terminal shows a fallback box. The stored bit and its applier are unchanged
-  (`ADR-0133`), so no new ADR is needed.
+  cell already carries `↓`/`↑`, and a short `⇶` trial was replaced by `⇉` for its wider font
+  coverage. `⇉` still has narrower coverage than `[C]`, so the comment names reverting to `[C]` if a
+  terminal shows a fallback box. The stored bit and its applier are unchanged (`ADR-0133`), so no new
+  ADR is needed.
+- **Risk:** new model fields are dropped by older rows. A subscription must be re-imported for
   `encryption`, `ech`, `mport` and XHTTP `extra` to appear; this is stated in the report and
   CHANGELOG.
 - **Risk:** `server_ports` enumerates ranges. A 35,000-port range is accepted by the engine but
   costs memory per outbound; the normalizer warns above 8,192 ports rather than refusing a valid
   link.
+- **Housekeeping:** the workspace version moves to `0.1.88`. The project's scheme is
+  `0.1.<iteration>`; iterations 83–87 shipped without bumping it, so this is one catch-up rather
+  than five separate releases. The lock file is regenerated with the same version.
 - **Must not break:** the canonical URI round-trip, dedupe identity, the `!` badge for genuinely
   unencrypted rows, the Xray fallback for unsafe uTLS and Vision-over-UDP443, and the refusal of
   SSR/MTProto/Mieru/Juicity by name.

@@ -546,7 +546,7 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
     }
 }
 
-/// The `⇶` suffix a result cell carries when its last measurement ran through an applied chain
+/// The `⇉` suffix a result cell carries when its last measurement ran through an applied chain
 /// (`§7.4`'s last line, `CD-14`, `ADR-0133`).
 ///
 /// A suffix rather than a colour, and the reason is what the column is for: a reader comparing two
@@ -554,19 +554,19 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
 /// without saying "chained" — the one word that explains it. `ADR-0037`'s rule is the same rule read
 /// the other way: the mark must be nameable, not merely visible.
 ///
-/// **The glyph has been through two experiments.** Iteration 49 shipped `[C]` at the end; iteration
-/// 88 tried a leading `↠` (three cells saved) and reverted it because the cell already carries
-/// `↓`/`↑` and a third arrow made the row read as a line of dashes. The current mark is `⇶` at the
-/// end: three heads on one shaft say "through more than one hop" without moving the mark into the
-/// numbers. It is one cell instead of four, but its font coverage is narrower than `[C]` — if a
-/// terminal shows a fallback box, revert to `[C]` rather than ship a tofu.
+/// **The glyph has been through a few experiments.** Iteration 49 shipped `[C]` at the end;
+/// iteration 88 tried a leading `↠` (three cells saved) and reverted it because the cell already
+/// carries `↓`/`↑`. `⇶` was tried next and replaced by `⇉`: the paired heads read as two parallel
+/// hops, they stay at the end out of the numbers, and Menlo/Hack/JetBrains Mono all carry the glyph
+/// (unlike `⇶`, which JetBrains Mono lacks). Coverage is still narrower than `[C]` — if a terminal
+/// shows a fallback box, revert to `[C]` rather than ship a tofu.
 ///
 /// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and a
 /// bare mark on an otherwise blank cell would claim a measurement that never happened — the
 /// "interface showing a state the runtime is not in" failure the whole chain track is about.
 fn chain_marker(server: &neko_domain::ServerSummary, result: String) -> String {
     if server.measured_via_chain && !result.is_empty() {
-        format!("{result} ⇶")
+        format!("{result} ⇉")
     } else {
         result
     }
@@ -1120,7 +1120,7 @@ mod tests {
         assert_eq!(range, 99_975..100_000);
     }
 
-    // ── the `⇶` mark (`§7.4`'s last line, `CD-14`; `[C]` and leading `↠` were the earlier shapes) ──
+    // ── the `⇉` mark (`§7.4`'s last line, `CD-14`; `[C]` and leading `↠` were the earlier shapes) ──
 
     /// A row whose last measurement ran through a chain says so, and one that did not is untouched.
     ///
@@ -1158,12 +1158,12 @@ mod tests {
 
         server.measured_via_chain = true;
         let (chained, _) = test_result_display(&server);
-        assert_eq!(chain_marker(&server, chained), "42ms ⇶");
-        // The suffix is what makes it fit a narrow column: `⇶` is one cell, `[C]` was four.
-        assert_eq!(unicode_width::UnicodeWidthStr::width("⇶"), 1);
+        assert_eq!(chain_marker(&server, chained), "42ms ⇉");
+        // The suffix is what makes it fit a narrow column: `⇉` is one cell, `[C]` was four.
+        assert_eq!(unicode_width::UnicodeWidthStr::width("⇉"), 1);
     }
 
-    /// A row with no measurement has nothing to qualify. `" ⇶"` on an empty cell would claim a
+    /// A row with no measurement has nothing to qualify. `" ⇉"` on an empty cell would claim a
     /// measurement that never happened — and a `Running` row is the case that reaches this in
     /// practice, because a test in flight is exactly when the cell is otherwise blank. (The mark was
     /// `[C]`; a leading `↠` was tried and reverted; see `chain_marker`.)
@@ -1201,7 +1201,7 @@ mod tests {
         let mut running = server;
         running.test_status = TestStatus::Running;
         let (text, _) = test_result_display(&running);
-        assert_eq!(chain_marker(&running, text), "testing… ⇶");
+        assert_eq!(chain_marker(&running, text), "testing… ⇉");
     }
 }
 

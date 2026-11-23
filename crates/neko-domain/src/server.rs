@@ -206,7 +206,7 @@ impl ServerSummary {
     /// the new field": it is that a hand-written copy of the mapping is a second, disagreeing answer
     /// to the same question. The mapping is stated once, here, on the type it is about.
     ///
-    /// The mark's shape was revisited in iteration 88: `[C]` was replaced by a suffix `⇶` after a
+    /// The mark's shape was revisited in iteration 88: `[C]` was replaced by a suffix `⇉` after a
     /// leading `↠` was tried and reverted (the result cell already carries `↓`/`↑`, so a third arrow
     /// read as another dash). `table::chain_marker` records the experiment, the current glyph and the
     /// font-coverage caveat.

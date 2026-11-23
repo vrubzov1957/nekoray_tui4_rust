@@ -36,10 +36,11 @@
 - **`XHTTP extra` reaches lx's flat fields.** Known keys are mapped to lx's snake_case names with
   the string/integer coercions its schema requires; unknown keys are dropped so the documented
   defaults stand. `ADR-0212`, `ADR-0233`.
-- **A chained measurement ends with `⇶` instead of `[C]`.** One glyph in place of four cells, still at
+- **A chained measurement ends with `⇉` instead of `[C]`.** One glyph in place of four cells, still at
   the end of the result: a leading `↠` was tried first and reverted because the cell already carries
-  `↓`/`↑`. `⇶` (three heads on one shaft) says "through more than one hop". Its font coverage is
-  narrower than `[C]`; if a terminal shows a fallback box, revert the glyph.
+  `↓`/`↑`; a short `⇶` trial was replaced as well. `⇉` (two paired heads) stays out of the numbers
+  and is carried by Menlo, Hack and JetBrains Mono. Its font coverage is narrower than `[C]`; if a
+  terminal shows a fallback box, revert the glyph.
 - **The WARP variants are `Wg` and `Masque`, not `Wgx`/`Mx`/`Mu`.** `WG` and `MASQUE` are the
   protocols; `x` is the engine suffix the badge composes, so the rows read `WGx` and `MASQUEx`.
   `Mx` and `Mu` were two spellings of one MASQUE-through-Xray kind and are now aliases. Stored rows

@@ -7209,7 +7209,7 @@ fn apply_backend_event(
             // and the two disagreed: this copy applied every field except `measured_via_chain`, so a
             // row measured through a chain showed no mark until something re-installed the whole
             // catalogue — which is what a group switch does. One applier, one answer. (The mark was
-            // `[C]`; a leading `↠` was tried in iteration 88 and reverted, and the suffix is now `⇶`.
+            // `[C]`; a leading `↠` was tried in iteration 88 and reverted, and the suffix is now `⇉`.
             // See `table::chain_marker`.)
             let changed = state
                 .catalog

@@ -1,6 +1,6 @@
 # Iteration 88 report: the importer repairs a mislabelled link and keeps the features the engines can run
 
-**Project:** NekoTUI Rust · **Date:** 2026-11-23 · **Working document:**
+**Project:** NekoTUI Rust · **Date:** 2026-11-23 · **Version:** 0.1.88 · **Working document:**
 `docs/working/nekotui-rs-iteration-88-working.md`
 
 ## Status
@@ -79,17 +79,18 @@ names `Wg` and `Masque`, with the old `wgx`/`mx`/`mu` spellings still readable.
     through serde aliases and the store's protocol map; new writes are `wg`/`masque`. Evidence:
     `ADR-0236`, `neko-store::protocol_from_db`.
 
-12. **A chained result ends with `⇶` — done.** The four-cell `[C]` suffix became the one-cell glyph,
+12. **A chained result ends with `⇉` — done.** The four-cell `[C]` suffix became the one-cell glyph,
     still at the end so it does not sit among the `↓`/`↑` speed arrows; a leading `↠` was tried first
-    and reverted for exactly that reason. A blank result is still never marked. The glyph has narrower
-    font coverage than `[C]`, and the code comment names reverting if a terminal shows a fallback box.
+    and reverted for exactly that reason, and a short `⇶` trial was replaced by `⇉`. A blank result is
+    still never marked. The glyph has narrower font coverage than `[C]`, and the code comment names
+    reverting if a terminal shows a fallback box.
 
 13. **Every repair and every new field is tested — done.** Parser tests cover each envelope repair,
     the prefix table, encryption/ECH/ports/transports and the HTTP proxy. Domain tests cover the
     classifier, the encryption predicate, the serialized wire form and the legacy `mx`/`mu` aliases.
     Renderer tests cover VLESS encryption, ECH PEM/Base64, Hysteria v1, HTTP proxy, XHTTP `extra`,
     TCP HTTP-header and mKCP fail-closed. The store test pins every protocol spelling pair; the TUI
-    test pins `42ms ⇶` and `testing… ⇶`.
+    test pins `42ms ⇉` and `testing… ⇉`.
 
 ## Changed and new files
 
@@ -103,9 +104,10 @@ names `Wg` and `Masque`, with the old `wgx`/`mx`/`mu` spellings still readable.
 | `crates/neko-runtime/src/xray/mod.rs` | modified | VLESS encryption, ECH `echConfigList`, TCP HTTP-header, mKCP, `Mx`/`Mu` collapse; runtime tests. |
 | `crates/neko-runtime/src/{sidecar/lx,sidecar/mod}.rs` | modified | `Transport` matches extended for the new variants. |
 | `crates/neko-store/src/{actor,migrations,warp}.rs` | modified | Protocol map writes `masque` and reads `masque`/`mx`/`mu` (and `wg`/`wgx`); the pair is tested. |
-| `crates/neko-tui/src/{table,server_details,app,state,theme,layer_view,modal}.rs` | modified | Badge composition for `WGx`/`MASQUEx`, details rows for the new protocols/transports, WARP-family colour and predicate, test data. The chained-result mark is `⇶`; the `[C]` and leading-`↠` experiments are documented in `chain_marker`. |
+| `crates/neko-tui/src/{table,server_details,app,state,theme,layer_view,modal}.rs` | modified | Badge composition for `WGx`/`MASQUEx`, details rows for the new protocols/transports, WARP-family colour and predicate, test data. The chained-result mark is `⇉`; the `[C]` and leading-`↠` experiments are documented in `chain_marker`. |
 | `crates/neko-control/src/{app,chain,import_registry,warp,layer}.rs` and tests | modified | WARP-kind matches collapsed, comments and fixtures moved to `Masque`; no behaviour change to the control plane. |
 | `fixtures/import/xray-json/input.txt` | modified | The fixture used a Vision flow over WebSocket, which no engine accepts; it is now a valid raw-TCP REALITY shape (a pre-existing test defect at HEAD). |
+| `Cargo.toml`, `Cargo.lock` | modified | Workspace version `0.1.82` → `0.1.88`, following the `0.1.<iteration>` scheme; iterations 83–87 had not bumped it. |
 | `docs/adr/ADR-0229…ADR-0236` | new | One ADR per widened contract: structure over label, engine order, VLESS encryption, ECH, typed Xray transports, Hysteria ports, Hysteria v1/HTTP proxy, `WG`/`MASQUE` naming. |
 | `docs/adr/ADR-0203`, `ADR-0214`, `ADR-0226` | modified | The MASQUE naming note points at `ADR-0236`; the `!` predicate and the Vision flow rule record the encryption layer as a second/third valid protection. |
 | `docs/working/nekotui-rs-iteration-88-working.md` | new | The iteration's memory: recon, plan, decisions, verification log and the before/after corpus table. |
@@ -242,11 +244,11 @@ none
   are dropped with `warn_ech_invalid`. `ech=true` without a list remains valid.
 - **No live reachability claim.** The snapshot is ~2.5 months old at the time of the iteration; the
   support claims rest on the pinned engines' offline validators, as the research report states.
-- **The chained-result mark is `⇶` at the end.** It replaced `[C]` (one cell instead of four) after a
+- **The chained-result mark is `⇉` at the end.** It replaced `[C]` (one cell instead of four) after a
   leading `↠` was tried and reverted: the same cell already carries `↓`/`↑`, so a third arrow read as
-  a line of dashes. `⇶` has narrower font coverage than `[C]`; `table::chain_marker` names reverting
-  to `[C]` if a terminal shows a fallback box. The stored bit is untouched (`ADR-0133`); no old
-  document was rewritten for this.
+  a line of dashes. A short `⇶` trial was replaced by `⇉` for its wider font coverage. `⇉` is still
+  narrower than `[C]`; `table::chain_marker` names reverting to `[C]` if a terminal shows a fallback
+  box. The stored bit is untouched (`ADR-0133`); no old document was rewritten for this.
 - The `repair_vmess_payload_envelope` count is small (8) because most of the 571 links the research
   measured as "VMess envelope defects" overlap the `ss://` block or already parsed; the recovery is
   counted once, under the envelope that actually failed.
