@@ -19,12 +19,13 @@ use neko_domain::{
     AppliedConnection, AuxKeyIntent, BackendMode, BootstrapSnapshot, CatalogReason,
     CatalogSnapshot, ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot,
     Endpoint, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot,
-    InstanceId, OperationId, OperationKind, OperationSnapshot, OperationState, Profile, ProfileId,
-    ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
-    RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
-    ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
-    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
-    TrafficPoint, TrafficScope, ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
+    InstanceId, MegaKeyIntent, OperationId, OperationKind, OperationSnapshot, OperationState,
+    Profile, ProfileId, ProfileMode, PublicError, RuleAction, RuntimeCompatibility,
+    RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
+    ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
+    SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
+    TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
+    ZapretStrategyId, ZapretStrategySummary,
 };
 // `ServerSpec` is named by `ensure_sidecar_for`'s signature and nowhere else, so a build without the
 // feature has nothing to import (`ADR-0084`). Gated here rather than written as a fully-qualified
@@ -2103,6 +2104,25 @@ impl AppService {
                 parent_port: None,
             });
         }
+        // `ADR-0242`: replacing the node on an AUX channel rewrites every third level that enters
+        // through it. The channel keeps its port, so the children survive — but their protocol is now
+        // sitting behind a different upstream, and the one table that decides whether that works is
+        // `mega_support`. A child that cannot sit behind the new node is refused here, as the child
+        // itself would have been; the same table means the two refusals cannot drift (`R12`).
+        if let Some(target) = pinned_port {
+            let children = conns
+                .iter()
+                .filter(|conn| conn.parent_port == Some(target))
+                .map(|conn| conn.server_id)
+                .collect::<Vec<_>>();
+            if !children.is_empty() {
+                let mut specs = Vec::with_capacity(children.len());
+                for child in children {
+                    specs.push(self.load_compatible_server(child).await?.spec);
+                }
+                crate::chain::check_mega_members(specs.iter(), &server.spec)?;
+            }
+        }
         // The role is left exactly as it was found. `normalize` (reached through `apply_runtime`)
         // places a flagged member first and refuses a plan wider than the block, so this returns a
         // set that is valid on its own without re-deciding who is Primary.
@@ -2125,6 +2145,155 @@ impl AppService {
                 .as_ref()
                 .and_then(|desired| desired.chain.clone()),
         };
+        self.apply_runtime(desired, profile).await
+    }
+
+    /// The **mega key**: add, remove, move or rebuild one third-level chain (`ADR-0242`).
+    ///
+    /// `shift+<n>` while the mega-chain management mode is armed is the AUX key one level down: the
+    /// row under the cursor is the exit node, `parent_port` is the AUX channel the mode was armed on,
+    /// and `target_port` is the third-level slot the number names. All three are explicit because the
+    /// gesture names them: the parent is what the user armed, the port is what they pressed, and the
+    /// row is what the cursor was on. A coordinator that guessed any of them would put a chain
+    /// somewhere nobody pointed at.
+    ///
+    /// # What the key means
+    ///
+    /// [`DesiredRuntime::mega_key_intent`] answers, so the two gestures cannot drift (`R12`): the row
+    /// is this parent's child on this port → remove; elsewhere → move; a different server already
+    /// holds the port → rebuild; otherwise → add. A displaced chain is **replaced**, not refused: the
+    /// port is the channel's identity (`ADR-0239`), and the confirmation the interface raises is where
+    /// the user agrees to it.
+    ///
+    /// # Fail closed
+    ///
+    /// Without a chain **applied** there is no `chain-in` for the AUX to hop through, so a child
+    /// started now would be a direct listener on its public port (`R2`). The key refuses and names the
+    /// key that turns the mode on.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ChainRequiresPrimary`] when the chain is not applied, [`ErrorCode::AuxMatchesPrimary`]
+    /// when the row holds the Primary, [`ErrorCode::MegaMatchesAux`] when it holds an AUX channel,
+    /// [`ErrorCode::InvalidArgument`] when the parent channel is not in the plan,
+    /// [`ErrorCode::ConnectionLimit`] when the third-level run is full, and whatever
+    /// [`Self::apply_runtime`] returns.
+    pub async fn toggle_mega(
+        &self,
+        server_id: ServerId,
+        parent_port: u16,
+        target_port: u16,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
+        let _move = self.inner.move_gate.lock().await;
+        let profile = self.active_profile().await?;
+        let server = self.load_compatible_server(server_id).await?;
+        let current = self.inner.runtime.snapshot();
+        let Some(mut desired) = current.desired.clone() else {
+            return Err(mega_needs_chain());
+        };
+        if desired.chain.is_none() || current.applied.chain.is_none() {
+            return Err(mega_needs_chain());
+        }
+        // The parent's spec is what the child is judged against (`mega_support`), and it is loaded
+        // from the **plan** rather than trusted from the caller: a port that names a channel is one
+        // thing, and which node is on it is another.
+        let Some(parent_id) = desired
+            .aux()
+            .find(|conn| conn.socks_port == Some(parent_port))
+            .map(|conn| conn.server_id)
+        else {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "the AUX channel this mode is armed on is not in the plan",
+            )
+            .detail("press Esc, connect the AUX channel, and arm the mode again with shift+m"));
+        };
+        let parent_spec = self.load_compatible_server(parent_id).await?.spec;
+        let intent = desired.mega_key_intent(parent_port, target_port, server_id);
+        match intent {
+            MegaKeyIntent::RefuseParentMissing => {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "the AUX channel this mode is armed on is not in the plan",
+                )
+                .detail("press Esc and arm the mode again with shift+m"));
+            }
+            MegaKeyIntent::RefusePrimaryRole => {
+                return Err(PublicError::new(
+                    ErrorCode::AuxMatchesPrimary,
+                    "this server is the primary connection",
+                )
+                .detail(
+                    "a third level exits through a node that is neither the primary nor an AUX \
+                     channel; press Esc and use another row",
+                ));
+            }
+            MegaKeyIntent::RefuseAuxRole => {
+                return Err(PublicError::new(
+                    ErrorCode::MegaMatchesAux,
+                    "this server is already an AUX channel",
+                )
+                .detail(
+                    "a server holds one role: remove it from its AUX slot first, then use it as a \
+                     third-level exit",
+                ));
+            }
+            MegaKeyIntent::Add => {
+                let ceiling = usize::from(neko_domain::ports::MEGA_SLOTS);
+                if desired.mega().count() >= ceiling {
+                    return Err(PublicError::new(
+                        ErrorCode::ConnectionLimit,
+                        format!("maximum {ceiling} third-level chains reached"),
+                    ));
+                }
+                crate::chain::check_mega_members([&server.spec], &parent_spec)?;
+                desired.connections.push(RuntimeConnection {
+                    group_id: server.summary.group_id,
+                    server_id,
+                    profile_id: profile.id,
+                    socks_port: Some(target_port),
+                    primary: false,
+                    share_lan: false,
+                    parent_port: Some(parent_port),
+                });
+            }
+            MegaKeyIntent::Remove { index } => {
+                desired.connections.remove(index);
+            }
+            MegaKeyIntent::Move { index } => {
+                let moved = desired.connections.remove(index);
+                // The port is the identity of the channel: a chain already there is displaced by
+                // this gesture, exactly as `Replace` does.
+                desired.connections.retain(|conn| {
+                    conn.parent_port.is_none() || conn.socks_port != Some(target_port)
+                });
+                crate::chain::check_mega_members([&server.spec], &parent_spec)?;
+                desired.connections.push(RuntimeConnection {
+                    socks_port: Some(target_port),
+                    parent_port: Some(parent_port),
+                    share_lan: moved.share_lan,
+                    ..moved
+                });
+            }
+            MegaKeyIntent::Replace { index } => {
+                desired.connections.remove(index);
+                crate::chain::check_mega_members([&server.spec], &parent_spec)?;
+                desired.connections.push(RuntimeConnection {
+                    group_id: server.summary.group_id,
+                    server_id,
+                    profile_id: profile.id,
+                    socks_port: Some(target_port),
+                    primary: false,
+                    share_lan: false,
+                    parent_port: Some(parent_port),
+                });
+            }
+        }
+        desired.generation = current.applied.generation.saturating_add(1);
+        desired.socks_enabled = true;
+        // The TUN follows the channel it names: `normalize` drops a target whose channel is gone, and
+        // keeps it when the gesture rebuilt that channel around another node (`ADR-0169`).
         self.apply_runtime(desired, profile).await
     }
 
@@ -8910,6 +9079,22 @@ fn carried_tun_target(current: &RuntimeSnapshot) -> Option<u16> {
         .desired
         .as_ref()
         .and_then(|desired| desired.tun_aux_port)
+}
+
+/// The refusal a mega key answers when the chain is not applied (`ADR-0242`, `R2`).
+///
+/// One sentence, because two call sites ask the same question (no intent, or intent with nothing
+/// applied) and the answer is the same: a third level dials an entry that only an applied chain
+/// creates, and starting it without one would be a direct listener on its public port.
+fn mega_needs_chain() -> PublicError {
+    PublicError::new(
+        ErrorCode::ChainRequiresPrimary,
+        "chain mode has to be on before a third level can run",
+    )
+    .detail(
+        "press `shift+c` to turn chain mode on, connect the primary and the AUX channel, then \
+         `shift+m` on that AUX channel",
+    )
 }
 
 /// The ports a fresh `chain-in` must not take: every connection port the plan already owns, plus the

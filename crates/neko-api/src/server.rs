@@ -4,14 +4,14 @@ use crate::{
         ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
         DISCONNECT_PATH, DNS_DISABLE_PATH, DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup,
         GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
-        LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction, PreviewImport,
-        ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules,
-        SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest, SystemProxyAction,
-        SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire, TunAuxAction, UpdateGroup,
-        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
-        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
-        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
-        ZapretTestRequest,
+        LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction, MEGA_PATH,
+        MegaAction, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
+        ReorderGroups, ReplaceRules, SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest,
+        SystemProxyAction, SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire,
+        TunAuxAction, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH,
+        ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH,
+        ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown,
+        ZapretExitLan, ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -142,6 +142,7 @@ impl ApiServer {
             .route(SYSTEM_PROXY_AUX_PATH, post(set_system_proxy_aux))
             .route("/v1/runtime/stop", post(stop_runtime))
             .route(CHAIN_PATH, post(set_chain))
+            .route(MEGA_PATH, post(toggle_mega))
             .route(DISCONNECT_PATH, post(disconnect_primary))
             .route("/v1/runtime/flows", get(runtime_flows))
             // The snapshot layer (snapshot handbook §10.1). Two reads and two writes; the reads
@@ -579,6 +580,23 @@ async fn set_chain(
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(
         s.app.set_chain(v.enabled, v.expected_generation).await?,
+    ))
+}
+
+/// `POST /v1/runtime/mega` — one third-level gesture (`ADR-0242`).
+///
+/// The handler adds nothing: whether the chain is applied, what the row already holds, whether the
+/// target port is occupied and whether the child may sit behind that parent are all service answers,
+/// because a remote client and the TUI have to get the same refusals in the same words (`CD-19` puts
+/// the invariants in the daemon).
+async fn toggle_mega(
+    State(s): State<ApiState>,
+    Json(v): Json<MegaAction>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(
+        s.app
+            .toggle_mega(v.server_id, v.parent_port, v.target_port)
+            .await?,
     ))
 }
 

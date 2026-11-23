@@ -2,10 +2,10 @@ use crate::wire::{
     ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
     DISCONNECT_PATH, DeleteGroup, GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH,
     LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction,
-    PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
-    ReplaceRules, SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest, SystemProxyAction,
-    SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire, TunAuxAction, UpdateGroup,
-    UpdateServerText,
+    MEGA_PATH, MegaAction, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
+    ReorderGroups, ReplaceRules, SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest,
+    SystemProxyAction, SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire,
+    TunAuxAction, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -726,6 +726,32 @@ impl Client {
                     Some(value(&AuxAction {
                         server_id: id,
                         pinned_port,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    /// One third-level gesture (`ADR-0242`): the row, the AUX channel it enters through, and the
+    /// third-level port the number names. Both arms take the same three arguments because
+    /// add/remove/move/replace is the daemon's decision (`DesiredRuntime::mega_key_intent`), not the
+    /// transport's.
+    pub async fn toggle_mega(
+        &self,
+        id: ServerId,
+        parent_port: u16,
+        target_port: u16,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.toggle_mega(id, parent_port, target_port).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    MEGA_PATH,
+                    Some(value(&MegaAction {
+                        server_id: id,
+                        parent_port,
+                        target_port,
                     })?),
                 )
                 .await
@@ -1905,6 +1931,22 @@ mod tests {
         assert!(
             source.contains("&TunAuxAction { server_id }"),
             "the remote arm must send the server it acts on"
+        );
+    }
+
+    /// The third-level gesture reaches both transports with all three facts.
+    #[test]
+    fn client_parity_mega() {
+        let source = include_str!("client.rs");
+        assert!(
+            source
+                .contains("Self::Embedded(a) => a.toggle_mega(id, parent_port, target_port).await"),
+            "the embedded arm is missing"
+        );
+        assert!(source.contains("MEGA_PATH"), "the remote arm is missing");
+        assert!(
+            source.contains("&MegaAction {"),
+            "the remote arm must send the row, the parent and the target"
         );
     }
 

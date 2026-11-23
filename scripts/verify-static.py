@@ -3125,6 +3125,36 @@ def check_chain_invariants() -> None:
         "the journal schema does not admit more than one `mega` row",
     )
 
+    # `ADR-0242` (iteration 91): the third-level gesture is the daemon's decision, and the snapshot
+    # can carry the third level. Three facts, because a route without a decision or a decision
+    # without a way to reach it are both half a feature.
+    control_app = (ROOT / "crates/neko-control/src/app.rs").read_text(encoding="utf-8")
+    control_chain = (ROOT / "crates/neko-control/src/chain.rs").read_text(encoding="utf-8")
+    api_wire = (ROOT / "crates/neko-api/src/wire.rs").read_text(encoding="utf-8")
+    api_server = (ROOT / "crates/neko-api/src/server.rs").read_text(encoding="utf-8")
+    require(
+        "chain: the mega key is one daemon decision reached by one route (ADR-0242)",
+        "pub async fn toggle_mega(" in control_app
+        and "mega_key_intent(" in control_app
+        and "fn check_mega_members" in control_chain
+        and "mega_support(" in control_chain
+        and 'pub const MEGA_PATH: &str = "/v1/runtime/mega";' in api_wire
+        and "route(MEGA_PATH, post(toggle_mega))" in api_server,
+        "the mega gesture, its policy or its route is missing",
+    )
+    require(
+        "chain: a snapshot can carry the third level (ADR-0242)",
+        'pub const LAYER_SCHEMA_VERSION: u32 = 3;' in (
+            ROOT / "crates/neko-domain/src/layer.rs"
+        ).read_text(encoding="utf-8")
+        and re.search(
+            r'#\[serde\(default, skip_serializing_if = "Vec::is_empty"\)\]\s*\n\s*pub mega: Vec<LayerMegaMember>',
+            (ROOT / "crates/neko-domain/src/layer.rs").read_text(encoding="utf-8"),
+        )
+        is not None,
+        "the layer schema is not 3 or it cannot carry `mega`",
+    )
+
     policies = [
         p.relative_to(ROOT).as_posix()
         for p in sorted((ROOT / "crates").rglob("*.rs"))
@@ -3401,6 +3431,7 @@ def check_layer_invariants() -> None:
         "connect_primary",
         "disconnect_primary",
         "toggle_aux",
+        "toggle_mega",
         "set_lan",
         "toggle_lan",
         "toggle_tun",

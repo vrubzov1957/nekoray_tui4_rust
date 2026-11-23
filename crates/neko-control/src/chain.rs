@@ -11,7 +11,7 @@
 
 use neko_domain::{
     ChainBlock, ChainRoute, ChainSupport, ChainWarning, ErrorCode, PublicError, RuntimeSnapshot,
-    ServerId, ServerSpec, chain_support,
+    ServerId, ServerSpec, chain_support, mega_support,
 };
 
 /// The sentence a user reads when a protocol cannot go through a chain (M-7), without any internal
@@ -160,6 +160,57 @@ where
         }
     }
     strongest
+}
+
+/// The third-level counterpart of [`check_members`] (`ADR-0242`).
+///
+/// The child is judged against its **immediate parent** rather than the Primary: the two congestion
+/// controllers of a QUIC pair meet at that hop and nowhere else (`M-10`), and an AUX is the entry the
+/// child actually dials. One site — the mega key — so the refusal cannot drift from the one the
+/// compiler would produce.
+///
+/// # Errors
+///
+/// [`ErrorCode::ChainUnsupportedProtocol`] for the child that cannot sit behind this parent, with the
+/// block's sentence in the detail (the same sentence every other refusal uses).
+pub fn check_mega_members<'a, I>(children: I, parent: &ServerSpec) -> Result<(), PublicError>
+where
+    I: IntoIterator<Item = &'a ServerSpec>,
+{
+    for child in children {
+        if let ChainSupport::Unsupported(block) = mega_support(child, parent) {
+            tracing::info!(
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_REFUSED,
+                code = ?ErrorCode::ChainUnsupportedProtocol,
+                protocol = %child.protocol(),
+                role = "mega",
+                block = ?block,
+                "a third-level member was refused"
+            );
+            return Err(PublicError::new(
+                ErrorCode::ChainUnsupportedProtocol,
+                format!(
+                    "{} cannot be used behind this AUX channel",
+                    child.protocol()
+                ),
+            )
+            .detail(refusal_text(block)));
+        }
+    }
+    Ok(())
+}
+
+/// The caveat a third-level child carries, if any (`M-10`, `ADR-0242`).
+///
+/// A named single-node form of [`strongest_warning`], because the TUI shows the mega key's warning
+/// **before** the act and has exactly one child in hand: the row under the cursor.
+#[must_use]
+pub fn mega_warning(child: &ServerSpec, parent: &ServerSpec) -> Option<ChainWarning> {
+    match mega_support(child, parent) {
+        ChainSupport::Warned(warning) => Some(warning),
+        _ => None,
+    }
 }
 
 /// How a measurement of `server_id` reaches its node: directly, or through an applied chain
@@ -579,5 +630,37 @@ mod tests {
             "the TUN's channel was released, so the TUN comes down with it"
         );
         assert_eq!(normalized.tun_aux_port, None);
+    }
+
+    /// The third-level table is read with the **immediate parent**, not the Primary (`ADR-0242`):
+    /// QUIC over QUIC is `QuicOverQuic` at that hop even when the Primary is TCP.
+    #[test]
+    fn a_third_level_is_judged_against_its_parent() {
+        assert_eq!(
+            mega_warning(&hysteria2(), &vless(None)),
+            Some(ChainWarning::QuicInChain)
+        );
+        assert_eq!(
+            mega_warning(&hysteria2(), &hysteria2()),
+            Some(ChainWarning::QuicOverQuic)
+        );
+        assert_eq!(mega_warning(&vless(None), &hysteria2()), None);
+        assert!(check_mega_members([&vless(None)], &hysteria2()).is_ok());
+    }
+
+    /// Turning the chain off releases the third level with it: a child has no entry of its own, so
+    /// keeping it would be the direct listener the mode exists to prevent (`R2`).
+    #[test]
+    fn chain_off_releases_the_third_level() {
+        if !RELEASE_AUX_ON_CHAIN_OFF {
+            return;
+        }
+        let mut child = connection(neko_domain::ServerId::new(), false);
+        child.parent_port = Some(2081);
+        child.socks_port = Some(3081);
+        let plan = vec![connection(neko_domain::ServerId::new(), true), child];
+        let kept = connections_after_chain_off(plan);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].primary);
     }
 }

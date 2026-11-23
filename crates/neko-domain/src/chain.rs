@@ -292,6 +292,17 @@ pub fn mega_support(child: &ServerSpec, parent: &ServerSpec) -> ChainSupport {
     chain_support(child, Some(parent))
 }
 
+/// The same third-level question over two **protocols** rather than two specifications.
+///
+/// The snapshot layer does not hold a [`ServerSpec`]: it holds the protocol beside each server as a
+/// fact (`ServerFacts`), because a restore cannot load a spec for a row that may be gone. Without
+/// this entry point the restore would have to answer the third-level table itself, which is the
+/// second copy of the policy `R12` forbids — and the copy would drift the day a protocol is added.
+#[must_use]
+pub fn mega_support_for(child: ProtocolKind, parent: ProtocolKind) -> ChainSupport {
+    chain_support_for(child, Some(parent))
+}
+
 /// The table itself, over the two facts it reads. Kept separate so each row is testable without
 /// building a full server specification.
 ///

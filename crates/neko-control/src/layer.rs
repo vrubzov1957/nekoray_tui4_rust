@@ -34,11 +34,11 @@ use neko_domain::{
     ChainOutcome, DesiredRuntime, EngineFamily, ErrorCode, LAYER_LOG_CANCELLED,
     LAYER_LOG_CAPTURE_REFUSED, LAYER_LOG_CAPTURED, LAYER_LOG_LEGACY_TUN, LAYER_LOG_PARTIAL,
     LAYER_LOG_PREVIEWED, LAYER_LOG_RECOVERY_NEEDED, LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED,
-    LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET, LAYER_SCHEMA_VERSION, LayerExit, LayerMember,
-    LayerPreview, LayerSummary, LayerWarning, OperationId, OperationKind, OperationSnapshot,
-    PublicError, RestoreCapabilities, RestoreFacts, RestorePlan, RestoreRefusal, RestoreVerdict,
-    RuntimeConnection, RuntimeLayer, RuntimeSlot, RuntimeSnapshot, ServerFacts, ServerId,
-    SkipReason, Skipped, SystemProxyStatus, ZapretEngineStatus,
+    LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET, LAYER_SCHEMA_VERSION, LayerExit, LayerMegaMember,
+    LayerMember, LayerPreview, LayerSummary, LayerWarning, OperationId, OperationKind,
+    OperationSnapshot, PublicError, RestoreCapabilities, RestoreFacts, RestorePlan, RestoreRefusal,
+    RestoreVerdict, RuntimeConnection, RuntimeLayer, RuntimeSlot, RuntimeSnapshot, ServerFacts,
+    ServerId, SkipReason, Skipped, SystemProxyStatus, ZapretEngineStatus,
 };
 use neko_platform::elevation::tun_ready;
 use neko_platform::net::port_is_free;
@@ -121,6 +121,35 @@ pub(crate) fn slot_for_port(host_port: u16, base: u16) -> Option<u16> {
     slot_of_port(host_port, base)
 }
 
+/// The **third-level** slot an applied port pins (`ADR-0242`).
+///
+/// Its own run, not the AUX block: `3082` is slot `2` one level down and slot `1002` under
+/// [`slot_of_port`], which would be outside the block and record as nothing.
+#[must_use]
+pub(crate) fn mega_slot_for_port(host_port: u16, base: u16) -> Option<u16> {
+    let slot = host_port.checked_sub(neko_domain::ports::mega_base(base))?;
+    (1..=neko_domain::ports::MEGA_SLOTS)
+        .contains(&slot)
+        .then_some(slot)
+}
+
+/// The third-level slot an applied connection holds, or `None` when it has no port yet.
+#[must_use]
+pub(crate) fn mega_slot_for(
+    applied: &RuntimeSnapshot,
+    server_id: ServerId,
+    base: u16,
+) -> Option<u16> {
+    let port = applied
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)?
+        .socks_addr
+        .port();
+    mega_slot_for_port(port, base)
+}
+
 /// `port − base` when the result is a real slot.
 fn slot_of_port(port: u16, base: u16) -> Option<u16> {
     let slot = port.checked_sub(base)?;
@@ -152,6 +181,22 @@ fn tun_target_slot(
         .and_then(DesiredRuntime::tun_aux_target)
         .and_then(|port| slot_for_port(port, base))
         .filter(|slot| aux.iter().any(|member| member.slot == Some(*slot)))
+}
+
+/// The third-level counterpart of [`tun_target_slot`] (`ADR-0242`).
+///
+/// The same two conditions in the third-level run: the port has to be one of its slots **and** a
+/// child has to hold it, or the layer would name a channel `I-8` rejects. The two functions are
+/// separate because the runs are: one port cannot be turned into a slot of both.
+fn tun_mega_target_slot(
+    desired: Option<&DesiredRuntime>,
+    mega: &[LayerMegaMember],
+    base: u16,
+) -> Option<u16> {
+    desired
+        .and_then(DesiredRuntime::tun_aux_target)
+        .and_then(|port| mega_slot_for_port(port, base))
+        .filter(|slot| mega.iter().any(|child| child.slot == *slot))
 }
 
 /// Build the plan's target — **the only place** a `DesiredRuntime` is built from a restore plan
@@ -198,6 +243,20 @@ pub(crate) fn build_target(
             parent_port: None,
         });
     }
+    // The third level comes after the AUX set it enters through (`ADR-0242`): the parent is a slot of
+    // the block and the child a slot of its own run, and both are turned into ports here, the one
+    // place that knows which base is in force.
+    for child in &plan.mega {
+        connections.push(RuntimeConnection {
+            group_id: child.group_id,
+            server_id: child.server_id,
+            profile_id: plan.profile_id,
+            socks_port: neko_domain::ports::mega_port(base_now, child.slot),
+            primary: false,
+            share_lan: child.share_lan,
+            parent_port: neko_domain::ports::aux_port(base_now, child.parent_slot),
+        });
+    }
     DesiredRuntime {
         generation: applied_generation.saturating_add(1),
         profile_id: plan.profile_id,
@@ -205,9 +264,14 @@ pub(crate) fn build_target(
         tun_enabled: plan.tun,
         // The plan names the channel; this is the one place that knows which base is in force, so
         // this is the one place that turns the slot into the port the TUN will dial (`ADR-0169`).
+        // A third-level target uses its own run (`ADR-0242`); at most one of the two is set.
         tun_aux_port: plan
             .tun_slot
-            .and_then(|slot| neko_domain::ports::aux_port(base_now, slot)),
+            .and_then(|slot| neko_domain::ports::aux_port(base_now, slot))
+            .or_else(|| {
+                plan.tun_mega_slot
+                    .and_then(|slot| neko_domain::ports::mega_port(base_now, slot))
+            }),
         connections,
         chain: if plan.chain == ChainOutcome::On {
             chain
@@ -247,6 +311,29 @@ fn plan_without_unserved(
                 name_hint: member.server_name_hint.clone(),
                 group_hint: member.group_name_hint.clone(),
                 reason: SkipReason::WarpSidecarFailed,
+            });
+            false
+        } else {
+            true
+        }
+    });
+    // A child whose own sidecar could not start, or whose parent was just withdrawn, cannot be
+    // raised either (`ADR-0242`). The parent check is the second half: removing the AUX above may
+    // have taken this child's entry with it.
+    let parent_slots: Vec<u16> = plan.aux.iter().filter_map(|member| member.slot).collect();
+    plan.mega.retain(|child| {
+        if failed.contains(&child.server_id) {
+            named.push(Skipped::Mega {
+                name_hint: child.server_name_hint.clone(),
+                group_hint: child.group_name_hint.clone(),
+                reason: SkipReason::WarpSidecarFailed,
+            });
+            false
+        } else if !parent_slots.contains(&child.parent_slot) {
+            named.push(Skipped::Mega {
+                name_hint: child.server_name_hint.clone(),
+                group_hint: child.group_name_hint.clone(),
+                reason: SkipReason::MegaParentGone,
             });
             false
         } else {
@@ -329,6 +416,10 @@ pub(crate) fn verify_applied(
     {
         return Err("V-5: the AUX slot is not ready".to_owned());
     }
+    // V-5 deliberately does **not** require the third-level aggregate to be `Running` (`ADR-0242`):
+    // a child that did not start leaves the two-level chain working (`ADR-0241`), and rolling the
+    // whole restore back would destroy a working AUX for an optional level. The shortfall is turned
+    // into a skip by the transaction, where the applied snapshot is known.
     if desired.tun_enabled && !crate::app::runtime_slot_is_ready(snapshot, RuntimeSlot::Tun) {
         return Err("V-5: the TUN slot is not ready".to_owned());
     }
@@ -481,7 +572,6 @@ impl AppService {
         // ports. An absent intent is an empty layer, which is legal and useful (`§7.2`).
         let snapshot = self.inner.runtime.snapshot();
         let intent = snapshot.desired.clone();
-        let fact = snapshot.applied.clone();
         let base = self.inner.cfg.app_config.socks_port;
         // C-4
         let profile = self.active_profile().await?;
@@ -524,28 +614,61 @@ impl AppService {
         let names = self.inner.db.load_server_names(member_ids).await?;
         let mut primary = None;
         let mut aux: Vec<LayerMember> = Vec::new();
+        let mut mega: Vec<LayerMegaMember> = Vec::new();
         if let Some(desired) = &intent {
             for connection in &desired.connections {
                 let hint = names.get(&connection.server_id);
-                let member = LayerMember {
-                    group_id: connection.group_id,
-                    group_name_hint: hint.map(|hint| hint.group_name.clone()).unwrap_or_default(),
-                    server_id: connection.server_id,
-                    server_name_hint: hint.map_or_else(
-                        || connection.server_id.to_string(),
-                        |hint| hint.server_name.clone(),
-                    ),
-                    slot: if connection.primary {
-                        None
-                    } else {
-                        slot_for(&snapshot, connection.server_id, base)
-                    },
-                    share_lan: connection.share_lan,
-                };
+                let group_name_hint = hint.map_or_else(String::new, |hint| hint.group_name.clone());
+                let server_name_hint = hint.map_or_else(
+                    || connection.server_id.to_string(),
+                    |hint| hint.server_name.clone(),
+                );
                 if connection.primary {
-                    primary = Some(member);
+                    primary = Some(LayerMember {
+                        group_id: connection.group_id,
+                        group_name_hint,
+                        server_id: connection.server_id,
+                        server_name_hint,
+                        slot: None,
+                        share_lan: connection.share_lan,
+                    });
+                } else if let Some(parent_port) = connection.parent_port {
+                    // `ADR-0242`: the child is recorded in its own run, and the **parent** is a slot
+                    // of the AUX block — a port would not survive a base change, and the child enters
+                    // by channel rather than by server (`ADR-0237`).
+                    let parent_slot = slot_of_port(parent_port, base);
+                    let slot = mega_slot_for(&snapshot, connection.server_id, base);
+                    if let (Some(parent_slot), Some(slot)) = (parent_slot, slot) {
+                        mega.push(LayerMegaMember {
+                            group_id: connection.group_id,
+                            group_name_hint,
+                            server_id: connection.server_id,
+                            server_name_hint,
+                            parent_slot,
+                            slot,
+                            share_lan: connection.share_lan,
+                        });
+                    } else {
+                        // The plan's applied port does not map onto the third-level run. That is a
+                        // runtime defect rather than a user state, and the capture names it instead
+                        // of writing a layer that cannot be read back.
+                        tracing::warn!(
+                            target: LAYER_LOG_TARGET,
+                            event = LAYER_LOG_CAPTURE_REFUSED,
+                            server = %connection.server_id,
+                            parent_port,
+                            "a third-level member has no applied port in its run"
+                        );
+                    }
                 } else {
-                    aux.push(member);
+                    aux.push(LayerMember {
+                        group_id: connection.group_id,
+                        group_name_hint,
+                        server_id: connection.server_id,
+                        server_name_hint,
+                        slot: slot_for(&snapshot, connection.server_id, base),
+                        share_lan: connection.share_lan,
+                    });
                 }
             }
         }
@@ -579,6 +702,7 @@ impl AppService {
         // slot that pins it, the same way an exit's published port is (`slot_for_port`, §5.4). A
         // `None` here means the TUN was on the Primary — the only other possibility.
         let tun_slot = tun_target_slot(intent.as_ref(), &aux, base);
+        let tun_mega_slot = tun_mega_target_slot(intent.as_ref(), &mega, base);
         let layer = RuntimeLayer {
             schema_version: LAYER_SCHEMA_VERSION,
             saved_at_ms: now_ms(),
@@ -587,28 +711,31 @@ impl AppService {
             socks: intent.as_ref().is_some_and(|desired| desired.socks_enabled),
             tun: intent.as_ref().is_some_and(|desired| desired.tun_enabled),
             tun_slot,
+            tun_mega_slot,
             system_proxy: self.system_proxy_status().await.status == SystemProxyStatus::Enabled,
             chain,
             tier_armed: engine_armed && zapret.is_empty() && !chain,
             primary,
             aux,
+            mega,
             zapret,
             saved_base_port: base,
-            saved_running: u16::try_from(
-                fact.connections
+            saved_running: u16::try_from(intent.as_ref().map_or(0, |desired| {
+                desired
+                    .connections
                     .iter()
                     .filter(|connection| {
                         crate::app::runtime_slot_is_ready(
                             &snapshot,
-                            if connection.primary {
-                                RuntimeSlot::Primary
-                            } else {
-                                RuntimeSlot::Aux
+                            match (connection.primary, connection.parent_port) {
+                                (true, _) => RuntimeSlot::Primary,
+                                (false, Some(_)) => RuntimeSlot::Mega,
+                                (false, None) => RuntimeSlot::Aux,
                             },
                         )
                     })
-                    .count(),
-            )
+                    .count()
+            }))
             .unwrap_or(u16::MAX),
             saved_planned: intent.as_ref().map_or(0, |desired| {
                 u16::try_from(desired.connections.len()).unwrap_or(u16::MAX)
@@ -688,6 +815,7 @@ impl AppService {
             .iter()
             .chain(layer.aux.iter())
             .map(|member| member.server_id)
+            .chain(layer.mega.iter().map(|child| child.server_id))
             .collect();
         let specs = self.inner.db.load_server_specs(ids.clone()).await?;
         // The chain question is asked the way `chain_preflight` asks it: each member against the
@@ -703,7 +831,15 @@ impl AppService {
                 .iter()
                 .chain(layer.aux.iter())
                 .find(|member| member.server_id == *server_id)
-                .map_or_else(neko_domain::GroupId::new, |member| member.group_id);
+                .map(|member| member.group_id)
+                .or_else(|| {
+                    layer
+                        .mega
+                        .iter()
+                        .find(|child| child.server_id == *server_id)
+                        .map(|child| child.group_id)
+                })
+                .unwrap_or_else(neko_domain::GroupId::new);
             servers.insert(
                 *server_id,
                 ServerFacts {
@@ -798,6 +934,19 @@ impl AppService {
                 continue;
             }
             if !port_is_free(probe_address(port, exit.share_lan)) {
+                busy.insert(port);
+            }
+        }
+        // The third level has its own run (`ADR-0242`); probing it against `aux_port` would ask about
+        // the wrong port on every base.
+        for child in &layer.mega {
+            let Some(port) = neko_domain::ports::mega_port(base, child.slot) else {
+                continue;
+            };
+            if ours.contains(&port) {
+                continue;
+            }
+            if !port_is_free(probe_address(port, child.share_lan)) {
                 busy.insert(port);
             }
         }
@@ -1236,6 +1385,21 @@ impl AppService {
         // T8 — the exits. A failure here is a warning and a skip, never a rollback (`§9.2`).
         let mut skipped = plan.skipped.clone();
         let mut warnings = plan.warnings.clone();
+        // T7a — a third level the coordinator could not start. It is not a rollback (`ADR-0242`,
+        // `ADR-0241`): the two-level chain is up and usable, and `apply_runtime` returned success with
+        // the failure in `applied.last_error`. The restore reports it the way it reports every other
+        // member the machine could not serve.
+        for child in &plan.mega {
+            let port = neko_domain::ports::mega_port(base_now, child.slot);
+            if port.is_some_and(|port| applied.chain.mega.iter().any(|mega| mega.port == port)) {
+                continue;
+            }
+            skipped.push(Skipped::Mega {
+                name_hint: child.server_name_hint.clone(),
+                group_hint: child.group_name_hint.clone(),
+                reason: SkipReason::StartFailed,
+            });
+        }
         for exit in &plan.zapret {
             let port = exit
                 .slot
@@ -1763,6 +1927,7 @@ fn remedy(skipped: &[Skipped]) -> Option<String> {
             | Skipped::Exit { reason, .. }
             | Skipped::Primary { reason, .. }
             | Skipped::Aux { reason, .. }
+            | Skipped::Mega { reason, .. }
             | Skipped::SystemProxy { reason }
             | Skipped::Chain { reason } => reason,
         };
@@ -1782,6 +1947,7 @@ fn skipped_text(skipped: &[Skipped]) -> String {
         .map(|entry| match entry {
             Skipped::Primary { name_hint, .. } => format!("primary {name_hint}"),
             Skipped::Aux { name_hint, .. } => name_hint.clone(),
+            Skipped::Mega { name_hint, .. } => format!("mega {name_hint}"),
             Skipped::Exit { strategy, .. } => format!("zapret {strategy}"),
             Skipped::Tun { .. } => "TUN".to_owned(),
             Skipped::SystemProxy { .. } => "system proxy".to_owned(),
@@ -1840,10 +2006,12 @@ mod tests {
             socks: true,
             tun: false,
             tun_slot: None,
+            tun_mega_slot: None,
             system_proxy: false,
             chain: ChainOutcome::Off,
             primary,
             aux,
+            mega: Vec::new(),
             zapret: Vec::new(),
             tier_armed: false,
             skipped: Vec::new(),
@@ -2391,6 +2559,87 @@ mod tests {
             "no warning, no warned clause: {bare:?}"
         );
     }
+
+    // ── ADR-0242: the third level in a snapshot ─────────────────────────────────────────────────
+
+    fn mega_member(server_id: ServerId, parent_slot: u16, slot: u16) -> LayerMegaMember {
+        LayerMegaMember {
+            group_id: neko_domain::GroupId::new(),
+            group_name_hint: "Main".into(),
+            server_id,
+            server_name_hint: "exit".into(),
+            parent_slot,
+            slot,
+            share_lan: false,
+        }
+    }
+
+    /// The two runs are different namespaces: `3083` is third-level slot 3 and **not** AUX slot 1003.
+    #[test]
+    fn the_third_level_slot_comes_from_its_own_run() {
+        assert_eq!(mega_slot_for_port(3083, 2080), Some(3));
+        assert_eq!(slot_for_port(3083, 2080), None);
+        assert_eq!(mega_slot_for_port(2083, 2080), None);
+        assert_eq!(slot_for_port(2083, 2080), Some(3));
+    }
+
+    /// The restore builds the child after its AUX, with the entry port the parent slot pins now and
+    /// its own channel from the third-level run.
+    #[test]
+    fn a_third_level_target_carries_its_parent_and_its_own_channel() {
+        let mut plan = plan_with(
+            Some(member(ServerId::new(), None)),
+            vec![member(ServerId::new(), Some(2))],
+        );
+        plan.chain = ChainOutcome::On;
+        plan.mega = vec![mega_member(ServerId::new(), 2, 3)];
+        let target = build_target(&plan, 2080, 1, None);
+        let child = target.mega().next().expect("one third level");
+        assert_eq!(child.socks_port, Some(3083));
+        assert_eq!(child.parent_port, Some(2082));
+        // The same layer under a moved base moves both runs.
+        let moved = build_target(&plan, 3080, 1, None);
+        let child = moved.mega().next().expect("one third level");
+        assert_eq!(child.socks_port, Some(4083));
+        assert_eq!(child.parent_port, Some(3082));
+    }
+
+    /// A TUN on a third-level channel dials that channel's run, not the AUX block.
+    #[test]
+    fn a_tun_on_a_third_level_slot_dials_its_own_run() {
+        let mut plan = plan_with(
+            Some(member(ServerId::new(), None)),
+            vec![member(ServerId::new(), Some(2))],
+        );
+        plan.chain = ChainOutcome::On;
+        plan.mega = vec![mega_member(ServerId::new(), 2, 3)];
+        plan.tun = true;
+        plan.tun_mega_slot = Some(3);
+        assert_eq!(build_target(&plan, 2080, 1, None).tun_aux_port, Some(3083));
+    }
+
+    /// Capture direction: a port on the third-level run becomes its own slot, and only when a child
+    /// holds it.
+    #[test]
+    fn a_third_level_tun_target_comes_back_from_its_port() {
+        let server = ServerId::new();
+        let mega = vec![mega_member(server, 2, 3)];
+        let desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: Some(3083),
+            connections: vec![desired_connection(server, false)],
+            chain: None,
+        };
+        assert_eq!(tun_mega_target_slot(Some(&desired), &mega, 2080), Some(3));
+        // The AUX direction must not claim it.
+        assert_eq!(tun_target_slot(Some(&desired), &[], 2080), None);
+        // And a port no child holds records nothing.
+        let empty: Vec<LayerMegaMember> = Vec::new();
+        assert_eq!(tun_mega_target_slot(Some(&desired), &empty, 2080), None);
+    }
 }
 
 #[cfg(test)]
@@ -2581,11 +2830,13 @@ mod remedy_tests {
             socks,
             tun: false,
             tun_slot: None,
+            tun_mega_slot: None,
             system_proxy: false,
             chain: false,
             tier_armed: false,
             primary: None,
             aux: Vec::new(),
+            mega: Vec::new(),
             zapret: Vec::new(),
             saved_base_port: neko_domain::ports::DEFAULT_BASE_PORT,
             saved_running: 0,

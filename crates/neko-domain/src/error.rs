@@ -105,6 +105,13 @@ pub enum ErrorCode {
     /// an ordinary `+` dismantle a working chain behind the user's back — the same class of defect
     /// [`Self::AuxMatchesPrimary`] exists to name, one level down.
     ServerHoldsMegaRole,
+    /// A server was asked to become a **third-level** member while it already holds an AUX channel.
+    ///
+    /// The mirror of [`Self::ServerHoldsMegaRole`], one level down: one server is compiled into one
+    /// process, and the AUX channel's listener lives in a different process from the child's. The mega
+    /// key refuses instead of silently converting the channel — which would move traffic that a user
+    /// is already sending through that port.
+    MegaMatchesAux,
     /// The saved snapshot cannot be restored (snapshot handbook §10.4).
     ///
     /// The plan refused — the schema is unknown, the layer is corrupt, its profile is gone or

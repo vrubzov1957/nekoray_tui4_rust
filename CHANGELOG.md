@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — iteration 91
+
+### The third level gets a gesture and a snapshot
+
+`Primary → AUX → AUXM` can now be created, removed, moved and rebuilt, and a saved snapshot carries
+it. There is still no screen for it (iteration 92).
+
+- **One daemon decision.** `toggle_mega(row, parent port, target port)` answers add, remove, move and
+  rebuild through `DesiredRuntime::mega_key_intent`; the port is the channel's identity, so a row on
+  an occupied third-level slot rebuilds the chain there (`ADR-0242`).
+- **The child is judged against its parent.** `mega_support`, not the Primary: the two congestion
+  controllers of a QUIC pair meet at that hop, and a node refused there says the same sentence the
+  AUX pre-flight uses.
+- **Fail closed.** Without an **applied** chain the key refuses and names `shift+c`: a child started
+  now would be a direct listener on its public port. A row that holds the Primary or an AUX channel is
+  refused by name too.
+- **Replacing an AUX keeps its chains.** A child enters by port, and the port keeps its number, so
+  `shift+<n>` on another row rebuilds the chain against the new node instead of dismantling it; the
+  control layer exposes `mega_children(port)` so the interface can say so before the act, and the
+  replacement is refused when a child cannot sit behind the new node (`mega_support`).
+- **Snapshot schema 3.** `RuntimeLayer.mega` names each chain by its AUX **slot** and its own
+  third-level slot; `tun_mega_slot` records a TUN riding a third-level channel. Older rows read with
+  no third level. A child whose parent was skipped is skipped with `MegaParentGone`; a partial third
+  level is a skip, not a rollback.
+- **The API route.** `POST /v1/runtime/mega` with `{server_id, parent_port, target_port}`, both
+  transports, and a parity test.
+
 ## Unreleased — iteration 90
 
 ### The third chain level gets a process

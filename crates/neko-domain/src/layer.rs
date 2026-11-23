@@ -33,7 +33,7 @@
 //! *does* move (`NEKOTUI_BASE_PORT`). The saved base travels with the layer so a slot can be turned
 //! back into a port against whatever base is in force at restore time.
 
-use crate::chain::{ChainBlock, ChainSupport};
+use crate::chain::{ChainBlock, ChainSupport, mega_support_for};
 use crate::ids::{GroupId, ProfileId, ServerId};
 use crate::ports::{self, AUX_SLOTS};
 use crate::server::ProtocolKind;
@@ -52,9 +52,17 @@ use std::collections::{HashMap, HashSet};
 /// no guessing. [`RuntimeLayer::integrity`] accepts a 1 and [`plan_restore`] reports it as
 /// [`LayerWarning::LegacyPrimaryTun`], so the fallback is visible rather than silent.
 ///
+/// # Version 3 — the third chain level (`ADR-0242`)
+///
+/// Version 2 could describe one chain level: a Primary and its AUX channels. Version 3 adds
+/// [`RuntimeLayer::mega`] — the third-level members, each naming the AUX **slot** it enters through
+/// and its own third-level slot — and [`RuntimeLayer::tun_mega_slot`], so a TUN riding a third-level
+/// channel is recorded as that and not as a Primary TUN. Both fields carry `#[serde(default)]`, so a
+/// version 2 row still reads: it has no third level, which is the only thing it could have meant.
+///
 /// The version is *not* rewritten on read: a layer keeps the version it was written with until it
 /// is captured again, because "this row is old" is a fact the next reader may want too.
-pub const LAYER_SCHEMA_VERSION: u32 = 2;
+pub const LAYER_SCHEMA_VERSION: u32 = 3;
 
 /// The oldest schema this build still understands. A row between the two is read as-is.
 pub const LAYER_SCHEMA_MIN: u32 = 1;
@@ -146,6 +154,14 @@ pub struct RuntimeLayer {
     /// deserialises to `None`, which is exactly the old layer's only possibility.
     #[serde(default)]
     pub tun_slot: Option<u16>,
+    /// The third-level channel the TUN was riding, as a third-level slot (`ADR-0242`).
+    ///
+    /// A separate field rather than a wider [`Self::tun_slot`], because the two runs are different
+    /// namespaces: `2` is `2082` on the AUX block and `3082` on the third-level run, and one number
+    /// that means both is a layer that cannot say which channel it meant. At most one of the two is
+    /// set, and [`Self::integrity`] enforces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_mega_slot: Option<u16>,
     pub system_proxy: bool,
     /// The chain flag. The session's port and password are **not** stored (`ADR-0124`, `R11`).
     pub chain: bool,
@@ -154,6 +170,13 @@ pub struct RuntimeLayer {
     pub tier_armed: bool,
     pub primary: Option<LayerMember>,
     pub aux: Vec<LayerMember>,
+    /// The third-level chains (`Primary → AUX → AUXM`), in plan order (`ADR-0242`).
+    ///
+    /// Empty for a version 1 or 2 layer, and for a version 3 layer with no third level. The field is
+    /// skipped on the wire when empty so an ordinary snapshot keeps the shape it had before the third
+    /// level existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mega: Vec<LayerMegaMember>,
     pub zapret: Vec<LayerExit>,
     /// The base port of the distribution block when the layer was taken. Needed to turn a slot back
     /// into a port (§5.4).
@@ -178,6 +201,28 @@ pub struct LayerMember {
     /// `Some(1..=AUX_SLOTS)` for an AUX channel whose port was up when the layer was taken; `None`
     /// otherwise. Always `None` for the Primary (§5.4).
     pub slot: Option<u16>,
+    pub share_lan: bool,
+}
+
+/// One **third-level** chain in a layer (`ADR-0242`).
+///
+/// Two slots, not two ports: the chain enters through an AUX channel and listens on its own
+/// third-level channel, and both runs follow the base (`NEKOTUI_BASE_PORT`). The chain's
+/// **identity** in the plan is the parent channel's port (`ADR-0237`), and a slot is what turns into
+/// that port at restore time — which is exactly why the layer stores slots.
+///
+/// The internal `mega-in` port and the session credential are deliberately absent: the first is the
+/// coordinator's to allocate and the second never leaves memory (`R11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerMegaMember {
+    pub group_id: GroupId,
+    pub group_name_hint: String,
+    pub server_id: ServerId,
+    pub server_name_hint: String,
+    /// The AUX channel it enters through, as a slot of the AUX block.
+    pub parent_slot: u16,
+    /// Its own listener, as a slot of the third-level run (`1..=MEGA_SLOTS`).
+    pub slot: u16,
     pub share_lan: bool,
 }
 
@@ -236,7 +281,7 @@ impl LayerExit {
 }
 
 impl RuntimeLayer {
-    /// Check invariants I-1…I-8 (§5.2).
+    /// Check invariants I-1…I-10 (§5.2, `ADR-0242`).
     ///
     /// The error is a reason string, not an enum: it is written into a `CorruptLayer` refusal and
     /// into the log, and nothing branches on it. What is deliberately **not** checked is as
@@ -282,6 +327,14 @@ impl RuntimeLayer {
                 ));
             }
         }
+        for child in &self.mega {
+            if !seen.insert(child.server_id) {
+                return Err(format!(
+                    "I-3: server {} appears in more than one role",
+                    child.server_id
+                ));
+            }
+        }
         // I-4: every slot is a real slot, and no two members or exits share one. A shared slot is
         // two things claiming one port.
         let mut slots: HashSet<u16> = HashSet::new();
@@ -307,9 +360,51 @@ impl RuntimeLayer {
                 return Err(format!("I-4: slot {slot} is held twice"));
             }
         }
-        // I-6: SOCKS off means nothing is connected. Exits are not constrained by this — a container
+        // I-9 — the third level is its own run, so its slots are checked against that run and not
+        // against the AUX block: `2` is `2082` one level up and `3082` here.
+        let mut mega_slots: HashSet<u16> = HashSet::new();
+        for child in &self.mega {
+            if child.slot == 0 || child.slot > ports::MEGA_SLOTS {
+                return Err(format!(
+                    "I-9: third-level slot {} is outside 1..={}",
+                    child.slot,
+                    ports::MEGA_SLOTS
+                ));
+            }
+            if !mega_slots.insert(child.slot) {
+                return Err(format!(
+                    "I-9: third-level slot {} is held twice",
+                    child.slot
+                ));
+            }
+            if child.parent_slot == 0 || child.parent_slot > AUX_SLOTS {
+                return Err(format!(
+                    "I-9: third-level parent slot {} is outside 1..={AUX_SLOTS}",
+                    child.parent_slot
+                ));
+            }
+            if !self
+                .aux
+                .iter()
+                .any(|member| member.slot == Some(child.parent_slot))
+            {
+                return Err(format!(
+                    "I-9: the third level enters through slot {}, which no AUX channel holds",
+                    child.parent_slot
+                ));
+            }
+        }
+        // I-10 — a third level without the chain is a direct listener. The plan model drops such a
+        // member (`DesiredRuntime::normalize`); a layer that carried one would restore exactly the
+        // state that rule exists to prevent.
+        if !self.mega.is_empty() && !self.chain {
+            return Err("I-10: a third level requires the chain".to_owned());
+        }
+        // I-6 — SOCKS off means nothing is connected. Exits are not constrained by this — a container
         // exit steers its own namespace and does not depend on the local SOCKS plane (`ADR-0048`).
-        if !self.socks && (!self.aux.is_empty() || self.primary.is_some() || self.tun) {
+        if !self.socks
+            && (!self.aux.is_empty() || !self.mega.is_empty() || self.primary.is_some() || self.tun)
+        {
             return Err("I-6: socks is off but members or TUN are present".to_owned());
         }
         // I-7: the two modes are exclusive — `set_chain` stops the raw tier when the chain is turned
@@ -320,6 +415,11 @@ impl RuntimeLayer {
         // I-8: a TUN target names a channel of *this* layer, and a layer with no TUN has no target.
         // The second half matters as much as the first: a target left behind by a TUN that was
         // switched off would be read by the next restore as "the TUN was on this channel".
+        if self.tun_slot.is_some() && self.tun_mega_slot.is_some() {
+            return Err(
+                "I-8: the TUN cannot ride an AUX and a third-level channel at once".to_owned(),
+            );
+        }
         if let Some(slot) = self.tun_slot {
             if !self.tun {
                 return Err("I-8: a TUN target requires the TUN".to_owned());
@@ -330,6 +430,25 @@ impl RuntimeLayer {
             if !self.aux.iter().any(|member| member.slot == Some(slot)) {
                 return Err(format!(
                     "I-8: the TUN rides slot {slot}, which no AUX channel holds"
+                ));
+            }
+        }
+        if let Some(slot) = self.tun_mega_slot {
+            if !self.tun {
+                return Err("I-8: a TUN target requires the TUN".to_owned());
+            }
+            if !self.chain {
+                return Err("I-8: a TUN on a third-level channel requires the chain".to_owned());
+            }
+            if slot == 0 || slot > ports::MEGA_SLOTS {
+                return Err(format!(
+                    "I-8: third-level TUN slot {slot} is outside 1..={}",
+                    ports::MEGA_SLOTS
+                ));
+            }
+            if !self.mega.iter().any(|child| child.slot == slot) {
+                return Err(format!(
+                    "I-8: the TUN rides third-level slot {slot}, which no chain holds"
                 ));
             }
         }
@@ -469,10 +588,15 @@ pub struct RestorePlan {
     /// turns it into `base_now + slot` at the moment it builds the target, and that is the one place
     /// that knows which base is in force.
     pub tun_slot: Option<u16>,
+    /// The third-level channel the TUN will ride, as a third-level slot (`ADR-0242`). At most one of
+    /// this and [`Self::tun_slot`] is set.
+    pub tun_mega_slot: Option<u16>,
     pub system_proxy: bool,
     pub chain: ChainOutcome,
     pub primary: Option<LayerMember>,
     pub aux: Vec<LayerMember>,
+    /// The third-level chains that will be raised, after the AUX set they depend on.
+    pub mega: Vec<LayerMegaMember>,
     pub zapret: Vec<LayerExit>,
     pub tier_armed: bool,
     pub skipped: Vec<Skipped>,
@@ -494,6 +618,12 @@ pub enum Skipped {
         reason: SkipReason,
     },
     Aux {
+        name_hint: String,
+        group_hint: String,
+        reason: SkipReason,
+    },
+    /// One third-level chain (`ADR-0242`).
+    Mega {
         name_hint: String,
         group_hint: String,
         reason: SkipReason,
@@ -535,6 +665,10 @@ pub enum SkipReason {
     /// the Primary's absence says nothing about it — what it needs is *its own* channel, and a
     /// channel that was skipped for any reason (gone, busy, chain gate) takes the TUN with it.
     TunChannelGone,
+    /// The AUX channel a third level entered through is not in the plan, so there is no entry to
+    /// hop from (`ADR-0242`). The third-level counterpart of [`Self::TunChannelGone`]: a child is a
+    /// chain only while its parent channel is there.
+    MegaParentGone,
     PortBusy {
         port: u16,
     },
@@ -565,6 +699,11 @@ pub enum SkipReason {
 #[serde(rename_all = "snake_case", tag = "warning")]
 pub enum LayerWarning {
     WarnedChainNode {
+        name_hint: String,
+    },
+    /// A third-level node is restored with a caveat (`M-10`, `ADR-0242`): QUIC inside a chain is the
+    /// same caveat one level down, judged against its **immediate** parent.
+    WarnedMegaNode {
         name_hint: String,
     },
     /// A zapret exit is being raised while the chain is on: the raw tier never runs through a chain
@@ -602,7 +741,7 @@ impl LayerWarning {
     #[must_use]
     pub fn text(&self) -> String {
         match self {
-            Self::WarnedChainNode { name_hint } => {
+            Self::WarnedChainNode { name_hint } | Self::WarnedMegaNode { name_hint } => {
                 format!("{name_hint} goes through the chain with a caveat")
             }
             Self::ZapretDirectWhileChain { strategy } => {
@@ -834,6 +973,59 @@ pub fn plan_restore(
         }
     };
 
+    // P10a — the third level (`ADR-0242`). It is decided **after** the AUX set, because a child's
+    // entry is one of those channels: a parent that was skipped takes its children with it, and a
+    // chain that was not restored takes all of them. The order of the checks inside one child is the
+    // AUX order one level down — gone, parent, busy, support — so the report explains a third level
+    // the same way it explains a second one.
+    let mut plan_mega: Vec<LayerMegaMember> = Vec::new();
+    for child in &layer.mega {
+        let skip = |reason: SkipReason| Skipped::Mega {
+            name_hint: child.server_name_hint.clone(),
+            group_hint: child.group_name_hint.clone(),
+            reason,
+        };
+        if chain != ChainOutcome::On {
+            skipped.push(skip(SkipReason::ChainNotRestored));
+            continue;
+        }
+        let Some(child_facts) = facts.servers.get(&child.server_id) else {
+            skipped.push(skip(SkipReason::ServerGone));
+            continue;
+        };
+        let Some(parent) = plan_aux
+            .iter()
+            .find(|member| member.slot == Some(child.parent_slot))
+        else {
+            skipped.push(skip(SkipReason::MegaParentGone));
+            continue;
+        };
+        let Some(parent_facts) = facts.servers.get(&parent.server_id) else {
+            skipped.push(skip(SkipReason::MegaParentGone));
+            continue;
+        };
+        if let Some(port) = ports::mega_port(facts.base_now, child.slot)
+            && facts.busy_ports.contains(&port)
+        {
+            skipped.push(skip(SkipReason::PortBusy { port }));
+            continue;
+        }
+        match mega_support_for(child_facts.protocol, parent_facts.protocol) {
+            ChainSupport::Unsupported(_) => {
+                skipped.push(skip(SkipReason::Unsupported {
+                    protocol_hint: child_facts.protocol.to_string(),
+                }));
+            }
+            ChainSupport::Warned(_) => {
+                warnings.push(LayerWarning::WarnedMegaNode {
+                    name_hint: child.server_name_hint.clone(),
+                });
+                plan_mega.push(child.clone());
+            }
+            ChainSupport::Supported => plan_mega.push(child.clone()),
+        }
+    }
+
     // P13 — TUN, on the Primary or on one of the AUX channels.
     //
     // The two targets ask different questions. A Primary TUN needs a Primary (`NeedsPrimary`); an
@@ -842,11 +1034,12 @@ pub fn plan_restore(
     // about the composition and the machine, not about the role, so it is shared.
     let mut tun = layer.tun;
     let mut tun_slot = layer.tun_slot;
+    let mut tun_mega_slot = layer.tun_mega_slot;
     if tun {
-        match tun_slot {
-            Some(slot) if plan_aux.iter().all(|member| member.slot != Some(slot)) => {
-                // The channel is gone for one of two reasons, and the report should name the one
-                // that applies: the chain gate dropped every AUX (`F-01`), or this one was skipped.
+        if let Some(slot) = tun_mega_slot {
+            // The third-level channel the TUN rides (`ADR-0242`). It needs *its* chain, exactly as an
+            // AUX TUN needs its AUX channel: the channel's public port is what the capture dials.
+            if !plan_mega.iter().any(|child| child.slot == slot) {
                 let reason = if layer.chain && !caps.chain_restore {
                     SkipReason::ChainNotRestored
                 } else {
@@ -855,14 +1048,30 @@ pub fn plan_restore(
                 skipped.push(Skipped::Tun { reason });
                 tun = false;
                 tun_slot = None;
+                tun_mega_slot = None;
             }
-            None if plan_primary.is_none() => {
-                skipped.push(Skipped::Tun {
-                    reason: SkipReason::NeedsPrimary,
-                });
-                tun = false;
+        } else {
+            match tun_slot {
+                Some(slot) if plan_aux.iter().all(|member| member.slot != Some(slot)) => {
+                    // The channel is gone for one of two reasons, and the report should name the one
+                    // that applies: the chain gate dropped every AUX (`F-01`), or this one was skipped.
+                    let reason = if layer.chain && !caps.chain_restore {
+                        SkipReason::ChainNotRestored
+                    } else {
+                        SkipReason::TunChannelGone
+                    };
+                    skipped.push(Skipped::Tun { reason });
+                    tun = false;
+                    tun_slot = None;
+                }
+                None if plan_primary.is_none() => {
+                    skipped.push(Skipped::Tun {
+                        reason: SkipReason::NeedsPrimary,
+                    });
+                    tun = false;
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if tun && layer.chain && !caps.tun_with_chain {
@@ -871,6 +1080,7 @@ pub fn plan_restore(
         });
         tun = false;
         tun_slot = None;
+        tun_mega_slot = None;
     }
     if tun && !facts.tun_ready {
         skipped.push(Skipped::Tun {
@@ -878,6 +1088,7 @@ pub fn plan_restore(
         });
         tun = false;
         tun_slot = None;
+        tun_mega_slot = None;
     }
 
     // P14 — the system proxy.
@@ -923,10 +1134,12 @@ pub fn plan_restore(
         socks: layer.socks,
         tun,
         tun_slot,
+        tun_mega_slot,
         system_proxy,
         chain,
         primary: plan_primary,
         aux: plan_aux,
+        mega: plan_mega,
         zapret: plan_zapret,
         tier_armed,
         skipped,
@@ -1034,11 +1247,13 @@ mod tests {
             socks: true,
             tun: false,
             tun_slot: None,
+            tun_mega_slot: None,
             system_proxy: false,
             chain: false,
             tier_armed: false,
             primary: Some(member(None)),
             aux: Vec::new(),
+            mega: Vec::new(),
             zapret: Vec::new(),
             saved_base_port: ports::DEFAULT_BASE_PORT,
             saved_running: 1,
@@ -1055,6 +1270,7 @@ mod tests {
             .iter()
             .chain(layer.aux.iter())
             .map(|member| member.server_id)
+            .chain(layer.mega.iter().map(|child| child.server_id))
         {
             servers.insert(
                 server_id,
@@ -1715,10 +1931,12 @@ mod tests {
             socks: true,
             tun: true,
             tun_slot: Some(1),
+            tun_mega_slot: None,
             system_proxy: false,
             chain: ChainOutcome::NotRestored,
             primary: Some(member(None)),
             aux: vec![member(Some(1))],
+            mega: Vec::new(),
             zapret: vec![exit("general ALT9", Some(2))],
             tier_armed: false,
             skipped: vec![
@@ -1782,5 +2000,198 @@ mod tests {
         let json = serde_json::to_string(&refusal).expect("serialise");
         let back: RestoreVerdict = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(back, refusal);
+    }
+
+    // ── ADR-0242: the third chain level in a snapshot ───────────────────────────────────────────
+
+    fn mega_member(parent_slot: u16, slot: u16) -> LayerMegaMember {
+        LayerMegaMember {
+            group_id: GroupId::new(),
+            group_name_hint: "Main".into(),
+            server_id: ServerId::new(),
+            server_name_hint: "exit".into(),
+            parent_slot,
+            slot,
+            share_lan: false,
+        }
+    }
+
+    /// A chain layer: the Primary, an AUX on slot 2, and a third level entering through it on
+    /// third-level slot 3.
+    fn layer_with_third_level() -> RuntimeLayer {
+        let mut layer = layer();
+        layer.chain = true;
+        layer.aux = vec![member(Some(2))];
+        layer.mega = vec![mega_member(2, 3)];
+        layer
+    }
+
+    /// The child is in the plan, after the AUX set it depends on, and nothing is skipped.
+    #[test]
+    fn a_third_level_is_planned_after_its_aux() {
+        let layer = layer_with_third_level();
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, OPEN);
+        assert_eq!(plan.chain, ChainOutcome::On);
+        assert_eq!(plan.aux.len(), 1);
+        assert_eq!(plan.mega.len(), 1);
+        assert_eq!(plan.mega[0].slot, 3);
+        assert_eq!(plan.mega[0].parent_slot, 2);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    /// A child whose entry channel was skipped has nowhere to enter, so it goes with it and the
+    /// report says **that**, not "the server is gone".
+    #[test]
+    fn a_third_level_whose_parent_was_skipped_is_skipped() {
+        let mut layer = layer_with_third_level();
+        // A second AUX keeps the chain itself alive, so the child is skipped for its **own** reason
+        // rather than because the whole chain became a chain of one.
+        layer.aux.push(member(Some(4)));
+        let mut facts = facts(&layer);
+        facts.servers.remove(&layer.aux[0].server_id);
+        let plan = plan(&layer, &facts, OPEN);
+        assert_eq!(plan.aux.len(), 1, "the other channel survives");
+        assert!(plan.mega.is_empty());
+        assert!(
+            plan.skipped.iter().any(|skipped| matches!(
+                skipped,
+                Skipped::Mega {
+                    reason: SkipReason::MegaParentGone,
+                    ..
+                }
+            )),
+            "{:?}",
+            plan.skipped
+        );
+    }
+
+    /// With the chain gate closed every AUX is dropped, and its children name the chain rather than
+    /// a missing parent.
+    #[test]
+    fn a_third_level_under_a_closed_chain_gate_names_the_chain() {
+        let layer = layer_with_third_level();
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, CLOSED);
+        assert!(plan.mega.is_empty());
+        assert!(
+            plan.skipped.iter().any(|skipped| matches!(
+                skipped,
+                Skipped::Mega {
+                    reason: SkipReason::ChainNotRestored,
+                    ..
+                }
+            )),
+            "{:?}",
+            plan.skipped
+        );
+    }
+
+    /// The third level's own run is checked for a busy port, exactly like the AUX block.
+    #[test]
+    fn a_third_level_on_a_busy_port_is_skipped() {
+        let layer = layer_with_third_level();
+        let mut facts = facts(&layer);
+        let port = ports::mega_port(facts.base_now, 3).expect("slot three");
+        facts.busy_ports.insert(port);
+        let plan = plan(&layer, &facts, OPEN);
+        assert!(plan.mega.is_empty());
+        assert!(plan.skipped.contains(&Skipped::Mega {
+            name_hint: "exit".into(),
+            group_hint: "Main".into(),
+            reason: SkipReason::PortBusy { port },
+        }));
+    }
+
+    /// A QUIC child over a QUIC transit AUX is the third-level `QuicOverQuic` case, judged against
+    /// its **immediate** parent rather than the Primary (`M-10`).
+    #[test]
+    fn a_quic_child_over_a_quic_parent_is_warned() {
+        let layer = layer_with_third_level();
+        let mut facts = facts(&layer);
+        let aux_id = layer.aux[0].server_id;
+        let child_id = layer.mega[0].server_id;
+        facts.servers.get_mut(&aux_id).expect("the parent").protocol = ProtocolKind::Hysteria2;
+        facts
+            .servers
+            .get_mut(&child_id)
+            .expect("the child")
+            .protocol = ProtocolKind::Hysteria2;
+        let plan = plan(&layer, &facts, OPEN);
+        assert_eq!(plan.mega.len(), 1);
+        assert!(
+            plan.warnings.contains(&LayerWarning::WarnedMegaNode {
+                name_hint: "exit".into()
+            }),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    /// A third level without the chain flag is a direct listener the model forbids, so a layer that
+    /// carried one is corrupt rather than merely surprising (`I-10`).
+    #[test]
+    fn a_third_level_without_the_chain_is_a_corrupt_layer() {
+        let mut layer = layer_with_third_level();
+        layer.chain = false;
+        let reason = layer
+            .integrity()
+            .expect_err("a direct third level is refused");
+        assert!(reason.starts_with("I-10"), "{reason}");
+    }
+
+    /// The parent is a **slot of the AUX block**, and it has to be one this layer holds (`I-9`).
+    #[test]
+    fn a_third_level_must_enter_through_one_of_its_own_aux_slots() {
+        let mut layer = layer_with_third_level();
+        layer.aux[0].slot = Some(1);
+        let reason = layer.integrity().expect_err("slot 2 is not held");
+        assert!(reason.starts_with("I-9"), "{reason}");
+    }
+
+    /// The TUN can ride a third-level channel; it is recorded in its own field, so `2` cannot mean
+    /// both `2082` and `3082` (`ADR-0242`).
+    #[test]
+    fn a_tun_can_ride_a_third_level_channel() {
+        let mut layer = layer_with_third_level();
+        layer.tun = true;
+        layer.tun_mega_slot = Some(3);
+        let facts = facts(&layer);
+        let plan = plan(&layer, &facts, OPEN);
+        assert!(plan.tun);
+        assert_eq!(plan.tun_mega_slot, Some(3));
+        assert_eq!(plan.tun_slot, None);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    /// A third-level TUN whose chain was skipped goes with it.
+    #[test]
+    fn a_third_level_tun_goes_when_its_chain_goes() {
+        let mut layer = layer_with_third_level();
+        layer.tun = true;
+        layer.tun_mega_slot = Some(3);
+        let mut facts = facts(&layer);
+        facts.servers.remove(&layer.mega[0].server_id);
+        let plan = plan(&layer, &facts, OPEN);
+        assert!(!plan.tun);
+        assert_eq!(plan.tun_mega_slot, None);
+        assert!(plan.skipped.contains(&Skipped::Tun {
+            reason: SkipReason::TunChannelGone
+        }));
+    }
+
+    /// A version 2 payload has neither key, and reads as a layer with no third level.
+    #[test]
+    fn an_older_layer_reads_with_no_third_level() {
+        let layer = layer();
+        let mut value = serde_json::to_value(&layer).expect("serialise");
+        let object = value.as_object_mut().expect("an object");
+        object.remove("mega");
+        object.remove("tun_mega_slot");
+        object.insert("schema_version".into(), serde_json::json!(2));
+        let older: RuntimeLayer = serde_json::from_value(value).expect("a version 2 payload reads");
+        assert!(older.mega.is_empty());
+        assert_eq!(older.tun_mega_slot, None);
+        assert!(older.integrity().is_ok());
     }
 }

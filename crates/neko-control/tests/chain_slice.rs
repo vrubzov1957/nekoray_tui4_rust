@@ -681,3 +681,54 @@ async fn disconnecting_without_a_primary_is_a_no_op() {
             .is_none_or(|plan| plan.primary().is_none())
     );
 }
+
+// ── the third level (`ADR-0242`) ────────────────────────────────────────────────────────────────
+
+/// Without an applied chain there is no `mega-in` for a child to enter through, so the mega key
+/// refuses **before any process work** and names the key that turns the mode on. A child started now
+/// would be a direct listener on its public port (`R2`).
+#[tokio::test]
+async fn a_mega_key_without_an_applied_chain_is_refused() {
+    let root = TempRoot::new("mega-no-chain");
+    let service = root.service().await;
+    let row = root.insert_vless("exit").await;
+
+    let error = service
+        .toggle_mega(row, 2081, 3081)
+        .await
+        .expect_err("a third level must not start without a chain");
+    assert_eq!(error.code, ErrorCode::ChainRequiresPrimary);
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("shift+c")),
+        "the refusal names the key that fixes it: {error:?}"
+    );
+    assert!(
+        service
+            .status()
+            .await
+            .expect("status")
+            .runtime
+            .desired
+            .is_none_or(|plan| plan.mega().count() == 0),
+        "the refused gesture added nothing to the plan"
+    );
+}
+
+/// Intent on with nothing applied is the same refusal: the plan is admissible (`S-A`), but a child
+/// still has no entry to dial.
+#[tokio::test]
+async fn a_plan_without_an_applied_chain_still_refuses_a_mega_key() {
+    let root = TempRoot::new("mega-plan-no-chain");
+    let service = root.service().await;
+    let row = root.insert_vless("exit").await;
+    service.set_chain(true, None).await.expect("a plan");
+
+    let error = service
+        .toggle_mega(row, 2081, 3081)
+        .await
+        .expect_err("a plan is not an applied chain");
+    assert_eq!(error.code, ErrorCode::ChainRequiresPrimary);
+}

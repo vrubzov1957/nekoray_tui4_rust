@@ -62,6 +62,22 @@ pub struct AuxAction {
     pub pinned_port: Option<u16>,
 }
 
+/// The payload for [`MEGA_PATH`]: one third-level gesture (`ADR-0242`).
+///
+/// Three explicit facts rather than a mode and a row: the **row** is the exit node, `parent_port` is
+/// the AUX channel the management mode was armed on, and `target_port` is the third-level slot the
+/// number names. The daemon answers add / remove / move / replace from them through
+/// `DesiredRuntime::mega_key_intent`, so a client cannot choose a different meaning by sending a
+/// different shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MegaAction {
+    pub server_id: ServerId,
+    /// The public SOCKS port of the AUX channel the chain enters through, e.g. `2082`.
+    pub parent_port: u16,
+    /// The third-level channel the number names, e.g. `3083`.
+    pub target_port: u16,
+}
+
 /// The payload for [`LAN_SET_PATH`]: which connection, and whether it should be shared (`D-03`).
 ///
 /// The state is explicit rather than a toggle, and that is not a stylistic choice: the TUI knows
@@ -284,6 +300,15 @@ pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 /// changes — the runtime plan — and because there is no `/v1/runtime/chain` read: the chain state
 /// rides in `RuntimeSnapshot.chain` (`§4.2`) and is read with everything else in the status refresh.
 pub const CHAIN_PATH: &str = "/v1/runtime/chain";
+
+/// The third-level route (`ADR-0242`, the `shift+<n>` gesture while mega management is armed).
+///
+/// A separate route from [`CHAIN_PATH`] because it names three things the chain flag does not: a row,
+/// the AUX channel it enters through, and the third-level port the number points at. A query string
+/// would make those optional and re-open the "which row did you mean" question `TUN_AUX_PATH` closes
+/// by carrying a body. The chain's own state still rides in `RuntimeSnapshot.chain`; this route
+/// changes it and answers with the new snapshot, like every other runtime gesture.
+pub const MEGA_PATH: &str = "/v1/runtime/mega";
 
 /// The route that drops the **Primary** role and keeps everything else (handbook §7.3 `OFF` п.1,
 /// §7.5 M-8).
@@ -615,6 +640,22 @@ mod tests {
         assert!(!json.contains("accept_tos"), "{json}");
         let back: WarpProfileAddRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, import);
+    }
+
+    /// The third-level route is named once and its three facts round-trip.
+    #[test]
+    fn the_mega_request_round_trips() {
+        assert_eq!(MEGA_PATH, "/v1/runtime/mega");
+        let action = MegaAction {
+            server_id: ServerId::new(),
+            parent_port: 2082,
+            target_port: 3083,
+        };
+        let json = serde_json::to_string(&action).expect("serialize");
+        let back: MegaAction = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.server_id, action.server_id);
+        assert_eq!(back.parent_port, 2082);
+        assert_eq!(back.target_port, 3083);
     }
 
     /// The chain route is named once, and the body round-trips with and without the token.

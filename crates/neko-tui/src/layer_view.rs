@@ -323,6 +323,7 @@ pub fn skipped_name(entry: &Skipped) -> String {
     match entry {
         Skipped::Primary { name_hint, .. } => format!("primary {name_hint}"),
         Skipped::Aux { name_hint, .. } => name_hint.clone(),
+        Skipped::Mega { name_hint, .. } => format!("mega {name_hint}"),
         Skipped::Exit { strategy, .. } => format!("zapret {strategy}"),
         Skipped::Tun { .. } => "TUN".to_owned(),
         Skipped::SystemProxy { .. } => "system proxy".to_owned(),
@@ -336,6 +337,7 @@ pub fn reason_text(entry: &Skipped) -> String {
     let reason = match entry {
         Skipped::Primary { reason, .. }
         | Skipped::Aux { reason, .. }
+        | Skipped::Mega { reason, .. }
         | Skipped::Exit { reason, .. }
         | Skipped::Tun { reason }
         | Skipped::SystemProxy { reason }
@@ -369,6 +371,9 @@ pub fn reason_sentence(reason: &SkipReason) -> String {
         SkipReason::NeedsPrimary => "there is no primary to serve it".to_owned(),
         SkipReason::TunChannelGone => {
             "the AUX channel the TUN was attached to was not restored".to_owned()
+        }
+        SkipReason::MegaParentGone => {
+            "the AUX channel this third level enters through was not restored".to_owned()
         }
         SkipReason::PortBusy { port } => format!("port {port} is taken by another process"),
         // The daemon cannot ask for a password (`Prompt::Never`), so a restore that reached this
@@ -422,6 +427,7 @@ mod tests {
             socks: true,
             tun: false,
             tun_slot: None,
+            tun_mega_slot: None,
             system_proxy: false,
             chain: ChainOutcome::On,
             primary: Some(LayerMember {
@@ -433,6 +439,7 @@ mod tests {
                 share_lan: false,
             }),
             aux: Vec::new(),
+            mega: Vec::new(),
             zapret: Vec::new(),
             tier_armed: false,
             skipped,

@@ -324,6 +324,35 @@ impl DesiredRuntime {
             .find(|conn| conn.parent_port.is_some() && conn.socks_port == Some(port))
     }
 
+    /// The third-level chains that enter through the AUX channel on `parent_port`.
+    ///
+    /// The preview a replacement needs (`ADR-0242`): replacing the AUX node does **not** dismantle its
+    /// children — they enter by port, and the port keeps its number — so the interface can say that
+    /// the chain will be rebuilt against the new node rather than lost. An empty iterator is the
+    /// ordinary case.
+    pub fn mega_children(&self, parent_port: u16) -> impl Iterator<Item = &RuntimeConnection> {
+        self.connections
+            .iter()
+            .filter(move |conn| conn.parent_port == Some(parent_port))
+    }
+
+    /// The first third-level port the plan does not already hold, for a child added without one.
+    ///
+    /// Used by the layer restore and by a hand-built plan; the gestures name the port themselves
+    /// (`shift+<n>`) and never call this. `base` is the configured base, because the third-level run
+    /// belongs to the installation rather than to the Primary's possibly-shifted port (`ADR-0238`).
+    #[must_use]
+    pub fn first_free_mega_port(&self, base: u16) -> Option<u16> {
+        (1..=crate::ports::MEGA_SLOTS)
+            .filter_map(|slot| crate::ports::mega_port(base, slot))
+            .find(|port| {
+                !self
+                    .connections
+                    .iter()
+                    .any(|conn| conn.socks_port == Some(*port))
+            })
+    }
+
     /// Whether the set holds the Primary role.
     #[must_use]
     pub fn has_primary(&self) -> bool {
@@ -1327,5 +1356,53 @@ mod tests {
         assert_eq!(json, "\"mega\"");
         let restored: RuntimeSlot = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(restored, RuntimeSlot::Mega);
+    }
+
+    /// Replacing an AUX keeps its children: the query the interface needs before it asks, and the
+    /// reason the chain is rebuilt rather than lost (`ADR-0242`).
+    #[test]
+    fn the_children_of_a_channel_are_named_by_its_port() {
+        let (primary, aux, child_a, child_b, other) = (
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+        );
+        let desired = chained(vec![
+            member(primary, 2080, true, None),
+            member(aux, 2082, false, None),
+            member(child_a, 3081, false, Some(2082)),
+            member(child_b, 3083, false, Some(2082)),
+            member(other, 3082, false, Some(2081)),
+        ]);
+        let children = desired
+            .mega_children(2082)
+            .map(|conn| conn.server_id)
+            .collect::<Vec<_>>();
+        assert_eq!(children, vec![child_a, child_b]);
+        assert_eq!(desired.mega_children(2081).count(), 1);
+        assert_eq!(desired.mega_children(2080).count(), 0);
+    }
+
+    /// A child added without a number lands on the first third-level port the plan does not hold —
+    /// and never on an AUX slot.
+    #[test]
+    fn the_first_free_third_level_port_skips_what_the_plan_holds() {
+        let (primary, aux, exit) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let desired = chained(vec![
+            member(primary, 2080, true, None),
+            member(aux, 2081, false, None),
+            member(exit, 3081, false, Some(2081)),
+        ]);
+        assert_eq!(
+            desired.first_free_mega_port(2080),
+            crate::ports::mega_port(2080, 2)
+        );
+        let full = chained(vec![]);
+        assert_eq!(
+            full.first_free_mega_port(2080),
+            crate::ports::mega_port(2080, 1)
+        );
     }
 }
