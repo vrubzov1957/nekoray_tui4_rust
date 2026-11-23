@@ -98,6 +98,13 @@ pub enum ErrorCode {
     /// pointless travels in the `detail`. M-9 presents it as a single-button notice, the shape M-5
     /// and M-7 already use, because the daemon is refusing rather than asking.
     AuxMatchesPrimary,
+    /// A server was asked to become an AUX channel while it already holds a **third-level** role.
+    ///
+    /// The AUX key owns the second level; a third-level chain is removed by the mega key that created
+    /// it (`shift+m` on its AUX, then `shift+<n>` on the row). Treating the key as a removal would let
+    /// an ordinary `+` dismantle a working chain behind the user's back — the same class of defect
+    /// [`Self::AuxMatchesPrimary`] exists to name, one level down.
+    ServerHoldsMegaRole,
     /// The saved snapshot cannot be restored (snapshot handbook §10.4).
     ///
     /// The plan refused — the schema is unknown, the layer is corrupt, its profile is gone or

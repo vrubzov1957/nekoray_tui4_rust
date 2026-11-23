@@ -2480,7 +2480,10 @@ mod chain_footer_render_tests {
         let (ready, ..) = footer_line(&state);
         assert!(ready.contains("CHAIN READY"), "{ready}");
 
-        state.runtime.chain.members = vec![neko_domain::ServerId::new()];
+        state.runtime.chain.members = vec![neko_domain::ChainMember {
+            server: neko_domain::ServerId::new(),
+            port: 2081,
+        }];
         let (active, ..) = footer_line(&state);
         assert!(active.contains("CHAIN ACTIVE (1)"), "{active}");
     }

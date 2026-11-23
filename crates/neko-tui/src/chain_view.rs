@@ -274,7 +274,7 @@ impl ChainMap {
             .members
             .iter()
             .map(|member| {
-                let hop = endpoints(*member).map_or_else(
+                let hop = endpoints(member.server).map_or_else(
                     || "unknown".to_owned(),
                     |(host, port)| format!("{host}:{port}"),
                 );
@@ -584,7 +584,8 @@ impl ChainIntercept {
 mod tests {
     use super::*;
     use neko_domain::{
-        ChainSession, DesiredRuntime, GroupId, ProfileId, RuntimeConnection, SecretString,
+        ChainMember, ChainSession, DesiredRuntime, GroupId, ProfileId, RuntimeConnection,
+        SecretString,
     };
 
     /// An endpoint lookup over a fixed table, keyed by server id. Owns its strings, so the returned
@@ -634,6 +635,7 @@ mod tests {
                     socks_port: None,
                     primary: true,
                     share_lan: false,
+                    parent_port: None,
                 })
                 .into_iter()
                 .collect(),
@@ -665,7 +667,15 @@ mod tests {
             intent: true,
             applied: true,
             primary: Some(primary),
-            members,
+            members: members
+                .into_iter()
+                .enumerate()
+                .map(|(index, server)| ChainMember {
+                    server,
+                    port: 2081 + u16::try_from(index).expect("a test has fewer than 16 members"),
+                })
+                .collect(),
+            mega: Vec::new(),
         }
     }
 
@@ -1139,6 +1149,7 @@ mod tests {
                 socks_port: None,
                 primary: false,
                 share_lan: false,
+                parent_port: None,
             }));
         plan
     }

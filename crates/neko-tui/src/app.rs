@@ -7430,6 +7430,7 @@ mod reset_tests {
             socks_port: port,
             primary,
             share_lan: false,
+            parent_port: None,
         }
     }
 
@@ -8601,6 +8602,7 @@ mod chain_intercept_tests {
                     socks_port: None,
                     primary: *primary,
                     share_lan: false,
+                    parent_port: None,
                 })
                 .collect(),
             chain: None,
@@ -8622,6 +8624,7 @@ mod chain_intercept_tests {
             applied: true,
             primary: Some(current),
             members: Vec::new(),
+            mega: Vec::new(),
         };
 
         let state = state_with(&rows, applied.clone());
@@ -8687,6 +8690,7 @@ mod chain_intercept_tests {
                 socks_port: Some(2081),
                 primary: false,
                 share_lan: false,
+                parent_port: None,
             }],
             chain: None,
         });
@@ -8771,7 +8775,11 @@ mod chain_intercept_tests {
             intent: true,
             applied: true,
             primary: Some(current),
-            members: vec![aux],
+            members: vec![neko_domain::ChainMember {
+                server: aux,
+                port: 2081,
+            }],
+            mega: Vec::new(),
         };
         let mut state = state_with(&rows, applied);
         state.runtime.desired = Some(plan(&[(current, true), (aux, false)]));
@@ -8803,7 +8811,15 @@ mod chain_intercept_tests {
             intent: true,
             applied: true,
             primary: Some(primary),
-            members,
+            members: members
+                .into_iter()
+                .enumerate()
+                .map(|(index, server)| neko_domain::ChainMember {
+                    server,
+                    port: 2081 + u16::try_from(index).expect("a test has fewer than 16 members"),
+                })
+                .collect(),
+            mega: Vec::new(),
         }
     }
 

@@ -3061,6 +3061,37 @@ def check_chain_invariants() -> None:
         f"found in {chain_user}",
     )
 
+    # `ADR-0239`/`R2` (iteration 89): the third level names its parent by **port**, and a plan
+    # without chain intent carries none. The failure mode is a silent direct listener on the
+    # third-level run, so the two halves are asserted together: the field must exist and be optional
+    # in serde, and `normalize` must drop it when the session is gone.
+    runtime_source = (ROOT / "crates/neko-domain/src/runtime.rs").read_text(encoding="utf-8")
+    require(
+        "chain: a third-level member names its parent by port (ADR-0239)",
+        re.search(r"pub parent_port:\s*Option<u16>", runtime_source) is not None
+        and "#[serde(default" in runtime_source,
+        "`RuntimeConnection::parent_port` is missing or is not optional in serde",
+    )
+    normalize = runtime_source.split("pub fn normalize", 1)[-1]
+    normalize = normalize.split("/// The AUX port the TUN exits through", 1)[0]
+    require(
+        "chain: a plan without chain intent keeps no third level (R2)",
+        "self.chain.is_none()" in normalize
+        and "retain(|conn| conn.parent_port.is_none())" in normalize,
+        "`normalize` no longer drops third-level members when intent is absent",
+    )
+
+    domain_chain = (ROOT / "crates/neko-domain/src/chain.rs").read_text(encoding="utf-8")
+    require(
+        "chain: the snapshot's third level is optional (ADR-0237)",
+        re.search(
+            r"#\[serde\(default\)\]\s*\n\s*pub mega: Vec<ChainMegaMember>",
+            domain_chain,
+        )
+        is not None,
+        "`ChainSnapshot::mega` is missing its `#[serde(default)]`",
+    )
+
     policies = [
         p.relative_to(ROOT).as_posix()
         for p in sorted((ROOT / "crates").rglob("*.rs"))

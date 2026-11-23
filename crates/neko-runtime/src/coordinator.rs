@@ -1511,18 +1511,28 @@ async fn apply(
             }
         })
         .collect::<Vec<_>>();
-    // What the UI reads (`§4.2`): intent and applied as separate facts, no port, no password, no
-    // `epoch`. `members` is non-empty only while applied, because only then does an AUX go through
-    // the chain.
+    // What the UI reads (`§4.2`): intent and applied as separate facts, no password, no `epoch`.
+    // `members` is non-empty only while applied, because only then does an AUX go through the chain.
+    // Each member carries its channel port so the `m` window can label a route without reconstructing
+    // the plan; the third level is filled in by the mega slots (iteration 90), so it stays empty here.
     let chain_snapshot = ChainSnapshot {
         intent: desired.chain.is_some(),
         applied: applied_chain.is_some(),
         primary: applied_chain.as_ref().map(|chain| chain.primary),
         members: if applied_chain.is_some() {
-            desired.aux().map(|conn| conn.server_id).collect()
+            desired
+                .aux()
+                .filter_map(|conn| {
+                    conn.socks_port.map(|port| neko_domain::ChainMember {
+                        server: conn.server_id,
+                        port,
+                    })
+                })
+                .collect()
         } else {
             Vec::new()
         },
+        mega: Vec::new(),
     };
     let applied = AppliedRuntime {
         generation: desired.generation,

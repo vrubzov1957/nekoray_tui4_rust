@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased — iteration 89
+
+### The plan can describe a third chain level
+
+Groundwork for the mega-chain (`Primary → AUX → AUXM`). Nothing changes on screen yet: the gesture,
+the compiler and the third-level listener arrive in later iterations. What this iteration establishes
+is the model and the port namespace, and the fail-closed rules they must hold even before a process
+exists.
+
+- **The third level is a member with a parent port.** `RuntimeConnection.parent_port` names the
+  **public** AUX channel (`2082`) it enters through, not a server id: replacing the server on that
+  port keeps the chain and changes only its transit. `aux()` now stops at the second level, and
+  `mega()`/`mega_occupant()` answer for the third. `ADR-0237`.
+- **The third-level run is derived: `base + 1000`.** With the default base `2080` the channels are
+  `3081…3095` and `shift+1` is `3081`; moving `NEKOTUI_BASE_PORT` moves the run with it. The base
+  itself is reserved and never bound, `is_chain_port` excludes the run, and the TUN bridge steps over
+  it for the one base where the default bridge port would land inside. `ADR-0238`.
+- **No third level without chain intent.** The session is not persisted, so a restored plan has no
+  intent; `normalize` drops every `parent_port` entry rather than let it start as a direct listener.
+  The same pass enforces depth two, one role per server, and the two ceilings.
+- **The chain snapshot carries the channel ports.** `ChainSnapshot.members` now names each AUX with
+  its port, and `mega` lists the third level with both ends and both channels. An older snapshot
+  without `mega` reads as "no third level".
+- **One key, four gestures.** `mega_key_intent` answers add, remove, move and replace; `Replace` is
+  the `shift+<n>` that rebuilds an occupied channel with the row under the cursor. `+` on a
+  third-level row refuses instead of silently dismantling it (`ServerHoldsMegaRole`). `ADR-0239`.
+- **A third level is judged against its immediate parent.** `mega_support` reads the one protocol
+  table with the AUX as the upstream, so a QUIC exit over a QUIC transit AUX is `QuicOverQuic` even
+  when the Primary is TCP.
+
 ## Unreleased — iteration 88
 
 ### A mislabelled link is repaired, and every node goes to the engine that can run it

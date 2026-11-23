@@ -1867,6 +1867,7 @@ impl AppService {
             socks_port: primary_port,
             primary: true,
             share_lan,
+            parent_port: None,
         };
         // Asking for the state the runtime is already in applies nothing: a generation bump for a
         // no-op would rebuild the whole plan and restart processes to arrive at the same place.
@@ -1970,7 +1971,9 @@ impl AppService {
             .map_or(AuxKeyIntent::Add, |plan| plan.aux_key_intent(server_id));
         let aux_pos = match key_intent {
             AuxKeyIntent::Remove { index } => Some(index),
-            AuxKeyIntent::Add | AuxKeyIntent::RefusePrimaryRole => None,
+            AuxKeyIntent::Add | AuxKeyIntent::RefusePrimaryRole | AuxKeyIntent::RefuseMegaRole => {
+                None
+            }
         };
         let adding = matches!(key_intent, AuxKeyIntent::Add);
         // A server that already holds the Primary role cannot also hold the AUX role. The rule is the
@@ -1989,6 +1992,19 @@ impl AppService {
                     .as_ref()
                     .is_some_and(|desired| desired.chain.is_some()),
             )));
+        }
+        // A third-level member is removed by the gesture that created it, not by the AUX key. The
+        // refusal is fail-closed in the useful direction: the key does nothing rather than silently
+        // dismantling a chain whose AUX is still carrying it.
+        if matches!(key_intent, AuxKeyIntent::RefuseMegaRole) {
+            return Err(PublicError::new(
+                ErrorCode::ServerHoldsMegaRole,
+                "this server is already part of a third-level chain",
+            )
+            .detail(
+                "Remove it in mega-chain management (shift+m on its AUX, then shift+<n> on this \
+                 row), then use it as an AUX channel.",
+            ));
         }
         // Fail-closed (`CD-12`, `R2`): while intent is on but no chain is applied, a new AUX must not
         // start. Its config would carry no hop and its traffic would leave directly through the local
@@ -2059,6 +2075,7 @@ impl AppService {
                     socks_port: Some(target),
                     primary: false,
                     share_lan: false,
+                    parent_port: None,
                 });
             }
         } else if let Some(pos) = aux_pos {
@@ -2083,6 +2100,7 @@ impl AppService {
                 socks_port: None,
                 primary: false,
                 share_lan: false,
+                parent_port: None,
             });
         }
         // The role is left exactly as it was found. `normalize` (reached through `apply_runtime`)
@@ -2486,6 +2504,7 @@ impl AppService {
                 socks_port: None,
                 primary: true,
                 share_lan: false,
+                parent_port: None,
             });
             return Ok(true);
         }
@@ -9099,6 +9118,7 @@ mod tests {
             socks_port: None,
             primary,
             share_lan: false,
+            parent_port: None,
         }
     }
 
@@ -9792,6 +9812,7 @@ mod tests {
             socks_port: port,
             primary,
             share_lan,
+            parent_port: None,
         }
     }
 

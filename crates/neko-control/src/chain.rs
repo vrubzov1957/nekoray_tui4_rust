@@ -340,6 +340,7 @@ mod tests {
                     socks_port: Some(2080),
                     primary: true,
                     share_lan: false,
+                    parent_port: None,
                 }],
                 chain: Some(ChainSession {
                     port: 20_417,
@@ -498,6 +499,7 @@ mod tests {
             socks_port: Some(if primary { 2080 } else { 2081 }),
             primary,
             share_lan: false,
+            parent_port: None,
         }
     }
 

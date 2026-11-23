@@ -124,12 +124,101 @@ pub fn is_aux_port(base: u16, port: u16) -> bool {
     (first_aux_port(base)..=last_aux_port(base)).contains(&port)
 }
 
-/// The largest base port that still leaves room for the whole block.
+/// The offset from the distribution base to the **third chain level**'s own base.
 ///
-/// A base above this would push the last AUX port past `u16::MAX`, and a block that wraps is worse than
+/// The chain has three roles, and each role publishes its own listeners: the Primary on `base`, a
+/// second-level AUX channel on `base + slot`, and a third-level member on `base + 1000 + slot`. The
+/// offset is stated once here, so moving the installation with [`BASE_PORT_ENV`] moves the third
+/// level with it — a user who moves the base to `3055` gets `4056` for `shift+1`, not a run from a
+/// previous installation's block.
+///
+/// A thousand is far enough above [`AUX_SLOTS`] that the two runs can never meet, and leaves the
+/// numbers between them free for everything a base is expected to walk over.
+pub const MEGA_PORT_OFFSET: u16 = 1000;
+
+/// The third-level base for a fresh installation: `2080 + 1000`.
+///
+/// This is a constant only because [`DEFAULT_BASE_PORT`] is; the number a running installation uses
+/// is [`mega_base`]'s answer, which follows the configured base.
+pub const MEGA_BASE_PORT: u16 = DEFAULT_BASE_PORT + MEGA_PORT_OFFSET;
+
+/// How many third-level channels the mega block holds.
+///
+/// The same number as [`AUX_SLOTS`], and the ceiling has the same justification: a plan can hold at
+/// most one member per port, and the block is the only place a third-level listener may publish.
+pub const MEGA_SLOTS: u16 = AUX_SLOTS;
+
+/// The number of ports above [`mega_base`] the block covers — [`MEGA_SLOTS`] minus one.
+pub const MEGA_SPAN: u16 = MEGA_SLOTS - 1;
+
+/// The largest base port that still leaves room for **the whole block** — the Primary, the AUX run
+/// and the third-level run.
+///
+/// A base above this would push a derived port past `u16::MAX`, and a block that wraps is worse than
 /// a block that is refused: the ports would silently become low numbers another service owns. The
-/// ceiling is therefore the base whose **last AUX port** is `u16::MAX`.
-pub const MAX_BASE_PORT: u16 = u16::MAX - AUX_SLOTS;
+/// ceiling is therefore the base whose **last third-level port** is `u16::MAX`, which is stricter
+/// than the AUX-only ceiling because the third-level run is the highest of the three.
+pub const MAX_BASE_PORT: u16 = u16::MAX - MEGA_PORT_OFFSET - MEGA_SLOTS;
+
+/// The base of the third-level block for an installation whose Primary and AUX block starts at
+/// `base`.
+///
+/// It is the base plus [`MEGA_PORT_OFFSET`], not a fixed number: the third level is part of the same
+/// distribution block, so moving the block with [`BASE_PORT_ENV`] moves this run too. The base
+/// itself is **reserved and never bound** — the first channel is `1`, so the default installation
+/// gets `3081` for `shift+1` and `3095` for slot fifteen.
+///
+/// The addition saturates as a second line of defence; [`parse_base_port`] refuses a base that would
+/// make the run wrap, so a base that arrived some other way still cannot produce a port below it.
+#[must_use]
+pub const fn mega_base(base: u16) -> u16 {
+    base.saturating_add(MEGA_PORT_OFFSET)
+}
+
+/// The first port of the mega block for `base` — the slot `shift+1` names while the third level is
+/// being managed.
+#[must_use]
+pub const fn first_mega_port(base: u16) -> u16 {
+    mega_base(base).saturating_add(1)
+}
+
+/// The last port of the mega block for `base`.
+#[must_use]
+pub const fn last_mega_port(base: u16) -> u16 {
+    mega_base(base).saturating_add(MEGA_SLOTS)
+}
+
+/// The port third-level slot `slot` maps to, or `None` when there is no such slot.
+///
+/// Slot `0` is the reserved base and is not a channel; slots are `1..=MEGA_SLOTS`, one-based like
+/// [`aux_port`] because that is how the hotkeys are numbered.
+#[must_use]
+pub const fn mega_port(base: u16, slot: u16) -> Option<u16> {
+    if slot == 0 || slot > MEGA_SLOTS {
+        return None;
+    }
+    Some(mega_base(base).saturating_add(slot))
+}
+
+/// The mega block for `base`, as a range.
+///
+/// The range starts at [`first_mega_port`], not at [`mega_base`]: the base is reserved, and a caller
+/// that asks "may this port be a third-level listener" must not be told yes for it.
+#[must_use]
+pub fn mega_range(base: u16) -> std::ops::RangeInclusive<u16> {
+    first_mega_port(base)..=last_mega_port(base)
+}
+
+/// Whether `port` is one of `base`'s third-level channel ports.
+///
+/// Written as a comparison rather than `mega_range(base).contains(&port)` so the predicate stays
+/// `const`; the lint that would prefer the method is allowed once, with the same reason
+/// [`is_chain_port`] gives.
+#[must_use]
+#[allow(clippy::manual_range_contains)]
+pub const fn is_mega_port(base: u16, port: u16) -> bool {
+    port >= first_mega_port(base) && port <= last_mega_port(base)
+}
 
 /// The TUN bridge's loopback port when the base leaves it free (`CD-22`, `ADR-0132`).
 ///
@@ -141,16 +230,27 @@ pub const TUN_BRIDGE_DEFAULT_PORT: u16 = 2208;
 
 /// The TUN bridge's loopback port for `base`.
 ///
-/// [`TUN_BRIDGE_DEFAULT_PORT`] unless the Primary-and-AUX block `base..=base + AUX_SLOTS` contains
-/// it. Then the bridge takes the first port above that block, which no port of the block can be.
-/// The rule cannot wrap: it fires only for bases up to `2208`, so its answer is at most `2224`.
+/// [`TUN_BRIDGE_DEFAULT_PORT`] unless one of the two other runs contains it: the Primary-and-AUX
+/// block `base..=base + AUX_SLOTS`, or a third-level channel ([`is_mega_port`]). Then the bridge takes
+/// the first port above the run that holds it, which no port of that run can be.
+///
+/// The third-level case is exotic but real: `base = 1200` puts its channels on `2201…2215`, and the
+/// bridge would otherwise bind `2208` beside a third-level listener.
+///
+/// The rule cannot wrap: the first case fires only for bases up to `2208`, and the second only for
+/// `1193..=1207`, so the answer is at most `2224`.
 #[must_use]
 pub const fn tun_bridge_port(base: u16) -> u16 {
     let block_end = base.saturating_add(AUX_SLOTS);
-    if base <= TUN_BRIDGE_DEFAULT_PORT && TUN_BRIDGE_DEFAULT_PORT <= block_end {
+    let bridge = if base <= TUN_BRIDGE_DEFAULT_PORT && TUN_BRIDGE_DEFAULT_PORT <= block_end {
         block_end.saturating_add(1)
     } else {
         TUN_BRIDGE_DEFAULT_PORT
+    };
+    if is_mega_port(base, bridge) {
+        last_mega_port(base).saturating_add(1)
+    } else {
+        bridge
     }
 }
 
@@ -180,8 +280,9 @@ const _: () = assert!(
 
 /// Whether `port` may be taken by `chain-in` for an installation whose block starts at `base`.
 ///
-/// Two owners share this namespace and neither may be handed out: the Primary-and-AUX block
-/// `base..=base + AUX_SLOTS`, and the TUN bridge. The bridge is always **below** [`CHAIN_PORT_FIRST`]
+/// Three owners share this namespace and none may be handed out: the Primary-and-AUX block
+/// `base..=base + AUX_SLOTS`, the mega block ([`mega_range`]), and the TUN bridge. The bridge is
+/// always **below** [`CHAIN_PORT_FIRST`]
 /// — [`tun_bridge_port`] answers `2208` or at most `2224` — so it cannot collide with this window,
 /// and the property test below is what keeps that from becoming an assumption the day the default
 /// moves.
@@ -201,7 +302,8 @@ pub const fn is_chain_port(base: u16, port: u16) -> bool {
     if port < CHAIN_PORT_FIRST || port > CHAIN_PORT_LAST {
         return false;
     }
-    !(port >= base && port <= base.saturating_add(AUX_SLOTS))
+    let in_aux_block = port >= base && port <= base.saturating_add(AUX_SLOTS);
+    !in_aux_block && !is_mega_port(base, port)
 }
 
 /// Parse a base port as a launcher writes it.
@@ -263,13 +365,14 @@ mod tests {
         assert!(!is_aux_port(DEFAULT_BASE_PORT, first_aux_port(3055)));
     }
 
-    /// The number the ceiling is derived from: the last AUX port of the largest usable base is
-    /// `u16::MAX`. The WARP block that used to sit above the run is gone (`ADR-0118`), so the base may
-    /// be sixteen higher than it could be while that block existed.
+    /// The number the ceiling is derived from: the last **third-level** port of the largest usable
+    /// base is `u16::MAX`. The third-level run is the highest of the three, so it is what bounds the
+    /// base; the AUX run still fits below it.
     #[test]
-    fn the_block_leaves_room_for_every_aux_port() {
-        assert_eq!(last_aux_port(MAX_BASE_PORT), u16::MAX);
-        assert_eq!(aux_port(MAX_BASE_PORT, AUX_SLOTS), Some(u16::MAX));
+    fn the_block_leaves_room_for_every_derived_port() {
+        assert_eq!(last_mega_port(MAX_BASE_PORT), u16::MAX);
+        assert_eq!(mega_port(MAX_BASE_PORT, MEGA_SLOTS), Some(u16::MAX));
+        assert!(last_aux_port(MAX_BASE_PORT) < last_mega_port(MAX_BASE_PORT));
         assert!(parse_base_port(&(MAX_BASE_PORT + 1).to_string()).is_err());
     }
 
@@ -287,9 +390,10 @@ mod tests {
         assert!(parse_base_port("0").is_err());
         assert!(parse_base_port("http").is_err());
         assert!(parse_base_port("70000").is_err());
-        // The last usable base is the one whose **last AUX port** is `u16::MAX`, so nothing above it can
-        // wrap a derived port to a low number some unrelated service owns.
-        assert_eq!(last_aux_port(MAX_BASE_PORT), u16::MAX);
+        // The last usable base is the one whose **last third-level port** is `u16::MAX`, so nothing
+        // above it can wrap a derived port to a low number some unrelated service owns.
+        assert_eq!(last_mega_port(MAX_BASE_PORT), u16::MAX);
+        assert!(last_aux_port(MAX_BASE_PORT) < u16::MAX);
         assert!(parse_base_port(&(MAX_BASE_PORT + 1).to_string()).is_err());
     }
 
@@ -412,9 +516,12 @@ mod chain_port_tests {
                     "base {base} would give chain-in the AUX port {port}"
                 );
             }
-            if base + AUX_SLOTS < CHAIN_PORT_LAST {
+            // The control: a port just above the AUX run is inside the window and outside both
+            // runs of this base, so a `false` answer would mean the predicate stopped measuring.
+            let control = base + AUX_SLOTS + 1;
+            if base + AUX_SLOTS < CHAIN_PORT_LAST && !is_mega_port(base, control) {
                 assert!(
-                    is_chain_port(base, CHAIN_PORT_LAST),
+                    is_chain_port(base, control),
                     "base {base} refuses a port no block of its own owns, so the predicate is not \
                      measuring the block"
                 );
@@ -434,5 +541,127 @@ mod chain_port_tests {
                 "base {base} puts the TUN bridge at {bridge}, inside the chain window"
             );
         }
+    }
+
+    /// The mega block is a third owner of the same namespace, and `chain-in` must not be handed any
+    /// of its ports either. The run is always below the window today, so the assertion is a
+    /// regression guard for the day the fixed base moves up.
+    #[test]
+    fn no_admissible_chain_port_is_a_mega_port() {
+        for base in 1..=MAX_BASE_PORT {
+            for slot in 1..=MEGA_SLOTS {
+                let port = mega_port(base, slot).expect("slot is in range");
+                assert!(
+                    !is_chain_port(base, port),
+                    "base {base} would give chain-in the mega port {port}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mega_port_tests {
+    use super::*;
+
+    /// The ordinary installation: the run follows the base by [`MEGA_PORT_OFFSET`], the first channel
+    /// is `3081`, and the base itself is reserved rather than being a channel.
+    #[test]
+    fn the_mega_block_follows_the_base() {
+        assert_eq!(mega_base(DEFAULT_BASE_PORT), MEGA_BASE_PORT);
+        assert_eq!(MEGA_BASE_PORT, 3080);
+        assert_eq!(first_mega_port(DEFAULT_BASE_PORT), 3081);
+        assert_eq!(last_mega_port(DEFAULT_BASE_PORT), 3095);
+        assert_eq!(mega_port(DEFAULT_BASE_PORT, 1), Some(3081));
+        assert_eq!(mega_port(DEFAULT_BASE_PORT, MEGA_SLOTS), Some(3095));
+        assert_eq!(
+            mega_range(DEFAULT_BASE_PORT).count(),
+            usize::from(MEGA_SLOTS)
+        );
+        assert!(
+            !is_mega_port(DEFAULT_BASE_PORT, MEGA_BASE_PORT),
+            "the base is reserved, not a channel"
+        );
+        assert!(is_mega_port(DEFAULT_BASE_PORT, 3081));
+        assert!(!is_mega_port(DEFAULT_BASE_PORT, 3096));
+    }
+
+    /// The maintainer's rule restated as a test: a launcher that moves the base moves the third-level
+    /// run with it. `3055` was already the module's example for the AUX block, so it is the example
+    /// here too.
+    #[test]
+    fn moving_the_base_moves_the_mega_block() {
+        assert_eq!(mega_base(3055), 4055);
+        assert_eq!(first_mega_port(3055), 4056);
+        assert_eq!(last_mega_port(3055), 4070);
+        assert_eq!(mega_port(3055, 1), Some(4056));
+        assert_eq!(mega_port(3055, MEGA_SLOTS), Some(4070));
+    }
+
+    #[test]
+    fn mega_slot_numbers_are_one_based_and_bounded() {
+        assert_eq!(mega_port(DEFAULT_BASE_PORT, 0), None);
+        assert_eq!(mega_port(DEFAULT_BASE_PORT, MEGA_SLOTS + 1), None);
+    }
+
+    /// The property the two runs need for **every** base the product accepts: no third-level channel
+    /// is a Primary, AUX or TUN-bridge port. The TUN case is not hypothetical — a base of `1200`
+    /// puts the third-level run on `2201…2215`, which holds the default bridge port.
+    #[test]
+    fn the_mega_block_never_shares_a_port_with_another_owner() {
+        for base in 1..=MAX_BASE_PORT {
+            let aux_end = base.saturating_add(AUX_SLOTS);
+            for slot in 1..=MEGA_SLOTS {
+                let port = mega_port(base, slot).expect("slot is in range");
+                assert!(
+                    !(base..=aux_end).contains(&port),
+                    "base {base}: mega port {port} is in the Primary/AUX block"
+                );
+                assert_ne!(
+                    port,
+                    tun_bridge_port(base),
+                    "base {base}: mega port {port} is the TUN bridge"
+                );
+            }
+        }
+    }
+
+    /// The bridge moves above the third-level run when that run holds it, and stays put otherwise.
+    #[test]
+    fn the_tun_bridge_steps_over_a_third_level_run_that_holds_it() {
+        // `1200 + 1000 = 2200`, channels `2201…2215`: the default 2208 is inside.
+        assert_eq!(tun_bridge_port(1200), 2216);
+        // Just outside the run, the bridge keeps its ordinary port.
+        assert_eq!(tun_bridge_port(1192), TUN_BRIDGE_DEFAULT_PORT);
+        assert_eq!(tun_bridge_port(1208), TUN_BRIDGE_DEFAULT_PORT);
+    }
+
+    /// The third-level run can be inside the `chain-in` window for a base in `19000…31767`, and
+    /// `chain-in` must never be handed one of its ports.
+    #[test]
+    fn the_third_level_run_is_excluded_from_the_chain_window() {
+        let base = 19_500;
+        assert!((CHAIN_PORT_FIRST..=CHAIN_PORT_LAST).contains(&first_mega_port(base)));
+        for slot in 1..=MEGA_SLOTS {
+            let port = mega_port(base, slot).expect("slot is in range");
+            assert!(!is_chain_port(base, port), "port {port} was given away");
+        }
+    }
+
+    /// The largest accepted base puts the last third-level port at `u16::MAX` and cannot wrap.
+    #[test]
+    fn the_largest_usable_base_does_not_wrap_the_mega_block() {
+        assert_eq!(last_mega_port(MAX_BASE_PORT), u16::MAX);
+        assert_eq!(mega_port(MAX_BASE_PORT, MEGA_SLOTS), Some(u16::MAX));
+        assert!(parse_base_port(&(MAX_BASE_PORT + 1).to_string()).is_err());
+    }
+
+    /// A base that would have collided with the old fixed run is ordinary now: the third-level run
+    /// simply follows the AUX block.
+    #[test]
+    fn a_base_near_the_default_mega_run_is_accepted() {
+        assert_eq!(parse_base_port("3070"), Ok(3070));
+        assert_eq!(mega_base(3070), 4070);
+        assert_eq!(mega_port(3070, 2), Some(4072));
     }
 }

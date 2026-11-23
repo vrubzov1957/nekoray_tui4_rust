@@ -604,6 +604,7 @@ mod chain_key_tests {
             applied: true,
             primary: Some(ServerId::new()),
             members: Vec::new(),
+            mega: Vec::new(),
         };
         reduce_local(&mut state, Action::Chain, ROWS);
         match state.modal {

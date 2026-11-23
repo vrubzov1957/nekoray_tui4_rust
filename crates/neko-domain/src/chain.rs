@@ -166,10 +166,44 @@ pub struct AppliedChain {
     pub primary: ServerId,
 }
 
+/// One **second-level** AUX channel, as the interface reads it.
+///
+/// The server names the node; the port names the channel it listens on (`2082`). Both are needed: the
+/// server is what a row prints, and the port is what the user types into an application and what the
+/// `m` window labels a route with. Neither is a secret (`R11` covers the credential, not the port).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMember {
+    /// The AUX node.
+    pub server: ServerId,
+    /// Its local SOCKS port, e.g. `2082`.
+    pub port: u16,
+}
+
+/// One **third-level** chain (`Primary → AUX → AUXM`), as the interface reads it.
+///
+/// The third level is named twice — by the AUX it enters through and by the node that exits — because
+/// both are what a user has to be able to tell apart on screen. `parent_port` is the **public** AUX
+/// port (`2082`), the channel's identity (`ADR-0239`); `port` is the third level's own listener
+/// (`3083`), which is what an application points at. Neither the internal `mega-in` listener nor the
+/// session credential is part of this shape (`R11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMegaMember {
+    /// The second-level AUX the traffic enters through.
+    pub parent: ServerId,
+    /// That AUX channel's public SOCKS port, e.g. `2082`.
+    pub parent_port: u16,
+    /// The node that exits to the destination.
+    pub server: ServerId,
+    /// The third level's own SOCKS port, e.g. `3083`.
+    pub port: u16,
+}
+
 /// What the UI and the API read about chain (`§4.2`).
 ///
-/// No port, no password, no `epoch`: the port and the password are secrets or internals (`R11`), and
-/// `epoch` is diagnostics only. `members` is empty whenever `applied` is false.
+/// No password and no `epoch`: the password is a secret (`R11`), and `epoch` is diagnostics only. The
+/// channel ports are **not** secrets — a user reads them off the screen and types them into an
+/// application — so the snapshot carries them, and the map does not have to reconstruct the plan to
+/// label a route. `members` and `mega` are empty whenever `applied` is false.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainSnapshot {
     /// `desired.chain.is_some()`.
@@ -178,8 +212,14 @@ pub struct ChainSnapshot {
     pub applied: bool,
     /// The Primary the chain runs through, when applied.
     pub primary: Option<ServerId>,
-    /// The AUX nodes that go through the chain, in plan order. Empty when `applied` is false.
-    pub members: Vec<ServerId>,
+    /// The second-level AUX channels, in plan order.
+    pub members: Vec<ChainMember>,
+    /// The third-level chains, in plan order.
+    ///
+    /// `#[serde(default)]` because the field is newer than the snapshots that carry it: an older
+    /// daemon's answer has no third level, and its absence is the correct meaning.
+    #[serde(default)]
+    pub mega: Vec<ChainMegaMember>,
 }
 
 /// A chain works, but the result is worse in a way the user should see before it starts (M-10).
@@ -228,13 +268,28 @@ impl ChainSupport {
     }
 }
 
-/// Whether `aux` may run through a chain whose Primary is `primary`.
+/// Whether `aux` may run through a chain whose **immediate upstream** is `primary`.
 ///
 /// `primary` is `None` when no Primary is applied. That case is still answered, because a plan may
 /// be made before its Primary is connected (`S-A`, `Q-09`).
+///
+/// The name is historical: at the second level the upstream *is* the Primary. At the third level the
+/// upstream is the AUX, and [`mega_support`] is the named call that says so.
 #[must_use]
 pub fn chain_support(aux: &ServerSpec, primary: Option<&ServerSpec>) -> ChainSupport {
     chain_support_for(aux.protocol(), primary.map(ServerSpec::protocol))
+}
+
+/// Whether `child` may sit at the **third** level behind `parent`.
+///
+/// The table is [`chain_support`]'s, read with the node's immediate upstream instead of the Primary:
+/// a QUIC child over a QUIC transit AUX is [`ChainWarning::QuicOverQuic`] even when the Primary is
+/// TCP, because the two congestion controllers meet at that hop and nowhere else (`M-10`). A separate
+/// entry point rather than a comment at the call site, so the "which node is the upstream" question
+/// has one answer in the model (`R12`).
+#[must_use]
+pub fn mega_support(child: &ServerSpec, parent: &ServerSpec) -> ChainSupport {
+    chain_support(child, Some(parent))
 }
 
 /// The table itself, over the two facts it reads. Kept separate so each row is testable without
@@ -431,6 +486,104 @@ mod tests {
         assert!(!snapshot.applied);
         assert!(snapshot.primary.is_none());
         assert_eq!(snapshot.members, Vec::new());
+        assert_eq!(snapshot.mega, Vec::new());
+    }
+
+    /// The second-level member carries the channel it listens on, which is what the `m` window
+    /// labels a route with and what the user points an application at.
+    #[test]
+    fn a_second_level_member_carries_its_channel_port() {
+        let member = ChainMember {
+            server: ServerId::new(),
+            port: 2082,
+        };
+        let snapshot = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(ServerId::new()),
+            members: vec![member],
+            mega: Vec::new(),
+        };
+        let json = serde_json::to_string(&snapshot).expect("serialise");
+        let restored: ChainSnapshot = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(restored, snapshot);
+        assert_eq!(restored.members[0].port, 2082);
+    }
+
+    /// The third-level member names both ends and both channels: the AUX it enters through and its
+    /// own listener. The internal `mega-in` port is not part of this shape.
+    #[test]
+    fn a_third_level_member_carries_both_channels() {
+        let parent = ServerId::new();
+        let exit = ServerId::new();
+        let member = ChainMegaMember {
+            parent,
+            parent_port: 2082,
+            server: exit,
+            port: 3083,
+        };
+        let snapshot = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(ServerId::new()),
+            members: vec![ChainMember {
+                server: parent,
+                port: 2082,
+            }],
+            mega: vec![member],
+        };
+        let json = serde_json::to_string(&snapshot).expect("serialise");
+        let restored: ChainSnapshot = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(restored, snapshot);
+        assert_eq!(restored.mega[0].parent_port, 2082);
+        assert_eq!(restored.mega[0].port, 3083);
+    }
+
+    /// A snapshot written before the third level existed has no `mega` key. It must read as "no
+    /// third level", not as a corrupt snapshot.
+    #[test]
+    fn a_snapshot_without_a_third_level_reads_as_none() {
+        let json = r#"{"intent":true,"applied":true,"primary":null,"members":[]}"#;
+        let snapshot: ChainSnapshot = serde_json::from_str(json).expect("an older snapshot reads");
+        assert_eq!(snapshot.mega, Vec::new());
+    }
+
+    /// A Hysteria2 node, for the QUIC rows of the table.
+    fn hysteria2() -> ServerSpec {
+        ServerSpec::Hysteria2(crate::server::Hysteria2Spec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            password: SecretString::new("secret"),
+            tls: TlsOptions::default(),
+            obfs: None,
+            obfs_password: None,
+            up_mbps: None,
+            down_mbps: None,
+            server_ports: Vec::new(),
+            hop_interval: None,
+            source: source(),
+        })
+    }
+
+    /// `M-10` is judged against the **immediate upstream**. A QUIC third level over a QUIC transit
+    /// AUX is the over-QUIC warning even when the Primary is TCP: the two congestion controllers meet
+    /// at the AUX, not at the Primary.
+    #[test]
+    fn a_third_level_is_judged_against_its_immediate_parent() {
+        assert_eq!(
+            mega_support(&hysteria2(), &hysteria2()),
+            ChainSupport::Warned(ChainWarning::QuicOverQuic)
+        );
+        assert_eq!(
+            mega_support(&hysteria2(), &vless(None)),
+            ChainSupport::Warned(ChainWarning::QuicInChain)
+        );
+        assert_eq!(
+            mega_support(&vless(None), &hysteria2()),
+            ChainSupport::Supported
+        );
     }
 
     /// The QUIC predicate is the table's, and the interface reads **this** one (`R12`): a second

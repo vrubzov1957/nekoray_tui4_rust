@@ -1433,7 +1433,13 @@ impl UiState {
             .iter()
             .map(|connection| connection.server_id)
             .chain(self.runtime.chain.primary)
-            .chain(self.runtime.chain.members.iter().copied())
+            .chain(
+                self.runtime
+                    .chain
+                    .members
+                    .iter()
+                    .map(|member| member.server),
+            )
         {
             if seen.insert(id) && self.server_endpoint(id).is_none() {
                 unresolved.push(id);
@@ -3537,6 +3543,7 @@ mod armed_tier_tests {
                 socks_port: Some(2083),
                 primary: false,
                 share_lan: false,
+                parent_port: None,
             }],
             chain: None,
         });
@@ -5691,7 +5698,11 @@ mod endpoint_cache_tests {
             intent: true,
             applied: true,
             primary: Some(primary),
-            members: vec![aux],
+            members: vec![neko_domain::ChainMember {
+                server: aux,
+                port: 2081,
+            }],
+            mega: Vec::new(),
         };
         assert_eq!(
             state.unresolved_runtime_servers(),

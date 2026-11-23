@@ -81,6 +81,7 @@ fn connection(server_id: ServerId, port: u16, primary: bool) -> RuntimeConnectio
         socks_port: Some(port),
         primary,
         share_lan: false,
+        parent_port: None,
     }
 }
 

@@ -4897,6 +4897,7 @@ mod tests {
             socks_port: Some(port),
             primary: false,
             share_lan: false,
+            parent_port: None,
         }
     }
 

@@ -180,6 +180,7 @@ pub(crate) fn build_target(
             socks_port: None,
             primary: true,
             share_lan: primary.share_lan,
+            parent_port: None,
         });
     }
     for member in &plan.aux {
@@ -194,6 +195,7 @@ pub(crate) fn build_target(
                 .and_then(|slot| neko_domain::ports::aux_port(base_now, slot)),
             primary: false,
             share_lan: member.share_lan,
+            parent_port: None,
         });
     }
     DesiredRuntime {
@@ -2236,6 +2238,7 @@ mod tests {
             socks_port: None,
             primary,
             share_lan: false,
+            parent_port: None,
         }
     }
 

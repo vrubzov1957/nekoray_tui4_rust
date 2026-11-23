@@ -1813,6 +1813,7 @@ mod tests {
                 socks_port: Some(2081),
                 primary: false,
                 share_lan: true,
+                parent_port: None,
             }],
             chain: None,
         });
@@ -2959,6 +2960,7 @@ mod chain_modal_render_tests {
             applied: true,
             primary: Some(neko_domain::ServerId::new()),
             members: Vec::new(),
+            mega: Vec::new(),
         };
         let screen = drawn(crate::chain_view::ChainPrompt::for_press(
             &state.runtime,
@@ -3596,7 +3598,11 @@ mod chain_map_render_tests {
             intent: true,
             applied: true,
             primary: Some(primary),
-            members: vec![aux],
+            members: vec![neko_domain::ChainMember {
+                server: aux,
+                port: 2081,
+            }],
+            mega: Vec::new(),
         });
         state
     }
@@ -3725,7 +3731,7 @@ mod chain_map_render_tests {
             .chain
             .primary
             .expect("the fixture applies a chain");
-        let aux = state.runtime.chain.members[0];
+        let aux = state.runtime.chain.members[0].server;
         let primary_row = state
             .catalog
             .row(primary)
