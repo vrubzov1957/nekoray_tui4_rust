@@ -441,7 +441,10 @@ fn push_test_mark(
 
 /// The glyph the interface already uses for each tester: a clock for latency, up/down arrows for
 /// speed.
-fn test_icon(kind: neko_domain::GroupTestKind) -> &'static str {
+///
+/// `pub(crate)` because the footer's compact test entries (`ADR-0250`) print the same two glyphs: two
+/// copies of the same mark would drift the first time one looked wrong.
+pub(crate) fn test_icon(kind: neko_domain::GroupTestKind) -> &'static str {
     match kind {
         neko_domain::GroupTestKind::Latency => "⏱",
         neko_domain::GroupTestKind::Speed => "⇅",

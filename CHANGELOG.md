@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — iteration 97
+
+### The footer test strip fits any terminal and says what it hid
+
+The footer showed the details of two running tests and dropped the rest without a word, although a
+tester can run on several groups at once.
+
+- **One full description, the rest compact.** The newest sweep keeps `latency 15/133 · light 2 ·
+  full 4`; every older one prints `⏱ 15/133 (2+4)` (or `⇅…` for a speed sweep), with the `light` count
+  blue and the `full` count green — the same numbers and colours at one size smaller. A single `|`
+  separates the full description from the compact block; the compact entries keep two spaces among
+  themselves.
+- **The budget is the terminal's.** The test items take at most three quarters of the footer's
+  width, so a wide terminal shows more sweeps and a narrow one fewer. The first draft's fixed limit
+  of five is gone.
+- **Nothing disappears silently.** Whatever does not fit is counted at the right edge as
+  `N tests hidden` — or `N hidden` when a snapshot restore or a zapret sweep was the one left out,
+  because a restore is a phase, not a test. A restore keeps its own `snapshot 3/6 · applied` form and
+  does not push a tester into the compact shape. `ADR-0250`.
+
 ## Unreleased — iteration 96
 
 ### A chain that cannot leak, and a boot that keeps trying

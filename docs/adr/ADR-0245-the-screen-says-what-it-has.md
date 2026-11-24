@@ -58,7 +58,9 @@ so the two cannot disagree about where the edge is. A value that fits is returne
 **4. The footer strip prints only what the operation measured.** The `light`/`full` pair appears only
 when the operation carries `test_progress`; every other kind prints its own `message`. A zapret
 sweep already reported through its message, and a restore now reads `snapshot 3/6 · applied`. A
-future operation kind cannot inherit a zeroed counter by accident.
+future operation kind cannot inherit a zeroed counter by accident. *(Extended by `ADR-0250`,
+iteration 97: with several sweeps running, only the newest keeps the full form, the rest are compact,
+and the strip is bounded by the terminal's width rather than by two entries.)*
 
 **5. The `a` modal explains itself while it is empty.** With an empty input the body lists the
 accepted link schemes, the "one node or a list" rule and the keys; with any input it draws the input

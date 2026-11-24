@@ -9,7 +9,7 @@ use crate::{
 // `use`-tree item is not accepted by rustc (`ADR-0084`).
 #[cfg(feature = "warp")]
 use crate::state::WarpControl;
-use neko_domain::{OperationKind, OperationState};
+use neko_domain::{OperationKind, OperationSnapshot, OperationState};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -1096,106 +1096,23 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             Style::default().bg(surface).fg(theme::TEXT),
         )
     };
-    let mut active_tests = state
-        .status
-        .operations
-        .iter()
-        .rev()
-        .filter(|operation| {
-            matches!(
-                operation.state,
-                OperationState::Pending | OperationState::Running
-            ) && matches!(
-                operation.kind,
-                OperationKind::LatencyTest
-                    | OperationKind::SpeedTest
-                    | OperationKind::ZapretTest
-                    // Snapshot handbook §13.7: a restore reports its phase through the same strip, so
-                    // "restoring the snapshot 3/6: applied" is visible without opening anything.
-                    | OperationKind::LayerRestore
-            )
-        })
-        .take(2)
-        .peekable();
-
-    if active_tests.peek().is_some() {
-        let mut spans = Vec::new();
-        let mut used = 0usize;
-        let budget = usize::from(area.width);
-        for operation in active_tests {
-            let kind = match operation.kind {
-                OperationKind::LatencyTest => "latency",
-                OperationKind::SpeedTest => "speed",
-                OperationKind::ZapretTest => "zapret",
-                OperationKind::LayerRestore => "snapshot",
-                _ => "test",
-            };
-            let total = operation
-                .total
-                .map_or_else(|| "?".to_owned(), |value| value.to_string());
-            let prefix = format!(" {kind} {}/{total} · ", operation.completed);
-            // `light`/`full` are a **sweep's** tally, and `test_progress` is what says an operation
-            // has one. A zapret sweep reports strategy verdicts through its own message; a snapshot
-            // restore reports a phase through the same field. Rendering the pair for either printed
-            // `light 0 · full 0` — a measurement the operation never made, which is worse than
-            // showing no number at all (`ADR-0245`). The strip therefore prints the counts only when
-            // the operation carries them, and its own message otherwise, so a future operation kind
-            // cannot inherit a zeroed counter by accident.
-            if operation.test_progress.is_none() {
-                let detail = operation.message.clone().unwrap_or_default();
-                let suffix = "  ";
-                let item_width = unicode_width::UnicodeWidthStr::width(prefix.as_str())
-                    + unicode_width::UnicodeWidthStr::width(detail.as_str())
-                    + suffix.len();
-                if used.saturating_add(item_width) > budget {
-                    break;
-                }
-                spans.push(Span::styled(
-                    prefix,
-                    Style::default().bg(surface).fg(theme::TEXT),
-                ));
-                spans.push(Span::styled(
-                    detail,
-                    Style::default()
-                        .bg(surface)
-                        .fg(theme::PURPLE)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::raw(suffix));
-                used = used.saturating_add(item_width);
-                continue;
-            }
-            let progress = operation.test_progress.unwrap_or_default();
-            let light = format!("light {}", progress.reachable);
-            let full = format!(" · full {}", progress.available);
-            let suffix = "  ";
-            let item_width = unicode_width::UnicodeWidthStr::width(prefix.as_str())
-                + unicode_width::UnicodeWidthStr::width(light.as_str())
-                + unicode_width::UnicodeWidthStr::width(full.as_str())
-                + suffix.len();
-            if used.saturating_add(item_width) > budget {
-                break;
-            }
+    if let Some(strip) = footer_strip(&state.status.operations, usize::from(area.width)) {
+        let mut spans: Vec<Span> = strip
+            .spans
+            .into_iter()
+            .map(|(text, style)| Span::styled(text, style))
+            .collect();
+        if let Some(label) = strip.hidden {
+            // Right-aligned (`ADR-0250`): the count is a fact about the line rather than one more
+            // item, and the footer's other status facts already live at that edge. The layout
+            // reserved the separator, so the subtraction cannot leave the label glued to an item.
+            let label_width = unicode_width::UnicodeWidthStr::width(label.as_str());
+            let pad = usize::from(area.width).saturating_sub(strip.used + label_width);
+            spans.push(Span::raw(" ".repeat(pad)));
             spans.push(Span::styled(
-                prefix,
-                Style::default().bg(surface).fg(theme::TEXT),
+                label,
+                Style::default().bg(surface).fg(theme::MUTED),
             ));
-            spans.push(Span::styled(
-                light,
-                Style::default()
-                    .bg(surface)
-                    .fg(theme::BLUE)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                full,
-                Style::default()
-                    .bg(surface)
-                    .fg(theme::GREEN)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::raw(suffix));
-            used = used.saturating_add(item_width);
         }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(surface)),
@@ -1344,6 +1261,316 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
         Paragraph::new(Line::from(spans)).style(Style::default().bg(surface)),
         area,
     );
+}
+
+/// The share of the footer the test items may take (`ADR-0250`).
+///
+/// Three quarters, not a number of entries: the strip scales with the terminal instead of guessing
+/// how many tests a person wants to read. The last quarter is where the hidden count sits.
+const FOOTER_STRIP_SHARE_NUM: usize = 3;
+const FOOTER_STRIP_SHARE_DEN: usize = 4;
+
+/// One styled run of the footer's active-operation strip.
+type StripSpan = (String, Style);
+
+/// The footer's active-operation strip, laid out for a `budget`-wide footer (`ADR-0250`).
+struct FooterStrip {
+    spans: Vec<StripSpan>,
+    /// Display width of `spans`, including the leading space and the separators.
+    used: usize,
+    /// `N tests hidden` when not everything found a place, `None` when all of it did.
+    hidden: Option<String>,
+}
+
+/// Lay out the footer's active-operation strip (`ADR-0250`).
+///
+/// The strip answers "what is running" and "how far has it got". Three rules keep it readable when
+/// several sweeps run at once:
+///
+/// * exactly **one** tester prints the full description (`latency 15/133 · light 2 · full 4`); every
+///   older one prints the compact `⏱ 15/133 (2+4)`, because the words are the same for all of them
+///   and the counters are not;
+/// * the test items take at most [`FOOTER_STRIP_SHARE_NUM`]/[`FOOTER_STRIP_SHARE_DEN`] of the
+///   footer's width — the budget is the terminal's, not a guess about how many tests matter;
+/// * whatever does not fit is counted at the right edge, so the strip never silently shows the
+///   newest few and forgets the rest, and it never spends the width the count itself needs.
+///
+/// A zapret sweep and a snapshot restore carry a message instead of a counter (`ADR-0245`); they are
+/// not one of "such tests", keep their own form, and do not consume a tester's place. If one of them
+/// is dropped for width the label says `N hidden`, not `N tests hidden`.
+fn footer_strip(operations: &[OperationSnapshot], budget: usize) -> Option<FooterStrip> {
+    if budget == 0 {
+        return None;
+    }
+    let active: Vec<&OperationSnapshot> = operations
+        .iter()
+        .rev()
+        .filter(|operation| {
+            matches!(
+                operation.state,
+                OperationState::Pending | OperationState::Running
+            ) && matches!(
+                operation.kind,
+                OperationKind::LatencyTest
+                    | OperationKind::SpeedTest
+                    | OperationKind::ZapretTest
+                    // Snapshot handbook §13.7: a restore reports its phase through the same strip, so
+                    // "restoring the snapshot 3/6: applied" is visible without opening anything.
+                    | OperationKind::LayerRestore
+            )
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let item_budget = budget * FOOTER_STRIP_SHARE_NUM / FOOTER_STRIP_SHARE_DEN;
+    let mut laid: Vec<LaidStripItem> = Vec::new();
+    let mut testers = 0usize;
+    let mut full_tester_shown = false;
+    let mut compact_seen = false;
+    let mut width_sum = 0usize;
+    for operation in active.iter().copied() {
+        let mut compact = false;
+        let spans = if is_counter_tester(operation) {
+            compact = testers > 0;
+            if compact {
+                compact_item(operation)
+            } else {
+                full_tester_shown = true;
+                full_item(operation)
+            }
+        } else {
+            full_item(operation)
+        };
+        testers = testers.saturating_add(usize::from(is_counter_tester(operation)));
+        // One step down in detail is one visible step: the full description and the compact block are
+        // separated by a single `|`, while the compact entries keep the two spaces they had
+        // (`ADR-0250`). The bar goes before the **first** compact entry, so a message-bearing
+        // operation between the two forms does not move it.
+        let lead = if laid.is_empty() {
+            ""
+        } else if compact && !compact_seen && full_tester_shown {
+            " | "
+        } else {
+            "  "
+        };
+        let width = unicode_width::UnicodeWidthStr::width(lead) + spans_width(&spans);
+        // The budget is the line's, not each item's: once the next item would pass it, that item and
+        // every older one are the hidden set. `laid` therefore stays a prefix of `active`, which is
+        // what lets the loop below read the hidden set as `active[shown..]`.
+        if 1usize.saturating_add(width_sum).saturating_add(width) > item_budget {
+            break;
+        }
+        width_sum = width_sum.saturating_add(width);
+        compact_seen = compact_seen || compact;
+        laid.push(LaidStripItem { spans, lead });
+    }
+    let mut shown = laid.len();
+    let (hidden, used) = loop {
+        let hidden_ops = &active[shown..];
+        if hidden_ops.is_empty() {
+            break (None, strip_used(&laid, shown));
+        }
+        let label = hidden_label(hidden_ops);
+        let label_width = unicode_width::UnicodeWidthStr::width(label.as_str());
+        let used = strip_used(&laid, shown);
+        // The count sits at the right edge, so one space has to remain between it and the items.
+        if used.saturating_add(1).saturating_add(label_width) <= budget {
+            break (Some(label), used);
+        }
+        if shown == 0 {
+            // Even the count alone does not fit; an empty line is better than a wrong one.
+            return None;
+        }
+        shown -= 1;
+    };
+    let mut spans: Vec<StripSpan> = vec![(" ".to_owned(), strip_text())];
+    for item in laid.iter().take(shown) {
+        if !item.lead.is_empty() {
+            let style = if item.lead == " | " {
+                strip_muted()
+            } else {
+                Style::default()
+            };
+            spans.push((item.lead.to_owned(), style));
+        }
+        spans.extend(item.spans.iter().cloned());
+    }
+    Some(FooterStrip {
+        spans,
+        used,
+        hidden,
+    })
+}
+
+/// One placed item of the strip: its painted runs and the separator in front of it.
+struct LaidStripItem {
+    spans: Vec<StripSpan>,
+    /// `""` for the first item, `" | "` between the full description and the compact block, `"  "`
+    /// between peers.
+    lead: &'static str,
+}
+
+/// The display width `laid[..shown]` occupies, the leading space and every separator included.
+fn strip_used(laid: &[LaidStripItem], shown: usize) -> usize {
+    1 + laid[..shown]
+        .iter()
+        .map(|item| unicode_width::UnicodeWidthStr::width(item.lead) + spans_width(&item.spans))
+        .sum::<usize>()
+}
+
+fn spans_width(spans: &[StripSpan]) -> usize {
+    spans
+        .iter()
+        .map(|(text, _)| unicode_width::UnicodeWidthStr::width(text.as_str()))
+        .sum()
+}
+
+fn strip_text() -> Style {
+    Style::default().bg(theme::MANTLE).fg(theme::TEXT)
+}
+
+fn strip_blue() -> Style {
+    Style::default()
+        .bg(theme::MANTLE)
+        .fg(theme::BLUE)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn strip_green() -> Style {
+    Style::default()
+        .bg(theme::MANTLE)
+        .fg(theme::GREEN)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn strip_muted() -> Style {
+    Style::default().bg(theme::MANTLE).fg(theme::MUTED)
+}
+
+fn strip_purple() -> Style {
+    Style::default()
+        .bg(theme::MANTLE)
+        .fg(theme::PURPLE)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn strip_yellow() -> Style {
+    Style::default()
+        .bg(theme::MANTLE)
+        .fg(theme::YELLOW)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Whether an operation is one of the **sweeps** that carry a counter (`ADR-0245`).
+///
+/// `test_progress` is the fact: a zapret sweep reports verdicts through its message, and a snapshot
+/// restore reports a phase. Neither is a `light`/`full` measurement, so neither is compacted into a
+/// counter — there is no counter to compact.
+fn is_counter_tester(operation: &OperationSnapshot) -> bool {
+    operation.test_progress.is_some()
+        && matches!(
+            operation.kind,
+            OperationKind::LatencyTest | OperationKind::SpeedTest
+        )
+}
+
+fn kind_word(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::LatencyTest => "latency",
+        OperationKind::SpeedTest => "speed",
+        OperationKind::ZapretTest => "zapret",
+        OperationKind::LayerRestore => "snapshot",
+        _ => "test",
+    }
+}
+
+fn total_text(operation: &OperationSnapshot) -> String {
+    operation
+        .total
+        .map_or_else(|| "?".to_owned(), |value| value.to_string())
+}
+
+/// The full description, used by the first tester and by every message-bearing operation.
+///
+/// A tester prints `latency 15/133 · light 2 · full 4`; a zapret sweep or a restore prints its own
+/// message in purple, which is the form `ADR-0245` gave it.
+fn full_item(operation: &OperationSnapshot) -> Vec<StripSpan> {
+    let mut spans = vec![(
+        format!(
+            "{} {}/{} · ",
+            kind_word(operation.kind),
+            operation.completed,
+            total_text(operation)
+        ),
+        strip_text(),
+    )];
+    let Some(progress) = operation.test_progress else {
+        spans.push((
+            operation.message.clone().unwrap_or_default(),
+            strip_purple(),
+        ));
+        return spans;
+    };
+    spans.push((format!("light {}", progress.reachable), strip_blue()));
+    spans.push((format!(" · full {}", progress.available), strip_green()));
+    spans
+}
+
+/// The compact description of an older tester: `⏱ 15/133 (2+4)` or `⇅ 15/133 (2+4)`.
+///
+/// The pair is `light+full`, the same two numbers as the full form, kept in the same colours so the
+/// two shapes read as one fact at two sizes. The glyph is the tester's own mark
+/// (`modal::test_icon`), which is what makes the compact form self-explanatory.
+///
+/// There is a **space** between the glyph and the counters: terminals draw `⏱`/`⇅` two cells wide
+/// while their measured width is one, so without it the glyph sits on the first digit. The space is
+/// the cell the wide glyph covers, and it keeps the counters readable in either rendering.
+fn compact_item(operation: &OperationSnapshot) -> Vec<StripSpan> {
+    let Some(progress) = operation.test_progress else {
+        // Not reachable from `footer_strip`, which only compacts counter testers; keeping the full
+        // form here is the safe answer rather than a made-up counter.
+        return full_item(operation);
+    };
+    vec![
+        (test_glyph(operation.kind).to_owned(), strip_yellow()),
+        (
+            format!(" {}/{} (", operation.completed, total_text(operation)),
+            strip_text(),
+        ),
+        (progress.reachable.to_string(), strip_blue()),
+        ("+".to_owned(), strip_muted()),
+        (progress.available.to_string(), strip_green()),
+        (")".to_owned(), strip_muted()),
+    ]
+}
+
+/// The glyph the group row already uses for each tester, so the two surfaces cannot drift.
+fn test_glyph(kind: OperationKind) -> &'static str {
+    let kind = match kind {
+        OperationKind::SpeedTest => neko_domain::GroupTestKind::Speed,
+        _ => neko_domain::GroupTestKind::Latency,
+    };
+    modal::test_icon(kind)
+}
+
+/// `N tests hidden` for a hidden set made only of testers, `N hidden` when anything else is in it.
+///
+/// The word matters: the strip shares its line with a restore and a zapret sweep, and calling a
+/// hidden restore a "test" would be the same kind of invented fact `ADR-0245` removed.
+fn hidden_label(hidden: &[&OperationSnapshot]) -> String {
+    let all_tests = hidden.iter().all(|operation| {
+        matches!(
+            operation.kind,
+            OperationKind::LatencyTest | OperationKind::SpeedTest | OperationKind::ZapretTest
+        )
+    });
+    match (hidden.len(), all_tests) {
+        (1, true) => "1 test hidden".to_owned(),
+        (count, true) => format!("{count} tests hidden"),
+        (1, false) => "1 hidden".to_owned(),
+        (count, false) => format!("{count} hidden"),
+    }
 }
 
 fn button_line_from_registry(width: u16, state: &UiState, actions: &[Action]) -> Line<'static> {
@@ -2643,6 +2870,205 @@ mod chain_footer_render_tests {
         let (line, _, _) = footer_line(&state);
         assert!(line.contains("latency 4/10"), "{line}");
         assert!(line.contains("light 2 · full 1"), "{line}");
+    }
+
+    /// One running sweep with the counter the strip reads (`ADR-0250`).
+    fn tester(
+        kind: neko_domain::OperationKind,
+        completed: u64,
+        reachable: u64,
+        available: u64,
+    ) -> neko_domain::OperationSnapshot {
+        use neko_domain::{OperationId, OperationSnapshot, OperationState, TestProgressSummary};
+
+        OperationSnapshot {
+            id: OperationId::new(),
+            kind,
+            state: OperationState::Running,
+            scope: Some("group:x".into()),
+            completed,
+            total: Some(133),
+            message: None,
+            error: None,
+            test_progress: Some(TestProgressSummary {
+                reachable,
+                available,
+                ..TestProgressSummary::default()
+            }),
+        }
+    }
+
+    /// Exactly one tester keeps the full description; the older ones are compact (`ADR-0250`).
+    ///
+    /// The words ("latency", "light", "full") are the same for every sweep, so repeating them four
+    /// times spends the footer on a word the reader already knows, while the numbers are what they
+    /// came to see. The newest sweep is the one at the head of the list, and it keeps the words.
+    #[test]
+    fn only_the_newest_tester_keeps_the_words_and_the_older_ones_are_compact() {
+        use neko_domain::OperationKind;
+
+        let mut state = test_state();
+        // The list is oldest-first; the strip reads it newest-first.
+        state.status.operations = vec![
+            tester(OperationKind::SpeedTest, 7, 3, 1),
+            tester(OperationKind::LatencyTest, 9, 2, 2),
+            tester(OperationKind::LatencyTest, 15, 2, 4),
+        ];
+        let (line, _, _) = footer_line(&state);
+        assert!(line.contains("latency 15/133 · light 2 · full 4"), "{line}");
+        assert!(line.contains("⏱ 9/133 (2+2)"), "{line}");
+        assert!(line.contains("⇅ 7/133 (3+1)"), "{line}");
+        assert_eq!(line.matches("light ").count(), 1, "one full form: {line}");
+        assert_eq!(line.matches("full ").count(), 1, "one full form: {line}");
+    }
+
+    /// The full description and the compact block are separated by one `|` (`ADR-0250`).
+    ///
+    /// The bar marks the single step down in detail; the compact entries keep the two spaces they
+    /// had, because a bar between every pair would be a table rather than a strip. One tester is one
+    /// fact and has nothing to separate.
+    #[test]
+    fn the_full_description_is_separated_from_the_compact_block_by_one_bar() {
+        use neko_domain::OperationKind;
+
+        let mut state = test_state();
+        state.status.operations = vec![
+            tester(OperationKind::SpeedTest, 7, 3, 1),
+            tester(OperationKind::LatencyTest, 9, 2, 2),
+            tester(OperationKind::LatencyTest, 15, 2, 4),
+        ];
+        let (line, _, _) = footer_line(&state);
+        assert!(line.contains("full 4 | ⏱ 9/133 (2+2)"), "{line}");
+        assert!(
+            line.contains("⏱ 9/133 (2+2)  ⇅ 7/133 (3+1)"),
+            "the compact entries keep two spaces: {line}"
+        );
+        assert_eq!(line.matches('|').count(), 1, "one bar: {line}");
+
+        let mut single = test_state();
+        single.status.operations = vec![tester(OperationKind::LatencyTest, 15, 2, 4)];
+        let (single_line, _, _) = footer_line(&single);
+        assert!(!single_line.contains('|'), "{single_line}");
+    }
+
+    /// The compact pair keeps the colours of the full one: `light` blue, `full` green.
+    #[test]
+    fn the_compact_counts_keep_the_colours_of_the_full_pair() {
+        use neko_domain::OperationKind;
+
+        let mut state = test_state();
+        // Oldest first: the latency sweep is the older one, so its compact form is what carries the
+        // `(2+4)` pair under test.
+        state.status.operations = vec![
+            tester(OperationKind::LatencyTest, 15, 2, 4),
+            tester(OperationKind::SpeedTest, 7, 3, 1),
+        ];
+        let strip =
+            super::footer_strip(&state.status.operations, usize::from(WIDTH)).expect("a strip");
+        let style_of = |text: &str| {
+            strip
+                .spans
+                .iter()
+                .rev()
+                .find(|(candidate, _)| candidate == text)
+                .map(|(_, style)| *style)
+        };
+        assert_eq!(
+            style_of("2").and_then(|style| style.fg),
+            Some(theme::BLUE),
+            "the light count is blue"
+        );
+        assert_eq!(
+            style_of("4").and_then(|style| style.fg),
+            Some(theme::GREEN),
+            "the full count is green"
+        );
+    }
+
+    /// The test items stay inside three quarters of the footer, and the rest is counted (`ADR-0250`).
+    ///
+    /// The budget is the terminal's, not a constant: a wide footer shows more of what is running, and
+    /// a narrow one shows fewer — but it always says how many it left out.
+    #[test]
+    fn the_strip_spends_three_quarters_on_tests_and_counts_the_rest() {
+        use neko_domain::OperationKind;
+
+        let mut state = test_state();
+        // Twelve, not nine: a compact entry is ~14 columns, so nine still fit in three quarters of a
+        // 200-column footer and the test would be asserting that the budget works by never binding.
+        state.status.operations = (0..12)
+            .map(|index| tester(OperationKind::LatencyTest, index as u64, 2, 4))
+            .collect();
+        let strip =
+            super::footer_strip(&state.status.operations, usize::from(WIDTH)).expect("a strip");
+        assert!(
+            strip.used <= 3 * usize::from(WIDTH) / 4,
+            "the items stay inside three quarters: {}",
+            strip.used
+        );
+        let label = strip.hidden.clone().expect("a hidden count");
+
+        assert!(label.ends_with("tests hidden"), "{label}");
+        let hidden: usize = label
+            .split_whitespace()
+            .next()
+            .and_then(|count| count.parse().ok())
+            .expect("a leading number");
+        let compact = strip
+            .spans
+            .iter()
+            .filter(|(text, _)| text.contains('⏱'))
+            .count();
+        assert_eq!(compact + 1 + hidden, 12, "{label}");
+
+        let wide =
+            super::footer_strip(&state.status.operations, 2 * usize::from(WIDTH)).expect("a strip");
+        assert!(
+            wide.hidden.is_none(),
+            "a wider footer hides nothing: {:?}",
+            wide.hidden
+        );
+    }
+
+    /// The hidden count sits at the right edge, in the quarter the items do not use (`ADR-0250`).
+    #[test]
+    fn the_hidden_count_sits_at_the_right_edge() {
+        use neko_domain::OperationKind;
+
+        let mut state = test_state();
+        state.status.operations = (0..9)
+            .map(|index| tester(OperationKind::LatencyTest, index as u64, 2, 4))
+            .collect();
+        let (line, _, _) = footer_line_at(&state, 100);
+        assert!(line.trim_end().ends_with("tests hidden"), "{line}");
+        let start = line.find("tests hidden").expect("the count is drawn");
+        assert!(start > 75, "the count belongs to the right quarter: {line}");
+    }
+
+    /// A hidden restore or zapret sweep is not called a test (`ADR-0250`).
+    ///
+    /// The word would be an invented fact of the kind `ADR-0245` removed: a restore is a phase, not a
+    /// sweep with a `light`/`full` pair.
+    #[test]
+    fn a_hidden_operation_that_is_not_a_tester_is_not_called_a_test() {
+        use neko_domain::{OperationId, OperationKind, OperationSnapshot, OperationState};
+
+        let restore = OperationSnapshot {
+            id: OperationId::new(),
+            kind: OperationKind::LayerRestore,
+            state: OperationState::Running,
+            scope: None,
+            completed: 3,
+            total: Some(6),
+            message: Some("applied".into()),
+            error: None,
+            test_progress: None,
+        };
+        assert_eq!(super::hidden_label(&[&restore]), "1 hidden");
+        let sweep = tester(OperationKind::LatencyTest, 4, 2, 1);
+        assert_eq!(super::hidden_label(&[&sweep]), "1 test hidden");
+        assert_eq!(super::hidden_label(&[&sweep, &sweep]), "2 tests hidden");
+        assert_eq!(super::hidden_label(&[&sweep, &restore]), "2 hidden");
     }
 
     /// An applied chain with one AUX channel on `2082`, and the mode armed on it (`ADR-0243`).
