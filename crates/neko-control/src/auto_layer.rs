@@ -31,7 +31,10 @@
 //! interface is usable while it happens instead of staring at a frozen start.
 
 use crate::app::AppService;
-use neko_domain::{BackendMode, OperationId, OperationState, RestoreOnStart, RuntimeLayer};
+use neko_domain::{
+    BackendMode, ErrorCode, OperationId, OperationSnapshot, OperationState, RestoreOnStart,
+    RuntimeLayer,
+};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -72,6 +75,17 @@ const CARRIER_WAIT: [u64; 7] = [0, 5, 15, 30, 45, 60, 90];
 /// container that answers may have been started a moment ago. Every pass is cheap (the guard returns
 /// immediately when nothing is intended), and the last one is five minutes after the boot.
 const DNS_REARM_WAIT: [u64; 6] = [0, 15, 30, 45, 60, 90];
+
+/// The lazy retry ladder after a boot restore whose **chain carrier** did not come up
+/// (`ADR-0249`).
+///
+/// A boot is exactly when the network may not exist yet: a router that is still booting, a provider
+/// outage, or a Windows box whose adapter gets an address a minute after the login item. The first
+/// entry is the pause after the failed attempt (the transaction already spent its own start-up
+/// budget), and the rest grow to a steady five minutes — a machine that stays offline for hours costs
+/// one attempt per five minutes and nothing else. The ladder is deliberately **not** capped in total:
+/// a restore that is still "wanted" must not be abandoned because the outage outlasted a constant.
+const CARRIER_RETRY: [u64; 7] = [10, 20, 30, 60, 120, 180, 300];
 
 /// How long a start waits for the restore transaction it began before it stops watching it.
 ///
@@ -278,7 +292,21 @@ impl AppService {
             match self.restore_auto_layer().await {
                 Ok(operation) => {
                     let id = operation.id;
-                    self.watch_restore(id).await;
+                    let outcome = self.watch_restore(id).await;
+                    // `ADR-0249`: the one failure worth waiting on. The transaction applied
+                    // nothing and kept the snapshot, so the same row is still a valid intent.
+                    if carrier_restore_failed(outcome.as_ref(), layer.chain) {
+                        // The transaction already wrote the one line the user reads (`warn`, with
+                        // "nothing was applied outside the chain"); this is only the bookkeeping
+                        // that the start keeps trying.
+                        tracing::info!(
+                            target: neko_domain::LAYER_LOG_TARGET,
+                            "the chain's carrier is not up yet; the boot restore will keep retrying"
+                        );
+                        let this = self.clone();
+                        let wanted = layer.clone();
+                        tokio::spawn(async move { this.retry_restore_until_up(wanted).await });
+                    }
                 }
                 Err(error) => {
                     // `NotFound`/`LayerRefused`/`RuntimeBusy` are all "this start cannot bring it
@@ -340,7 +368,11 @@ impl AppService {
     }
 
     /// Wait — bounded — for the transaction a start began, so the resolver step follows it.
-    async fn watch_restore(&self, id: OperationId) {
+    ///
+    /// The terminal snapshot is returned because the boot path asks one question of it: did the
+    /// restore fail on the **carrier** (`ADR-0249`)? `None` means the watch gave up or the operation
+    /// is gone, and neither is a reason to retry.
+    async fn watch_restore(&self, id: OperationId) -> Option<OperationSnapshot> {
         let deadline = tokio::time::Instant::now() + RESTORE_WATCH;
         loop {
             match self.inner.operations.get(id).await {
@@ -349,16 +381,78 @@ impl AppService {
                         snapshot.state,
                         OperationState::Pending | OperationState::Running
                     ) {
+                        return Some(snapshot);
+                    }
+                }
+                Err(_) => return None,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Keep trying the boot restore while the carrier is down and the snapshot is still the intent
+    /// (`ADR-0249`).
+    ///
+    /// One attempt is one restore transaction: it re-plans from the same row, re-asks every
+    /// member's sidecar (the carrier included) and applies only if the carrier came up. Nothing is
+    /// applied on a failed attempt, so the row this loop compares against is never overwritten by
+    /// our own work.
+    ///
+    /// The loop ends on the three facts that make it somebody else's question:
+    ///
+    /// * a plan is applied (`desired.is_some()`) — the user, or a later operation, owns the runtime;
+    /// * the auto row is gone or no longer the one the failed boot read — the intent changed;
+    /// * the retry failed for any reason other than the carrier — a refusal is not going to become a
+    ///   success by waiting.
+    async fn retry_restore_until_up(&self, wanted: RuntimeLayer) {
+        let mut ladder = CARRIER_RETRY.iter().copied();
+        let mut delay = ladder.next().unwrap_or(300);
+        loop {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            delay = ladder.next().unwrap_or(delay);
+            if !self.boot_restore_still_wanted(&wanted).await {
+                return;
+            }
+            tracing::debug!(
+                target: neko_domain::LAYER_LOG_TARGET,
+                delay_secs = delay,
+                "retrying the boot restore while the chain's carrier is down"
+            );
+            match self.restore_auto_layer().await {
+                Ok(operation) => {
+                    let outcome = self.watch_restore(operation.id).await;
+                    if outcome.as_ref().is_some_and(restore_succeeded) {
+                        tracing::info!(
+                            target: neko_domain::LAYER_LOG_TARGET,
+                            "the chain's primary came up; the snapshot was restored"
+                        );
+                        return;
+                    }
+                    if !carrier_restore_failed(outcome.as_ref(), wanted.chain) {
                         return;
                     }
                 }
                 Err(_) => return,
             }
-            if tokio::time::Instant::now() >= deadline {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Whether the boot restore is still this loop's question (`ADR-0249`).
+    ///
+    /// A missing auto row, a row that is no longer the one the boot read, or any applied plan means
+    /// the runtime now belongs to something else. The check is a read, never a write: the retry has
+    /// nothing to remember.
+    async fn boot_restore_still_wanted(&self, wanted: &RuntimeLayer) -> bool {
+        if self.inner.runtime.snapshot().desired.is_some() {
+            return false;
+        }
+        matches!(
+            self.inner.db.load_auto_layer().await,
+            Ok(Some(row)) if same_state(&row, wanted)
+        )
     }
 
     /// The container half on its own: the exits, the tier's armed flag, nothing else.
@@ -583,10 +677,77 @@ fn same_state(left: &RuntimeLayer, right: &RuntimeLayer) -> bool {
     *left == probe
 }
 
+/// Whether the boot restore failed **because the chain's carrier is not up** (`ADR-0249`).
+///
+/// The one failure a start waits out. A restore that failed for another reason is the user's answer,
+/// not a symptom of a network that may still arrive.
+fn carrier_restore_failed(outcome: Option<&OperationSnapshot>, chain: bool) -> bool {
+    chain
+        && outcome.is_some_and(|snapshot| {
+            snapshot
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == ErrorCode::ChainCarrierUnavailable)
+        })
+}
+
+/// Whether a finished restore left the whole runtime up.
+///
+/// A partial restore is `Finished` **with** an error (`LayerPartial`), so the state alone would read
+/// a degraded run as a success; the absence of the error is the half that matters here.
+fn restore_succeeded(outcome: &OperationSnapshot) -> bool {
+    outcome.state == OperationState::Finished && outcome.error.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neko_domain::{GroupId, LAYER_SCHEMA_VERSION, LayerMember, ProfileId, ServerId, ports};
+    use neko_domain::{
+        GroupId, LAYER_SCHEMA_VERSION, LayerMember, OperationKind, ProfileId, PublicError,
+        ServerId, ports,
+    };
+
+    fn outcome(state: OperationState, error: Option<ErrorCode>) -> OperationSnapshot {
+        OperationSnapshot {
+            id: OperationId::new(),
+            kind: OperationKind::LayerRestore,
+            state,
+            scope: None,
+            completed: 6,
+            total: Some(6),
+            message: None,
+            error: error.map(|code| PublicError::new(code, "x")),
+            test_progress: None,
+        }
+    }
+
+    /// `ADR-0249`: only a **carrier** failure on a chain snapshot is worth waiting for.
+    ///
+    /// Everything else — a refusal, a rolled-back apply, or a snapshot with no chain — is an answer,
+    /// and retrying it would only repeat the same answer every five minutes.
+    #[test]
+    fn only_a_carrier_failure_on_a_chain_snapshot_is_retried() {
+        let carrier = outcome(
+            OperationState::Failed,
+            Some(ErrorCode::ChainCarrierUnavailable),
+        );
+        assert!(carrier_restore_failed(Some(&carrier), true));
+        assert!(
+            !carrier_restore_failed(Some(&carrier), false),
+            "a snapshot with no chain has no carrier to wait for"
+        );
+        let partial = outcome(OperationState::Finished, Some(ErrorCode::LayerPartial));
+        assert!(!carrier_restore_failed(Some(&partial), true));
+        let whole = outcome(OperationState::Finished, None);
+        assert!(!carrier_restore_failed(Some(&whole), true));
+        assert!(!carrier_restore_failed(None, true));
+        assert!(restore_succeeded(&whole));
+        assert!(
+            !restore_succeeded(&partial),
+            "a partial restore is Finished with an error, not a success"
+        );
+        assert!(!restore_succeeded(&carrier));
+    }
 
     fn layer() -> RuntimeLayer {
         RuntimeLayer {

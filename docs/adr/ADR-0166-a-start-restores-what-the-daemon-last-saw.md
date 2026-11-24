@@ -143,6 +143,10 @@ would make every existing client silently preserve a runtime the user just asked
   `clear_runtime_desired`, no system proxy. That is what the policy promises.
 * A failed restore does not erase the observation: the empty-reading rule keeps the row, so the next
   boot tries again instead of silently forgetting.
+* **Amended by `ADR-0249` (iteration 96):** a boot restore whose chain **carrier** (the Primary) cannot
+  be started applies nothing and keeps the row, and the daemon retries it lazily with backoff while the
+  network is unavailable. Before that, the transaction dropped the failed Primary, forced `chain = off`
+  and applied the AUX channels directly — a topology the user never asked for.
 * The Windows path is the same code, and that is the point of decision 5; it is compiled and
   one-path, but it was **not** live-tested here (the working doc says so in §7).
 * `CURRENT_SCHEMA_VERSION` moves to 21 and the verifier's pin is repointed, not removed.

@@ -103,11 +103,9 @@ test asserts it.
   `tun_mega_slot` records a third-level TUN as a Primary TUN, which `I-8` then refuses at capture.
 - Harder: `Skipped` and `LayerWarning` grow one variant each, and every surface that prints a skip
   must know it.
-- Not decided here: a **sidecar-backed** third level (Xray, `sing-box-lx`, WARP) is still refused by
-  the compiler. Its sidecar needs the hop into the parent's internal `mega-in` port, which the
-  coordinator allocates during `apply`; handing that port to a sidecar that must start **before** the
-  apply needs a pre-apply allocation or a new coordinator command. The refusal is the safe state and
-  is recorded in the iteration 91 report as a known limitation.
+- Decided by `ADR-0248` (iteration 96): a **sidecar-backed** third level (Xray, `sing-box-lx`, WARP)
+  is no longer refused. Its sidecar needs the hop into the parent's internal `mega-in` port, and the
+  control layer now reserves that port through a coordinator command **before** the sidecar starts.
 - Not decided here: whether the interface should offer a second child on the same AUX channel. The
   model and the compiler allow it (one `mega-in` per child); iteration 92 decides what the mode
   presents.

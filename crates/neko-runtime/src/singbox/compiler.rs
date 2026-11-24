@@ -90,9 +90,11 @@ pub struct CompileInput {
     /// route never reaches a config that is not compiled while intent is on, so `S-K` holds (a
     /// restart rebuilds no chain).
     pub chain: Option<ChainRoute>,
-    /// The AUX nodes whose plan entry is a **bridge to a sidecar** this process owns — a `WGx`/`MASQUEx`
-    /// node (`ADR-0117`). In chain mode these carry no `detour`: the hop is the sidecar's own dial
-    /// (`CD-04`), and a `detour` on the bridge would route its loopback dial through the Primary.
+    /// The nodes whose plan entry is a **bridge to a sidecar** this process owns — a `WGx`/`MASQUEx`
+    /// node (`ADR-0117`), or any AUX/third-level node whose stored backend needs Xray or
+    /// `sing-box-lx` (`ADR-0210`, `ADR-0212`). In chain mode these carry no `detour`: the hop is the
+    /// sidecar's own dial (`CD-04`, `ADR-0248`), and a `detour` on the bridge would route its
+    /// loopback dial through the chain and back.
     ///
     /// Produced by the control layer, which is where the bridge is made and the only place that
     /// knows a spec was replaced with a synthetic SOCKS dial. Empty is a normal value and reproduces
@@ -696,14 +698,20 @@ fn compile_aux(
 /// process carries exactly one chain — which is why a failure here can be reported without touching
 /// the two-level chain.
 ///
-/// # Why a sidecar-backed child is refused
+/// # A sidecar-backed child (`ADR-0248`)
 ///
 /// An Xray/`sing-box-lx`/WARP exit is bridged by the control layer to a loopback SOCKS sidecar, and
-/// that sidecar is what dials the node. For a third level the sidecar's dial has to pass through the
-/// parent's `mega-in` too, which means the control layer has to know the internal port — the same
-/// handoff an AUX sidecar already gets for `chain-in`. Until that is wired (iteration 91), such a
-/// child would dial its node **directly**, outside the chain. Refusing is the only answer that cannot
-/// leak traffic.
+/// that sidecar is what dials the node. The chain stays intact because the **sidecar carries the
+/// hop**: control hands its renderer the parent's `mega-in` port (reserved before the sidecar is
+/// started, `ADR-0248`), and the renderer puts it in `sockopt.dialerProxy`/`detour`. This slot
+/// therefore dials the sidecar and must **not** add a `detour` of its own — the child's entry into
+/// the parent already happened inside the sidecar, and a second one would send the loopback dial
+/// through the chain and back.
+///
+/// The contract with the control layer is therefore "bridge a sidecar node before it reaches this
+/// function": a caller that skipped the bridge would compile the node into this process, which is
+/// not the engine the node was classified for — the apply then fails rather than leaking, and there
+/// is no supported unbridged shape.
 #[allow(clippy::too_many_arguments)]
 fn compile_mega(
     desired: &DesiredRuntime,
@@ -726,25 +734,25 @@ fn compile_mega(
         let child_port = child
             .socks_port
             .ok_or("third-level SOCKS port was not allocated")?;
-        if sidecar_nodes.contains(&child.server_id) {
-            return Err(format!(
-                "the third-level node on port {child_port} is carried by a sidecar; its hop into \
-                 the parent AUX is not wired yet (ADR-0240)"
-            ));
-        }
         let mega_in = *mega_in_ports
             .get(&child_port)
             .ok_or("the mega-in port was not allocated")?;
         let spec = specs
             .get(&child.server_id)
             .ok_or("third-level server spec is missing")?;
+        // `ADR-0248`: a sidecar-carried child is already bridged to a loopback SOCKS dial, and its
+        // own config carries the hop into the parent's `mega-in`. Adding one here would chain the
+        // loopback dial a second time.
+        let sidecar = sidecar_nodes.contains(&child.server_id);
         let mut proxy = outbound(spec)?;
         proxy["tag"] = json!("proxy");
-        // `CD-08`'s reason, one level down: the child's node name is dialled through the parent's
-        // `mega-in`, so asking the local resolver for it first would take the lookup outside the
-        // chain.
-        strip_domain_resolver(&mut proxy);
-        set_detour(&mut proxy).map_err(str::to_owned)?;
+        if !sidecar {
+            // `CD-08`'s reason, one level down: the child's node name is dialled through the
+            // parent's `mega-in`, so asking the local resolver for it first would take the lookup
+            // outside the chain.
+            strip_domain_resolver(&mut proxy);
+            set_detour(&mut proxy).map_err(str::to_owned)?;
+        }
         let listen = if child.share_lan {
             "0.0.0.0"
         } else {
@@ -791,12 +799,14 @@ fn compile_mega(
         } else {
             std::collections::BTreeSet::new()
         };
-        let mut outbounds = vec![
-            proxy,
-            chain_hop_socks(mega_in, route.password.expose()),
-            json!({"type":"direct","tag":"direct"}),
-            json!({"type":"block","tag":"block"}),
-        ];
+        // A sidecar child's hop lives in the sidecar, so this process has nothing to dial through
+        // it; declaring the outbound would be a listener no rule can name (`ADR-0248`).
+        let mut outbounds = vec![proxy];
+        if !sidecar {
+            outbounds.push(chain_hop_socks(mega_in, route.password.expose()));
+        }
+        outbounds.push(json!({"type":"direct","tag":"direct"}));
+        outbounds.push(json!({"type":"block","tag":"block"}));
         outbounds.extend(target_outbounds(&targets, shuffle_in_ports));
         let config = json!({
             "log":{"level":"info","timestamp":true},

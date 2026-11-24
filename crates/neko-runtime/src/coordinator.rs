@@ -65,6 +65,22 @@ enum Command {
     Stop {
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
+    /// Choose (or reuse) the internal `mega-in` port of every third-level child, **before** the
+    /// caller starts the child's sidecar (`ADR-0248`).
+    ///
+    /// Why this cannot wait for [`Command::Apply`]: a sidecar-carried child (Xray, `sing-box-lx`,
+    /// WARP) keeps the chain by dialling the hop **inside its own config**, so the port has to exist
+    /// when the sidecar is rendered. Control renders and starts sidecars before it applies — that is
+    /// what makes the plan's loopback dials live at start-up — so the allocation moves one step
+    /// earlier here.
+    ///
+    /// The actor's memory is the one writer, and the later `Apply` calls the same allocator with the
+    /// same memory, so it sees exactly these answers. Nothing is bound and nothing is applied: the
+    /// command only answers "which port would this child be given".
+    ReserveMegaIn {
+        desired: DesiredRuntime,
+        reply: oneshot::Sender<Result<HashMap<u16, u16>, PublicError>>,
+    },
     /// Activate one compiled zapret strategy (handbook §10.2, §9.3 steps 5-6).
     ///
     /// The spec is already loaded and compiled by the time this arrives, because both are
@@ -226,6 +242,20 @@ impl RuntimeManager {
                                 let _ = wtx.send(current.clone());
                                 let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, &mega, zapret.as_ref()));
                                 let _ = reply.send(reply_result);
+                            }
+                            Command::ReserveMegaIn { desired, reply } => {
+                                // The same allocator the apply calls, with the same memory, at the
+                                // same base (`ADR-0248`). No slot is touched: an answer that is not
+                                // used by an apply is pruned by the next one.
+                                let answer = assign_mega_in_ports(
+                                    &desired,
+                                    &current,
+                                    &mega,
+                                    &mut mega_ins,
+                                    &shuffle_ins,
+                                    socks_port,
+                                );
+                                let _ = reply.send(answer);
                             }
                             Command::Stop { reply } => {
                                 let result =
@@ -565,6 +595,37 @@ impl RuntimeHandle {
             PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator dropped reply")
         })?
     }
+    /// The `mega-in` port each third-level child would be given, chosen and remembered now
+    /// (`ADR-0248`).
+    ///
+    /// Called **before** the caller starts a child's sidecar, because a sidecar-carried child keeps
+    /// the chain by dialling the hop from inside its own config and therefore has to know the port.
+    /// The later [`Self::apply`] calls the same allocator with the same memory, so the plan and the
+    /// sidecars cannot disagree about the number.
+    ///
+    /// An empty map is the ordinary answer while there is no third level. Nothing is bound: this is
+    /// a decision about a number, not a listener.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PortBusy`] when the `chain-in` window has no admissible port left.
+    pub async fn reserve_mega_in(
+        &self,
+        desired: &DesiredRuntime,
+    ) -> Result<HashMap<u16, u16>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ReserveMegaIn {
+                desired: desired.clone(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
+        rx.await.map_err(|_| {
+            PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator dropped reply")
+        })?
+    }
+
     pub async fn stop(&self) -> Result<RuntimeSnapshot, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx

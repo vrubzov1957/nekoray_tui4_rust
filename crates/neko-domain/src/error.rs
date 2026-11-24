@@ -120,6 +120,15 @@ pub enum ErrorCode {
     /// and the modal say the same thing. This is the only one of the four layer codes that is ever
     /// an HTTP status (`422`); the other three are operation outcomes.
     LayerRefused,
+    /// The restore could not bring the chain's **primary** up, so it applied nothing
+    /// (`ADR-0249`).
+    ///
+    /// Distinct from [`Self::SidecarUnreachable`], which is about one engine: this one is the
+    /// fail-closed verdict for the whole transaction. A chain is a topology, and applying its AUX
+    /// members without the carrier would start every one of them **outside** the chain — the exact
+    /// outcome chain mode exists to prevent. The snapshot is kept, and a daemon start retries with
+    /// backoff while the network is unavailable.
+    ChainCarrierUnavailable,
     /// The restore ran but some elements were skipped (snapshot handbook §9.2 T11).
     ///
     /// Delivered as a `Finished` operation **with** an error, which is the shape the footer's

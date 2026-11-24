@@ -54,11 +54,12 @@ the port lives; it is not in the model, the snapshot or the API.
 the node's outbound with `detour: chain-hop`, and a hop aimed at the parent's internal port. Its
 outbound loses `domain_resolver` for the same reason an AUX's does (`CD-08`).
 
-**5. A sidecar-backed child is refused, not dialled directly.** An Xray/`sing-box-lx`/WARP exit is
-bridged by the control layer to a loopback SOCKS sidecar; that sidecar would need the hop into the
-parent's internal port to keep the chain. Until the control layer is handed the port (iteration 91),
-a direct dial would leave the chain silently. `compile_mega` refuses such a plan and names the
-channel.
+**5. A sidecar-backed child is bridged, and its sidecar carries the hop.** An Xray/`sing-box-lx`/WARP
+exit is bridged by the control layer to a loopback SOCKS sidecar, and that sidecar is handed the hop
+into the parent's internal port — the control layer reserves the port before it renders the sidecar
+(`ADR-0248`). `compile_mega` therefore emits the bridged slot: a SOCKS dial to the sidecar, with no
+`detour` of its own. *(Amended by `ADR-0248`, iteration 96: this decision used to refuse the child
+because the port was not handed over yet.)*
 
 **6. The journal holds one row per chain.** The store's `runtime_journal` key becomes
 `(slot, plan_hash)`; `plan_hash` is already unique per compiled process. Without it the second chain
@@ -75,9 +76,9 @@ would overwrite the first and an orphan could not be reaped after a crash.
   leak.
 - Must be maintained: the journal key change is a schema migration (`0031`); a database from before
   it is rebuilt with the same rows.
-- Not decided here: how the control layer obtains the internal port for a sidecar-backed child. That
-  is iteration 91 and may widen `CompileInput`/the snapshot; this ADR deliberately keeps the port out
-  of both until then.
+- Decided by `ADR-0248` (iteration 96): the control layer reserves the internal port through a
+  coordinator command before it starts the child's sidecar, so the port stays out of the model, the
+  snapshot and the API — the reserve is an in-process answer, not stored state.
 
 ## Alternatives considered
 

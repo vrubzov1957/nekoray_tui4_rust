@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — iteration 96
+
+### A chain that cannot leak, and a boot that keeps trying
+
+Two reports against the running bundle: a third level the product refused to build, and a boot that
+came back as a different topology than the one the user left.
+
+- **A third level carried by a sidecar joins the chain.** A `VLESS-lx`/Xray/WARP exit used to be
+  refused with "the third-level node on port 3081 is carried by a sidecar; its hop into the parent AUX
+  is not wired yet". The control layer now reserves the parent AUX's internal `mega-in` port **before**
+  it starts the sidecar, and the sidecar carries that hop in its own config
+  (`sockopt.dialerProxy`/`detour`). `compile_mega` emits the bridged slot: a SOCKS dial to the sidecar,
+  with no second hop of its own. `ADR-0248`.
+- **An AUX is never dialled outside its chain after a restore.** A boot restore whose **Primary**
+  could not be started used to drop it, force `chain = off` and apply the AUX channels directly — the
+  green header over a connection the user did not ask for, persisted to disk and captured into the
+  observation. The restore now applies **nothing** in that case, keeps the snapshot, and reports
+  `ChainCarrierUnavailable` in one `warn` line. A failed AUX or third-level member is still skipped:
+  only the carrier decides the topology. `ADR-0249`.
+- **The carrier is retried lazily, so an offline boot heals by itself.** A daemon start watches its
+  restore; on a carrier failure it retries the transaction on a `10, 20, 30, 60, 120, 180, 300`-second
+  ladder and then every five minutes, until it succeeds or the user applies something. A machine that
+  is offline for hours costs one sidecar attempt per five minutes and nothing else, and a failure for
+  any other reason ends the loop. `ADR-0249`.
+
 ## Unreleased — iteration 95
 
 ### A router is a shuffle table, and it is off until a port asks for it

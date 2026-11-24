@@ -82,7 +82,12 @@ impl TempRoot {
     }
 
     async fn service(&self) -> AppService {
-        let cfg = base_config(self.base);
+        self.service_with(base_config(self.base)).await
+    }
+
+    /// The same service over a configuration the test chooses, for the one case that has to make an
+    /// engine **unavailable** deterministically (`ADR-0249`'s carrier test).
+    async fn service_with(&self, cfg: AppConfig) -> AppService {
         let runtime = RuntimeManager::spawn(
             self.paths.clone(),
             SingBoxInfo {
@@ -173,6 +178,11 @@ impl TempRoot {
 
     /// Insert one VLESS row and return its id.
     async fn insert_vless(&self, name: &str) -> ServerId {
+        self.insert_spec(name, vless()).await
+    }
+
+    /// Insert one row of any spec and return its id.
+    async fn insert_spec(&self, name: &str, spec: ServerSpec) -> ServerId {
         let id = ServerId::new();
         let group = self.group().await;
         let revision = self.group_revision().await;
@@ -186,7 +196,7 @@ impl TempRoot {
                     0,
                     ServerDraft {
                         name: name.to_owned(),
-                        spec: vless(),
+                        spec,
                         compatibility: RuntimeCompatibility::Supported,
                         canonical_uri: None,
                         dedupe_key: format!("layer-slice-{name}"),
@@ -291,6 +301,38 @@ fn vless() -> ServerSpec {
             source_name: None,
             imported_at_ms: 0,
             original_format: ImportFormat::Uri,
+        },
+    })
+}
+
+/// A WARP node: the primary kind that is carried by a **sidecar** (`ADR-0117`), which is what the
+/// carrier test needs — the engine is made unavailable, so the sidecar cannot come up.
+fn warp() -> ServerSpec {
+    ServerSpec::Wg(neko_domain::WgWarpSpec {
+        tunnel: neko_domain::Endpoint {
+            host: "162.159.192.8".into(),
+            port: 2408,
+        },
+        account: neko_domain::WgAccount {
+            private_key: neko_domain::SecretString::new("c2VjcmV0LXdnLWtleQ=="),
+            address_v4: "172.16.0.2".into(),
+            address_v6: String::new(),
+            peer_public_key: "cGVlcC1rZXk=".into(),
+            mtu: 1280,
+            reserved: Some(vec![1, 2, 3]),
+            pre_shared_key: None,
+            keepalive: None,
+            device_id: "01J8Z0DEVICE".into(),
+            access_token: neko_domain::SecretString::new("dG9rZW4="),
+            endpoint_ports: vec![2408],
+            created_at_ms: 0,
+        },
+        decoy: neko_domain::WarpDecoy::default_quic(),
+        source: neko_domain::SourceMeta {
+            source_kind: neko_domain::SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: neko_domain::ImportFormat::Uri,
         },
     })
 }
@@ -912,6 +954,10 @@ async fn cancel_after_apply_is_refused() {
     // window, which this fixture cannot hold open without an engine. The stage predicate itself is
     // asserted directly instead.
     let snapshot = service.operation(operation.id).await.expect("read");
+    eprintln!(
+        "OP {:?} {:?} {:?}",
+        snapshot.state, snapshot.message, snapshot.error
+    );
     assert!(matches!(
         snapshot.state,
         OperationState::Finished | OperationState::Failed | OperationState::Cancelled
@@ -1050,5 +1096,68 @@ async fn restore_is_idempotent_on_second_run() {
         finished.error.is_none(),
         "an empty snapshot has nothing to skip: {:?}",
         finished.error
+    );
+}
+
+/// `ADR-0249`: a chain whose **carrier** cannot be started applies **nothing**.
+///
+/// This is the boot the maintainer reported: the machine came up with no internet, the WARP primary's
+/// sidecar could not reach Cloudflare, and the restore — which used to skip the Primary and force
+/// `chain = off` — started the AUX **outside** the chain. A chain is a topology, so the honest state
+/// is the empty one; the snapshot is kept and a daemon start retries.
+#[cfg(feature = "warp")]
+#[tokio::test]
+async fn a_chain_restore_whose_carrier_is_down_applies_nothing() {
+    let root = TempRoot::new("restore-carrier-down");
+    let mut cfg = base_config(root.base);
+    // A path that cannot be resolved: the Primary's sidecar is unavailable before any process is
+    // started, which is the deterministic form of "this machine has no network yet".
+    cfg.xray_path = Some(root.root.join("install/bin/xray").display().to_string());
+    let service = root.service_with(cfg).await;
+    let profile = root.active_profile_id().await;
+    let group = root.group().await;
+    let primary = root.insert_spec("warp-primary", warp()).await;
+    let aux = root.insert_vless("aux").await;
+    let mut saved = layer(
+        profile,
+        Some(member(group, primary, None)),
+        vec![member(group, aux, Some(2))],
+    );
+    saved.chain = true;
+    root.db
+        .save_runtime_layer(saved)
+        .await
+        .expect("save the layer");
+
+    let preview = service.preview_layer().await.expect("preview");
+    assert!(
+        matches!(preview.verdict, RestoreVerdict::Ready(_)),
+        "the carrier's readiness is an apply question, not a preview one"
+    );
+    let operation = service
+        .restore_layer(preview.expected_generation)
+        .await
+        .expect("the transaction starts");
+    // The snapshot handbook's convention: a refused restore ends `Finished` **with** an error, which
+    // is what the footer's severity rule reads — the state alone would look like a success.
+    assert_eq!(
+        wait_terminal(&service, operation.id).await,
+        OperationState::Finished
+    );
+    let snapshot = service.operation(operation.id).await.expect("read");
+    let boot = service.bootstrap().await.expect("bootstrap");
+    assert_eq!(
+        snapshot.error.as_ref().expect("the refusal").code,
+        ErrorCode::ChainCarrierUnavailable,
+        "the verdict names the carrier, not the engine"
+    );
+    assert!(
+        boot.status.runtime.applied.connections.is_empty(),
+        "nothing may run when the chain's carrier is down: {:?}",
+        boot.status.runtime.applied.connections
+    );
+    assert!(
+        boot.status.runtime.applied.chain.is_none(),
+        "and no chain fact is claimed"
     );
 }

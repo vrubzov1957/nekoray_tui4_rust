@@ -583,10 +583,15 @@ fn a_third_level_without_chain_intent_compiles_to_nothing() {
     );
 }
 
-/// A child carried by a sidecar would dial its node directly, because its sidecar does not know the
-/// parent's internal port yet. Refusing is the only answer that cannot leak.
+/// A child carried by a sidecar dials its sidecar, and the **sidecar** carries the hop
+/// (`ADR-0248`).
+///
+/// The spec the control layer hands the compiler is the bridged loopback SOCKS dial, so the slot's
+/// outbound is that dial — with no `detour` of its own, because the child already entered the parent
+/// inside the sidecar's config. A `detour` here would send the loopback dial through the chain and
+/// back, which is the loop `ADR-0240` exists to prevent.
 #[test]
-fn a_sidecar_backed_third_level_is_refused() {
+fn a_sidecar_backed_third_level_dials_its_sidecar_and_keeps_the_chain() {
     let mut input = mega_input();
     let exit = input
         .desired
@@ -594,12 +599,37 @@ fn a_sidecar_backed_third_level_is_refused() {
         .next()
         .expect("one third level")
         .server_id;
+    let bridged = neko_runtime::synthetic_socks_spec(&vless("exit.example"), 45_671);
+    input.specs.insert(exit, bridged);
     input.sidecar_nodes.push(exit);
-    let error = compile_plan(&input).expect_err("a sidecar exit needs the hop");
-    assert!(error.contains("sidecar"), "{error}");
+    let plan = compile_plan(&input).expect("a bridged third level is a valid plan");
+    assert_eq!(plan.mega.len(), 1);
+    let mega = &plan.mega[0];
+    let proxy = outbound(&mega.config, "proxy");
+    assert_eq!(proxy["type"], "socks");
+    assert_eq!(proxy["server"], "127.0.0.1");
+    assert_eq!(proxy["server_port"], 45_671);
     assert!(
-        error.contains("3081"),
-        "the refusal names the channel: {error}"
+        proxy.get("detour").is_none(),
+        "the sidecar already carries the hop: {proxy}"
+    );
+    assert!(
+        mega.config["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .all(|outbound| outbound["tag"] != "chain-hop"),
+        "a process nothing hops from declares no hop: {}",
+        config_text(&mega.config)
+    );
+    let aux = plan.aux.as_ref().expect("the AUX slot");
+    assert!(
+        aux.config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .any(|inbound| inbound["tag"] == "mega-in-3081"),
+        "the parent still binds the entry the child's sidecar dials"
     );
 }
 

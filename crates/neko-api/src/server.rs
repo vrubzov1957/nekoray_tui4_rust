@@ -1160,6 +1160,9 @@ impl IntoResponse for ApiErr {
             | ErrorCode::LayerPartial
             | ErrorCode::LayerRolledBack
             | ErrorCode::LayerRecoveryNeeded
+            // `ADR-0249`: the carrier was not up, so nothing was applied. An operation outcome, not
+            // a route answer — the request was fine and the machine was not.
+            | ErrorCode::ChainCarrierUnavailable
             | ErrorCode::TestBusy => StatusCode::CONFLICT,
             ErrorCode::ImportExpired => StatusCode::GONE,
             ErrorCode::UnsupportedProtocol
@@ -1216,6 +1219,16 @@ mod tests {
         assert_eq!(status_for(ErrorCode::LayerRolledBack), StatusCode::CONFLICT);
         assert_eq!(
             status_for(ErrorCode::LayerRecoveryNeeded),
+            StatusCode::CONFLICT
+        );
+    }
+
+    /// `ADR-0249`: the boot restore's fail-closed verdict is an operation outcome (409), not a
+    /// server fault.
+    #[test]
+    fn chain_carrier_unavailable_maps_to_conflict() {
+        assert_eq!(
+            status_for(ErrorCode::ChainCarrierUnavailable),
             StatusCode::CONFLICT
         );
     }

@@ -1280,13 +1280,40 @@ impl AppService {
         #[cfg(feature = "warp")]
         let (plan, target) = {
             let hop = self.chain_hop_for(&target);
+            // `ADR-0248`: a third-level child's sidecar hops into its **parent AUX**, so the internal
+            // entry is reserved before any sidecar is rendered — the same handoff the AUX's hop
+            // already gets for `chain-in`.
+            let mega_ins = match self.mega_in_for_sidecars(&target).await {
+                Ok(ports) => ports,
+                Err(error) => {
+                    self.restore_stopped_exits(&stopped, &prev_exits).await;
+                    self.finish_restore_error(operation, error.message.clone(), error)
+                        .await;
+                    return;
+                }
+            };
             let mut failed: HashSet<ServerId> = HashSet::new();
             for connection in &target.connections {
-                let member_hop = if connection.primary {
-                    None
-                } else {
-                    hop.clone()
-                };
+                let member_hop =
+                    match self.member_sidecar_hop(&target, connection, &mega_ins, hop.clone()) {
+                        Ok(hop) => hop,
+                        Err(error) => {
+                            // A chained child whose internal entry is unknown is a member that cannot be
+                            // started without leaving the chain. It is failed, never started un-hopped.
+                            failed.insert(connection.server_id);
+                            self.inner
+                                .events
+                                .log(
+                                    "warn",
+                                    format!(
+                                        "the sidecar for {} could not be started: {}",
+                                        connection.server_id, error.message
+                                    ),
+                                )
+                                .await;
+                            continue;
+                        }
+                    };
                 if let Err(error) = self
                     .ensure_node_sidecar(connection.server_id, member_hop, connection.primary)
                     .await
@@ -1303,6 +1330,31 @@ impl AppService {
                         )
                         .await;
                 }
+            }
+            // `ADR-0249`: a chain without its carrier is not a degraded chain, it is a different
+            // topology — every AUX would be dialled directly, outside the chain the user asked for.
+            // The restore therefore applies **nothing** and keeps the snapshot, and the daemon
+            // retries lazily while the machine is offline.
+            let carrier_failed = plan.chain == ChainOutcome::On
+                && target
+                    .primary()
+                    .is_some_and(|primary| failed.contains(&primary.server_id));
+            if carrier_failed {
+                self.restore_stopped_exits(&stopped, &prev_exits).await;
+                self.finish_restore_warning(
+                    operation,
+                    "the chain's primary did not come up; the snapshot was kept and nothing was applied outside the chain".to_owned(),
+                    PublicError::new(
+                        ErrorCode::ChainCarrierUnavailable,
+                        "the chain's primary did not come up, so the snapshot was not restored",
+                    )
+                    .detail(
+                        "nothing was applied: an AUX channel is never started outside the chain; a daemon start keeps retrying and applies the whole chain once the carrier is up",
+                    )
+                    .retryable(true),
+                )
+                .await;
+                return;
             }
             let (mut plan, unserved) = plan_without_unserved(plan, &failed);
             if unserved.is_empty() {
@@ -1884,6 +1936,24 @@ impl AppService {
     ) {
         self.set_layer_stage(LayerStage::Done);
         self.inner.events.log("error", message.clone()).await;
+        self.finish_operation_with_error(operation, message, error)
+            .await;
+    }
+
+    /// Finish a restore that was **not applied for a reason that is expected to pass**: the chain's
+    /// carrier is not up yet (`ADR-0249`).
+    ///
+    /// A `warn`, not an `error`: nothing ran outside the chain and nothing is broken — the machine
+    /// has no network yet. The line is the one the user sees on a boot that had to wait, and it is
+    /// written once per attempt the transaction makes, not once per retry tick.
+    async fn finish_restore_warning(
+        &self,
+        operation: OperationId,
+        message: String,
+        error: PublicError,
+    ) {
+        self.set_layer_stage(LayerStage::Done);
+        self.inner.events.log("warn", message.clone()).await;
         self.finish_operation_with_error(operation, message, error)
             .await;
     }

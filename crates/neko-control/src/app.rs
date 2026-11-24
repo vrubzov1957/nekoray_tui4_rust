@@ -5062,7 +5062,12 @@ impl AppService {
         desired: DesiredRuntime,
         profile: Profile,
     ) -> Result<RuntimeSnapshot, PublicError> {
-        let loaded = self.load_runtime_specs(&desired).await?;
+        // `ADR-0248`: a sidecar-carried third-level child keeps the chain by dialling the parent
+        // AUX's `mega-in` **from inside its own config**, so that port has to exist before the
+        // sidecar is rendered. The coordinator answers with the number it would choose anyway, and
+        // remembers it, so the apply below cannot disagree with what the sidecars were told.
+        let mega_ins = self.mega_in_for_sidecars(&desired).await?;
+        let loaded = self.load_runtime_specs(&desired, &mega_ins).await?;
         let split_rules = self.inner.db.list_split_rules(profile.id).await?;
         self.inner
             .db
@@ -5291,6 +5296,7 @@ impl AppService {
     async fn load_runtime_specs(
         &self,
         desired: &DesiredRuntime,
+        mega_ins: &HashMap<u16, u16>,
     ) -> Result<LoadedRuntimeSpecs, PublicError> {
         let mut specs = HashMap::with_capacity(desired.connections.len());
         let mut tun_route_exclude_endpoints: Vec<Endpoint> = Vec::new();
@@ -5307,6 +5313,14 @@ impl AppService {
         #[cfg(feature = "warp")]
         let aux_hop = self.chain_hop_for(desired);
         for connection in &desired.connections {
+            // `ADR-0248`: a third-level child's sidecar hops into its **parent AUX**, not into the
+            // Primary — the parent's own outbound is what carries the Primary hop. `None` for the
+            // Primary (chaining it through its own `chain-in` would be a loop) and for every member
+            // while no chain is applied. A chained child whose internal port is unknown is refused
+            // here rather than started direct.
+            #[cfg(feature = "warp")]
+            let member_hop =
+                self.member_sidecar_hop(desired, connection, mega_ins, aux_hop.clone())?;
             let stored = self.load_compatible_server(connection.server_id).await?;
             // Read the tunnel endpoint off the **stored** spec, before the bridge below replaces it
             // with a loopback SOCKS dial. `warp_tunnel` is `None` for every ordinary node, so a plan
@@ -5335,11 +5349,7 @@ impl AppService {
                     Some(connection.server_id),
                     &stored.spec,
                     stored.summary.required_backend,
-                    if connection.primary {
-                        None
-                    } else {
-                        aux_hop.clone()
-                    },
+                    member_hop,
                     connection.primary,
                 )
                 .await?
@@ -7017,6 +7027,61 @@ impl AppService {
             &ChainRoute::from_session(session),
             epoch,
         ))
+    }
+
+    /// The internal `mega-in` port of every third-level child in a plan **about to be applied**
+    /// (`ADR-0248`).
+    ///
+    /// Asked before the sidecars start, because a sidecar-carried child keeps the chain by dialling
+    /// that port from inside its own config. The coordinator chooses and remembers; the apply that
+    /// follows asks the same allocator with the same memory and therefore sees the same numbers.
+    ///
+    /// An empty answer is the ordinary case: no chain intent, or no third level.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PortBusy`] when the `chain-in` window holds no room for another child.
+    pub(crate) async fn mega_in_for_sidecars(
+        &self,
+        desired: &DesiredRuntime,
+    ) -> Result<HashMap<u16, u16>, PublicError> {
+        if desired.chain.is_none() || desired.mega().next().is_none() {
+            return Ok(HashMap::new());
+        }
+        self.inner.runtime.reserve_mega_in(desired).await
+    }
+
+    /// The hop one plan member's sidecar carries (`CD-04`, `ADR-0248`).
+    ///
+    /// Three answers, and the role — not the position — decides:
+    ///
+    /// * the **Primary** never hops: chaining it through its own `chain-in` would be a loop;
+    /// * a **third-level child** hops into its **parent AUX's** `mega-in`, because the parent's own
+    ///   outbound already carries the hop into the Primary;
+    /// * an **AUX** hops into the Primary's `chain-in`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::SidecarUnreachable`] when a chained child has no internal port yet. Starting its
+    /// sidecar without one would dial the node directly, outside the chain, and that is the one
+    /// outcome the chain track exists to prevent — so the caller treats it as a member that could
+    /// not be started, never as a member to start un-hopped.
+    #[cfg(feature = "warp")]
+    pub(crate) fn member_sidecar_hop(
+        &self,
+        desired: &DesiredRuntime,
+        connection: &RuntimeConnection,
+        mega_ins: &HashMap<u16, u16>,
+        aux_hop: Option<ChainHop>,
+    ) -> Result<Option<ChainHop>, PublicError> {
+        let epoch = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .chain
+            .map_or(0, |chain| chain.epoch);
+        member_hop(desired, connection, mega_ins, aux_hop, epoch)
     }
 
     /// Restart the chained sidecars after an apply whose `epoch` advanced (`CD-09`).
@@ -9509,9 +9574,154 @@ fn wgx_import_destination_refusal(carries_wgx: bool, group: &GroupSummary) -> Op
     )
 }
 
+/// The hop one plan member's sidecar carries (`CD-04`, `ADR-0248`), with the epoch passed in.
+///
+/// Split out of [`AppService::member_sidecar_hop`] so the three-way decision is a pure function a
+/// test can hold; the method only reads the applied epoch.
+///
+/// # Errors
+///
+/// [`ErrorCode::SidecarUnreachable`] when a chained third-level child has no internal port yet.
+/// Starting its sidecar without one would dial the node directly, outside the chain — so the caller
+/// fails the member instead of starting it un-hopped.
+#[cfg(feature = "warp")]
+fn member_hop(
+    desired: &DesiredRuntime,
+    connection: &RuntimeConnection,
+    mega_ins: &HashMap<u16, u16>,
+    aux_hop: Option<ChainHop>,
+    epoch: u64,
+) -> Result<Option<ChainHop>, PublicError> {
+    if connection.primary {
+        return Ok(None);
+    }
+    let Some(session) = desired.chain.as_ref() else {
+        return Ok(None);
+    };
+    if connection.parent_port.is_none() {
+        return Ok(aux_hop);
+    }
+    let child_port = connection.socks_port.ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::SidecarUnreachable,
+            "the third-level channel has no port to hop from",
+        )
+        .detail("the plan was applied before its ports were assigned; apply it again")
+    })?;
+    let port = mega_ins.get(&child_port).copied().ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::SidecarUnreachable,
+            "the third-level channel's internal entry was not reserved",
+        )
+        .detail(
+            "the sidecar would dial the node outside the chain, so it was not started; \
+             apply the plan again",
+        )
+    })?;
+    Ok(Some(ChainHop {
+        port,
+        password: session.password.clone(),
+        epoch,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three answers of [`member_hop`] (`ADR-0248`).
+    ///
+    /// The Primary never hops — chaining it through its own `chain-in` is the loop `CD-04` forbids.
+    /// An AUX hops into the Primary. A **third-level child** hops into its **parent AUX's** `mega-in`,
+    /// which is what makes its sidecar keep the chain instead of dialling the node directly.
+    #[cfg(feature = "warp")]
+    #[test]
+    fn a_member_hops_to_its_own_level_and_a_child_without_a_port_is_refused() {
+        let profile = Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            selected_group_id: None,
+            selected_server_id: None,
+            ports: Vec::new(),
+            active: true,
+        };
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let child_id = ServerId::new();
+        let session = neko_domain::ChainSession {
+            port: 20_000,
+            password: neko_domain::SecretString::new("session-secret"),
+            generation: 1,
+        };
+        let desired = DesiredRuntime {
+            generation: 2,
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![
+                RuntimeConnection {
+                    group_id: GroupId::new(),
+                    server_id: primary_id,
+                    profile_id: profile.id,
+                    socks_port: Some(2080),
+                    primary: true,
+                    share_lan: false,
+                    parent_port: None,
+                },
+                RuntimeConnection {
+                    group_id: GroupId::new(),
+                    server_id: aux_id,
+                    profile_id: profile.id,
+                    socks_port: Some(2081),
+                    primary: false,
+                    share_lan: false,
+                    parent_port: None,
+                },
+                RuntimeConnection {
+                    group_id: GroupId::new(),
+                    server_id: child_id,
+                    profile_id: profile.id,
+                    socks_port: Some(3081),
+                    primary: false,
+                    share_lan: false,
+                    parent_port: Some(2081),
+                },
+            ],
+            chain: Some(session),
+        };
+        let aux_hop = Some(ChainHop {
+            port: 20_000,
+            password: neko_domain::SecretString::new("session-secret"),
+            epoch: 4,
+        });
+        let mega_ins = HashMap::from([(3081, 20_017)]);
+        let hop = |id: ServerId| {
+            let connection = desired
+                .connections
+                .iter()
+                .find(|connection| connection.server_id == id)
+                .expect("the member");
+            member_hop(&desired, connection, &mega_ins, aux_hop.clone(), 4)
+        };
+        assert_eq!(hop(primary_id).expect("primary"), None);
+        assert_eq!(
+            hop(aux_id).expect("aux").expect("a hop").port,
+            20_000,
+            "an AUX enters the Primary"
+        );
+        let child = hop(child_id).expect("child").expect("a hop");
+        assert_eq!(child.port, 20_017, "the child enters its parent AUX");
+        assert_eq!(child.password.expose(), "session-secret");
+        assert_eq!(child.epoch, 4);
+
+        // A chained child with no internal port must never start un-hopped: it would dial its node
+        // directly, outside the chain.
+        let refusal = member_hop(&desired, &desired.connections[2], &HashMap::new(), None, 4)
+            .expect_err("no port, no hop");
+        assert_eq!(refusal.code, ErrorCode::SidecarUnreachable);
+        assert!(refusal.message.contains("internal entry"), "{refusal:?}");
+    }
 
     /// The completion message names what changed, so a manual refresh that found a newer source does
     /// not read like one that received the same body.
