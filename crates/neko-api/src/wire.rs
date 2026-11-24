@@ -1,6 +1,6 @@
 use neko_domain::{
-    GroupId, GroupKind, OperationId, ProfileId, ProfileMode, RuleAction, ServerId, SourceKind,
-    SplitRule, TestOrder, ZapretStrategyId,
+    GroupId, GroupKind, OperationId, ProfileId, ServerId, SourceKind, SplitRule, TestOrder,
+    ZapretStrategyId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,8 +98,9 @@ pub struct ProfileAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileDraft {
     pub name: String,
-    pub mode: ProfileMode,
-    pub final_outbound: RuleAction,
+    /// The local SOCKS ports whose traffic the router shuffles; empty is off (`ADR-0247`).
+    #[serde(default)]
+    pub ports: Vec<u16>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplaceRules {

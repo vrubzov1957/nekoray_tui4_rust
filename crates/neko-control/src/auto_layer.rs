@@ -594,6 +594,7 @@ mod tests {
             saved_at_ms: 1_700_000_000_000,
             profile_id: ProfileId::new(),
             profile_name_hint: "Default".into(),
+            routing_off: false,
             socks: true,
             tun: false,
             tun_slot: None,

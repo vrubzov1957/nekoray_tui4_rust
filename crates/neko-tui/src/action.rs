@@ -159,8 +159,26 @@ pub enum HotkeyContext {
     Servers,
     Runtime,
     Groups,
-    Profiles,
+    Shuffle,
     Modal,
+}
+
+impl HotkeyContext {
+    /// The heading the `?` window prints for a context.
+    ///
+    /// The `Debug` name is not a product name — `Shuffle` is one half of a sentence — so the
+    /// feature's own title is spelled out here (`ADR-0247`).
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Global => "Global",
+            Self::Servers => "Servers",
+            Self::Runtime => "Runtime",
+            Self::Groups => "Groups",
+            Self::Shuffle => "Router shuffling",
+            Self::Modal => "Modal",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -567,9 +585,9 @@ pub const BINDINGS: &[Binding] = &[
     ),
     bind!(
         "P",
-        "profiles",
+        "shuffle",
         Action::ProfileManager,
-        HotkeyContext::Profiles,
+        HotkeyContext::Shuffle,
         true
     ),
     bind!(

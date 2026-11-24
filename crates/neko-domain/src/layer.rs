@@ -140,6 +140,15 @@ pub struct RuntimeLayer {
     pub saved_at_ms: i64,
     pub profile_id: ProfileId,
     pub profile_name_hint: String,
+    /// Whether the router was **parked** when the snapshot was taken (`ADR-0247`).
+    ///
+    /// A snapshot carries the router, and "off" is a state of the router rather than the absence of
+    /// one: the row is still the one the selection memory belongs to, it simply applies no rule.
+    /// Without this field a restore would quietly turn the router back on, which is the opposite of
+    /// what the user left behind. `#[serde(default)]` reads an older payload as "routing was on",
+    /// which is what every payload written before the switch existed meant.
+    #[serde(default)]
+    pub routing_off: bool,
     pub socks: bool,
     pub tun: bool,
     /// The AUX channel the TUN was riding, as a slot — `None` means the TUN was on the Primary, or
@@ -503,10 +512,7 @@ pub struct ServerFacts {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct RestoreFacts {
-    pub active_profile_id: ProfileId,
-    /// The active profile's name, for the `ProfileMismatch` message (§13.5).
-    pub active_profile_name: String,
-    /// Whether the layer's own profile still exists.
+    /// Whether the layer's own router still exists. It decides a warning, never a refusal.
     pub profile_exists: bool,
     pub servers: HashMap<ServerId, ServerFacts>,
     pub strategies: HashSet<String>,
@@ -544,11 +550,6 @@ pub enum RestoreRefusal {
     },
     CorruptLayer {
         reason: String,
-    },
-    NoProfile,
-    ProfileMismatch {
-        wanted: String,
-        active: String,
     },
     /// The chain flag is on and the Primary it needs is not available — absent from the layer
     /// (`F-09`) or gone from the catalogue.
@@ -722,6 +723,9 @@ pub enum LayerWarning {
     LegacyPrimaryTun {
         saved_schema: u32,
     },
+    /// The snapshot's shuffle router was deleted. The connections are still restorable; routing is
+    /// applied **off** instead (`ADR-0247`).
+    ShuffleProfileGone,
 }
 
 impl LayerWarning {
@@ -754,6 +758,10 @@ impl LayerWarning {
                 "this layer was saved by an older build (schema {saved_schema}), so its TUN is \
                  restored on the Primary"
             ),
+            Self::ShuffleProfileGone => {
+                "the snapshot's shuffle router no longer exists, so routing is restored off"
+                    .to_owned()
+            }
         }
     }
 }
@@ -822,17 +830,13 @@ pub fn plan_restore(
     if let Err(reason) = layer.integrity() {
         return RestoreVerdict::Refused(RestoreRefusal::CorruptLayer { reason });
     }
-    // P4 — the layer's profile is gone.
-    if !facts.profile_exists {
-        return RestoreVerdict::Refused(RestoreRefusal::NoProfile);
-    }
-    // P5 — the layer belongs to a different profile than the active one.
-    if layer.profile_id != facts.active_profile_id {
-        return RestoreVerdict::Refused(RestoreRefusal::ProfileMismatch {
-            wanted: layer.profile_name_hint.clone(),
-            active: facts.active_profile_name.clone(),
-        });
-    }
+    // P4/P5 (`ADR-0247`): the router is **never** a refusal.
+    //
+    // A restore is the one gesture whose whole meaning is "put back what was running", and what was
+    // running included a router. The service activates the snapshot's router before applying; if the
+    // row was deleted, the restore applies with routing **off** instead and says so in one warning.
+    // The absence of a shuffle table must not cost the user the connections the snapshot holds — the
+    // router is a property of the run, not its transport.
     // P6 — the chain is on and the layer has no Primary to enter through.
     if layer.chain && layer.primary.is_none() {
         return RestoreVerdict::Refused(RestoreRefusal::PrimaryMissingForChain {
@@ -851,6 +855,9 @@ pub fn plan_restore(
 
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut warnings: Vec<LayerWarning> = Vec::new();
+    if !facts.profile_exists {
+        warnings.push(LayerWarning::ShuffleProfileGone);
+    }
 
     // P8 + P12 — the Primary.
     let mut plan_primary: Option<LayerMember> = None;
@@ -1244,6 +1251,7 @@ mod tests {
             saved_at_ms: 1_700_000_000_000,
             profile_id: profile(),
             profile_name_hint: "Default".into(),
+            routing_off: false,
             socks: true,
             tun: false,
             tun_slot: None,
@@ -1282,8 +1290,6 @@ mod tests {
             );
         }
         RestoreFacts {
-            active_profile_id: layer.profile_id,
-            active_profile_name: layer.profile_name_hint.clone(),
             profile_exists: true,
             servers,
             strategies: layer.zapret.iter().map(|e| e.strategy.clone()).collect(),
@@ -1795,20 +1801,24 @@ mod tests {
         }));
     }
 
-    /// P5: the layer belongs to another profile.
+    /// A deleted router never blocks a restore (`ADR-0247`): the plan keeps every member it can
+    /// raise, and one warning says routing will be off.
     #[test]
-    fn profile_mismatch_refuses() {
+    fn a_missing_router_is_planned_with_a_warning() {
         let layer = layer();
         let mut facts = facts(&layer);
-        facts.active_profile_id = ProfileId::new();
-        facts.active_profile_name = "Other".into();
-        assert_eq!(
-            plan_restore(&layer, &facts, CLOSED),
-            RestoreVerdict::Refused(RestoreRefusal::ProfileMismatch {
-                wanted: "Default".into(),
-                active: "Other".into()
-            })
-        );
+        facts.profile_exists = false;
+        match plan_restore(&layer, &facts, CLOSED) {
+            RestoreVerdict::Ready(plan) => {
+                assert_eq!(plan.profile_id, layer.profile_id);
+                assert!(
+                    plan.warnings.contains(&LayerWarning::ShuffleProfileGone),
+                    "the plan says routing is off: {:?}",
+                    plan.warnings
+                );
+            }
+            other => panic!("a missing router is a warning, not a refusal: {other:?}"),
+        }
     }
 
     /// P2: a layer from a newer build is refused, not guessed at.

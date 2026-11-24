@@ -1,11 +1,10 @@
 use crate::chain_view::{ChainIntercept, ChainPrompt};
 use neko_domain::{
     AppliedConnection, AppliedRuntime, BackendMode, GroupId, GroupSummary, Profile, ProfileId,
-    ProfileMode, PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot,
-    RuntimeSnapshot, RuntimeStatus, ServerId, ServerLive, ServerSummary, ServiceSnapshot,
-    SourceKind, SplitRule, StatusSnapshot, Subscription, SystemProxyStatus, TestOutcome,
-    TrafficPoint, ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
-    ZapretStrategySummary, ZapretTestDegree,
+    PublicLogEntry, RuleId, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
+    ServerId, ServerLive, ServerSummary, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot,
+    Subscription, SystemProxyStatus, TestOutcome, TrafficPoint, ZapretEngineSnapshot,
+    ZapretEngineStatus, ZapretStrategyId, ZapretStrategySummary, ZapretTestDegree,
 };
 use std::{
     cmp::Ordering,
@@ -666,29 +665,61 @@ pub enum ModalState {
         scroll: u16,
         error: Option<String>,
     },
+    /// The `P` window: the routers (`ADR-0247`).
+    ///
+    /// The cursor is a position in `state.profiles`, whose order the backend fixes (active first,
+    /// then creation). `scroll` is the same pinned-footer list offset the `G` window uses, and
+    /// `error` is where a refused activation is said — inline, because a refusal is not a reason to
+    /// lose the list.
     ProfileManager {
         index: usize,
+        scroll: u16,
+        error: Option<String>,
     },
+    /// One router's settings: the fields, the port set and the always-visible rule table.
+    ///
+    /// `candidates` is the set of SOCKS ports the plan currently offers (Primary, AUX, third level,
+    /// plus whatever the router already names), and `served` is the subset this router is applied to.
+    /// Stored at open rather than derived per frame: the plan can change under the window, and a
+    /// checkbox list that reordered itself mid-edit would move the row under the cursor.
     ProfileEdit {
         profile_id: Option<ProfileId>,
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
-        field: u8,
-    },
-    SplitRules {
-        profile_id: ProfileId,
-        profile_name: String,
+        candidates: Vec<u16>,
+        served: Vec<u16>,
+        ports_index: usize,
         rules: Vec<SplitRule>,
-        index: usize,
+        rules_index: usize,
+        /// The section the cursor is in: `0` the settings form, `1` the port list, `2` the rule
+        /// table (`ADR-0247`).
+        ///
+        /// The list halves are **entered** from a row of the form (`Enter` on `Ports`/`Rules`) and
+        /// left with `Esc`, the shape the WARP panel uses (`ADR-0217`): a cursor that walks every
+        /// row of a table while the same arrow keys also choose a value is a screen where nobody can
+        /// tell what `↑` is about to do. In the port and rule sections `↑`/`↓` move inside that
+        /// table and nothing else.
+        section: u8,
+        /// The row inside the settings form: `0` name · `1` inbound ports · `2` shuffle rules ·
+        /// `3` save.
+        field: u8,
+        /// The first visible rule line, clamped and written back by the draw.
+        scroll: u16,
+        error: Option<String>,
     },
+    /// One shuffle rule: a domain condition and the channel its traffic leaves through.
+    ///
+    /// `field` is `0` condition (`has`/`not has`) · `1` domain pattern · `2` target port ·
+    /// `3` enabled.
     SplitRuleEdit {
         profile_id: ProfileId,
         rule_id: Option<RuleId>,
-        action: RuleAction,
-        kind: RuleKind,
         value: String,
+        negate: bool,
+        target_port: u16,
         enabled: bool,
+        /// The local SOCKS ports this rule may target: the plan's channels minus the ports the
+        /// router itself shuffles, because a target equal to one of them is a no-op loop.
+        allowed: Vec<u16>,
         field: u8,
     },
     Connections {
@@ -1183,6 +1214,12 @@ pub struct UiState {
     /// the row.
     pub groups: Vec<GroupSummary>,
     pub profiles: Vec<Profile>,
+    /// Every router's rules, loaded when the `P` window opens (`ADR-0247`).
+    ///
+    /// Beside `profiles` rather than inside it because rules are a second table with their own
+    /// revision; the window needs them to draw the always-visible table and to know which target
+    /// ports are missing, and one map is cheaper than a call per row per frame.
+    pub profile_rules: HashMap<ProfileId, Vec<SplitRule>>,
     pub subscriptions: Vec<Subscription>,
     pub catalog: UiCatalog,
     /// The admitted WARP sessions' own facts, by row (`ADR-0219`).
@@ -1562,6 +1599,7 @@ impl UiState {
             // `G` modal ever renders. See the field's own documentation for the invariant.
             groups: Vec::new(),
             profiles: b.profiles,
+            profile_rules: HashMap::new(),
             subscriptions: b.subscriptions,
             catalog,
             live,
@@ -2340,6 +2378,119 @@ impl UiState {
             .iter()
             .find(|connection| !connection.primary && connection.server_id == server_id)
             .map(|connection| connection.socks_addr.port())
+    }
+
+    /// The SOCKS ports the plan currently offers to a router (`ADR-0247`).
+    ///
+    /// The Primary's configured base is always present — it is the port a stopped runtime will bind
+    /// first, and a router has to be editable before the runtime starts. Everything else comes from
+    /// the desired and applied plans, so the settings screen lists real channels and not a block of
+    /// numbers nobody asked for.
+    #[must_use]
+    pub fn router_candidate_ports(&self) -> Vec<u16> {
+        let mut ports = vec![self.base_port];
+        if let Some(desired) = &self.runtime.desired {
+            ports.extend(
+                desired
+                    .connections
+                    .iter()
+                    .filter_map(|conn| conn.socks_port),
+            );
+        }
+        ports.extend(
+            self.runtime
+                .applied
+                .connections
+                .iter()
+                .map(|conn| conn.socks_addr.port()),
+        );
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// The ports that are **bound right now**, which is what "доступен" means for a rule target.
+    ///
+    /// An applied connection is the only observation that a listener exists; a planned one is an
+    /// intent. A stopped runtime answers empty, and the caller treats that as "do not judge" rather
+    /// than as "every target is missing".
+    #[must_use]
+    pub fn listening_ports(&self) -> Vec<u16> {
+        if !matches!(
+            self.runtime.applied.status,
+            RuntimeStatus::Running | RuntimeStatus::Degraded
+        ) {
+            return Vec::new();
+        }
+        let mut ports: Vec<u16> = self
+            .runtime
+            .applied
+            .connections
+            .iter()
+            .map(|conn| conn.socks_addr.port())
+            .collect();
+        ports.extend(self.runtime.chain.mega.iter().map(|child| child.port));
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// Whether the routers list's `Off` entry is selected (`ADR-0247`).
+    ///
+    /// A state of the active router, not the absence of one: the row keeps its id, its stored ports
+    /// and its remembered selection, and only stops applying its rules to the channels.
+    #[must_use]
+    pub const fn routing_off(&self) -> bool {
+        self.status.routing_off
+    }
+
+    /// The profile the list draws at `index`, where position `0` is the virtual `Off` entry.
+    #[must_use]
+    pub fn router_at(&self, index: usize) -> Option<&Profile> {
+        index
+            .checked_sub(1)
+            .and_then(|index| self.profiles.get(index))
+    }
+
+    /// The list position of a stored router, one past the virtual `Off` entry.
+    #[must_use]
+    pub fn router_position(&self, profile_id: ProfileId) -> usize {
+        self.profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+            .map_or(0, |position| position + 1)
+    }
+
+    /// The active router, when it actually routes at least one port (`ADR-0247`).
+    ///
+    /// `None` covers "no active row", "the active router is off", and "the list's `Off` entry is
+    /// selected": a router that applies nothing must not make the header print `ROUTE`.
+    #[must_use]
+    pub fn active_router(&self) -> Option<&Profile> {
+        if self.status.routing_off {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .find(|profile| profile.active && !profile.routed_ports().is_empty())
+    }
+
+    /// The target ports a router names but nothing is listening on (`ADR-0247`).
+    ///
+    /// Empty when the runtime is not up: the window must not paint a router red for a machine that
+    /// simply has no runtime yet.
+    #[must_use]
+    pub fn router_missing_ports(&self, profile: &Profile) -> Vec<u16> {
+        let live = self.listening_ports();
+        if live.is_empty() {
+            return Vec::new();
+        }
+        let Some(rules) = self.profile_rules.get(&profile.id) else {
+            return Vec::new();
+        };
+        let mut wanted = profile.shuffle_targets(rules);
+        wanted.retain(|port| !live.contains(port));
+        wanted
     }
 
     #[must_use]
@@ -4271,6 +4422,7 @@ pub(crate) fn test_state() -> UiState {
         current_group_revision: None,
         current_group_server_count: 0,
         active_profile_id: None,
+        routing_off: false,
         selected_primary_server_id: None,
         runtime: RuntimeSnapshot::default(),
         system_proxy: neko_domain::SystemProxySnapshot::default(),
@@ -6516,5 +6668,106 @@ mod mega_reconcile_tests {
         assert!(notice.contains("third-level chain arming off"), "{notice}");
         assert!(notice.contains("zapret view"), "{notice}");
         assert!(notice.contains("shift+m"), "{notice}");
+    }
+}
+
+/// The router's port list and the red-name check (`ADR-0247`).
+#[cfg(test)]
+mod router_port_tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn applied(port: u16, primary: bool) -> neko_domain::AppliedConnection {
+        neko_domain::AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            primary,
+            share_lan: false,
+        }
+    }
+
+    fn desired(port: u16) -> neko_domain::RuntimeConnection {
+        neko_domain::RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id: ServerId::new(),
+            profile_id: ProfileId::new(),
+            socks_port: Some(port),
+            primary: false,
+            share_lan: false,
+            parent_port: None,
+        }
+    }
+
+    fn router(ports: Vec<u16>) -> Profile {
+        Profile {
+            id: ProfileId::new(),
+            name: "router".into(),
+            selected_group_id: None,
+            selected_server_id: None,
+            ports,
+            active: true,
+        }
+    }
+
+    /// The candidates are the base plus every planned and applied channel, sorted and unique.
+    #[test]
+    fn the_candidates_are_the_plan_and_the_base() {
+        let mut state = test_state();
+        state.base_port = 2080;
+        state.runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![desired(2081)],
+            chain: None,
+        });
+        state.runtime.applied.status = RuntimeStatus::Running;
+        state.runtime.applied.connections = vec![applied(2080, true), applied(2081, false)];
+        assert_eq!(state.router_candidate_ports(), vec![2080, 2081]);
+    }
+
+    /// A shuffle target that nothing is listening on is named; a stopped runtime judges nothing.
+    #[test]
+    fn a_missing_target_is_named_only_while_the_runtime_is_up() {
+        let mut state = test_state();
+        let profile = router(vec![2080]);
+        state.runtime.applied.status = RuntimeStatus::Running;
+        state.runtime.applied.connections = vec![applied(2080, true), applied(2081, false)];
+        state.profile_rules.insert(
+            profile.id,
+            vec![
+                neko_domain::SplitRule {
+                    id: RuleId::new(),
+                    profile_id: profile.id,
+                    value: "yandex.ru".into(),
+                    negate: false,
+                    enabled: true,
+                    sort_order: 0,
+                    target_port: 2082,
+                },
+                neko_domain::SplitRule {
+                    id: RuleId::new(),
+                    profile_id: profile.id,
+                    value: "self.ru".into(),
+                    negate: false,
+                    enabled: true,
+                    sort_order: 1,
+                    target_port: 2080,
+                },
+            ],
+        );
+        assert_eq!(
+            state.router_missing_ports(&profile),
+            vec![2082],
+            "a self-target is inert, not missing"
+        );
+
+        state.runtime.applied.status = RuntimeStatus::Stopped;
+        assert!(
+            state.router_missing_ports(&profile).is_empty(),
+            "a stopped runtime has no missing target: it has no runtime"
+        );
     }
 }

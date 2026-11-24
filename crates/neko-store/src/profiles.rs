@@ -1,61 +1,23 @@
-use neko_domain::{ProfileMode, RuleAction, RuleKind};
+/// The JSON shape of [`neko_domain::Profile::ports`] in the `profiles.ports` column.
+///
+/// A JSON array rather than a comma-separated string because the value is a list of numbers that
+/// already exists as a serde type on the domain side, and because an empty column from a database
+/// written before migration `0033` has exactly one meaning: `[]`, the off state.
+pub(crate) fn ports_to_db(ports: &[u16]) -> String {
+    let mut ports = ports.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
+    serde_json::to_string(&ports).unwrap_or_else(|_| "[]".to_owned())
+}
 
-pub(crate) fn profile_mode_to_db(mode: ProfileMode) -> &'static str {
-    match mode {
-        ProfileMode::GlobalProxy => "global_proxy",
-        ProfileMode::Direct => "direct",
-        ProfileMode::Block => "block",
-        ProfileMode::RuleBased => "rule_based",
-    }
-}
-pub(crate) fn profile_mode_from_db(value: &str) -> Option<ProfileMode> {
-    match value {
-        "global_proxy" => Some(ProfileMode::GlobalProxy),
-        "direct" => Some(ProfileMode::Direct),
-        "block" => Some(ProfileMode::Block),
-        "rule_based" => Some(ProfileMode::RuleBased),
-        _ => None,
-    }
-}
-pub(crate) fn rule_action_to_db(action: RuleAction) -> &'static str {
-    match action {
-        RuleAction::Direct => "direct",
-        RuleAction::Proxy => "proxy",
-        RuleAction::Block => "block",
-    }
-}
-pub(crate) fn rule_action_from_db(value: &str) -> Option<RuleAction> {
-    match value {
-        "direct" => Some(RuleAction::Direct),
-        "proxy" => Some(RuleAction::Proxy),
-        "block" => Some(RuleAction::Block),
-        _ => None,
-    }
-}
-pub(crate) fn rule_kind_to_db(kind: RuleKind) -> &'static str {
-    match kind {
-        RuleKind::Domain => "domain",
-        RuleKind::Suffix => "suffix",
-        RuleKind::Keyword => "keyword",
-        RuleKind::Regex => "regex",
-        RuleKind::IpCidr => "ip_cidr",
-        RuleKind::ProcessName => "process_name",
-        RuleKind::PackageName => "package_name",
-        RuleKind::Geosite => "geosite",
-        RuleKind::GeoIp => "geoip",
-    }
-}
-pub(crate) fn rule_kind_from_db(value: &str) -> Option<RuleKind> {
-    match value {
-        "domain" => Some(RuleKind::Domain),
-        "suffix" | "domain_suffix" => Some(RuleKind::Suffix),
-        "keyword" | "domain_keyword" => Some(RuleKind::Keyword),
-        "regex" | "domain_regex" => Some(RuleKind::Regex),
-        "ip" | "cidr" | "ip_cidr" => Some(RuleKind::IpCidr),
-        "processName" | "process_name" => Some(RuleKind::ProcessName),
-        "packageName" | "package_name" => Some(RuleKind::PackageName),
-        "geosite" => Some(RuleKind::Geosite),
-        "geoip" => Some(RuleKind::GeoIp),
-        _ => None,
-    }
+/// Read `profiles.ports`, treating anything unreadable as the off state.
+///
+/// The column is written by this code only and a broken value is a database error, but the fallback
+/// is deliberate: the off state is safe (it routes nothing), whereas failing the whole profile list
+/// would make the window unreadable on a database that still works.
+pub(crate) fn ports_from_db(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = serde_json::from_str(text).unwrap_or_default();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }

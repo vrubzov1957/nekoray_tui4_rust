@@ -43,6 +43,15 @@ pub struct StatusSnapshot {
     pub current_group_revision: Option<u64>,
     pub current_group_server_count: u32,
     pub active_profile_id: Option<ProfileId>,
+    /// Whether the router is parked: the active row keeps its identity and its stored settings, but
+    /// applies no rule to any channel (`ADR-0247`).
+    ///
+    /// Separate from `active_profile_id` because "off" is a row in the list, not the absence of a
+    /// router: the selection memory (`selected_primary_server_id`) still belongs to the active
+    /// profile while nothing extra is routed. `#[serde(default)]` keeps an older daemon's payload
+    /// readable, where routing was always on.
+    #[serde(default)]
+    pub routing_off: bool,
     pub selected_primary_server_id: Option<ServerId>,
     pub runtime: RuntimeSnapshot,
     pub system_proxy: SystemProxySnapshot,

@@ -3,10 +3,7 @@ use crate::{
     SubscriptionReplaceResult,
     groups::{group_kind_from_db, group_kind_to_db},
     migrations::{migrate, now_ms, prepare_migration_backup},
-    profiles::{
-        profile_mode_from_db, profile_mode_to_db, rule_action_from_db, rule_action_to_db,
-        rule_kind_from_db, rule_kind_to_db,
-    },
+    profiles::{ports_from_db, ports_to_db},
     runtime_journal::{
         DnsPersistedState, RuntimePersistedState, RuntimeSlotPersistedState,
         SystemProxyPersistedState,
@@ -27,11 +24,10 @@ use crate::warp::{
 };
 use neko_domain::{
     AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
-    GroupTestKind, Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction,
-    RuleId, RuntimeCompatibility, ServerId, ServerSpec, ServerSummary, SplitRule,
-    StrategyProvenance, Subscription, SubscriptionId, TestOutcome, TestStatus,
-    ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySpec, ZapretStrategySummary,
-    ZapretTestDegree,
+    GroupTestKind, Profile, ProfileId, PublicError, RequiredBackend, RuleId, RuntimeCompatibility,
+    ServerId, ServerSpec, ServerSummary, SplitRule, StrategyProvenance, Subscription,
+    SubscriptionId, TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
+    ZapretStrategySpec, ZapretStrategySummary, ZapretTestDegree,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use std::{
@@ -203,6 +199,12 @@ enum DbMsg {
     CurrentGroup(Reply<Option<GroupId>>),
     ListProfiles(Reply<Vec<Profile>>),
     ActiveProfile(Reply<Option<Profile>>),
+    /// Whether the routers list's `Off` entry is selected (`ADR-0247`).
+    RoutingOff(Reply<bool>),
+    SetRoutingOff {
+        off: bool,
+        reply: Reply<()>,
+    },
     SaveSelection {
         profile_id: ProfileId,
         group_id: GroupId,
@@ -215,15 +217,13 @@ enum DbMsg {
     },
     CreateProfile {
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
+        ports: Vec<u16>,
         reply: Reply<Profile>,
     },
     UpdateProfile {
         profile_id: ProfileId,
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
+        ports: Vec<u16>,
         reply: Reply<Profile>,
     },
     DeleteProfile {
@@ -835,6 +835,21 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// Whether the active router is parked (`ADR-0247`).
+    pub async fn routing_off(&self) -> Result<bool, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::RoutingOff(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Park or unpark the active router. The active row and its port set are untouched: `Off` is a
+    /// state of the router, not a second router (`ADR-0247`).
+    pub async fn set_routing_off(&self, off: bool) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SetRoutingOff { off, reply: tx }).await?;
+        recv(rx).await
+    }
+
     pub async fn save_selection(
         &self,
         profile_id: ProfileId,
@@ -865,14 +880,12 @@ impl DbHandle {
     pub async fn create_profile(
         &self,
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
+        ports: Vec<u16>,
     ) -> Result<Profile, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::CreateProfile {
             name,
-            mode,
-            final_outbound,
+            ports,
             reply: tx,
         })
         .await?;
@@ -883,15 +896,13 @@ impl DbHandle {
         &self,
         profile_id: ProfileId,
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
+        ports: Vec<u16>,
     ) -> Result<Profile, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::UpdateProfile {
             profile_id,
             name,
-            mode,
-            final_outbound,
+            ports,
             reply: tx,
         })
         .await?;
@@ -1780,6 +1791,8 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::CurrentGroup(reply) => send_reply(reply, current_group(conn)),
         DbMsg::ListProfiles(reply) => send_reply(reply, list_profiles(conn)),
         DbMsg::ActiveProfile(reply) => send_reply(reply, active_profile(conn)),
+        DbMsg::RoutingOff(reply) => send_reply(reply, routing_off(conn)),
+        DbMsg::SetRoutingOff { off, reply } => send_reply(reply, set_routing_off(conn, off)),
         DbMsg::SaveSelection {
             profile_id,
             group_id,
@@ -1789,22 +1802,15 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::SetActiveProfile { profile_id, reply } => {
             send_reply(reply, set_active_profile(conn, profile_id));
         }
-        DbMsg::CreateProfile {
-            name,
-            mode,
-            final_outbound,
-            reply,
-        } => send_reply(reply, create_profile(conn, name, mode, final_outbound)),
+        DbMsg::CreateProfile { name, ports, reply } => {
+            send_reply(reply, create_profile(conn, name, ports))
+        }
         DbMsg::UpdateProfile {
             profile_id,
             name,
-            mode,
-            final_outbound,
+            ports,
             reply,
-        } => send_reply(
-            reply,
-            update_profile(conn, profile_id, name, mode, final_outbound),
-        ),
+        } => send_reply(reply, update_profile(conn, profile_id, name, ports)),
         DbMsg::DeleteProfile { profile_id, reply } => {
             send_reply(reply, delete_profile(conn, profile_id));
         }
@@ -2974,11 +2980,17 @@ fn restore_config(
                 ));
             }
         }
+        // A backup written before the shuffle model carries rules with no target (and old rules
+        // with an action instead). They cannot be expressed here, so they are dropped without
+        // failing the whole restore (`ADR-0247`) — the profiles and their inbound sets still load.
+        restored
+            .rules
+            .retain(|rule| !rule.value.trim().is_empty() && rule.target_port != 0);
         for rule in &mut restored.rules {
-            if rule.value.trim().is_empty() || !rule_ids.insert(rule.id) {
+            if !rule_ids.insert(rule.id) {
                 return Err(PublicError::new(
                     ErrorCode::InvalidArgument,
-                    "configuration backup contains an empty or duplicate split rule",
+                    "configuration backup contains a duplicate split rule",
                 ));
             }
             rule.profile_id = profile.id;
@@ -3043,30 +3055,29 @@ fn restore_config(
     for restored in &plan.profiles {
         let profile = &restored.profile;
         tx.execute(
-            "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            "INSERT INTO profiles(id,name,selected_group_id,selected_server_id,active,ports,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
             params![
                 profile.id.to_string(),
                 profile.name.trim(),
-                profile_mode_to_db(profile.mode),
                 profile.selected_group_id.map(|id| id.to_string()),
                 profile.selected_server_id.map(|id| id.to_string()),
-                rule_action_to_db(profile.final_outbound),
                 i64::from(profile.active),
+                ports_to_db(&profile.ports),
                 now
             ],
         )
         .map_err(db_error)?;
         for rule in &restored.rules {
             tx.execute(
-                "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                "INSERT INTO split_rules(id,profile_id,value,negate,enabled,sort_order,target_port,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
                 params![
                     rule.id.to_string(),
                     profile.id.to_string(),
-                    rule_action_to_db(rule.action),
-                    rule_kind_to_db(rule.kind),
                     rule.value.trim(),
+                    i64::from(rule.negate),
                     i64::from(rule.enabled),
                     rule.sort_order,
+                    i64::from(rule.target_port),
                     now
                 ],
             )
@@ -3553,28 +3564,27 @@ fn current_group(conn: &Connection) -> Result<Option<GroupId>, PublicError> {
 }
 
 fn row_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
-    let mode_text: String = row.get(2)?;
-    let action_text: String = row.get(5)?;
+    let ports_text: String = row.get(5)?;
     Ok(Profile {
         id: parse_id(row.get::<_, String>(0)?)?,
         name: row.get(1)?,
-        mode: profile_mode_from_db(&mode_text).ok_or_else(|| invalid_db("invalid profile mode"))?,
-        selected_group_id: row.get::<_, Option<String>>(3)?.map(parse_id).transpose()?,
-        selected_server_id: row.get::<_, Option<String>>(4)?.map(parse_id).transpose()?,
-        final_outbound: rule_action_from_db(&action_text)
-            .ok_or_else(|| invalid_db("invalid final outbound"))?,
-        active: row.get::<_, i64>(6)? != 0,
+        selected_group_id: row.get::<_, Option<String>>(2)?.map(parse_id).transpose()?,
+        selected_server_id: row.get::<_, Option<String>>(3)?.map(parse_id).transpose()?,
+        ports: ports_from_db(&ports_text),
+        active: row.get::<_, i64>(4)? != 0,
     })
 }
 
 const PROFILE_SELECT: &str =
-    "SELECT id,name,mode,selected_group_id,selected_server_id,final_outbound,active FROM profiles";
+    "SELECT id,name,selected_group_id,selected_server_id,active,ports FROM profiles";
 
 fn list_profiles(conn: &Connection) -> Result<Vec<Profile>, PublicError> {
+    // Creation order, and **only** creation order (`ADR-0247`). It used to put the active row first,
+    // so selecting a router moved it under the cursor and the list read as if it had shuffled itself.
+    // The active row is marked, not moved: a list the user learned the positions of must not
+    // rearrange itself because they pressed Enter.
     let mut stmt = conn
-        .prepare(&format!(
-            "{PROFILE_SELECT} ORDER BY active DESC,created_at,id"
-        ))
+        .prepare(&format!("{PROFILE_SELECT} ORDER BY created_at,id"))
         .map_err(db_error)?;
     let rows = stmt.query_map([], row_profile).map_err(db_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
@@ -3588,6 +3598,39 @@ fn active_profile(conn: &Connection) -> Result<Option<Profile>, PublicError> {
     )
     .optional()
     .map_err(db_error)
+}
+
+/// Whether the active router is parked (`ADR-0247`).
+fn routing_off(conn: &Connection) -> Result<bool, PublicError> {
+    let value: Option<i64> = conn
+        .query_row("SELECT routing_off FROM app_state WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(db_error)?;
+    Ok(value.is_some_and(|value| value != 0))
+}
+
+/// Park or unpark the active router (`ADR-0247`).
+///
+/// The `active` flag and the port set are deliberately untouched: parking is what the list's `Off`
+/// row says, and it must be reversible by one Enter on the router without re-assigning its ports.
+/// The selection memory on the row is untouched for the same reason — it belongs to the channels,
+/// not to the rules.
+fn set_routing_off(conn: &Connection, off: bool) -> Result<(), PublicError> {
+    let changed = conn
+        .execute(
+            "UPDATE app_state SET routing_off=?1,updated_at=?2 WHERE id=1",
+            params![i64::from(off), now_ms()],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Err(PublicError::new(
+            ErrorCode::DatabaseError,
+            "application state is missing",
+        ));
+    }
+    Ok(())
 }
 
 fn save_selection(
@@ -3642,7 +3685,7 @@ fn set_active_profile(
     )
     .map_err(db_error)?;
     tx.execute(
-        "UPDATE app_state SET current_profile_id=?1,updated_at=?2 WHERE id=1",
+        "UPDATE app_state SET current_profile_id=?1,routing_off=0,updated_at=?2 WHERE id=1",
         params![profile_id.to_string(), now_ms()],
     )
     .map_err(db_error)?;
@@ -3669,22 +3712,22 @@ fn profile_by_id(conn: &Connection, profile_id: ProfileId) -> Result<Profile, Pu
 fn create_profile(
     conn: &Connection,
     name: String,
-    mode: ProfileMode,
-    final_outbound: RuleAction,
+    ports: Vec<u16>,
 ) -> Result<Profile, PublicError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
-            "profile name is empty",
+            "router name is empty",
         ));
     }
     let id = ProfileId::new();
     let now = now_ms();
     conn.execute(
-        "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,?2,?3,NULL,NULL,?4,0,?5,?5)",
-        params![id.to_string(), name, profile_mode_to_db(mode), rule_action_to_db(final_outbound), now],
-    ).map_err(db_error)?;
+        "INSERT INTO profiles(id,name,selected_group_id,selected_server_id,active,ports,created_at,updated_at) VALUES(?1,?2,NULL,NULL,0,?3,?4,?4)",
+        params![id.to_string(), name, ports_to_db(&ports), now],
+    )
+    .map_err(db_error)?;
     profile_by_id(conn, id)
 }
 
@@ -3692,26 +3735,19 @@ fn update_profile(
     conn: &Connection,
     profile_id: ProfileId,
     name: String,
-    mode: ProfileMode,
-    final_outbound: RuleAction,
+    ports: Vec<u16>,
 ) -> Result<Profile, PublicError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
-            "profile name is empty",
+            "router name is empty",
         ));
     }
     let changed = conn
         .execute(
-            "UPDATE profiles SET name=?1,mode=?2,final_outbound=?3,updated_at=?4 WHERE id=?5",
-            params![
-                name,
-                profile_mode_to_db(mode),
-                rule_action_to_db(final_outbound),
-                now_ms(),
-                profile_id.to_string()
-            ],
+            "UPDATE profiles SET name=?1,ports=?2,updated_at=?3 WHERE id=?4",
+            params![name, ports_to_db(&ports), now_ms(), profile_id.to_string()],
         )
         .map_err(db_error)?;
     if changed == 0 {
@@ -3722,12 +3758,6 @@ fn update_profile(
 
 fn delete_profile(conn: &Connection, profile_id: ProfileId) -> Result<(), PublicError> {
     let profile = profile_by_id(conn, profile_id)?;
-    if profile.active {
-        return Err(PublicError::new(
-            ErrorCode::Conflict,
-            "active profile cannot be deleted",
-        ));
-    }
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0))
         .map_err(db_error)?;
@@ -3736,6 +3766,35 @@ fn delete_profile(conn: &Connection, profile_id: ProfileId) -> Result<(), Public
             ErrorCode::Conflict,
             "last profile cannot be deleted",
         ));
+    }
+    if profile.active {
+        // A parked active row is memory, not the plan (`ADR-0247`): routing is off, so deleting it
+        // changes nothing on the wire. Unparked, it is the row the engines read and the workspace
+        // refuses to pull it from under them. Either way there must be an active row afterwards, so
+        // the successor takes over in the same transaction and the parked flag is untouched.
+        if !routing_off(conn)? {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                "active profile cannot be deleted",
+            ));
+        }
+        let now = now_ms();
+        let tx = conn.unchecked_transaction().map_err(db_error)?;
+        tx.execute(
+            "UPDATE profiles SET active=0,updated_at=?1 WHERE id=?2",
+            params![now, profile_id.to_string()],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "UPDATE profiles SET active=1,updated_at=?1 WHERE id = (\
+             SELECT id FROM profiles WHERE id<>?2 ORDER BY created_at,id LIMIT 1)",
+            params![now, profile_id.to_string()],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM profiles WHERE id=?1", [profile_id.to_string()])
+            .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        return Ok(());
     }
     conn.execute("DELETE FROM profiles WHERE id=?1", [profile_id.to_string()])
         .map_err(db_error)?;
@@ -3766,7 +3825,10 @@ fn replace_split_rules(
     let now = now_ms();
     for (index, rule) in rules.iter_mut().enumerate() {
         let value = rule.value.trim();
-        if value.is_empty() {
+        // A rule with no pattern or no destination is not a shuffle. The window cannot produce one;
+        // a legacy backup can, and it is dropped rather than stored as a rule that can never fire
+        // (`ADR-0247`).
+        if value.is_empty() || rule.target_port == 0 {
             continue;
         }
         rule.profile_id = profile_id;
@@ -3774,9 +3836,19 @@ fn replace_split_rules(
             rule.sort_order = i64::try_from(index).unwrap_or(i64::MAX).saturating_mul(10);
         }
         tx.execute(
-            "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![rule.id.to_string(), profile_id.to_string(), rule_action_to_db(rule.action), rule_kind_to_db(rule.kind), value, i64::from(rule.enabled), rule.sort_order, now],
-        ).map_err(db_error)?;
+            "INSERT INTO split_rules(id,profile_id,value,negate,enabled,sort_order,target_port,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            params![
+                rule.id.to_string(),
+                profile_id.to_string(),
+                value,
+                i64::from(rule.negate),
+                i64::from(rule.enabled),
+                rule.sort_order,
+                i64::from(rule.target_port),
+                now
+            ],
+        )
+        .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
     list_split_rules(conn, profile_id)
@@ -3786,21 +3858,18 @@ fn list_split_rules(
     conn: &Connection,
     profile_id: ProfileId,
 ) -> Result<Vec<SplitRule>, PublicError> {
-    let mut stmt = conn.prepare("SELECT id,profile_id,action,kind,value,enabled,sort_order FROM split_rules WHERE profile_id=?1 ORDER BY sort_order,id").map_err(db_error)?;
+    let mut stmt = conn.prepare("SELECT id,profile_id,value,negate,enabled,sort_order,target_port FROM split_rules WHERE profile_id=?1 ORDER BY sort_order,id").map_err(db_error)?;
     let rows = stmt
         .query_map([profile_id.to_string()], |row| {
-            let action: String = row.get(2)?;
-            let kind: String = row.get(3)?;
             Ok(SplitRule {
                 id: parse_id::<RuleId>(row.get::<_, String>(0)?)?,
                 profile_id: parse_id::<ProfileId>(row.get::<_, String>(1)?)?,
-                action: rule_action_from_db(&action)
-                    .ok_or_else(|| invalid_db("invalid split rule action"))?,
-                kind: rule_kind_from_db(&kind)
-                    .ok_or_else(|| invalid_db("invalid split rule kind"))?,
-                value: row.get(4)?,
-                enabled: row.get::<_, i64>(5)? != 0,
-                sort_order: row.get(6)?,
+                value: row.get(2)?,
+                negate: row.get::<_, i64>(3)? != 0,
+                enabled: row.get::<_, i64>(4)? != 0,
+                sort_order: row.get(5)?,
+                target_port: u16::try_from(row.get::<_, i64>(6)?)
+                    .map_err(|_| invalid_db("split rule target port is out of range"))?,
             })
         })
         .map_err(db_error)?;
@@ -5169,20 +5238,19 @@ mod tests {
         let profile = Profile {
             id: profile_id,
             name: "Restored".into(),
-            mode: ProfileMode::GlobalProxy,
             selected_group_id: Some(group_id),
             selected_server_id: Some(server_id),
-            final_outbound: RuleAction::Proxy,
+            ports: vec![2080],
             active: true,
         };
         let rule = SplitRule {
             id: RuleId::new(),
             profile_id,
-            action: RuleAction::Proxy,
-            kind: neko_domain::RuleKind::Suffix,
             value: "example.com".into(),
+            negate: false,
             enabled: true,
             sort_order: 0,
+            target_port: 2082,
         };
         let restored = db
             .restore_config(ConfigRestorePlan {
@@ -5224,13 +5292,16 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert!(profiles[0].active);
         assert_eq!(profiles[0].selected_server_id, Some(server_id));
-        assert_eq!(
-            db.list_split_rules(profile_id)
-                .await
-                .expect("restored rules")
-                .len(),
-            1
-        );
+        // `ADR-0247`: a config backup carries the router's inbound set and its shuffle targets, or
+        // a restore would silently turn every router off.
+        assert_eq!(profiles[0].ports, vec![2080]);
+        let rules = db
+            .list_split_rules(profile_id)
+            .await
+            .expect("restored rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].target_port, 2082);
+        assert!(!rules[0].negate);
 
         drop(db);
         let _ = std::fs::remove_file(path);
@@ -7320,6 +7391,243 @@ mod tests {
                 .count(),
             2
         );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+    /// `ADR-0247`: a router's inbound set and shuffle targets round-trip in a stable order.
+    ///
+    /// A target equal to one of the router's own inbound ports is **stored**, not refused: the
+    /// compiler emits it on every other inbound and omits it only on its own listener
+    /// (`compile_route_rules_scoped`). Refusing it here would make the ordinary shuffle table
+    /// uneditable.
+    #[tokio::test]
+    async fn router_ports_and_shuffle_targets_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-router-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let profile = db
+            .create_profile("router".to_owned(), vec![2081, 2080, 2081])
+            .await
+            .expect("create the router");
+        assert_eq!(profile.ports, vec![2080, 2081], "sorted and deduplicated");
+
+        let rule = |port: u16, negate: bool| SplitRule {
+            id: RuleId::new(),
+            profile_id: profile.id,
+            value: "yandex.ru".into(),
+            negate,
+            enabled: true,
+            sort_order: 0,
+            target_port: port,
+        };
+        let saved = db
+            .replace_split_rules(profile.id, vec![rule(2082, false), rule(2080, true)])
+            .await
+            .expect("a self-target is stored as a rule, not refused");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].target_port, 2082);
+        assert!(saved[1].negate);
+        assert!(
+            profile.is_self_target(&saved[1]),
+            "a target on an inbound port is stored as a real rule"
+        );
+        assert!(!profile.is_self_target(&saved[0]));
+
+        let updated = db
+            .update_profile(profile.id, "router".to_owned(), vec![2080, 2082])
+            .await
+            .expect("changing the inbound set is not refused either");
+        assert_eq!(updated.ports, vec![2080, 2082]);
+        assert_eq!(
+            db.list_split_rules(profile.id).await.expect("rules").len(),
+            2,
+            "the rules keep their targets; the window marks the now-inert row"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `ADR-0247`: "off is the base state" is the database's own default, not a TUI opinion.
+    #[tokio::test]
+    async fn a_fresh_database_starts_with_routing_off() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-routing-default-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        assert!(
+            db.routing_off().await.expect("the switch"),
+            "a fresh database is parked"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Selecting a router turns routing on; parking it turns the switch off without touching the
+    /// row — the same router, its ports and its remembered node survive both gestures.
+    #[tokio::test]
+    async fn parking_a_router_keeps_its_ports_and_selection() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-park-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+        let stored = test_stored_server(group.id, 1080);
+        let server_id = stored.summary.id;
+        let imported = db
+            .apply_source_import(
+                "sub.txt".into(),
+                "https://example.com/sub.txt".into(),
+                "http".into(),
+                vec![stored],
+            )
+            .await
+            .expect("import");
+        assert!(db.routing_off().await.expect("the default"));
+
+        let router = db
+            .create_profile("office".to_owned(), vec![2080, 2081])
+            .await
+            .expect("create a router");
+        db.save_selection(router.id, imported.group_id, server_id)
+            .await
+            .expect("remember a node");
+        db.set_active_profile(router.id)
+            .await
+            .expect("select the router");
+        assert!(
+            !db.routing_off().await.expect("the switch"),
+            "selecting a router is what turns routing on"
+        );
+
+        db.set_routing_off(true).await.expect("park it");
+        assert!(db.routing_off().await.expect("the switch"));
+        let parked = db
+            .active_profile()
+            .await
+            .expect("active profile")
+            .expect("the row is still the active one");
+        assert_eq!(parked.id, router.id);
+        assert_eq!(parked.ports, vec![2080, 2081], "parking is not deleting");
+        assert_eq!(
+            parked.selected_server_id,
+            Some(server_id),
+            "the remembered node belongs to the row, not to the rules"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The list is in creation order. It used to put the active row first, so selecting a router
+    /// moved it under the cursor (`ADR-0247`).
+    #[tokio::test]
+    async fn selecting_a_router_does_not_reorder_the_list() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-router-order-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let first = db
+            .create_profile("first".to_owned(), Vec::new())
+            .await
+            .expect("first");
+        let second = db
+            .create_profile("second".to_owned(), Vec::new())
+            .await
+            .expect("second");
+        db.set_active_profile(second.id)
+            .await
+            .expect("select second");
+        let ordered: Vec<_> = db
+            .list_profiles()
+            .await
+            .expect("profiles")
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect();
+        let first_position = ordered.iter().position(|id| *id == first.id);
+        let second_position = ordered.iter().position(|id| *id == second.id);
+        assert!(
+            first_position < second_position,
+            "the selected row keeps its place: {ordered:?}"
+        );
+        assert_eq!(
+            db.active_profile()
+                .await
+                .expect("active")
+                .expect("a row")
+                .id,
+            second.id
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Deleting the active row is refused while it is routing and allowed while it is parked
+    /// (`ADR-0247`). Either way the database keeps exactly one active row: the successor takes the
+    /// flag in the same transaction, and the parked flag is not touched.
+    #[tokio::test]
+    async fn a_parked_router_can_be_deleted_and_a_successor_takes_over() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-delete-parked-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let seeded = db
+            .active_profile()
+            .await
+            .expect("active")
+            .expect("the seeded row");
+        let office = db
+            .create_profile("office".to_owned(), vec![2080])
+            .await
+            .expect("create a router");
+        db.set_active_profile(office.id)
+            .await
+            .expect("select the new router");
+
+        let refused = db
+            .delete_profile(office.id)
+            .await
+            .expect_err("the routed row is the plan");
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert!(
+            !db.routing_off().await.expect("the switch"),
+            "a refused delete leaves routing on"
+        );
+
+        db.set_routing_off(true).await.expect("park it");
+        db.delete_profile(office.id)
+            .await
+            .expect("a parked row is memory, not the plan");
+        let active = db
+            .active_profile()
+            .await
+            .expect("active")
+            .expect("the successor");
+        assert_eq!(
+            active.id, seeded.id,
+            "the next row takes the active flag, so no apply has to guess"
+        );
+        assert!(
+            db.routing_off().await.expect("the switch"),
+            "deleting a parked row does not turn routing on"
+        );
+        assert!(
+            db.list_profiles()
+                .await
+                .expect("profiles")
+                .iter()
+                .all(|profile| profile.id != office.id),
+            "the row is gone"
+        );
+
         drop(db);
         let _ = std::fs::remove_file(path);
     }

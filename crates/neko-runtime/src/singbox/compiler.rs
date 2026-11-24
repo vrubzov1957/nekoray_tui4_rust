@@ -4,8 +4,8 @@ use crate::chain::{
 };
 use crate::plan::{RuntimePlan, SlotPlan};
 use neko_domain::{
-    ChainHop, ChainRoute, DesiredRuntime, Endpoint, Profile, ProfileMode, RuleAction, RuleKind,
-    RuntimeSlot, ServerId, ServerSpec, SocksVersion, SplitRule, TlsMode, Transport,
+    ChainHop, ChainRoute, DesiredRuntime, Endpoint, Profile, RuntimeSlot, ServerId, ServerSpec,
+    SocksVersion, SplitRule, TlsMode, Transport,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ pub const AUX_CONTROLLER_OFFSET: u16 = 2;
 /// and the index is added to it.
 pub const MEGA_CONTROLLER_OFFSET: u16 = 3;
 
-/// The tag of the encrypted resolver `compile_dns` emits, riding the tunnel's own outbound.
+/// The tag of the encrypted resolver `plain_dns` emits, riding the tunnel's own outbound.
 ///
 /// Named because two places now hand it a name: the DNS rules, and the `resolve` action a bridge needs
 /// (`ADR-0164`). A literal in both would be a second spelling of one tag, and a rule that names a tag
@@ -105,6 +105,20 @@ pub struct CompileInput {
     /// survive across applies (a different number would restart the parent), and this module is a
     /// pure function. Empty is a normal value — an ordinary plan has no third level.
     pub mega_in_ports: HashMap<u16, u16>,
+    /// The **private** loopback entry every channel owns, keyed by its public SOCKS port
+    /// (`ADR-0247`).
+    ///
+    /// A shuffle rule is a redirect for traffic that reached the router from outside; the hop it
+    /// makes must therefore not re-enter a listener that applies the table. `to-<port>` dials this
+    /// entry instead of the public listener, and the entry has exactly one rule — this channel's own
+    /// upstream. That is what makes "shuffled at most once" a property of the configuration rather
+    /// than of the order the rules happen to be in: even a rule that names its own listener lands
+    /// here and stops instead of recursing. The ports are loopback-only, allocated and remembered by
+    /// the coordinator (a changing number restarts the channel), and invisible to the user.
+    ///
+    /// Empty is a normal value: a plan with no emitted rule needs no entry, and the tests that only
+    /// pin the pre-router shape pass no map so `to-<port>` still dials the public port.
+    pub shuffle_in_ports: HashMap<u16, u16>,
 }
 
 pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
@@ -115,7 +129,6 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             ..RuntimePlan::default()
         });
     }
-    validate_split_rule_capabilities(&input.split_rules)?;
     // The TUN bridge is a function of the block base, never a constant (`P0.2`, `ADR-0132`). The
     // base is `primary_preferred_port`, the configured `socks_port` the caller passes in.
     let tun_bridge = neko_domain::tun_bridge_port(input.primary_preferred_port);
@@ -136,6 +149,13 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
     // index 0 — but it is looked up by the role flag so an AUX-only set renders no Primary slot
     // rather than building one from a connection that never asked to be it.
     let chain = input.chain.as_ref();
+    // The channel a Primary TUN rides is the **Primary's own public port**, not the bridge listener
+    // it dials (`ADR-0247`): the router is assigned to client-facing channels, and the bridge is an
+    // implementation detail between two of our processes.
+    let primary_channel_port = desired
+        .primary()
+        .and_then(|conn| conn.socks_port)
+        .unwrap_or(input.primary_preferred_port);
     let primary = if let Some(primary_conn) = desired.primary() {
         let primary_spec = input
             .specs
@@ -167,21 +187,31 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         // through `internet.DialSystem`, i.e. outside the tunnel). So for a bridge the name has to be
         // resolved **here**, through the tunnel, and the bridge has to be handed an address.
         let primary_is_sidecar = input.sidecar_nodes.contains(&primary_conn.server_id);
+        let primary_routed = input.profile.serves(primary_port);
+        let primary_shuffle_in = input.shuffle_in_ports.get(&primary_port).copied();
         let primary_config = single_config(
             primary_spec,
             primary_addr,
             input.controller_port,
-            &input.profile,
             &input.split_rules,
+            primary_shuffle_in,
+            &input.shuffle_in_ports,
             bridge_port,
             chain,
             primary_is_sidecar,
+            primary_routed,
         )?;
         let mut primary_listeners = vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             primary_port,
         )];
         if let Some(port) = bridge_port {
+            primary_listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        // The private shuffle entry is a real listener of this process too, so the readiness probe
+        // must cover it: a Primary that is ready to shuffle but not ready to receive its own hop
+        // would fail every redirected flow with a connection refused (`ADR-0247`).
+        if let Some(port) = primary_shuffle_in {
             primary_listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
         }
         // `chain-in` is a real listener of the Primary process, so the readiness probe must cover it:
@@ -208,6 +238,9 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         chain,
         &input.sidecar_nodes,
         &input.mega_in_ports,
+        &input.shuffle_in_ports,
+        &input.profile,
+        &input.split_rules,
     )?;
     // The third level is compiled only with a route: without a session there is no `chain-in` for the
     // AUX to hop through, and `normalize` has already removed every child. The two barriers are
@@ -219,6 +252,9 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         chain,
         &input.sidecar_nodes,
         &input.mega_in_ports,
+        &input.shuffle_in_ports,
+        &input.profile,
+        &input.split_rules,
     )?;
     let tun = if desired.tun_enabled {
         // The one listener the TUN's outbound dials: the Primary's bridge, or the AUX channel's own
@@ -226,13 +262,16 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         // process exclusions, the platform fields — is the same for both targets, which is what makes
         // this a change of *where* the TUN exits rather than of what it does.
         let upstream_port = tun_aux.unwrap_or(tun_bridge);
+        // Which channel the capture actually exits through is what the router serves: the AUX's own
+        // public port, or the Primary's. `upstream_port` may be the bridge, which no router names.
+        let tun_router_port = tun_aux.unwrap_or(primary_channel_port);
         Some(slot(
             RuntimeSlot::Tun,
             desired.generation,
             true,
             tun_config(
-                &input.profile,
                 &input.split_rules,
+                &input.shuffle_in_ports,
                 input.controller_port.saturating_add(TUN_CONTROLLER_OFFSET),
                 input.linux_auto_redirect,
                 upstream_port,
@@ -241,6 +280,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
                     interfaces: &input.tun_exclude_interfaces,
                     endpoints: &input.tun_route_exclude_endpoints,
                 },
+                input.profile.serves(tun_router_port),
             )?,
             vec![SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -352,15 +392,18 @@ pub(crate) fn lx_sidecar_config(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn single_config(
     spec: &ServerSpec,
     listen: SocketAddr,
     controller_port: u16,
-    profile: &Profile,
     split_rules: &[SplitRule],
+    shuffle_in: Option<u16>,
+    shuffle_in_ports: &HashMap<u16, u16>,
     tun_bridge_port: Option<u16>,
     chain: Option<&ChainRoute>,
     base_is_sidecar: bool,
+    routed: bool,
 ) -> Result<Value, String> {
     let mut proxy = outbound(spec)?;
     proxy["tag"] = json!("proxy");
@@ -380,45 +423,103 @@ fn single_config(
         );
         route_rules.push(json!({"inbound":["tun-bridge-in"],"outbound":"proxy"}));
     }
+    // `ADR-0247`: the private entry a shuffle rule dials. It is loopback-only, has no table, and
+    // exists whether or not this channel is served — a rule may name an active channel the router
+    // does not shuffle. It is the reason a self-target cannot recurse.
+    if let Some((inbound, rule)) = shuffle_inbound("shuffle-in", shuffle_in, "proxy") {
+        inbounds.push(inbound);
+        route_rules.push(rule);
+    }
     // `ADR-0164`: a SOCKS client's destination name is resolved **through the tunnel** when the
     // outbound is a bridge to a sidecar this process owns. The sidecar cannot resolve it: it either
     // asks the local resolver before the packet enters the tunnel (poisoned names, `NXDOMAIN`) or it
-    // would have to send its own DNS outside the tunnel. `remote` is the DoH server `compile_dns`
+    // would have to send its own DNS outside the tunnel. `remote` is the DoH server `plain_dns`
     // already emits, whose `detour` is this very outbound; its address is the literal `1.1.1.1`, so
     // the lookup cannot recurse into itself.
     //
     // The rule stands before the user rules because a matching rule ends route evaluation; it is a
     // **non-terminating** action, so a user's `domain` rule after it still matches by name — measured
     // on the pinned 1.14.3 (`router: resolved […]` then `match[1] domain=… => reject`). It is scoped to
-    // `socks-in` so the TUN bridge (which already resolves through `hijack-dns`) and, above all,
-    // `chain-in` — a chained AUX's name belongs to the hop (`CD-08`) — are untouched.
+    // `socks-in` and the private shuffle entry so the TUN bridge (which already resolves through
+    // `hijack-dns`) and, above all, `chain-in` — a chained AUX's name belongs to the hop (`CD-08`) —
+    // are untouched. The private entry needs it too: a shuffle hop may name this sidecar channel, and
+    // the entry's one rule is the same sidecar dial, so without the resolve the name would reach the
+    // sidecar unresolved (`ADR-0164`).
     if base_is_sidecar {
+        let mut inbounds = vec!["socks-in"];
+        if shuffle_in.is_some() {
+            inbounds.push("shuffle-in");
+        }
         route_rules.push(json!({
-            "inbound":["socks-in"],
+            "inbound":inbounds,
             "action":"resolve",
             "server":REMOTE_DNS_TAG,
             "strategy":DNS_STRATEGY
         }));
     }
-    route_rules.extend(compile_route_rules(split_rules));
-    let final_out = profile_final(profile);
-    let dns = compile_dns(split_rules, profile);
+    let target_ports = if routed {
+        shuffle_targets(split_rules)
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    // `ADR-0247`: a router that does not serve this port applies nothing. The listener still forwards
+    // to its own upstream — a client that dialled the SOCKS port asked for that node — and a served
+    // one forwards to its own upstream too unless a shuffle rule matches. There is no default target
+    // any more: `final` is always this channel's node.
+    if routed {
+        route_rules.extend(compile_route_rules_scoped(
+            split_rules,
+            "socks-in",
+            listen.port(),
+        ));
+    }
+    let dns = plain_dns();
+    let mut outbounds = vec![
+        proxy,
+        json!({"type":"direct","tag":"direct"}),
+        json!({"type":"block","tag":"block"}),
+    ];
+    outbounds.extend(target_outbounds(&target_ports, shuffle_in_ports));
     Ok(json!({
         "log":{"level":"info","timestamp":true},
         "dns":dns,
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":inbounds,
-        "outbounds":[proxy,{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+        "outbounds":outbounds,
         "route":{
             "auto_detect_interface":true,
             "find_process":true,
             "rules":route_rules,
-            "final":final_out,
+            "final":"proxy",
             "default_domain_resolver":domain_resolver("direct")
         }
     }))
 }
 
+/// The resolver of a channel the router does not serve (`ADR-0247`).
+///
+/// "The router does not apply" is about the router's **rules**, not about the transport: the
+/// channel keeps resolving through its own tunnel exactly as it did before the router existed. `final: remote` is the load-bearing part. The TUN plane answers hijacked queries from
+/// this block, and `local` would hand them to the system resolver on the physical interface — the
+/// leak `ADR-0164` exists to prevent. A SOCKS listener forwards a client's destination name inside
+/// the proxy protocol, so this block mostly serves the TUN and the sidecar `resolve` action.
+///
+/// The `direct` server is declared even though no rule of this shape selects it: a Primary that is a
+/// bridge to its own sidecar still carries `ADR-0164`'s `resolve` action, and a rule that names a
+/// server the `dns` block does not declare is a config sing-box refuses to load.
+fn plain_dns() -> Value {
+    json!({
+        "servers":[
+            {"type":"local","tag":"local"},
+            {"type":"local","tag":"direct"},
+            remote_doh(REMOTE_DNS_TAG, "proxy")
+        ],
+        "final":"remote",
+        "cache_capacity":DNS_CACHE_CAPACITY
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_aux(
     desired: &DesiredRuntime,
     specs: &HashMap<ServerId, ServerSpec>,
@@ -426,6 +527,9 @@ fn compile_aux(
     chain: Option<&ChainRoute>,
     sidecar_nodes: &[ServerId],
     mega_in_ports: &HashMap<u16, u16>,
+    shuffle_in_ports: &HashMap<u16, u16>,
+    profile: &Profile,
+    split_rules: &[SplitRule],
 ) -> Result<Option<SlotPlan>, String> {
     // The AUX channels are the non-Primary members, read by role rather than by position: with the
     // Primary held zero or one times, `.skip(1)` would drop a real AUX channel on an AUX-only set.
@@ -446,13 +550,24 @@ fn compile_aux(
     // Whether any AUX actually dials through the hop. When every AUX is a sidecar bridge, the
     // `chain-hop` outbound would be declared and never used.
     let mut any_chained = false;
+    // Every local SOCKS port an emitted shuffle rule names (`ADR-0247`).
+    let mut routed_targets = std::collections::BTreeSet::new();
     for (idx, conn) in aux.into_iter().enumerate() {
         let spec = specs
             .get(&conn.server_id)
             .ok_or("AUX server spec is missing")?;
         let port = conn.socks_port.ok_or("AUX SOCKS port was not allocated")?;
+        // `ADR-0247`: the router serves a subset of the listeners. A listener it does not serve
+        // keeps the pre-router shape: one rule, this inbound → this channel's own node.
+        let routed = profile.serves(port);
+        if routed {
+            routed_targets.extend(shuffle_targets(split_rules));
+        }
         let in_tag = format!("aux-socks-in-{}", idx + 1);
         let out_tag = format!("aux-proxy-{}", idx + 1);
+        // Named here because the sidecar's `resolve` rule below must cover it too, exactly like the
+        // public listener: a shuffle hop may name this bridge channel (`ADR-0164`, `ADR-0247`).
+        let private_tag = format!("aux-shuffle-in-{}", idx + 1);
         inbounds.push(json!({"type":"socks","tag":in_tag,"listen":if conn.share_lan{"0.0.0.0"}else{"127.0.0.1"},"listen_port":port}));
         let mut out = outbound(spec)?;
         out["tag"] = json!(out_tag);
@@ -481,8 +596,12 @@ fn compile_aux(
         if sidecar_nodes.contains(&conn.server_id) {
             let resolver_tag = format!("aux-remote-{}", idx + 1);
             dns_servers.push(remote_doh(&resolver_tag, &out_tag));
+            let mut inbounds = vec![in_tag.clone()];
+            if shuffle_in_ports.contains_key(&port) {
+                inbounds.push(private_tag.clone());
+            }
             resolve_rules.push(json!({
-                "inbound":[in_tag.clone()],
+                "inbound":inbounds,
                 "action":"resolve",
                 "server":resolver_tag,
                 "strategy":DNS_STRATEGY
@@ -511,6 +630,28 @@ fn compile_aux(
             rules.push(mega_in_rule(&tag, &out_tag));
             listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mega_in));
         }
+        // The private entry a shuffle rule dials when this channel is the target. It has exactly
+        // one rule — this channel's upstream, hop included — so the flow is not shuffled twice, and
+        // a listener that lists its own port cannot recurse. It stands **before** the table so no
+        // table rule can ever see a flow the router itself sent here; it is still correct if the
+        // ordering changes, because the table is scoped rather than global. It exists even when the
+        // router does not serve this port: the target list is every active channel (`ADR-0247`).
+        if let Some((inbound, rule)) =
+            shuffle_inbound(&private_tag, shuffle_in_ports.get(&port).copied(), &out_tag)
+        {
+            inbounds.push(inbound);
+            rules.push(rule);
+            listeners.push(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                shuffle_in_ports[&port],
+            ));
+        }
+        if routed {
+            // `ADR-0247`: the shuffle rules apply to this listener only, and a flow no rule matches
+            // keeps this channel's own node. The process-wide `final` stays `direct`, so a listener
+            // the router does not serve is untouched by any of this.
+            rules.extend(compile_route_rules_scoped(split_rules, &in_tag, port));
+        }
         rules.push(json!({"inbound":[in_tag],"outbound":out_tag}));
         listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
@@ -522,6 +663,7 @@ fn compile_aux(
         outbounds.push(chain_hop_socks(route.port, route.password.expose()));
     }
     outbounds.push(json!({"type":"direct","tag":"direct"}));
+    outbounds.extend(target_outbounds(&routed_targets, shuffle_in_ports));
     resolve_rules.extend(rules);
     let config = json!({
         "log":{"level":"info","timestamp":true},
@@ -562,6 +704,7 @@ fn compile_aux(
 /// handoff an AUX sidecar already gets for `chain-in`. Until that is wired (iteration 91), such a
 /// child would dial its node **directly**, outside the chain. Refusing is the only answer that cannot
 /// leak traffic.
+#[allow(clippy::too_many_arguments)]
 fn compile_mega(
     desired: &DesiredRuntime,
     specs: &HashMap<ServerId, ServerSpec>,
@@ -569,6 +712,9 @@ fn compile_mega(
     chain: Option<&ChainRoute>,
     sidecar_nodes: &[ServerId],
     mega_in_ports: &HashMap<u16, u16>,
+    shuffle_in_ports: &HashMap<u16, u16>,
+    profile: &Profile,
+    split_rules: &[SplitRule],
 ) -> Result<Vec<SlotPlan>, String> {
     let Some(route) = chain else {
         // No session, no third level (`R2`). `normalize` has removed the members already; returning
@@ -607,6 +753,51 @@ fn compile_mega(
         let child_controller = controller_port
             .saturating_add(MEGA_CONTROLLER_OFFSET)
             .saturating_add(u16::try_from(index).unwrap_or(0));
+        // `ADR-0247`: a third-level listener is routed by the active router only when the router
+        // serves its public port. Otherwise it keeps `ADR-0240`'s one rule.
+        let routed = profile.serves(child_port);
+        let mut inbounds =
+            vec![json!({"type":"socks","tag":"auxm-in","listen":listen,"listen_port":child_port})];
+        let mut listeners = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), child_port)];
+        let mut route_rules = Vec::new();
+        // `ADR-0247`: the private entry a shuffle rule dials. The child is an active channel even
+        // when the router does not shuffle its public port, so a rule naming it must land here
+        // instead of on `auxm-in` (which would re-run the table). It stands before the table for the
+        // same reason as an AUX's entry.
+        if let Some((inbound, rule)) = shuffle_inbound(
+            &format!("auxm-shuffle-{child_port}"),
+            shuffle_in_ports.get(&child_port).copied(),
+            "proxy",
+        ) {
+            inbounds.push(inbound);
+            route_rules.push(rule);
+            listeners.push(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                shuffle_in_ports[&child_port],
+            ));
+        }
+        if routed {
+            route_rules.extend(compile_route_rules_scoped(
+                split_rules,
+                "auxm-in",
+                child_port,
+            ));
+        }
+        route_rules.push(json!({"inbound":["auxm-in"],"outbound":"proxy"}));
+        // The target outbounds are only ever referenced by rules, so declaring them for an unrouted
+        // listener would be a port with no sender.
+        let targets = if routed {
+            shuffle_targets(split_rules)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let mut outbounds = vec![
+            proxy,
+            chain_hop_socks(mega_in, route.password.expose()),
+            json!({"type":"direct","tag":"direct"}),
+            json!({"type":"block","tag":"block"}),
+        ];
+        outbounds.extend(target_outbounds(&targets, shuffle_in_ports));
         let config = json!({
             "log":{"level":"info","timestamp":true},
             // The child's own destination names are resolved the way an AUX resolves them (`local`):
@@ -614,16 +805,11 @@ fn compile_mega(
             // measured path the measured path.
             "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local","cache_capacity":DNS_CACHE_CAPACITY},
             "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{child_controller}")}},
-            "inbounds":[{"type":"socks","tag":"auxm-in","listen":listen,"listen_port":child_port}],
-            "outbounds":[
-                proxy,
-                chain_hop_socks(mega_in, route.password.expose()),
-                {"type":"direct","tag":"direct"},
-                {"type":"block","tag":"block"}
-            ],
+            "inbounds":inbounds,
+            "outbounds":outbounds,
             "route":{
                 "auto_detect_interface":true,
-                "rules":[{"inbound":["auxm-in"],"outbound":"proxy"}],
+                "rules":route_rules,
                 "final":"direct",
                 "default_domain_resolver":domain_resolver("local")
             }
@@ -633,7 +819,7 @@ fn compile_mega(
             desired.generation,
             false,
             config,
-            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), child_port)],
+            listeners,
         ));
     }
     Ok(slots)
@@ -653,9 +839,10 @@ struct TunExclusions<'a> {
     endpoints: &'a [Endpoint],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tun_config(
-    profile: &Profile,
     split_rules: &[SplitRule],
+    shuffle_in_ports: &HashMap<u16, u16>,
     controller_port: u16,
     linux_auto_redirect: bool,
     // The loopback listener the capture's one outbound dials: the Primary's `tun-bridge-in`, or an
@@ -664,6 +851,7 @@ fn tun_config(
     upstream_port: u16,
     runtime_process_paths: &[String],
     exclusions: &TunExclusions<'_>,
+    routed: bool,
 ) -> Result<Value, String> {
     // Infrastructure rules precede user rules. In particular, sing-box processes must never
     // recursively route their own remote sockets back into the TUN.
@@ -680,7 +868,18 @@ fn tun_config(
     }
     rules.push(json!({"inbound":["tun-in"],"action":"sniff","timeout":"1s"}));
     rules.push(json!({"inbound":["tun-in"],"protocol":"dns","action":"hijack-dns"}));
-    rules.extend(compile_route_rules(split_rules));
+    if routed {
+        rules.extend(compile_route_rules_scoped(
+            split_rules,
+            "tun-in",
+            upstream_port,
+        ));
+    }
+    let target_ports = if routed {
+        shuffle_targets(split_rules)
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let mut tun_inbound = json!({
         "type":"tun","tag":"tun-in","address":["172.19.0.1/30"],"mtu":9000,
         "auto_route":true,"strict_route":true,
@@ -695,20 +894,24 @@ fn tun_config(
         tun_inbound["exclude_interface"] = json!(exclusions.interfaces);
     }
     apply_tun_platform_fields(&mut tun_inbound, std::env::consts::OS, linux_auto_redirect);
+    let dns = plain_dns();
+    let mut outbounds = vec![
+        json!({"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":upstream_port,"version":"5"}),
+        json!({"type":"direct","tag":"direct"}),
+        json!({"type":"block","tag":"block"}),
+    ];
+    outbounds.extend(target_outbounds(&target_ports, shuffle_in_ports));
     Ok(json!({
         "log":{"level":"info","timestamp":true},
-        "dns":compile_dns(split_rules, profile),
+        "dns":dns,
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":[tun_inbound],
-        "outbounds":[
-            {"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":upstream_port,"version":"5"},
-            {"type":"direct","tag":"direct"},{"type":"block","tag":"block"}
-        ],
+        "outbounds":outbounds,
         "route":{
             "auto_detect_interface":true,
             "find_process":true,
             "rules":rules,
-            "final":profile_final(profile),
+            "final":"proxy",
             "default_domain_resolver":domain_resolver("direct")
         }
     }))
@@ -796,119 +999,126 @@ fn tun_route_exclusions(exclude_endpoints: &[Endpoint]) -> Result<Vec<String>, S
     Ok(exclusions)
 }
 
-fn profile_final(profile: &Profile) -> &'static str {
-    match profile.mode {
-        ProfileMode::Direct => "direct",
-        ProfileMode::Block => "block",
-        ProfileMode::GlobalProxy => "proxy",
-        ProfileMode::RuleBased => match profile.final_outbound {
-            RuleAction::Direct => "direct",
-            RuleAction::Block => "block",
-            RuleAction::Proxy => "proxy",
-        },
-    }
+/// The outbound tag a local SOCKS target port is reached by (`ADR-0247`).
+fn target_tag(port: u16) -> String {
+    format!("to-{port}")
 }
 
-fn validate_split_rule_capabilities(split_rules: &[SplitRule]) -> Result<(), String> {
-    if let Some(rule) = split_rules
+/// The rules the compiler will consider, in priority order (`ADR-0247`).
+///
+/// A rule with no pattern or no destination is dropped — a legacy backup can still produce one.
+/// A rule whose destination is one of the router's own inbound ports is **kept**: it is a real
+/// redirect for every inbound except that port. The per-inbound emitter removes it from the one
+/// listener that would send the flow back into itself, which is the loop guard.
+fn effective_rules<'a>(split_rules: &'a [SplitRule]) -> Vec<&'a SplitRule> {
+    let mut rules = split_rules
         .iter()
-        .find(|rule| rule.enabled && matches!(rule.kind, RuleKind::Geosite | RuleKind::GeoIp))
-    {
-        return Err(format!(
-            "split rule {:?} uses legacy GeoIP/Geosite matching removed from sing-box 1.12; pinned sing-box 1.13 requires rule-set migration before this rule can be applied",
-            rule.kind
-        ));
-    }
-    Ok(())
+        .filter(|rule| rule.enabled && rule.target_port != 0)
+        .filter(|rule| !rule.value.trim().is_empty())
+        .collect::<Vec<_>>();
+    rules.sort_by_key(|rule| (rule.sort_order, rule.id));
+    rules
 }
 
-fn compile_route_rules(split_rules: &[SplitRule]) -> Vec<Value> {
-    let mut rules = split_rules.iter().filter(|r| r.enabled).collect::<Vec<_>>();
-    rules.sort_by_key(|r| (r.sort_order, r.id));
-    rules.into_iter().filter_map(route_rule).collect()
+/// Every local port an emitted rule names.
+///
+/// A `BTreeSet` so the outbounds are declared in a stable order and a plan is byte-comparable across
+/// runs, which the golden tests rely on.
+fn shuffle_targets(split_rules: &[SplitRule]) -> std::collections::BTreeSet<u16> {
+    effective_rules(split_rules)
+        .into_iter()
+        .map(|rule| rule.target_port)
+        .collect()
 }
 
-fn route_rule(rule: &SplitRule) -> Option<Value> {
+/// One `socks` outbound per target port, named by [`target_tag`].
+///
+/// The dial does **not** go to the target's public listener: it goes to the private entry the owning
+/// channel binds (`ADR-0247`), which routes to that channel without applying the shuffle table. A
+/// port with no private entry (a rule naming something the plan does not own) keeps the public dial
+/// and simply fails there, which is the same "missing" the window reports.
+fn target_outbounds(
+    ports: &std::collections::BTreeSet<u16>,
+    shuffle_in: &HashMap<u16, u16>,
+) -> Vec<Value> {
+    ports
+        .iter()
+        .map(|port| {
+            json!({
+                "type":"socks","tag":target_tag(*port),"server":"127.0.0.1",
+                "server_port":shuffle_in.get(port).copied().unwrap_or(*port),"version":"5"
+            })
+        })
+        .collect()
+}
+
+/// The private loopback outbound and rule that make one channel a shuffle **destination**
+/// (`ADR-0247`).
+///
+/// `tag` is unique inside the config, `port` is the private entry and `outbound` is the channel's own
+/// upstream. The rule is scoped to this inbound alone, so it cannot be reached by traffic that
+/// arrived on the public listener; the table is not copied here at all. Returns `None` when the
+/// coordinator did not allocate an entry (routing off, or a plan compiled without a map).
+fn shuffle_inbound(tag: &str, port: Option<u16>, outbound: &str) -> Option<(Value, Value)> {
+    let port = port?;
+    Some((
+        json!({"type":"socks","tag":tag,"listen":"127.0.0.1","listen_port":port}),
+        json!({"inbound":[tag],"outbound":outbound}),
+    ))
+}
+
+/// One inbound's copy of the shuffle table (`ADR-0247`).
+///
+/// Each rule matches only traffic that entered through `inbound`, because an AUX or third-level
+/// process can hold several listeners and the router serves a subset of the ports. A rule whose
+/// target is `own_port` is omitted here: on that listener the rule would mean "send it back to the
+/// port it arrived on", which is a loop and no change at the same time. Every **other** inbound
+/// still gets it, so `not .ru → 2081` genuinely moves traffic from 2080 to the channel on 2081.
+fn compile_route_rules_scoped(
+    split_rules: &[SplitRule],
+    inbound: &str,
+    own_port: u16,
+) -> Vec<Value> {
+    effective_rules(split_rules)
+        .into_iter()
+        .filter(|rule| rule.target_port != own_port)
+        .filter_map(|rule| scoped_route_rule(rule, inbound))
+        .collect()
+}
+
+/// One shuffle rule, scoped to the listener it was written for (`ADR-0247`).
+///
+/// `domain_suffix` is deliberately the only matcher: `yandex.ru` matches the domain and its
+/// subdomains, `.yandex.ru` matches only subdomains, and `.ru` matches every name under the TLD.
+///
+/// A negated rule has to be a `logical` **and** of the scope and the inverted domain, not a flat rule
+/// with `invert: true`. sing-box's `invert` negates the **whole** rule, so
+/// `{inbound:["a"], domain_suffix:[".ru"], invert:true}` reads "not (arrived at `a` **and** is under
+/// `.ru`)" — it matches every other inbound as well. That leak is what turned `not .ru → 2081` into a
+/// process-wide rule and looped the AUX. The logical form keeps the two conditions independent: the
+/// scope is a positive sub-rule, the domain is the inverted one, and the engine still evaluates the
+/// table in first-match order.
+fn scoped_route_rule(rule: &SplitRule, inbound: &str) -> Option<Value> {
     let value = rule.value.trim();
-    if value.is_empty() {
+    if value.is_empty() || rule.target_port == 0 {
         return None;
     }
-    let mut map = serde_json::Map::new();
-    match rule.action {
-        RuleAction::Block => {
-            map.insert("action".into(), json!("reject"));
-        }
-        RuleAction::Direct => {
-            map.insert("outbound".into(), json!("direct"));
-        }
-        RuleAction::Proxy => {
-            map.insert("outbound".into(), json!("proxy"));
-        }
+    let outbound = target_tag(rule.target_port);
+    if rule.negate {
+        return Some(json!({
+            "type":"logical","mode":"and",
+            "rules":[
+                {"inbound":[inbound]},
+                {"domain_suffix":[value],"invert":true}
+            ],
+            "outbound":outbound
+        }));
     }
-    let (key, val) = match rule.kind {
-        RuleKind::Domain => ("domain", json!([value])),
-        RuleKind::Suffix => ("domain_suffix", json!([value])),
-        RuleKind::Keyword => ("domain_keyword", json!([value])),
-        RuleKind::Regex => ("domain_regex", json!([value])),
-        RuleKind::IpCidr => ("ip_cidr", json!([value])),
-        RuleKind::ProcessName => ("process_name", json!([value])),
-        RuleKind::PackageName => ("package_name", json!([value])),
-        RuleKind::Geosite | RuleKind::GeoIp => return None,
-    };
-    map.insert(key.into(), val);
-    Some(Value::Object(map))
-}
-
-fn compile_dns(split_rules: &[SplitRule], profile: &Profile) -> Value {
-    let mut rules = vec![json!({
-        "domain_suffix":[".local",".lan",".home",".home.arpa"],
-        "domain_regex":[r"^[^.]+\.?$"],
-        "action":"route",
-        "server":"local"
-    })];
-    let mut ordered = split_rules.iter().filter(|r| r.enabled).collect::<Vec<_>>();
-    ordered.sort_by_key(|r| (r.sort_order, r.id));
-    for rule in ordered {
-        if rule.action == RuleAction::Block {
-            continue;
-        }
-        let value = rule.value.trim();
-        if value.is_empty() {
-            continue;
-        }
-        let key = match rule.kind {
-            RuleKind::Domain => "domain",
-            RuleKind::Suffix => "domain_suffix",
-            RuleKind::Keyword => "domain_keyword",
-            RuleKind::Regex => "domain_regex",
-            _ => continue,
-        };
-        let server = if rule.action == RuleAction::Direct {
-            "direct"
-        } else {
-            "remote"
-        };
-        let mut map = serde_json::Map::new();
-        map.insert(key.into(), json!([value]));
-        map.insert("action".into(), json!("route"));
-        map.insert("server".into(), json!(server));
-        rules.push(Value::Object(map));
-    }
-    let final_server = if profile_final(profile) == "direct" {
-        "direct"
-    } else {
-        "remote"
-    };
-    json!({
-        "servers":[
-            {"type":"local","tag":"local"},
-            {"type":"local","tag":"direct"},
-            remote_doh(REMOTE_DNS_TAG, "proxy")
-        ],
-        "rules":rules,
-        "final":final_server,
-        "cache_capacity":DNS_CACHE_CAPACITY
-    })
+    Some(json!({
+        "inbound":[inbound],
+        "domain_suffix":[value],
+        "outbound":outbound
+    }))
 }
 
 /// An encrypted resolver whose transport is handed to an outbound by tag.
@@ -1488,13 +1698,104 @@ fn sing_box_server_name(raw: &str) -> String {
     value.to_owned()
 }
 
+/// Repairs every route rule that would dial a listener this same config owns (`ADR-0247`).
+///
+/// The emitters already scope each copy of the shuffle table and omit the listener a rule's target
+/// names. This is the **last** guard, applied at the single point every slot's JSON passes through:
+/// whatever wrote the rule — a future emitter, a restored plan, a tag whose port changed after the
+/// rule was composed — a configuration can never ask a listener to dial its own address, which is
+/// the recursion the maintainer saw as hundreds of `aux-socks-in-2 → to-2081` lines and no traffic.
+///
+/// The comparison uses the **port the rule actually dials**, read from its outbound, not the number
+/// in the `to-<port>` tag: since `ADR-0247`'s private entry, `to-2081` may legitimately dial
+/// `127.0.0.1:20081`, and a rule on the public `2081` that does so is a harmless one-hop redirect,
+/// while the same rule landing on the private entry on `20081` is the real loop the seal drops.
+///
+/// For a rule that names its inbounds, the looping tags are removed; if none is left, the rule is
+/// dropped. An **unscoped** rule that dials a port this process listens on is dropped whole rather
+/// than narrowed: widening it to the remaining listeners would silently capture a listener the
+/// rule was never meant for (`chain-in` above all, `CD-06`). Removing a rule is the "no change" the
+/// shuffle model promises — the flow keeps the channel that listener would otherwise carry.
+fn seal_self_loops(config: &mut Value) {
+    let ports: HashMap<String, u64> = config["inbounds"]
+        .as_array()
+        .map(|inbounds| {
+            inbounds
+                .iter()
+                .filter_map(|inbound| {
+                    Some((
+                        inbound["tag"].as_str()?.to_owned(),
+                        inbound["listen_port"].as_u64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dialled: HashMap<String, u64> = config["outbounds"]
+        .as_array()
+        .map(|outbounds| {
+            outbounds
+                .iter()
+                .filter_map(|outbound| {
+                    Some((
+                        outbound["tag"].as_str()?.to_owned(),
+                        outbound["server_port"].as_u64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(rules) = config["route"]["rules"].as_array_mut() else {
+        return;
+    };
+    let mut kept = Vec::with_capacity(rules.len());
+    for rule in rules.drain(..) {
+        let Some(port) = rule["outbound"].as_str().and_then(|tag| {
+            dialled
+                .get(tag)
+                .copied()
+                .or_else(|| tag.strip_prefix("to-")?.parse::<u64>().ok())
+        }) else {
+            kept.push(rule);
+            continue;
+        };
+        let loops = |tag: &str| ports.get(tag) == Some(&port);
+        // A negated rule carries its scope inside the `logical` sub-rules; reading only the flat
+        // `inbound` key would treat it as unscoped and drop a legitimate redirect.
+        let scoped: Vec<String> = rule["inbound"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(
+                rule["rules"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|sub| sub["inbound"].as_array())
+                    .flatten(),
+            )
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if scoped.is_empty() {
+            if !ports.values().any(|listen| *listen == port) {
+                kept.push(rule);
+            }
+        } else if !scoped.iter().any(|tag| loops(tag)) {
+            kept.push(rule);
+        }
+    }
+    *rules = kept;
+}
+
 fn slot(
     slot: RuntimeSlot,
     generation: u64,
     privileged: bool,
-    config: Value,
+    mut config: Value,
     expected_listeners: Vec<SocketAddr>,
 ) -> SlotPlan {
+    seal_self_loops(&mut config);
     let bytes = serde_json::to_vec(&config).unwrap_or_default();
     let hash = hex::encode(Sha256::digest(&bytes));
     SlotPlan {
@@ -1535,14 +1836,17 @@ mod tests {
         }
     }
 
+    fn routed_ports() -> Vec<u16> {
+        (2080..=2087).chain(3081..=3084).collect()
+    }
+
     fn global_profile() -> Profile {
         Profile {
             id: ProfileId::new(),
             name: "p".into(),
-            mode: ProfileMode::GlobalProxy,
             selected_group_id: None,
             selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
+            ports: routed_ports(),
             active: true,
         }
     }
@@ -1674,6 +1978,7 @@ mod tests {
             chain: None,
             sidecar_nodes,
             mega_in_ports: HashMap::new(),
+            shuffle_in_ports: HashMap::new(),
         })
         .expect("a plan")
     }
@@ -1717,11 +2022,13 @@ mod tests {
             &spec,
             "127.0.0.1:2080".parse().expect("primary listen"),
             9090,
-            &global_profile(),
             &[],
+            None,
+            &HashMap::new(),
             None,
             None,
             false,
+            true,
         )
         .expect("compile primary config");
         assert_eq!(
@@ -1766,6 +2073,68 @@ mod tests {
             .expect("the remote resolver");
         assert_eq!(remote["detour"], "proxy");
         assert_eq!(remote["server"], "1.1.1.1");
+    }
+
+    /// The same bridge with the router **off** still names a resolver the `dns` block declares.
+    ///
+    /// `ADR-0247` removes the router's rules from an unserved channel, but not `ADR-0164`'s
+    /// `resolve` action: a sidecar bridge cannot resolve a name itself, so the action stays. A
+    /// `dns` block that forgot the server its own rule names would be a config sing-box rejects at
+    /// load, which is exactly the class of failure this iteration must not add.
+    #[test]
+    fn an_unserved_sidecar_primary_keeps_the_resolver_its_resolve_rule_names() {
+        let primary_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, bridge_spec(40_101));
+        let mut profile = global_profile();
+        profile.ports.clear();
+        let plan = compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: false,
+                tun_aux_port: None,
+                connections: vec![runtime_connection(primary_id, 2080, true)],
+                chain: None,
+            },
+            specs,
+            profile,
+            split_rules: Vec::new(),
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: None,
+            sidecar_nodes: vec![primary_id],
+            mega_in_ports: HashMap::new(),
+            shuffle_in_ports: HashMap::new(),
+        })
+        .expect("a plan");
+        let primary = plan.primary.expect("a Primary").config;
+        let resolve = primary["route"]["rules"]
+            .as_array()
+            .expect("route rules")
+            .iter()
+            .find(|rule| rule["action"] == json!("resolve"))
+            .expect("the sidecar's resolve action");
+        let tag = resolve["server"].as_str().expect("a resolver tag");
+        assert!(
+            primary["dns"]["servers"]
+                .as_array()
+                .expect("dns servers")
+                .iter()
+                .any(|server| server["tag"] == json!(tag)),
+            "the resolve rule names {tag:?}, which the dns block must declare: {primary}"
+        );
+        // Off means no router rule, not "a different tunnel".
+        assert_eq!(primary["route"]["final"], "proxy");
+        assert_eq!(
+            primary["dns"]["final"], "remote",
+            "hijacked and sidecar-resolved names still leave through the tunnel"
+        );
     }
 
     /// No emitted resolver document may disable its cache, and every one states the capacity.
@@ -1872,9 +2241,65 @@ mod tests {
         assert_eq!(rules[0]["outbound"], "aux-proxy-1");
     }
 
+    /// A sidecar bridge's private shuffle entry resolves the destination name too (`ADR-0164`).
+    ///
+    /// The entry's only rule is the same bridge dial as the public listener. Without its own
+    /// `resolve` rule a shuffle hop would hand the sidecar an unresolved name, which the sidecar
+    /// resolves on the system resolver — the leak `ADR-0164` exists to prevent.
+    #[test]
+    fn a_sidecar_private_entry_resolves_its_destination_too() {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, vless_spec("primary.example"));
+        specs.insert(aux_id, bridge_spec(40_102));
+        let mut profile = global_profile();
+        profile.ports = vec![2081];
+        let plan = compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: profile.id,
+                socks_enabled: true,
+                tun_enabled: false,
+                tun_aux_port: None,
+                connections: vec![
+                    runtime_connection(primary_id, 2080, true),
+                    runtime_connection(aux_id, 2081, false),
+                ],
+                chain: None,
+            },
+            specs,
+            profile,
+            split_rules: vec![domain_rule("blocked.example", 2080)],
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: None,
+            sidecar_nodes: vec![aux_id],
+            mega_in_ports: HashMap::new(),
+            shuffle_in_ports: HashMap::from([(2080, 20_080), (2081, 20_081)]),
+        })
+        .expect("a plan");
+        let aux = plan.aux.expect("an AUX").config;
+        let resolve = aux["route"]["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| rule["action"] == "resolve")
+            .expect("the AUX resolves its own names");
+        assert_eq!(
+            resolve["inbound"],
+            json!(["aux-socks-in-1", "aux-shuffle-in-1"]),
+            "both the public listener and the private entry need the resolve: {aux}"
+        );
+    }
+
     #[test]
     fn primary_dns_routes_remote_queries_through_proxy() {
-        let dns = compile_dns(&[], &global_profile());
+        let dns = plain_dns();
         let servers = dns["servers"].as_array().expect("dns servers");
         let remote = servers
             .iter()
@@ -1883,8 +2308,11 @@ mod tests {
         assert_eq!(remote["type"], "https");
         assert_eq!(remote["detour"], "proxy");
         assert_eq!(remote["tls"]["server_name"], "cloudflare-dns.com");
-        assert_eq!(dns["rules"][0]["server"], "local");
-        assert_eq!(dns["final"], "remote");
+        assert_eq!(dns["final"], "remote", "no lookup leaves the tunnel");
+        assert!(
+            dns.get("rules").is_none(),
+            "the shuffle model needs no DNS-side rule"
+        );
     }
 
     #[test]
@@ -2200,28 +2628,46 @@ mod tests {
     }
 
     #[test]
-    fn block_rule_is_reject_and_order_is_preserved() {
-        let profile = Profile {
-            id: ProfileId::new(),
-            name: "p".into(),
-            mode: ProfileMode::RuleBased,
-            selected_group_id: None,
-            selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
-            active: true,
-        };
-        let rules = vec![SplitRule {
-            id: RuleId::new(),
-            profile_id: profile.id,
-            action: RuleAction::Block,
-            kind: RuleKind::Domain,
-            value: "bad.example".into(),
-            enabled: true,
-            sort_order: 0,
-        }];
-        let compiled = compile_route_rules(&rules);
-        assert_eq!(compiled[0]["action"], "reject");
-        let _ = GroupId::new();
+    fn shuffle_rules_keep_order_and_can_negate() {
+        let profile = global_profile();
+        let rules = vec![
+            SplitRule {
+                id: RuleId::new(),
+                profile_id: profile.id,
+                value: "yandex.ru".into(),
+                negate: false,
+                enabled: true,
+                sort_order: 20,
+                target_port: 4081,
+            },
+            SplitRule {
+                id: RuleId::new(),
+                profile_id: profile.id,
+                value: "google.com".into(),
+                negate: true,
+                enabled: true,
+                sort_order: 10,
+                target_port: 4082,
+            },
+        ];
+        let compiled = compile_route_rules_scoped(&rules, "socks-in", 0);
+        assert_eq!(compiled[0]["type"], "logical", "sort order is priority");
+        assert_eq!(compiled[0]["mode"], "and");
+        assert_eq!(compiled[0]["rules"][0]["inbound"], json!(["socks-in"]));
+        assert_eq!(compiled[0]["rules"][1]["domain_suffix"][0], "google.com");
+        assert_eq!(
+            compiled[0]["rules"][1]["invert"], true,
+            "the negation belongs to the domain sub-rule, not the whole rule"
+        );
+        assert!(
+            compiled[0].get("invert").is_none(),
+            "a flat invert would leak the rule to every other inbound"
+        );
+        assert_eq!(compiled[0]["outbound"], "to-4082");
+        assert_eq!(compiled[1]["inbound"], json!(["socks-in"]));
+        assert_eq!(compiled[1]["domain_suffix"][0], "yandex.ru");
+        assert!(compiled[1].get("invert").is_none());
+        assert_eq!(compiled[1]["outbound"], "to-4081");
     }
 
     #[test]
@@ -2244,32 +2690,25 @@ mod tests {
 
     #[test]
     fn tun_infrastructure_precedes_user_rules_and_excludes_runtime_process() {
-        let profile = Profile {
-            id: ProfileId::new(),
-            name: "p".into(),
-            mode: ProfileMode::GlobalProxy,
-            selected_group_id: None,
-            selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
-            active: true,
-        };
+        let profile = global_profile();
         let rules = vec![SplitRule {
             id: RuleId::new(),
             profile_id: profile.id,
-            action: RuleAction::Proxy,
-            kind: RuleKind::Domain,
             value: "example.com".into(),
+            negate: false,
             enabled: true,
             sort_order: 0,
+            target_port: 4081,
         }];
         let cfg = tun_config(
-            &profile,
             &rules,
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &["/opt/nekotui/bin/sing-box".into()],
             &NOTHING_EXCLUDED,
+            true,
         )
         .expect("tun config");
         let route = cfg["route"]["rules"].as_array().expect("rules");
@@ -2278,7 +2717,8 @@ mod tests {
         assert_eq!(route[1]["process_path"][0], "/opt/nekotui/bin/sing-box");
         assert_eq!(route[2]["action"], "sniff");
         assert_eq!(route[3]["action"], "hijack-dns");
-        assert_eq!(route[4]["domain"][0], "example.com");
+        assert_eq!(route[4]["domain_suffix"][0], "example.com");
+        assert_eq!(route[4]["outbound"], "to-4081");
         assert_eq!(cfg["route"]["default_domain_resolver"]["server"], "direct");
         assert_eq!(cfg["dns"]["servers"][2]["detour"], "proxy");
         assert!(
@@ -2304,18 +2744,9 @@ mod tests {
     /// correct destination for any sidecar packet that *does* enter, and this test pins its shape.
     #[test]
     fn the_warp_sidecar_is_excluded_from_the_tun_route_by_process_path() {
-        let profile = Profile {
-            id: ProfileId::new(),
-            name: "p".into(),
-            mode: ProfileMode::GlobalProxy,
-            selected_group_id: None,
-            selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
-            active: true,
-        };
         let with_three = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
@@ -2325,6 +2756,7 @@ mod tests {
                 "/opt/nekotui/bin/nekotui-helper".into(),
             ],
             &NOTHING_EXCLUDED,
+            true,
         )
         .expect("tun config");
         let rule = &with_three["route"]["rules"][1];
@@ -2348,8 +2780,8 @@ mod tests {
         // The other half: an installation whose process list holds only the two engines must not
         // gain a placeholder or an empty string in a rule sing-box would reject.
         let without_third = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
@@ -2358,6 +2790,7 @@ mod tests {
                 "/opt/nekotui/bin/xray".into(),
             ],
             &NOTHING_EXCLUDED,
+            true,
         )
         .expect("tun config");
         let before: Vec<String> = without_third["route"]["rules"][1]["process_path"]
@@ -2388,15 +2821,6 @@ mod tests {
     /// existed; asserting the absence of an error would pass even if the fixed set had been dropped.
     #[test]
     fn the_tun_keeps_the_plans_tunnel_endpoints_out_of_its_route() {
-        let profile = Profile {
-            id: ProfileId::new(),
-            name: "p".into(),
-            mode: ProfileMode::GlobalProxy,
-            selected_group_id: None,
-            selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
-            active: true,
-        };
         let routes = |cfg: &Value| -> Vec<String> {
             cfg["inbounds"][0]["route_exclude_address"]
                 .as_array()
@@ -2407,13 +2831,14 @@ mod tests {
         };
 
         let no_tunnel = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &NOTHING_EXCLUDED,
+            true,
         )
         .expect("tun config");
         let fixed = routes(&no_tunnel);
@@ -2438,8 +2863,8 @@ mod tests {
             },
         ];
         let with_tunnel = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
@@ -2448,6 +2873,7 @@ mod tests {
                 interfaces: &[],
                 endpoints: &endpoints,
             },
+            true,
         )
         .expect("tun config");
         let with_routes = routes(&with_tunnel);
@@ -2470,8 +2896,8 @@ mod tests {
             port: 2408,
         }];
         let err = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
@@ -2480,6 +2906,7 @@ mod tests {
                 interfaces: &[],
                 endpoints: &named,
             },
+            true,
         )
         .expect_err("a host-name endpoint is refused");
         assert!(err.contains("engage.cloudflareclient.com"), "{err}");
@@ -2494,19 +2921,10 @@ mod tests {
     /// written empty would turn a normal value into a configuration that will not start.
     #[test]
     fn the_tun_excludes_exactly_the_interfaces_the_caller_resolved() {
-        let profile = Profile {
-            id: ProfileId::new(),
-            name: "p".into(),
-            mode: ProfileMode::GlobalProxy,
-            selected_group_id: None,
-            selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
-            active: true,
-        };
         let excluded = vec!["docker0".to_owned(), "br-1a2b3c4d5e6f".to_owned()];
         let with = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
@@ -2515,6 +2933,7 @@ mod tests {
                 interfaces: &excluded,
                 endpoints: &[],
             },
+            true,
         )
         .expect("tun config");
         assert_eq!(with["inbounds"][0]["exclude_interface"][0], "docker0");
@@ -2524,13 +2943,14 @@ mod tests {
         );
 
         let without = tun_config(
-            &profile,
             &[],
+            &HashMap::new(),
             9098,
             true,
             neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &NOTHING_EXCLUDED,
+            true,
         )
         .expect("tun config");
         assert!(
@@ -2628,29 +3048,482 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_geo_rules_fail_closed_for_pinned_sing_box() {
-        let profile = Profile {
-            id: ProfileId::new(),
-            name: "p".into(),
-            mode: ProfileMode::RuleBased,
-            selected_group_id: None,
-            selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
-            active: true,
+    // ── The router serves a port (`ADR-0247`) ─────────────────────────────────────────────────
+
+    fn plan_with_router(profile: Profile, split_rules: Vec<SplitRule>) -> RuntimePlan {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, vless_spec("primary.example"));
+        specs.insert(aux_id, vless_spec("aux.example"));
+        // The coordinator's gate, mirrored: private entries exist exactly when the router emits
+        // rules. A fixed pair is enough here and keeps the port numbers out of every assertion.
+        let emits_rules = !profile.ports.is_empty()
+            && split_rules
+                .iter()
+                .any(|rule| rule.enabled && rule.target_port != 0 && !rule.value.trim().is_empty());
+        let shuffle_in_ports = if emits_rules {
+            HashMap::from([(2080, 20_080), (2081, 20_081)])
+        } else {
+            HashMap::new()
         };
-        let rule = SplitRule {
+        compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: profile.id,
+                socks_enabled: true,
+                tun_enabled: false,
+                tun_aux_port: None,
+                connections: vec![
+                    runtime_connection(primary_id, 2080, true),
+                    runtime_connection(aux_id, 2081, false),
+                ],
+                chain: None,
+            },
+            specs,
+            profile,
+            split_rules,
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: None,
+            sidecar_nodes: Vec::new(),
+            mega_in_ports: HashMap::new(),
+            shuffle_in_ports,
+        })
+        .expect("a plan")
+    }
+
+    fn domain_rule(value: &str, target: u16) -> SplitRule {
+        SplitRule {
             id: RuleId::new(),
-            profile_id: profile.id,
-            action: RuleAction::Proxy,
-            kind: RuleKind::GeoIp,
-            value: "private".into(),
+            profile_id: ProfileId::new(),
+            value: value.to_owned(),
+            negate: false,
             enabled: true,
-            sort_order: 0,
-        };
-        let error =
-            validate_split_rule_capabilities(&[rule]).expect_err("legacy GeoIP must fail closed");
-        assert!(error.contains("rule-set migration"));
+            sort_order: 10,
+            target_port: target,
+        }
+    }
+
+    /// A router with no ports serves none — the new base state. Every listener keeps the pre-router
+    /// shape, and no rule of the router reaches the engine.
+    #[test]
+    fn a_router_with_no_ports_routes_nothing() {
+        let mut profile = global_profile();
+        profile.ports = Vec::new();
+        let plan = plan_with_router(profile, vec![domain_rule("blocked.example", 2081)]);
+        let primary = plan.primary.expect("primary").config;
+        let rules = primary["route"]["rules"].as_array().expect("rules");
+        assert!(
+            rules.iter().all(|rule| !has_domain_rule(rule)),
+            "an off router emits no split rule: {rules:?}"
+        );
+        assert_eq!(primary["route"]["final"], "proxy");
+        assert_eq!(
+            primary["dns"]["final"], "remote",
+            "off removes the router's rules, not the channel's tunneled resolver"
+        );
+        let aux = plan.aux.expect("aux").config;
+        let rules = aux["route"]["rules"].as_array().expect("rules");
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0]["inbound"], json!(["aux-socks-in-1"]));
+    }
+
+    /// A rule of a router that serves only `2081` must not reach the Primary's listener. The served
+    /// listener ends with its own node, because there is no default target any more.
+    #[test]
+    fn a_routers_rules_are_scoped_to_the_ports_it_serves() {
+        let mut profile = global_profile();
+        profile.ports = vec![2081];
+        let plan = plan_with_router(profile, vec![domain_rule("yandex.ru", 2082)]);
+        let primary = plan.primary.expect("primary").config;
+        assert!(
+            primary["route"]["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .all(|rule| !has_domain_rule(rule)),
+            "2080 is not served"
+        );
+        let aux = plan.aux.expect("aux").config;
+        let rules = aux["route"]["rules"].as_array().expect("rules");
+        let routed = rules
+            .iter()
+            .find(|rule| has_domain_rule(rule))
+            .expect("the served listener gets the rule");
+        assert_eq!(routed["inbound"], json!(["aux-socks-in-1"]));
+        assert_eq!(routed["outbound"], "to-2082");
+        let own = rules
+            .iter()
+            .find(|rule| rule["inbound"] == json!(["aux-socks-in-1"]) && !has_domain_rule(rule))
+            .expect("the listener's own rule");
+        assert_eq!(
+            own["outbound"], "aux-proxy-1",
+            "no match keeps the channel that was dialled"
+        );
+    }
+
+    /// A rule can name another **local SOCKS channel**, which is the maintainer's "send this domain
+    /// to :2081". The compiler declares the outbound and points the rule at it.
+    #[test]
+    fn a_rule_can_name_another_local_channel() {
+        let mut profile = global_profile();
+        profile.ports = vec![2080];
+        let plan = plan_with_router(profile, vec![domain_rule("yandex.ru", 2081)]);
+        let primary = plan.primary.expect("primary").config;
+        let rule = primary["route"]["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| has_domain_rule(rule))
+            .expect("the rule");
+        assert_eq!(rule["outbound"], "to-2081");
+        let outbound = primary["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .find(|outbound| outbound["tag"] == "to-2081")
+            .expect("the target outbound");
+        assert_eq!(outbound["type"], "socks");
+        assert_eq!(
+            outbound["server_port"], 20_081,
+            "the hop enters the target's private entry, not its public listener"
+        );
+        assert_eq!(outbound["server"], "127.0.0.1");
+    }
+
+    /// A target that is also an inbound is a real redirect from the other inbounds and a no-op on
+    /// its own listener (`ADR-0247`).
+    ///
+    /// This is the maintainer's case: `2080` and `2081` are both inbound, the rule is
+    /// `not .ru → 2081`, and traffic that arrives on `2080` must leave through the channel on
+    /// `2081`. The listener on `2081` never receives the rule, because there it would send the
+    /// flow back into itself; that omission is the loop guard, not a dropped rule.
+    #[test]
+    fn a_rule_targeting_an_inbound_port_moves_the_other_inbounds() {
+        let mut profile = global_profile();
+        profile.ports = vec![2080, 2081];
+        let mut rule = domain_rule(".ru", 2081);
+        rule.negate = true;
+        let plan = plan_with_router(profile, vec![rule]);
+
+        let primary = plan.primary.expect("primary").config;
+        let emitted = primary["route"]["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| has_domain_rule(rule))
+            .expect("2080 gets the rule");
+        assert_eq!(emitted["type"], "logical");
+        assert_eq!(emitted["rules"][0]["inbound"], json!(["socks-in"]));
+        assert_eq!(emitted["rules"][1]["domain_suffix"], json!([".ru"]));
+        assert_eq!(emitted["rules"][1]["invert"], true);
+        assert!(
+            emitted.get("invert").is_none(),
+            "a flat invert would leak the negated rule onto every other listener"
+        );
+        assert_eq!(emitted["outbound"], "to-2081");
+        assert!(
+            primary["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .any(|outbound| outbound["tag"] == "to-2081" && outbound["server_port"] == 20_081),
+            "the redirect dials the target's private entry: {:?}",
+            primary["outbounds"]
+        );
+
+        let aux = plan.aux.expect("aux").config;
+        let rules = aux["route"]["rules"].as_array().expect("rules");
+        assert!(
+            rules.iter().all(|rule| !has_domain_rule(rule)),
+            "2081 must not re-enter itself: {rules:?}"
+        );
+        assert!(
+            rules.iter().any(|rule| {
+                rule["inbound"] == json!(["aux-socks-in-1"]) && rule["outbound"] == "aux-proxy-1"
+            }),
+            "a flow that arrives on 2081 keeps its own channel: {rules:?}"
+        );
+        assert!(
+            aux["inbounds"]
+                .as_array()
+                .expect("inbounds")
+                .iter()
+                .any(|inbound| inbound["tag"] == "aux-shuffle-in-1"
+                    && inbound["listen"] == "127.0.0.1"
+                    && inbound["listen_port"] == 20_081),
+            "the private entry is the shuffle's destination: {:?}",
+            aux["inbounds"]
+        );
+        assert!(
+            self_dials(&primary).is_empty() && self_dials(&aux).is_empty(),
+            "no slot may dial a listener of its own process"
+        );
+    }
+
+    /// Whether a rule carries a domain condition, flat or inside a `logical` rule.
+    ///
+    /// The logical shape is the one a negated rule uses, and a test that only looks at the top level
+    /// would read a leaked rule as "no domain rule" — the exact failure this iteration fixed.
+    fn has_domain_rule(rule: &Value) -> bool {
+        rule.get("domain_suffix").is_some()
+            || rule["rules"]
+                .as_array()
+                .is_some_and(|subs| subs.iter().any(|sub| sub.get("domain_suffix").is_some()))
+    }
+
+    /// Every rule that asks a listener to dial the very port it is listening on (`ADR-0247`).
+    ///
+    /// This is the shape that froze the maintainer's chain run: `aux-socks-in-2` on `2081` sent the
+    /// flow to `to-2081`, which is the same listener, and sing-box opened connections until the
+    /// screen was full of `context canceled`.
+    fn self_dials(config: &Value) -> Vec<Value> {
+        let ports: HashMap<&str, u64> = config["inbounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|inbound| {
+                Some((inbound["tag"].as_str()?, inbound["listen_port"].as_u64()?))
+            })
+            .collect();
+        let dialled: HashMap<&str, u64> = config["outbounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|outbound| {
+                Some((outbound["tag"].as_str()?, outbound["server_port"].as_u64()?))
+            })
+            .collect();
+        config["route"]["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|rule| {
+                let Some(port) = rule["outbound"].as_str().and_then(|tag| {
+                    dialled
+                        .get(tag)
+                        .copied()
+                        .or_else(|| tag.strip_prefix("to-")?.parse::<u64>().ok())
+                }) else {
+                    return false;
+                };
+                rule["inbound"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        rule["rules"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|sub| sub["inbound"].as_array())
+                            .flatten(),
+                    )
+                    .filter_map(Value::as_str)
+                    .any(|tag| ports.get(tag) == Some(&port))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The last guard: even a rule that reaches the slot with the wrong scoping is removed before
+    /// the configuration is hashed, written or started (`ADR-0247`).
+    #[test]
+    fn a_slot_removes_a_rule_that_dials_its_own_listener() {
+        let config = json!({
+            "inbounds":[
+                {"type":"socks","tag":"aux-socks-in-1","listen":"127.0.0.1","listen_port":2081},
+                {"type":"socks","tag":"aux-socks-in-2","listen":"127.0.0.1","listen_port":2083}
+            ],
+            "outbounds":[
+                {"type":"socks","tag":"to-2081","server":"127.0.0.1","server_port":2081},
+                {"type":"direct","tag":"direct"}
+            ],
+            "route":{
+                "rules":[
+                    {"domain_suffix":[".ru"],"inbound":["aux-socks-in-1"],"outbound":"to-2081"},
+                    {"domain_suffix":[".ru"],"inbound":["aux-socks-in-2"],"outbound":"to-2081"},
+                    {"domain_suffix":[".ru"],"outbound":"to-2083"},
+                    {"inbound":["aux-socks-in-2"],"outbound":"aux-proxy-2"}
+                ],
+                "final":"direct"
+            }
+        });
+        let sealed = slot(RuntimeSlot::Aux, 1, false, config, Vec::new()).config;
+        let rules = sealed["route"]["rules"].as_array().expect("rules");
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(rules[0]["inbound"], json!(["aux-socks-in-2"]));
+        assert_eq!(rules[0]["outbound"], "to-2081");
+        assert_eq!(rules[1]["outbound"], "aux-proxy-2");
+        assert!(
+            self_dials(&sealed).is_empty(),
+            "a listener never dials itself: {sealed}"
+        );
+    }
+
+    /// A TUN slot listens on no local port, so an unscoped redirect to a channel port is legitimate
+    /// there and the seal must leave it alone.
+    #[test]
+    fn the_seal_keeps_an_unscoped_rule_when_the_process_does_not_listen_on_the_target() {
+        let config = json!({
+            "inbounds":[{"type":"tun","tag":"tun-in"}],
+            "outbounds":[{"type":"socks","tag":"to-2081","server":"127.0.0.1","server_port":2081}],
+            "route":{"rules":[{"domain_suffix":[".ru"],"outbound":"to-2081"}],"final":"proxy"}
+        });
+        let sealed = slot(RuntimeSlot::Tun, 1, true, config, Vec::new()).config;
+        assert_eq!(sealed["route"]["rules"].as_array().expect("rules").len(), 1);
+    }
+
+    /// The seal follows the port a rule **dials**, not the number in its tag (`ADR-0247`).
+    ///
+    /// `to-2081` now dials the target's private `20081`: on the public listener that is a harmless
+    /// redirect, on the private entry itself it is the recursion the seal must remove.
+    #[test]
+    fn the_seal_follows_the_private_port_a_rule_dials() {
+        let config = json!({
+            "inbounds":[
+                {"type":"socks","tag":"aux-socks-in-1","listen":"0.0.0.0","listen_port":2081},
+                {"type":"socks","tag":"aux-shuffle-in-1","listen":"127.0.0.1","listen_port":20081}
+            ],
+            "outbounds":[
+                {"type":"socks","tag":"to-2081","server":"127.0.0.1","server_port":20081},
+                {"type":"direct","tag":"direct"}
+            ],
+            "route":{
+                "rules":[
+                    {"domain_suffix":[".ru"],"inbound":["aux-socks-in-1"],"outbound":"to-2081"},
+                    {"domain_suffix":[".ru"],"inbound":["aux-shuffle-in-1"],"outbound":"to-2081"},
+                    {"domain_suffix":[".ru"],"outbound":"to-2081"},
+                    {"inbound":["aux-shuffle-in-1"],"outbound":"aux-proxy-1"}
+                ],
+                "final":"direct"
+            }
+        });
+        let sealed = slot(RuntimeSlot::Aux, 1, false, config, Vec::new()).config;
+        let rules = sealed["route"]["rules"].as_array().expect("rules");
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(rules[0]["inbound"], json!(["aux-socks-in-1"]));
+        assert_eq!(rules[1]["outbound"], "aux-proxy-1");
+        assert!(self_dials(&sealed).is_empty());
+    }
+
+    /// A rule whose destination is the only inbound has nowhere to move to, so no rule is emitted —
+    /// and no target outbound is referenced. This is the degenerate self-target.
+    #[test]
+    fn a_rule_targeting_the_only_inbound_emits_no_rule() {
+        let mut profile = global_profile();
+        profile.ports = vec![2080];
+        let plan = plan_with_router(profile, vec![domain_rule("yandex.ru", 2080)]);
+        let primary = plan.primary.expect("primary").config;
+        assert!(
+            primary["route"]["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .all(|rule| !has_domain_rule(rule)),
+            "the listener cannot redirect to itself"
+        );
+        assert_eq!(primary["route"]["final"], "proxy");
+    }
+
+    /// The hop a shuffle rule makes lands on the target's **private** entry (`ADR-0247`).
+    ///
+    /// This is the property the maintainer's loop needed: the flow leaves `2080`, enters the channel
+    /// on `2081` through a listener that has one rule (that channel's own upstream) and stops. The
+    /// public listener on `2081` never sees it, so a rule naming `2081` cannot re-enter itself even
+    /// if an emitter ever writes it there.
+    #[test]
+    fn a_shuffle_hop_lands_on_the_private_entry_and_stops() {
+        let mut profile = global_profile();
+        profile.ports = vec![2080, 2081];
+        let mut rule = domain_rule(".ru", 2081);
+        rule.negate = true;
+        let plan = plan_with_router(profile, vec![rule]);
+
+        let aux = plan.aux.expect("aux").config;
+        let inbounds = aux["inbounds"].as_array().expect("inbounds");
+        let private = inbounds
+            .iter()
+            .find(|inbound| inbound["tag"] == "aux-shuffle-in-1")
+            .expect("the private entry");
+        assert_eq!(private["type"], "socks");
+        assert_eq!(private["listen"], "127.0.0.1");
+        assert_eq!(private["listen_port"], 20_081);
+        let rules = aux["route"]["rules"].as_array().expect("rules");
+        let landing = rules
+            .iter()
+            .find(|rule| rule["inbound"] == json!(["aux-shuffle-in-1"]))
+            .expect("the private entry's rule");
+        assert_eq!(landing["outbound"], "aux-proxy-1");
+        assert!(
+            landing.get("domain_suffix").is_none(),
+            "the private entry never applies the table: {landing}"
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|rule| rule["outbound"] == "aux-proxy-1")
+                .count(),
+            2,
+            "the public listener and the private entry both end at this channel: {rules:?}"
+        );
+    }
+
+    /// The target list is every **active channel**, so a channel the router does not serve still
+    /// needs a private entry — otherwise a rule naming it would dial its public listener, which is
+    /// exactly the re-entry the private entry exists to prevent (`ADR-0247`).
+    #[test]
+    fn a_channel_the_router_does_not_serve_still_gets_a_private_entry() {
+        let mut profile = global_profile();
+        profile.ports = vec![2080];
+        let plan = plan_with_router(profile, vec![domain_rule("yandex.ru", 2081)]);
+        let aux = plan.aux.expect("aux").config;
+        assert!(
+            aux["route"]["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .all(|rule| !has_domain_rule(rule)),
+            "the router does not serve 2081"
+        );
+        assert!(
+            aux["inbounds"]
+                .as_array()
+                .expect("inbounds")
+                .iter()
+                .any(|inbound| inbound["tag"] == "aux-shuffle-in-1"
+                    && inbound["listen_port"] == 20_081),
+            "a target outside the served set still has a private entry: {:?}",
+            aux["inbounds"]
+        );
+        let landing = aux["route"]["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| rule["inbound"] == json!(["aux-shuffle-in-1"]))
+            .expect("the private entry's rule");
+        assert_eq!(landing["outbound"], "aux-proxy-1");
+    }
+
+    /// A rule with no target is what a legacy backup carries; it is dropped, not turned into port 0.
+    #[test]
+    fn a_rule_with_no_target_is_dropped() {
+        let mut profile = global_profile();
+        profile.ports = vec![2080];
+        let plan = plan_with_router(profile, vec![domain_rule("yandex.ru", 0)]);
+        let primary = plan.primary.expect("primary").config;
+        assert!(
+            primary["route"]["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .all(|rule| !has_domain_rule(rule))
+        );
     }
 
     // ── The TUN's exit (`ADR-0169`) ─────────────────────────────────────────────────────────────
@@ -2660,6 +3533,12 @@ mod tests {
     /// The shape the whole decision is about: the capture is unchanged, only the listener its one
     /// outbound dials moves — from the Primary's dedicated bridge to the AUX channel's own port.
     fn plan_with_primary_and_aux_tun() -> RuntimePlan {
+        plan_with_primary_and_aux_tun_for(global_profile())
+    }
+
+    /// The same two-level plan with the router row under test: `_for` exists so the TUN's resolver
+    /// and rules can be asserted for an off router as well as a routed one (`ADR-0247`).
+    fn plan_with_primary_and_aux_tun_for(profile: Profile) -> RuntimePlan {
         let primary_id = ServerId::new();
         let aux_id = ServerId::new();
         let mut specs = HashMap::new();
@@ -2679,7 +3558,7 @@ mod tests {
                 chain: None,
             },
             specs,
-            profile: global_profile(),
+            profile,
             split_rules: Vec::new(),
             primary_preferred_port: 2080,
             controller_port: 9090,
@@ -2690,6 +3569,7 @@ mod tests {
             chain: None,
             sidecar_nodes: Vec::new(),
             mega_in_ports: HashMap::new(),
+            shuffle_in_ports: HashMap::new(),
         })
         .expect("a plan")
     }
@@ -2711,6 +3591,33 @@ mod tests {
         assert_eq!(
             tun.config["dns"]["servers"][2]["detour"], "proxy",
             "the encrypted resolver rides the same outbound, so DNS exits through the AUX too"
+        );
+    }
+
+    /// `ADR-0247`: an off router removes its rules from the TUN, **not** the tunnel from its resolver.
+    ///
+    /// A hijacked DNS query is answered from the TUN's `dns` block. `final: local` would resolve it
+    /// with the system resolver on the physical interface — the leak the product exists to avoid.
+    #[test]
+    fn an_off_router_keeps_the_tuns_dns_on_the_tunnel() {
+        let mut profile = global_profile();
+        profile.ports.clear();
+        let plan = plan_with_primary_and_aux_tun_for(profile);
+        let tun = plan.tun.expect("the TUN slot");
+        assert_eq!(
+            tun.config["dns"]["final"], "remote",
+            "off means no router rule, not a local resolver"
+        );
+        assert_eq!(tun.config["dns"]["servers"][2]["detour"], "proxy");
+        assert_eq!(tun.config["route"]["final"], "proxy");
+        assert!(
+            tun.config["route"]["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .all(|rule| !has_domain_rule(rule)),
+            "no rule of an off router reaches the capture: {}",
+            tun.config["route"]["rules"]
         );
     }
 
@@ -2805,6 +3712,7 @@ mod tests {
             chain: Some(route),
             sidecar_nodes: Vec::new(),
             mega_in_ports: HashMap::new(),
+            shuffle_in_ports: HashMap::new(),
         })
         .expect("a chained plan with an AUX TUN");
 
@@ -2890,6 +3798,7 @@ mod tests {
             chain: Some(route),
             sidecar_nodes: Vec::new(),
             mega_in_ports,
+            shuffle_in_ports: HashMap::new(),
         })
         .expect("a shared third-level plan");
 
@@ -2946,6 +3855,7 @@ mod tests {
             chain: None,
             sidecar_nodes: Vec::new(),
             mega_in_ports: HashMap::new(),
+            shuffle_in_ports: HashMap::new(),
         };
         let error = compile_plan(&input).expect_err("a Primary TUN needs a Primary");
         assert!(

@@ -98,6 +98,9 @@ impl ApiServer {
             .route("/v1/group/current", post(set_group))
             .route("/v1/profiles", get(profiles).post(create_profile))
             .route("/v1/profiles/active", post(set_active_profile))
+            // The routers list's `Off` entry (`ADR-0247`): parking the active router is its own
+            // action, because it reverses `active` without changing which row is active.
+            .route("/v1/profiles/off", post(set_routing_off))
             .route(
                 "/v1/profiles/{id}",
                 axum::routing::patch(update_profile).delete(delete_profile),
@@ -255,26 +258,21 @@ async fn set_active_profile(
 ) -> Result<Json<neko_domain::Profile>, ApiErr> {
     Ok(Json(s.app.set_active_profile(v.profile_id).await?))
 }
+async fn set_routing_off(State(s): State<ApiState>) -> Result<Json<neko_domain::Profile>, ApiErr> {
+    Ok(Json(s.app.set_routing_off().await?))
+}
 async fn create_profile(
     State(s): State<ApiState>,
     Json(v): Json<ProfileDraft>,
 ) -> Result<Json<neko_domain::Profile>, ApiErr> {
-    Ok(Json(
-        s.app
-            .create_profile(v.name, v.mode, v.final_outbound)
-            .await?,
-    ))
+    Ok(Json(s.app.create_profile(v.name, v.ports).await?))
 }
 async fn update_profile(
     State(s): State<ApiState>,
     Path(id): Path<neko_domain::ProfileId>,
     Json(v): Json<ProfileDraft>,
 ) -> Result<Json<neko_domain::Profile>, ApiErr> {
-    Ok(Json(
-        s.app
-            .update_profile(id, v.name, v.mode, v.final_outbound)
-            .await?,
-    ))
+    Ok(Json(s.app.update_profile(id, v.name, v.ports).await?))
 }
 async fn delete_profile(
     State(s): State<ApiState>,

@@ -20,12 +20,11 @@ use neko_domain::{
     CatalogSnapshot, ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot,
     Endpoint, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot,
     InstanceId, MegaKeyIntent, OperationId, OperationKind, OperationSnapshot, OperationState,
-    Profile, ProfileId, ProfileMode, PublicError, RuleAction, RuntimeCompatibility,
-    RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
-    ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
-    SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
-    TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
-    ZapretStrategyId, ZapretStrategySummary,
+    Profile, ProfileId, PublicError, RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary,
+    RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId, ServerPatch,
+    ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
+    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
+    TrafficPoint, TrafficScope, ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
 };
 // `ServerSpec` is named by `ensure_sidecar_for`'s signature and nowhere else, so a build without the
 // feature has nothing to import (`ADR-0084`). Gated here rather than written as a fully-qualified
@@ -714,6 +713,7 @@ impl AppService {
         let current = self.inner.db.current_group().await?;
         let cat = self.inner.catalog.meta().await;
         let active = self.inner.db.active_profile().await?;
+        let routing_off = self.inner.db.routing_off().await?;
         let proxy = self.system_proxy_status().await;
         let dns = self.dns_status().await;
         Ok(StatusSnapshot {
@@ -724,6 +724,7 @@ impl AppService {
                 .as_ref()
                 .map_or(0, |(_, _, total)| u32::try_from(*total).unwrap_or(u32::MAX)),
             active_profile_id: active.as_ref().map(|p| p.id),
+            routing_off,
             selected_primary_server_id: active.as_ref().and_then(|p| p.selected_server_id),
             runtime: self.inner.runtime.snapshot(),
             system_proxy: proxy,
@@ -778,13 +779,52 @@ impl AppService {
 
     pub async fn set_active_profile(&self, profile_id: ProfileId) -> Result<Profile, PublicError> {
         let runtime = self.inner.runtime.snapshot();
-        if let Some(desired) = runtime.desired.as_ref()
-            && desired.profile_id != profile_id
+        // Switching the router of a **running** plan is a reapply, not a refusal (`ADR-0247`). The
+        // old guard made the most natural gesture in the window an error, and the TUI's `?` turned
+        // that error into an exit. The plan's profile id is the one field that changes; the
+        // composition (servers, chain, TUN) is exactly what was running.
+        //
+        // `was_off` is what makes Enter on the *parked* router mean "route again": the id does not
+        // change, but the saved ports have to be compiled back into the plan.
+        let was_off = self.inner.db.routing_off().await?;
+        if let Some(desired) = runtime.desired.clone()
+            && (desired.profile_id != profile_id || was_off)
+            && desired.socks_enabled
         {
-            return Err(PublicError::new(
-                ErrorCode::RuntimeConflict,
-                "stop runtime before switching the active profile",
-            ));
+            let previous = runtime.desired.as_ref().map(|desired| desired.profile_id);
+            let profile = self.inner.db.set_active_profile(profile_id).await?;
+            let mut next = desired;
+            next.profile_id = profile.id;
+            next.generation = runtime.applied.generation.saturating_add(1);
+            match self.apply_runtime(next, profile.clone()).await {
+                Ok(_) => {
+                    self.inner
+                        .events
+                        .emit(Event::ProfilesChanged {
+                            revision: revision_ms(),
+                        })
+                        .await;
+                    return Ok(profile);
+                }
+                Err(error) => {
+                    // The switch is rolled back with the row it changed. The applied runtime was not
+                    // replaced (the apply failed), so the old router is still the truthful active
+                    // one.
+                    if let Some(previous) = previous {
+                        let _ = self.inner.db.set_active_profile(previous).await;
+                    }
+                    if was_off {
+                        let _ = self.inner.db.set_routing_off(true).await;
+                    }
+                    self.inner
+                        .events
+                        .emit(Event::ProfilesChanged {
+                            revision: revision_ms(),
+                        })
+                        .await;
+                    return Err(error);
+                }
+            }
         }
         let profile = self.inner.db.set_active_profile(profile_id).await?;
         self.inner
@@ -796,17 +836,53 @@ impl AppService {
         Ok(profile)
     }
 
+    /// Park the active router: the `Off` row of the routers list (`ADR-0247`).
+    ///
+    /// The row keeps its identity, its stored ports and its selection memory; only the rules and the
+    /// fallback stop reaching the plan. A running runtime is reapplied with that shape, and a failed
+    /// apply puts the switch back — the same transaction discipline [`Self::set_active_profile`] uses.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store or the apply reports. A refusal leaves routing exactly as it was.
+    pub async fn set_routing_off(&self) -> Result<Profile, PublicError> {
+        if self.inner.db.routing_off().await? {
+            return self.active_profile().await;
+        }
+        let runtime = self.inner.runtime.snapshot();
+        self.inner.db.set_routing_off(true).await?;
+        if let Some(desired) = runtime.desired.clone()
+            && desired.socks_enabled
+        {
+            let profile = self.plan_profile().await?;
+            let mut next = desired;
+            next.generation = runtime.applied.generation.saturating_add(1);
+            if let Err(error) = self.apply_runtime(next, profile).await {
+                let _ = self.inner.db.set_routing_off(false).await;
+                self.inner
+                    .events
+                    .emit(Event::ProfilesChanged {
+                        revision: revision_ms(),
+                    })
+                    .await;
+                return Err(error);
+            }
+        }
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: revision_ms(),
+            })
+            .await;
+        self.active_profile().await
+    }
+
     pub async fn create_profile(
         &self,
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
+        ports: Vec<u16>,
     ) -> Result<Profile, PublicError> {
-        let profile = self
-            .inner
-            .db
-            .create_profile(name, mode, final_outbound)
-            .await?;
+        let profile = self.inner.db.create_profile(name, ports).await?;
         self.inner
             .events
             .emit(Event::ProfilesChanged {
@@ -820,26 +896,12 @@ impl AppService {
         &self,
         profile_id: ProfileId,
         name: String,
-        mode: ProfileMode,
-        final_outbound: RuleAction,
+        ports: Vec<u16>,
     ) -> Result<Profile, PublicError> {
-        if self
-            .inner
-            .runtime
-            .snapshot()
-            .desired
-            .as_ref()
-            .is_some_and(|desired| desired.profile_id == profile_id)
-        {
-            return Err(PublicError::new(
-                ErrorCode::RuntimeConflict,
-                "stop runtime before editing the profile used by runtime",
-            ));
-        }
         let profile = self
             .inner
             .db
-            .update_profile(profile_id, name, mode, final_outbound)
+            .update_profile(profile_id, name, ports)
             .await?;
         self.inner
             .events
@@ -847,17 +909,59 @@ impl AppService {
                 revision: revision_ms(),
             })
             .await;
+        // An edit of the router the plan is using has to reach the plan, or the window would be
+        // editing a row the engines do not read (`ADR-0247`). This is best effort: the row is saved,
+        // and a refusal is reported to the caller with the engine's reason.
+        self.reapply_if_routed(profile.id).await?;
         Ok(profile)
     }
 
-    pub async fn delete_profile(&self, profile_id: ProfileId) -> Result<(), PublicError> {
-        if self
+    /// Apply the current plan again with a router's freshly saved row, when that router is the one
+    /// the plan uses. A no-op for an inactive router or a stopped runtime.
+    async fn reapply_if_routed(&self, profile_id: ProfileId) -> Result<(), PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        let Some(mut desired) = snapshot.desired else {
+            return Ok(());
+        };
+        if desired.profile_id != profile_id || !desired.socks_enabled {
+            return Ok(());
+        }
+        let Some(profile) = self
             .inner
-            .runtime
-            .snapshot()
-            .desired
-            .as_ref()
-            .is_some_and(|desired| desired.profile_id == profile_id)
+            .db
+            .list_profiles()
+            .await?
+            .into_iter()
+            .find(|profile| profile.id == profile_id)
+        else {
+            return Ok(());
+        };
+        // An edit to the parked router still reapplies — with the parked shape. Turning a profile
+        // into a routed one while `Off` is selected must not put a rule on the wire behind the row
+        // the user is looking at (`ADR-0247`).
+        let profile = if self.inner.db.routing_off().await? {
+            profile.off_shape()
+        } else {
+            profile
+        };
+        desired.generation = snapshot.applied.generation.saturating_add(1);
+        self.apply_runtime(desired, profile).await?;
+        Ok(())
+    }
+
+    pub async fn delete_profile(&self, profile_id: ProfileId) -> Result<(), PublicError> {
+        // Parked routing makes the active row a remembered row, not the plan (`ADR-0247`): it can be
+        // deleted, and the store hands the active flag to the next row. Only an **unparked** active
+        // row is the one the engines read, and only that one is refused here.
+        let parked = self.inner.db.routing_off().await?;
+        if !parked
+            && self
+                .inner
+                .runtime
+                .snapshot()
+                .desired
+                .as_ref()
+                .is_some_and(|desired| desired.profile_id == profile_id)
         {
             return Err(PublicError::new(
                 ErrorCode::RuntimeConflict,
@@ -883,19 +987,6 @@ impl AppService {
         profile_id: ProfileId,
         rules: Vec<SplitRule>,
     ) -> Result<Vec<SplitRule>, PublicError> {
-        if self
-            .inner
-            .runtime
-            .snapshot()
-            .desired
-            .as_ref()
-            .is_some_and(|desired| desired.profile_id == profile_id)
-        {
-            return Err(PublicError::new(
-                ErrorCode::RuntimeConflict,
-                "stop runtime before editing split routing rules",
-            ));
-        }
         let rules = self.inner.db.replace_split_rules(profile_id, rules).await?;
         self.inner
             .events
@@ -903,6 +994,7 @@ impl AppService {
                 revision: revision_ms(),
             })
             .await;
+        self.reapply_if_routed(profile_id).await?;
         Ok(rules)
     }
 
@@ -1886,7 +1978,7 @@ impl AppService {
         // `D-05`: the read-modify-write below is taken under the move gate, so a concurrent LAN flip
         // or TUN toggle cannot read the plan this call is about to replace. Held across the apply.
         let _move = self.inner.move_gate.lock().await;
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         // `ADR-0112`: a WARP row's peer is a local sidecar this product owns, so the sidecar has to be
         // running before the runtime can dial the row. One call, one place — which is why the TUI's
@@ -1995,7 +2087,7 @@ impl AppService {
         server_id: ServerId,
         pinned_port: Option<u16>,
     ) -> Result<RuntimeSnapshot, PublicError> {
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
         // row, and a WARP row's peer is a local process this product owns.
@@ -2234,7 +2326,7 @@ impl AppService {
     ) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
         let _move = self.inner.move_gate.lock().await;
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         let current = self.inner.runtime.snapshot();
         let Some(mut desired) = current.desired.clone() else {
@@ -2499,7 +2591,7 @@ impl AppService {
     ) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
         let _move = self.inner.move_gate.lock().await;
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let current = self.inner.runtime.snapshot();
         let not_connected =
             || PublicError::new(ErrorCode::RuntimeConflict, "server is not connected");
@@ -2567,7 +2659,7 @@ impl AppService {
         // replace — so one of the two user actions disappears. The gate is what makes the second read
         // the first's result.
         let _move = self.inner.move_gate.lock().await;
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let current = self.inner.runtime.snapshot();
         let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
             generation: current.applied.generation,
@@ -2635,7 +2727,7 @@ impl AppService {
         // The same gate `toggle_tun` takes, for the same reason: this is a read-modify-write of the
         // plan, and a concurrent `_`/`t` must not read the plan this call is about to replace.
         let _move = self.inner.move_gate.lock().await;
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let current = self.inner.runtime.snapshot();
         let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
             generation: current.applied.generation,
@@ -2834,7 +2926,7 @@ impl AppService {
         // regression the AUX-only model introduced: the user pressed `o` and was told to connect
         // a Primary, instead of being connected.
         if !runtime.applied.connections.iter().any(|c| c.primary) {
-            let profile = self.active_profile().await?;
+            let profile = self.plan_profile().await?;
             let mut desired = runtime.desired.clone().unwrap_or(DesiredRuntime {
                 generation: runtime.applied.generation,
                 profile_id: profile.id,
@@ -4926,6 +5018,22 @@ impl AppService {
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "active profile missing"))
     }
 
+    /// The profile the **plan** is compiled with (`ADR-0247`).
+    ///
+    /// When the routers list's `Off` entry is selected, the active row is returned in its parked
+    /// shape: same id, same name, same remembered selection, no port and no fallback target. Every
+    /// path that hands a profile to the compiler uses this, so "off" cannot be forgotten by one of
+    /// them; the few paths that need the row's own settings (editing it, remembering a node) ask
+    /// [`Self::active_profile`] instead.
+    pub(crate) async fn plan_profile(&self) -> Result<Profile, PublicError> {
+        let profile = self.active_profile().await?;
+        if self.inner.db.routing_off().await? {
+            Ok(profile.off_shape())
+        } else {
+            Ok(profile)
+        }
+    }
+
     async fn load_compatible_server(
         &self,
         server_id: ServerId,
@@ -5038,7 +5146,7 @@ impl AppService {
         // and TUN moves. The gate is taken **before** the snapshot below, which is what makes the
         // `expected_generation` token a token against a plan no other move is editing.
         let _move = self.inner.move_gate.lock().await;
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let current = self.inner.runtime.snapshot();
         // `§4.2`/`§8.3`: the token is checked **first** — before the no-op shortcut below and before
         // the pre-flight — because the promise it makes is that a stale command changes nothing at
@@ -5843,7 +5951,7 @@ impl AppService {
             .generation
             .max(snapshot.applied.generation)
             .saturating_add(1);
-        let profile = match self.active_profile().await {
+        let profile = match self.plan_profile().await {
             Ok(profile) => profile,
             Err(error) => {
                 // The attempt happened even though it could not start: charge it to the ladder so a
@@ -6047,7 +6155,7 @@ impl AppService {
                 "a WARP sidecar exited; restarting the connections that use it",
             )
             .await;
-        let profile = match self.active_profile().await {
+        let profile = match self.plan_profile().await {
             Ok(profile) => profile,
             Err(error) => {
                 self.inner.events.log("error", error.message).await;
@@ -7477,7 +7585,7 @@ impl AppService {
         else {
             return Ok(current);
         };
-        let profile = self.active_profile().await?;
+        let profile = self.plan_profile().await?;
         let conns: Vec<RuntimeConnection> = current
             .desired
             .as_ref()
@@ -8991,7 +9099,7 @@ fn now_ms() -> i64 {
 /// it `u64`. `now_ms` is non-negative by construction — it falls back to `0`, never a negative
 /// duration — so the conversion cannot lose a sign. Doing it here keeps that argument in one place
 /// instead of restating it at every emit site.
-fn revision_ms() -> u64 {
+pub(crate) fn revision_ms() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
 }
 

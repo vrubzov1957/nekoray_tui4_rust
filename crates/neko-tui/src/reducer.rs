@@ -249,8 +249,22 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             });
         }
         Action::ProfileManager => {
-            let index = state.profiles.iter().position(|p| p.active).unwrap_or(0);
-            state.modal = Some(ModalState::ProfileManager { index });
+            // Position `0` is the virtual `Off` entry (`ADR-0247`), so the active router is one past
+            // its position in the stored list; a parked router opens with the cursor on `Off`.
+            let index = if state.routing_off() {
+                0
+            } else {
+                state
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.active)
+                    .map_or(0, |position| position + 1)
+            };
+            state.modal = Some(ModalState::ProfileManager {
+                index,
+                scroll: 0,
+                error: None,
+            });
         }
         _ => {}
     }

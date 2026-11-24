@@ -1051,14 +1051,28 @@ fn run_blocking(
                         }
                         break;
                     }
-                    if state.modal.is_some()
-                        && handle_modal_key(&client, &rt, &mut state, &mut pending, key)?
-                    {
-                        dirty = true;
-                        if state.exit_requested {
-                            break;
+                    if state.modal.is_some() {
+                        // `ADR-0247`: a refusal inside a window is a sentence in that window, never the
+                        // end of the event loop. `handle_modal_key` takes the modal before it can
+                        // fail, so the clone restores it; an operation that failed has changed
+                        // nothing, which is exactly the state the restored modal shows.
+                        let before = state.modal.clone();
+                        match handle_modal_key(&client, &rt, &mut state, &mut pending, key) {
+                            Ok(true) => {
+                                dirty = true;
+                                if state.exit_requested {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                state.modal = before;
+                                show_error(&mut state, err);
+                                dirty = true;
+                                continue;
+                            }
                         }
-                        continue;
                     }
                     if let Some(action) = mapped {
                         let viewport = crate::layout::navigation_rows(
@@ -1131,6 +1145,9 @@ fn is_backend_action(action: Action) -> bool {
             | Action::Autostart
             | Action::Info
             | Action::Connections
+            // `P` needs one read per router to fill the always-visible rule table and the red-name
+            // check, so opening it is a backend step, not a pure state change (`ADR-0247`).
+            | Action::ProfileManager
             // `n` reaches `perform_action` for the same reason the `m` window does — it opens a modal
             // and samples the machine's interfaces on the keystroke — not because it calls the
             // backend. The capability check is the only backend fact it reads, and it reads it from
@@ -3604,6 +3621,12 @@ fn perform_action(
     pending: &mut PendingWork,
     action: Action,
 ) -> Result<(), neko_domain::PublicError> {
+    // The `P` window needs every router's rules before it can draw a table or mark a bad target
+    // (`ADR-0247`). The modal is opened by `reduce_local`; this is the one read that completes it.
+    if action == Action::ProfileManager {
+        load_profile_rules(client, rt, state)?;
+        return Ok(());
+    }
     // `l` inside the `Zapret` view is the strategy sweep, not a server latency test. It has to be
     // decided *before* the "acts on a server row" guard below, because that guard exists precisely to
     // stop `l` from firing at a server row the user cannot see in this view — the same reason applies
@@ -5608,6 +5631,49 @@ fn handle_modal_key(
             }
             // Nothing in flight: the generic block below closes it.
         }
+        // Nested windows (`ADR-0247`): `Esc` leaves one level, never the whole stack. The rule
+        // dialog returns to the settings screen with the rules section focused, the settings screen
+        // leaves an entered table half before it leaves the screen, and only the form itself returns
+        // to the list. The list's own `Esc` falls through to the generic arm below and closes the
+        // window.
+        if let ModalState::ProfileEdit { section, .. } = &mut modal
+            && *section != 0
+        {
+            *section = 0;
+            state.modal = Some(modal);
+            return Ok(true);
+        }
+        match &modal {
+            ModalState::SplitRuleEdit {
+                profile_id,
+                rule_id,
+                ..
+            } => {
+                let profile_id = *profile_id;
+                // Put the cursor back on the rule that was being edited, not at the top: the screen
+                // the user returns to should be the one they left (`ADR-0247`).
+                let index = rule_id
+                    .and_then(|id| {
+                        state
+                            .profile_rules
+                            .get(&profile_id)
+                            .and_then(|rules| rules.iter().position(|rule| rule.id == id))
+                    })
+                    .unwrap_or(0);
+                open_router_settings(state, Some(profile_id), 2, index, None);
+                return Ok(true);
+            }
+            ModalState::ProfileEdit { profile_id, .. } => {
+                let index = profile_id.map_or(0, |id| state.router_position(id));
+                state.modal = Some(ModalState::ProfileManager {
+                    index,
+                    scroll: 0,
+                    error: None,
+                });
+                return Ok(true);
+            }
+            _ => {}
+        }
         match &modal {
             ModalState::NewGroup {
                 manager_index: Some(index),
@@ -6883,109 +6949,450 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
-        ModalState::ProfileManager { index } => {
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if !state.profiles.is_empty() {
-                        *index = (*index + 1).min(state.profiles.len() - 1);
-                    }
+        ModalState::ProfileManager {
+            index,
+            scroll,
+            error,
+        } => {
+            // The window answers a Russian layout for its command keys, like `m` and `G`
+            // (`D-18`/`R-10`); the same normalisation, for the same reason.
+            let code = crate::input::normalized_code(key.code);
+            // Position `0` is the virtual **Off** entry: a fixed first row, not a stored router, and
+            // not deletable (`ADR-0247`). The stored routers follow in creation order — the order the
+            // store returns, which is also the order the cursor was opened on — so selecting one
+            // never reshuffles the list.
+            let len = state.profiles.len() + 1;
+            match code {
+                // Wrap at both ends, the way the `G` window does: a list whose rows scroll past the
+                // edge has no visible wall, so stopping dead at the first or last row reads as a
+                // broken key rather than as a boundary (`ADR-0247`). A move also clears the refusal,
+                // because the sentence described the row the cursor is no longer on.
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *index = index.checked_sub(1).unwrap_or(len - 1);
+                    *error = None;
                 }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *index = (*index + 1) % len;
+                    *error = None;
+                }
+                KeyCode::PageUp => *index = index.saturating_sub(5),
+                KeyCode::PageDown => {
+                    *index = (*index + 5).min(len - 1);
+                }
+                KeyCode::Home => *index = 0,
+                KeyCode::End => *index = len - 1,
                 KeyCode::Enter => {
-                    if let Some(profile) = state.profiles.get(*index) {
-                        let active = rt.block_on(client.set_active_profile(profile.id))?;
-                        state.profiles = rt.block_on(client.profiles())?;
-                        state.status.active_profile_id = Some(active.id);
-                        state.selected_id = active.selected_server_id;
-                        state.set_flash(format!("active profile: {}", active.name));
-                        return Ok(true);
+                    if *index == 0 {
+                        // The `Off` row parks the active router: the row keeps its identity, its
+                        // stored ports and its remembered node, and stops applying its rules
+                        // (`ADR-0247`). It is the same gesture as selecting a router, in reverse.
+                        match rt.block_on(client.set_routing_off()) {
+                            Ok(active) => {
+                                state.status.routing_off = true;
+                                state.status.active_profile_id = Some(active.id);
+                                if let Err(err) = refresh_profile_cache(client, rt, state) {
+                                    *error = Some(public_error_text(&err));
+                                } else {
+                                    *error = None;
+                                }
+                                state.set_flash(format!(
+                                    "shuffling off · {} keeps its rules, none is applied",
+                                    active.name
+                                ));
+                            }
+                            Err(err) => *error = Some(public_error_text(&err)),
+                        }
+                    } else if let Some(profile) = state.router_at(*index).cloned() {
+                        match rt.block_on(client.set_active_profile(profile.id)) {
+                            Ok(active) => {
+                                state.status.routing_off = false;
+                                if let Err(err) = refresh_profile_cache(client, rt, state) {
+                                    *error = Some(public_error_text(&err));
+                                } else {
+                                    *error = None;
+                                }
+                                state.status.active_profile_id = Some(active.id);
+                                state.selected_id = active.selected_server_id;
+                                state.set_flash(format!("shuffle: {}", active.name));
+                            }
+                            // `ADR-0247`: the refusal belongs beside the list. The old handler
+                            // returned it out of the event loop, which is why Enter on a router
+                            // could end the process.
+                            Err(err) => *error = Some(public_error_text(&err)),
+                        }
                     }
                 }
                 KeyCode::Char('N') => {
-                    state.modal = Some(ModalState::ProfileEdit {
-                        profile_id: None,
-                        name: String::new(),
-                        mode: neko_domain::ProfileMode::GlobalProxy,
-                        final_outbound: neko_domain::RuleAction::Proxy,
-                        field: 0,
-                    });
+                    open_router_settings(state, None, 0, 0, None);
                     return Ok(true);
                 }
                 KeyCode::Char('e' | 'v') => {
-                    if let Some(profile) = state.profiles.get(*index).cloned() {
-                        state.modal = Some(ModalState::ProfileEdit {
-                            profile_id: Some(profile.id),
-                            name: profile.name,
-                            mode: profile.mode,
-                            final_outbound: profile.final_outbound,
-                            field: 0,
-                        });
-                        return Ok(true);
-                    }
-                }
-                KeyCode::Char('r') => {
-                    if let Some(profile) = state.profiles.get(*index).cloned() {
-                        let rules = rt.block_on(client.split_rules(profile.id))?;
-                        state.modal = Some(ModalState::SplitRules {
-                            profile_id: profile.id,
-                            profile_name: profile.name,
-                            rules,
-                            index: 0,
-                        });
+                    if *index == 0 {
+                        *error = Some("Off is a state, not a router: N creates one".into());
+                    } else if let Some(profile) = state.router_at(*index) {
+                        open_router_settings(state, Some(profile.id), 0, 0, None);
                         return Ok(true);
                     }
                 }
                 KeyCode::Char('D') | KeyCode::Delete => {
-                    if let Some(profile) = state.profiles.get(*index).cloned() {
-                        rt.block_on(client.delete_profile(profile.id))?;
-                        state.profiles = rt.block_on(client.profiles())?;
-                        if !state.profiles.is_empty() {
-                            *index = (*index).min(state.profiles.len() - 1);
+                    if *index == 0 {
+                        *error = Some("Off is the fixed base state and cannot be deleted".into());
+                    } else if let Some(profile) = state.router_at(*index).cloned() {
+                        match rt.block_on(client.delete_profile(profile.id)) {
+                            Ok(()) => {
+                                if let Err(err) = refresh_profile_cache(client, rt, state) {
+                                    *error = Some(public_error_text(&err));
+                                } else {
+                                    *error = None;
+                                }
+                                // The list lost a row, so the cursor may be one past the end: the
+                                // `Off` entry is always there, which is why the clamp is against the
+                                // profile count, not against zero.
+                                *index = (*index).min(state.profiles.len());
+                                state.set_flash(format!("shuffle deleted: {}", profile.name));
+                            }
+                            Err(err) => *error = Some(public_error_text(&err)),
                         }
-                        state.set_flash(format!("profile deleted: {}", profile.name));
                     }
                 }
                 _ => {}
             }
+            // The cursor is clamped again after a mutation above, because a deleted row can leave it
+            // one past the end for the frame this handler would otherwise draw.
+            *index = (*index).min(len - 1);
+            let _ = scroll;
             state.modal = Some(modal);
         }
         ModalState::ProfileEdit {
             profile_id,
             name,
-            mode,
-            final_outbound,
+            candidates,
+            served,
+            ports_index,
+            rules,
+            rules_index,
+            section,
             field,
+            scroll,
+            error,
         } => {
-            if submit {
-                let saved = if let Some(id) = *profile_id {
-                    rt.block_on(client.update_profile(
-                        id,
-                        name.trim().to_owned(),
-                        *mode,
-                        *final_outbound,
-                    ))?
-                } else {
-                    rt.block_on(client.create_profile(
-                        name.trim().to_owned(),
-                        *mode,
-                        *final_outbound,
-                    ))?
+            // `Enter` on the Save row is the same gesture as `Ctrl+Enter`/`F2`, and it works from
+            // every section: the action row is where a user who has never read a footer lands
+            // (`ADR-0247`).
+            let save = (key.code == KeyCode::Enter
+                && (key.modifiers.contains(KeyModifiers::CONTROL)
+                    || (*section == 0 && *field == 3)))
+                || key.code == KeyCode::F(2);
+            if save {
+                let profile_name = name.trim().to_owned();
+                if profile_name.is_empty() {
+                    *error = Some("a router needs a name".to_owned());
+                    state.modal = Some(modal);
+                    return Ok(true);
+                }
+                let saved = match *profile_id {
+                    Some(id) => {
+                        rt.block_on(client.update_profile(id, profile_name, served.clone()))
+                    }
+                    None => rt.block_on(client.create_profile(profile_name, served.clone())),
                 };
-                state.profiles = rt.block_on(client.profiles())?;
-                state.set_flash(format!("profile saved: {}", saved.name));
+                let saved = match saved {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        *error = Some(public_error_text(&err));
+                        state.modal = Some(modal);
+                        return Ok(true);
+                    }
+                };
+                // The rules are written after the profile, against the new inbound set. A target
+                // that is also one of those ports is not refused: it moves every *other* inbound
+                // and keeps its own listener's channel (`ADR-0247`).
+                match rt.block_on(client.replace_split_rules(saved.id, rules.clone())) {
+                    Ok(updated) => {
+                        state.profile_rules.insert(saved.id, updated);
+                    }
+                    Err(err) => {
+                        *error = Some(public_error_text(&err));
+                        state.modal = Some(modal);
+                        return Ok(true);
+                    }
+                }
+                if let Err(err) = refresh_profile_cache(client, rt, state) {
+                    *error = Some(public_error_text(&err));
+                    state.modal = Some(modal);
+                    return Ok(true);
+                }
+                // One past the virtual `Off` entry, which is always row 0 (`ADR-0247`).
+                let index = state.router_position(saved.id);
+                state.set_flash(format!("shuffle saved: {}", saved.name));
+                state.modal = Some(ModalState::ProfileManager {
+                    index,
+                    scroll: 0,
+                    error: None,
+                });
                 return Ok(true);
             }
-            match key.code {
-                KeyCode::Tab => *field = (*field + 1) % 3,
-                KeyCode::Left if *field == 1 => *mode = cycle_profile_mode(*mode, -1),
-                KeyCode::Right if *field == 1 => *mode = cycle_profile_mode(*mode, 1),
-                KeyCode::Left if *field == 2 => {
-                    *final_outbound = cycle_rule_action(*final_outbound, -1);
+            let code = crate::input::normalized_code(key.code);
+            // `Tab` is the shortcut between the screen's three sections. `Enter` on the
+            // `Inbound ports`/`Shuffle rules` row is the way the screen *teaches* (`ADR-0247`).
+            if code == KeyCode::Tab {
+                *section = match *section {
+                    0 => 1,
+                    1 => 2,
+                    _ => 0,
+                };
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+            match *section {
+                // The form: a name, two doors and Save. There is no mode and no default target.
+                0 => match code {
+                    KeyCode::Up | KeyCode::Char('k') => *field = field.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *field = (*field + 1).min(3),
+                    KeyCode::Enter | KeyCode::Char(' ') if *field == 1 => {
+                        *section = 1;
+                        *ports_index = (*ports_index).min(candidates.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') if *field == 2 => {
+                        *section = 2;
+                        *rules_index = (*rules_index).min(rules.len().saturating_sub(1));
+                    }
+                    _ if *field == 0 => edit_text(name, key, false),
+                    _ => {}
+                },
+                // The inbound list. `↑`/`↓` walk it, `Space`/`Enter` toggle the row under the cursor;
+                // `Esc` is handled one level up and returns to the `Inbound ports` row.
+                1 => match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *ports_index = ports_index.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !candidates.is_empty() {
+                            *ports_index = (*ports_index + 1).min(candidates.len() - 1);
+                        }
+                    }
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        if let Some(port) = candidates.get(*ports_index).copied() {
+                            if let Some(position) = served.iter().position(|served| *served == port)
+                            {
+                                served.remove(position);
+                            } else {
+                                served.push(port);
+                                served.sort_unstable();
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                // The shuffle table. Its order is the priority: the first match wins, and there is
+                // no fallback row (`ADR-0247`).
+                _ => match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *rules_index = rules_index.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !rules.is_empty() {
+                            *rules_index = (*rules_index + 1).min(rules.len() - 1);
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(rule) = rules.get_mut(*rules_index) {
+                            rule.enabled = !rule.enabled;
+                        }
+                        // A refusal rebuilds the screen from the store's copy: a row the write
+                        // rejected must not stay drawn as applied (`ADR-0247`).
+                        if persist_rule_table(client, rt, state, *profile_id, rules, *rules_index) {
+                            return Ok(true);
+                        }
+                        *error = None;
+                    }
+                    KeyCode::Char('K') => {
+                        if *rules_index > 0 {
+                            rules.swap(*rules_index, *rules_index - 1);
+                            *rules_index -= 1;
+                            renumber_rules(rules);
+                            if persist_rule_table(
+                                client,
+                                rt,
+                                state,
+                                *profile_id,
+                                rules,
+                                *rules_index,
+                            ) {
+                                return Ok(true);
+                            }
+                            *error = None;
+                        }
+                    }
+                    KeyCode::Char('J') => {
+                        if *rules_index + 1 < rules.len() {
+                            rules.swap(*rules_index, *rules_index + 1);
+                            *rules_index += 1;
+                            renumber_rules(rules);
+                            if persist_rule_table(
+                                client,
+                                rt,
+                                state,
+                                *profile_id,
+                                rules,
+                                *rules_index,
+                            ) {
+                                return Ok(true);
+                            }
+                            *error = None;
+                        }
+                    }
+                    KeyCode::Char('a' | 'n') => {
+                        let profile_id = *profile_id;
+                        let allowed = target_ports(candidates);
+                        if let Some(profile_id) = profile_id {
+                            state.modal = Some(ModalState::SplitRuleEdit {
+                                profile_id,
+                                rule_id: None,
+                                value: String::new(),
+                                negate: false,
+                                target_port: allowed.first().copied().unwrap_or(0),
+                                enabled: true,
+                                allowed,
+                                field: 0,
+                            });
+                            return Ok(true);
+                        }
+                        *error = Some("save the router first, then add rules".to_owned());
+                    }
+                    KeyCode::Enter | KeyCode::Char('e') => {
+                        if let Some(rule) = rules.get(*rules_index).cloned()
+                            && let Some(profile_id) = *profile_id
+                        {
+                            let allowed = target_ports(candidates);
+                            state.modal = Some(ModalState::SplitRuleEdit {
+                                profile_id,
+                                rule_id: Some(rule.id),
+                                value: rule.value,
+                                negate: rule.negate,
+                                target_port: rule.target_port,
+                                enabled: rule.enabled,
+                                allowed,
+                                field: 0,
+                            });
+                            return Ok(true);
+                        }
+                    }
+                    KeyCode::Char('D' | 'd') | KeyCode::Delete => {
+                        if *rules_index < rules.len() {
+                            rules.remove(*rules_index);
+                            *rules_index = rules_index.saturating_sub(1);
+                            renumber_rules(rules);
+                            if persist_rule_table(
+                                client,
+                                rt,
+                                state,
+                                *profile_id,
+                                rules,
+                                *rules_index,
+                            ) {
+                                return Ok(true);
+                            }
+                            *error = None;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            let _ = scroll;
+            *ports_index = (*ports_index).min(candidates.len().saturating_sub(1));
+            *rules_index = (*rules_index).min(rules.len().saturating_sub(1));
+            state.modal = Some(modal);
+        }
+        ModalState::SplitRuleEdit {
+            profile_id,
+            rule_id,
+            value,
+            negate,
+            target_port,
+            enabled,
+            allowed,
+            field,
+        } => {
+            // `Enter` saves from any field: the dialog has one single-line text field, so Enter has
+            // nothing else to mean (`ADR-0247`). `Ctrl+Enter`/`F2` stay because they are the
+            // form-wide submit the other windows use.
+            if submit || key.code == KeyCode::Enter || key.code == KeyCode::F(2) {
+                let pattern = normalize_domain_pattern(value);
+                if pattern.is_empty() {
+                    state.set_flash(
+                        "a domain pattern is needed · yandex.ru · .yandex.ru · ru".into(),
+                    );
+                    state.modal = Some(modal);
+                    return Ok(true);
                 }
-                KeyCode::Right if *field == 2 => {
-                    *final_outbound = cycle_rule_action(*final_outbound, 1);
+                if *target_port == 0 || !allowed.contains(target_port) {
+                    state.set_flash(
+                        "a target channel is needed · choose one of the active channels".into(),
+                    );
+                    state.modal = Some(modal);
+                    return Ok(true);
                 }
-                _ if *field == 0 => edit_text(name, key, false),
+                let mut rules = state
+                    .profile_rules
+                    .get(profile_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let id = (*rule_id).unwrap_or_else(neko_domain::RuleId::new);
+                let sort_order = rules.iter().find(|rule| rule.id == id).map_or_else(
+                    || {
+                        i64::try_from(rules.len())
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(10)
+                    },
+                    |rule| rule.sort_order,
+                );
+                let edited = neko_domain::SplitRule {
+                    id,
+                    profile_id: *profile_id,
+                    value: pattern,
+                    negate: *negate,
+                    enabled: *enabled,
+                    sort_order,
+                    target_port: *target_port,
+                };
+                let index = if let Some(position) = rules.iter().position(|rule| rule.id == id) {
+                    rules[position] = edited;
+                    position
+                } else {
+                    rules.push(edited);
+                    rules.len() - 1
+                };
+                match rt.block_on(client.replace_split_rules(*profile_id, rules)) {
+                    Ok(updated) => {
+                        state.profile_rules.insert(*profile_id, updated);
+                        open_router_settings(state, Some(*profile_id), 2, index, None);
+                        state.set_flash("rule saved".to_owned());
+                    }
+                    Err(err) => {
+                        open_router_settings(
+                            state,
+                            Some(*profile_id),
+                            2,
+                            index,
+                            Some(public_error_text(&err)),
+                        );
+                    }
+                }
+                return Ok(true);
+            }
+            let code = crate::input::normalized_code(key.code);
+            match code {
+                KeyCode::Tab => *field = (*field + 1) % 4,
+                KeyCode::Up | KeyCode::Char('k') => *field = field.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *field = (*field + 1).min(3),
+                KeyCode::Left | KeyCode::Right if *field == 0 => *negate = !*negate,
+                KeyCode::Left | KeyCode::Right if *field == 2 => {
+                    let delta = if code == KeyCode::Left { -1 } else { 1 };
+                    *target_port = cycle_port(*target_port, allowed, delta);
+                }
+                KeyCode::Char(' ') if *field == 3 => *enabled = !*enabled,
+                _ if *field == 1 => edit_text(value, key, false),
                 _ => {}
             }
             state.modal = Some(modal);
@@ -7146,116 +7553,6 @@ fn handle_modal_key(
             // `&mut` the match holds — and the borrow of `modal` ends before this line.
             state.modal = Some(modal);
         }
-        ModalState::SplitRules {
-            profile_id,
-            profile_name,
-            rules,
-            index,
-        } => {
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if !rules.is_empty() {
-                        *index = (*index + 1).min(rules.len() - 1);
-                    }
-                }
-                KeyCode::Char('a' | 'N') => {
-                    state.modal = Some(ModalState::SplitRuleEdit {
-                        profile_id: *profile_id,
-                        rule_id: None,
-                        action: neko_domain::RuleAction::Proxy,
-                        kind: neko_domain::RuleKind::Domain,
-                        value: String::new(),
-                        enabled: true,
-                        field: 2,
-                    });
-                    return Ok(true);
-                }
-                KeyCode::Char('e' | 'v') => {
-                    if let Some(rule) = rules.get(*index).cloned() {
-                        state.modal = Some(ModalState::SplitRuleEdit {
-                            profile_id: *profile_id,
-                            rule_id: Some(rule.id),
-                            action: rule.action,
-                            kind: rule.kind,
-                            value: rule.value,
-                            enabled: rule.enabled,
-                            field: 2,
-                        });
-                        return Ok(true);
-                    }
-                }
-                KeyCode::Char(' ') if *index < rules.len() => {
-                    rules[*index].enabled = !rules[*index].enabled;
-                    let updated =
-                        rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
-                    *rules = updated;
-                    state.set_flash("split rule toggled".into());
-                }
-                KeyCode::Char('D') | KeyCode::Delete if *index < rules.len() => {
-                    rules.remove(*index);
-                    *rules = rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
-                    if !rules.is_empty() {
-                        *index = (*index).min(rules.len() - 1);
-                    }
-                    state.set_flash("split rule deleted".into());
-                }
-                _ => {}
-            }
-            let _ = profile_name;
-            state.modal = Some(modal);
-        }
-        ModalState::SplitRuleEdit {
-            profile_id,
-            rule_id,
-            action,
-            kind,
-            value,
-            enabled,
-            field,
-        } => {
-            if submit {
-                let mut rules = rt.block_on(client.split_rules(*profile_id))?;
-                let id = (*rule_id).unwrap_or_else(neko_domain::RuleId::new);
-                let sort_order = rules.iter().find(|r| r.id == id).map_or_else(
-                    || {
-                        i64::try_from(rules.len())
-                            .unwrap_or(i64::MAX)
-                            .saturating_mul(10)
-                    },
-                    |r| r.sort_order,
-                );
-                let edited = neko_domain::SplitRule {
-                    id,
-                    profile_id: *profile_id,
-                    action: *action,
-                    kind: *kind,
-                    value: value.trim().to_owned(),
-                    enabled: *enabled,
-                    sort_order,
-                };
-                if let Some(pos) = rules.iter().position(|r| r.id == id) {
-                    rules[pos] = edited;
-                } else {
-                    rules.push(edited);
-                }
-                let _ = rt.block_on(client.replace_split_rules(*profile_id, rules))?;
-                state.profiles = rt.block_on(client.profiles())?;
-                state.set_flash("split rule saved".into());
-                return Ok(true);
-            }
-            match key.code {
-                KeyCode::Tab => *field = (*field + 1) % 4,
-                KeyCode::Left if *field == 0 => *action = cycle_rule_action(*action, -1),
-                KeyCode::Right if *field == 0 => *action = cycle_rule_action(*action, 1),
-                KeyCode::Left if *field == 1 => *kind = cycle_rule_kind(*kind, -1),
-                KeyCode::Right if *field == 1 => *kind = cycle_rule_kind(*kind, 1),
-                KeyCode::Char(' ') if *field == 3 => *enabled = !*enabled,
-                _ if *field == 2 => edit_text(value, key, false),
-                _ => {}
-            }
-            state.modal = Some(modal);
-        }
         // The `?` screen is taller than its window, and this modal swallows every press (`F-33`) —
         // so before these arms the bottom of the list was **unreachable**: the arrows did nothing and
         // the last contexts (Groups, Profiles, Modal) could not be read at all. The keys are the ones
@@ -7339,48 +7636,189 @@ fn edit_text(value: &mut String, key: crossterm::event::KeyEvent, multiline: boo
     }
 }
 
-fn cycle_profile_mode(mode: neko_domain::ProfileMode, delta: i8) -> neko_domain::ProfileMode {
-    use neko_domain::ProfileMode::{Block, Direct, GlobalProxy, RuleBased};
-    let values = [GlobalProxy, Direct, Block, RuleBased];
-    cycle_enum(&values, mode, delta)
+/// The channels a rule may name: every active channel in the plan, **including** the router's own
+/// inbound ports (`ADR-0247`).
+///
+/// The target is a destination, not a scope: the user picks the channel the flow should leave
+/// through, and whether it is also an inbound port is a property of the rule, not of the list. Such
+/// a rule is emitted on every inbound **except** the target's own listener, where it would send the
+/// flow back into itself; that omission is the loop guard, not a dropped rule.
+fn target_ports(candidates: &[u16]) -> Vec<u16> {
+    let mut ports = candidates.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
-fn cycle_rule_action(action: neko_domain::RuleAction, delta: i8) -> neko_domain::RuleAction {
-    use neko_domain::RuleAction::{Block, Direct, Proxy};
-    let values = [Proxy, Direct, Block];
-    cycle_enum(&values, action, delta)
-}
-fn cycle_rule_kind(kind: neko_domain::RuleKind, delta: i8) -> neko_domain::RuleKind {
-    use neko_domain::RuleKind::{
-        Domain, GeoIp, Geosite, IpCidr, Keyword, PackageName, ProcessName, Regex, Suffix,
+
+/// Walk `ports` from `current`; an empty list answers `0`, which the dialog treats as "no target".
+fn cycle_port(current: u16, ports: &[u16], delta: i8) -> u16 {
+    let Some(position) = ports.iter().position(|port| *port == current) else {
+        return ports.first().copied().unwrap_or(0);
     };
-    let values = [
-        Domain,
-        Suffix,
-        Keyword,
-        Regex,
-        IpCidr,
-        ProcessName,
-        PackageName,
-        Geosite,
-        GeoIp,
-    ];
-    cycle_enum(&values, kind, delta)
-}
-fn cycle_enum<T: Copy + PartialEq>(values: &[T], current: T, delta: i8) -> T {
-    let pos = values
-        .iter()
-        .position(|value| *value == current)
-        .unwrap_or(0);
-    let len = values.len();
-    if len == 0 {
-        return current;
-    }
+    let len = ports.len();
     let next = if delta < 0 {
-        (pos + len - 1) % len
+        (position + len - 1) % len
     } else {
-        (pos + 1) % len
+        (position + 1) % len
     };
-    values[next]
+    ports[next]
+}
+
+/// Turn what the user typed into a sing-box `domain_suffix` value (`ADR-0247`).
+///
+/// `yandex.ru` matches the domain and its subdomains; `.yandex.ru` and `*.yandex.ru` match only
+/// subdomains; `ru`, `.ru` and `*.ru` match every domain under the TLD. The store is a suffix either
+/// way — the window deliberately writes no other rule kind.
+fn normalize_domain_pattern(value: &str) -> String {
+    let trimmed = value.trim().trim_end_matches('.').to_lowercase();
+    if trimmed.is_empty() || trimmed.contains(' ') || trimmed.contains('/') {
+        return String::new();
+    }
+    let pattern = trimmed
+        .strip_prefix("*.")
+        .map_or_else(|| trimmed.clone(), |rest| format!(".{rest}"));
+    // A second `*` has no meaning in a suffix, and a bare `*` would become `.*`, which matches every
+    // name. Refused rather than written: the table is the whole contract, and an accidental
+    // catch-all is the one rule that silently disables every rule below it.
+    if pattern.contains('*') {
+        return String::new();
+    }
+    if pattern.starts_with('.') || pattern.contains('.') {
+        pattern
+    } else {
+        format!(".{pattern}")
+    }
+}
+
+/// Keep the stored order equal to the displayed order: it *is* the priority.
+fn renumber_rules(rules: &mut [neko_domain::SplitRule]) {
+    for (index, rule) in rules.iter_mut().enumerate() {
+        rule.sort_order = i64::try_from(index).unwrap_or(i64::MAX).saturating_mul(10);
+    }
+}
+
+/// Write the table after a local change, and rebuild the screen at the same rule if the store
+/// refused (`ADR-0247`). `true` means the handler should return: the screen now carries the refusal.
+fn persist_rule_table(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    profile_id: Option<neko_domain::ProfileId>,
+    rules: &mut Vec<neko_domain::SplitRule>,
+    rules_index: usize,
+) -> bool {
+    let Some(profile_id) = profile_id else {
+        return false;
+    };
+    match persist_rules(client, rt, state, profile_id, rules) {
+        Ok(()) => false,
+        Err(err) => {
+            open_router_settings(
+                state,
+                Some(profile_id),
+                2,
+                rules_index,
+                Some(public_error_text(&err)),
+            );
+            true
+        }
+    }
+}
+
+/// Write a router's rules and mirror the answer into the window's cache.
+fn persist_rules(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    profile_id: neko_domain::ProfileId,
+    rules: &mut Vec<neko_domain::SplitRule>,
+) -> Result<(), neko_domain::PublicError> {
+    let updated = rt.block_on(client.replace_split_rules(profile_id, rules.clone()))?;
+    rules.clone_from(&updated);
+    state.profile_rules.insert(profile_id, updated);
+    Ok(())
+}
+
+/// Read every router and its rules when the `P` window opens (`ADR-0247`).
+fn load_profile_rules(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+) -> Result<(), neko_domain::PublicError> {
+    refresh_profile_cache(client, rt, state)?;
+    if let Some(ModalState::ProfileManager { index, error, .. }) = &mut state.modal {
+        // Row `0` is the fixed `Off` entry, so the last position is the profile count itself
+        // (`ADR-0247`).
+        *index = (*index).min(state.profiles.len());
+        *error = None;
+    }
+    Ok(())
+}
+
+/// Re-read every router and its rules (`ADR-0247`).
+fn refresh_profile_cache(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+) -> Result<(), neko_domain::PublicError> {
+    let profiles = rt.block_on(client.profiles())?;
+    let mut rules = std::collections::HashMap::new();
+    for profile in &profiles {
+        rules.insert(profile.id, rt.block_on(client.split_rules(profile.id))?);
+    }
+    state.profiles = profiles;
+    state.profile_rules = rules;
+    Ok(())
+}
+
+/// Open one router's settings screen from the list or from the rule dialog.
+///
+/// `section` is where the cursor lands (`0` the form, `1` the port list, `2` the rule table) and
+/// `rules_index` is the rule to put it on when that section is the table. `error` is what the
+/// previous step refused, said in the screen it refused in.
+fn open_router_settings(
+    state: &mut UiState,
+    profile_id: Option<neko_domain::ProfileId>,
+    section: u8,
+    rules_index: usize,
+    error: Option<String>,
+) {
+    let profile = profile_id.and_then(|id| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+    });
+    let served = profile.as_ref().map_or_else(Vec::new, |p| p.ports.clone());
+    let mut candidates = state.router_candidate_ports();
+    candidates.extend(served.iter().copied());
+    candidates.sort_unstable();
+    candidates.dedup();
+    let rules = profile_id
+        .and_then(|id| state.profile_rules.get(&id))
+        .map_or_else(Vec::new, Clone::clone);
+    state.modal = Some(ModalState::ProfileEdit {
+        profile_id,
+        name: profile
+            .as_ref()
+            .map_or_else(String::new, |p| p.name.clone()),
+        candidates,
+        served,
+        ports_index: 0,
+        rules,
+        rules_index,
+        section,
+        // The form row that opened the section, so `Esc` returns to the row the user left
+        // (`ADR-0247`).
+        field: match section {
+            1 => 1,
+            2 => 2,
+            _ => 0,
+        },
+        scroll: 0,
+        error,
+    });
 }
 
 fn ensure_traffic_connection_meta(
@@ -9589,11 +10027,6 @@ mod layer_key_tests {
             neko_domain::RestoreRefusal::CorruptLayer {
                 reason: "bad json".to_owned(),
             },
-            neko_domain::RestoreRefusal::NoProfile,
-            neko_domain::RestoreRefusal::ProfileMismatch {
-                wanted: "Default".to_owned(),
-                active: "moved".to_owned(),
-            },
             neko_domain::RestoreRefusal::PrimaryMissingForChain {
                 name_hint: "edge".to_owned(),
             },
@@ -9603,15 +10036,6 @@ mod layer_key_tests {
             let body = crate::layer_view::refusal_body(&refusal);
             assert!(body.contains(&sentence), "{body}");
         }
-        let mismatch =
-            crate::layer_view::refusal_sentence(&neko_domain::RestoreRefusal::ProfileMismatch {
-                wanted: "Default".to_owned(),
-                active: "moved".to_owned(),
-            });
-        assert!(
-            mismatch.contains("Default") && mismatch.contains("moved"),
-            "{mismatch}"
-        );
     }
 
     /// **`ADR-0149`: a restore is one transaction, so the raw tier does not answer "off" from the
@@ -11279,5 +11703,400 @@ mod mega_mode_tests {
             pending.mega.is_some(),
             "the call was issued; the flash lands when it answers"
         );
+    }
+}
+#[cfg(test)]
+mod router_gesture_tests {
+    use super::*;
+    use crate::state::test_state;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn client() -> Client {
+        Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+                .expect("a remote client to a closed port"),
+        )
+    }
+
+    fn router(name: &str) -> neko_domain::Profile {
+        neko_domain::Profile {
+            id: neko_domain::ProfileId::new(),
+            name: name.into(),
+            selected_group_id: None,
+            selected_server_id: None,
+            ports: vec![2080],
+            active: false,
+        }
+    }
+
+    fn rule(profile_id: neko_domain::ProfileId, target_port: u16) -> neko_domain::SplitRule {
+        neko_domain::SplitRule {
+            id: neko_domain::RuleId::new(),
+            profile_id,
+            value: "yandex.ru".into(),
+            negate: false,
+            enabled: true,
+            sort_order: 0,
+            target_port,
+        }
+    }
+
+    /// `ADR-0247`: a refused router switch is a sentence in the window, not the end of the process.
+    /// The client points at a closed port, so the backend call fails for a real reason.
+    #[test]
+    fn a_refused_router_switch_stays_in_the_window() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        state.profiles = vec![router("office")];
+        state.modal = Some(ModalState::ProfileManager {
+            index: 1,
+            scroll: 0,
+            error: None,
+        });
+        let mut pending = PendingWork::default();
+        let handled = handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
+            .expect("a backend refusal is not an event-loop error");
+        assert!(handled);
+        let Some(ModalState::ProfileManager { error, .. }) = state.modal.as_ref() else {
+            panic!("the window stays open");
+        };
+        assert!(
+            error.as_deref().is_some_and(|text| !text.is_empty()),
+            "the refusal is said beside the list"
+        );
+    }
+
+    /// A refused rule write rebuilds the screen from the store's copy (`ADR-0247`): a toggle the
+    /// backend rejected must not stay drawn as applied.
+    #[test]
+    fn a_refused_rule_toggle_reopens_the_stored_copy() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        let profile = router("office");
+        let profile_id = profile.id;
+        state.profiles = vec![profile];
+        state
+            .profile_rules
+            .insert(profile_id, vec![rule(profile_id, 2081)]);
+        state.modal = Some(ModalState::ProfileEdit {
+            profile_id: Some(profile_id),
+            name: "office".into(),
+            candidates: vec![2080, 2081],
+            served: vec![2080],
+            ports_index: 0,
+            rules: state
+                .profile_rules
+                .get(&profile_id)
+                .cloned()
+                .unwrap_or_default(),
+            rules_index: 0,
+            section: 2,
+            field: 2,
+            scroll: 0,
+            error: None,
+        });
+        let mut pending = PendingWork::default();
+        let handled = handle_modal_key(
+            &client,
+            &rt,
+            &mut state,
+            &mut pending,
+            key(KeyCode::Char(' ')),
+        )
+        .expect("a backend refusal is not an event-loop error");
+        assert!(handled);
+        let Some(ModalState::ProfileEdit { rules, error, .. }) = state.modal.as_ref() else {
+            panic!("the settings screen is rebuilt, not closed");
+        };
+        assert!(
+            error.as_deref().is_some_and(|text| !text.is_empty()),
+            "the refusal is said in the screen it refused in"
+        );
+        assert_eq!(
+            rules.len(),
+            1,
+            "the rule list is the store's copy, not the refused toggle"
+        );
+        assert!(
+            rules[0].enabled,
+            "the refused toggle is not drawn as applied"
+        );
+    }
+
+    /// `Enter` saves the rule dialog from the pattern field, not only from the target row.
+    #[test]
+    fn enter_saves_the_rule_dialog_from_the_pattern_field() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        let profile = router("office");
+        let profile_id = profile.id;
+        state.profiles = vec![profile];
+        state.modal = Some(ModalState::SplitRuleEdit {
+            profile_id,
+            rule_id: None,
+            value: "yandex.ru".into(),
+            negate: false,
+            target_port: 2081,
+            enabled: true,
+            allowed: vec![2081],
+            field: 0,
+        });
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
+            .expect("a backend refusal is not an event-loop error");
+        let Some(ModalState::ProfileEdit { error, field, .. }) = state.modal.as_ref() else {
+            panic!("the save was attempted and the settings screen came back");
+        };
+        assert_eq!(*field, 2, "the rules row is where the refusal is said");
+        assert!(
+            error.as_deref().is_some_and(|text| !text.is_empty()),
+            "the refusal is carried back to the settings screen"
+        );
+    }
+
+    /// A dialog with no valid target does not reach the backend at all: it says what is missing and
+    /// keeps the typed pattern. This is the local half of the loop guard (`ADR-0247`).
+    #[test]
+    fn a_rule_without_a_target_does_not_leave_the_dialog() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        let profile = router("office");
+        let profile_id = profile.id;
+        state.profiles = vec![profile];
+        state.modal = Some(ModalState::SplitRuleEdit {
+            profile_id,
+            rule_id: None,
+            value: "yandex.ru".into(),
+            negate: false,
+            target_port: 0,
+            enabled: true,
+            allowed: Vec::new(),
+            field: 1,
+        });
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
+            .expect("a local refusal");
+        let Some(ModalState::SplitRuleEdit {
+            value, target_port, ..
+        }) = state.modal.as_ref()
+        else {
+            panic!("the dialog stays open with the pattern");
+        };
+        assert_eq!(value, "yandex.ru");
+        assert_eq!(*target_port, 0);
+    }
+
+    /// `Esc` walks up one window at a time, never the whole stack (`ADR-0247`).
+    #[test]
+    fn esc_walks_up_one_window_at_a_time() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        let profile = router("office");
+        let profile_id = profile.id;
+        state.profiles = vec![profile];
+        let rule = rule(profile_id, 2081);
+        let rule_id = rule.id;
+        state.profile_rules.insert(profile_id, vec![rule]);
+        state.modal = Some(ModalState::SplitRuleEdit {
+            profile_id,
+            rule_id: Some(rule_id),
+            value: "yandex.ru".into(),
+            negate: false,
+            target_port: 2081,
+            enabled: true,
+            allowed: vec![2081],
+            field: 0,
+        });
+        let mut pending = PendingWork::default();
+        // Four levels, four presses: the dialog, the table half of the settings screen, the settings
+        // form, the list. A child window never closes the list (`ADR-0247`).
+        for expected in ["rules", "form", "list", "closed"] {
+            handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
+                .expect("a local key");
+            match (expected, state.modal.as_ref()) {
+                (
+                    "rules",
+                    Some(ModalState::ProfileEdit {
+                        section,
+                        field,
+                        rules_index,
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(*section, 2, "the rules table stays focused");
+                    assert_eq!(
+                        *field, 2,
+                        "the `Shuffle rules` row is the one `Esc` returns to"
+                    );
+                    assert_eq!(*rules_index, 0, "the cursor is on the edited rule");
+                }
+                ("form", Some(ModalState::ProfileEdit { section, field, .. })) => {
+                    assert_eq!(*section, 0, "the form is the settings screen's own level");
+                    assert_eq!(*field, 2, "the cursor is still on the `Shuffle rules` row");
+                }
+                ("list", Some(ModalState::ProfileManager { index, .. })) => {
+                    assert_eq!(*index, 1, "the cursor is on the edited router, past `Off`");
+                }
+                ("closed", None) => {}
+                (_, other) => panic!("expected {expected}, got {other:?}"),
+            }
+        }
+    }
+
+    /// The inbound list is **entered** from the `Inbound ports` row, toggled there, and left with
+    /// `Esc` back to the same row (`ADR-0247`).
+    #[test]
+    fn the_ports_row_opens_the_port_list_and_esc_returns_to_it() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        let profile = router("office");
+        let profile_id = profile.id;
+        state.profiles = vec![profile];
+        state.modal = Some(ModalState::ProfileEdit {
+            profile_id: Some(profile_id),
+            name: "office".into(),
+            candidates: vec![2080, 2081],
+            served: vec![2080],
+            ports_index: 0,
+            rules: Vec::new(),
+            rules_index: 0,
+            section: 0,
+            field: 1,
+            scroll: 0,
+            error: None,
+        });
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
+            .expect("a local key");
+        let Some(ModalState::ProfileEdit { section, field, .. }) = state.modal.as_ref() else {
+            panic!("the settings screen stays open");
+        };
+        assert_eq!(*section, 1, "Enter on the row enters the list");
+        assert_eq!(*field, 1, "the form remembers the row it left");
+
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
+            .expect("a local key");
+        handle_modal_key(
+            &client,
+            &rt,
+            &mut state,
+            &mut pending,
+            key(KeyCode::Char(' ')),
+        )
+        .expect("a local key");
+        let Some(ModalState::ProfileEdit {
+            served,
+            ports_index,
+            ..
+        }) = state.modal.as_ref()
+        else {
+            panic!("the settings screen stays open");
+        };
+        assert_eq!(*ports_index, 1);
+        assert_eq!(*served, vec![2080, 2081], "Space toggles the row under it");
+
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
+            .expect("a local key");
+        let Some(ModalState::ProfileEdit {
+            section,
+            field,
+            served,
+            ..
+        }) = state.modal.as_ref()
+        else {
+            panic!("Esc leaves the list, not the screen");
+        };
+        assert_eq!(*section, 0);
+        assert_eq!(*field, 1);
+        assert_eq!(*served, vec![2080, 2081]);
+    }
+
+    /// The dialog's three choices are local: `has`/`not`, the target channel and enabled. Nothing
+    /// here calls the backend, so the gestures are cheap to verify.
+    #[test]
+    fn the_rule_dialog_toggles_the_condition_and_cycles_the_target() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        let profile = router("office");
+        let profile_id = profile.id;
+        state.profiles = vec![profile];
+        state.modal = Some(ModalState::SplitRuleEdit {
+            profile_id,
+            rule_id: None,
+            value: "yandex.ru".into(),
+            negate: false,
+            target_port: 2081,
+            enabled: true,
+            allowed: vec![2081, 2082],
+            field: 0,
+        });
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Right))
+            .expect("a local key");
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
+            .expect("a local key");
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
+            .expect("a local key");
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Left))
+            .expect("a local key");
+        let Some(ModalState::SplitRuleEdit {
+            negate,
+            target_port,
+            ..
+        }) = state.modal.as_ref()
+        else {
+            panic!("the dialog stays open");
+        };
+        assert!(*negate, "Left/Right on the condition flips has/not");
+        assert_eq!(*target_port, 2082, "the target wraps to the last channel");
+    }
+
+    /// The cursor wraps at both ends, the way the `G` window's does (`ADR-0247`).
+    #[test]
+    fn the_router_list_cursor_wraps_at_both_ends() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = client();
+        let mut state = test_state();
+        state.profiles = vec![router("one"), router("two"), router("three")];
+        state.modal = Some(ModalState::ProfileManager {
+            index: 0,
+            scroll: 0,
+            error: None,
+        });
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Up))
+            .expect("a local key");
+        let Some(ModalState::ProfileManager { index, .. }) = state.modal.as_ref() else {
+            panic!("the window stays open");
+        };
+        assert_eq!(*index, 3, "up from the first row is the last row");
+
+        for expected in [0, 1, 2, 3] {
+            handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
+                .expect("a local key");
+            let Some(ModalState::ProfileManager { index, .. }) = state.modal.as_ref() else {
+                panic!("the window stays open");
+            };
+            assert_eq!(*index, expected, "down from the last row is the first");
+        }
     }
 }

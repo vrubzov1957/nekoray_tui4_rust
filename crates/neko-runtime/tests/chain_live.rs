@@ -599,8 +599,8 @@ fn curl_through_socks(port: u16, credentials: Option<&str>, target: &str) -> (bo
 fn s6_the_pinned_sing_box_accepts_the_third_level_shapes() {
     use neko_domain::{
         ChainRoute, ChainSession, DesiredRuntime, Endpoint, GroupId, ImportFormat, Profile,
-        ProfileId, ProfileMode, RuleAction, RuntimeConnection, SecretString, ServerId, ServerSpec,
-        SocksSpec, SocksVersion, SourceKind, SourceMeta,
+        ProfileId, RuntimeConnection, SecretString, ServerId, ServerSpec, SocksSpec, SocksVersion,
+        SourceKind, SourceMeta,
     };
     use neko_runtime::singbox::{CompileInput, compile_plan};
     use std::collections::HashMap;
@@ -666,10 +666,9 @@ fn s6_the_pinned_sing_box_accepts_the_third_level_shapes() {
         profile: Profile {
             id: ProfileId::new(),
             name: "p".into(),
-            mode: ProfileMode::GlobalProxy,
             selected_group_id: None,
             selected_server_id: None,
-            final_outbound: RuleAction::Proxy,
+            ports: vec![PRIMARY_SOCKS_PORT],
             active: true,
         },
         split_rules: Vec::new(),
@@ -685,6 +684,7 @@ fn s6_the_pinned_sing_box_accepts_the_third_level_shapes() {
         }),
         sidecar_nodes: Vec::new(),
         mega_in_ports: HashMap::from([(3081, 20_017)]),
+        shuffle_in_ports: HashMap::new(),
     };
     let plan = compile_plan(&input).expect("the third-level plan compiles");
     let binary = engine("sing-box");

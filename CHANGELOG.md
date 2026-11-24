@@ -1,5 +1,75 @@
 # Changelog
 
+## Unreleased — iteration 95
+
+### A router is a shuffle table, and it is off until a port asks for it
+
+The `P` window was the least developed surface in the product: a one-line list, no cursor, a crash
+on Enter, and a mode that applied everywhere whether the user asked for it or not. It is now the
+object the maintainer described (`ADR-0247`): a set of inbound ports and a table of
+`domain → another port` shuffles.
+
+- **The feature is router shuffling.** The footer, the `P` list, the settings title and the help
+  screen say so; `P` is `shuffle`. The title row says `SHUFFLE` after the channel count while the
+  active router serves at least one port, and says nothing for `off` or a router with no inbound.
+- **There is no mode, no default target and no rule kind.** A flow no rule matches keeps the port it
+  dialled; a rule sends it to another local SOCKS channel. `direct`, `block`, `proxy`, geosite,
+  geoip, process, package and regex rules are gone from the object, the API, the database and the
+  compiler.
+- **The rule condition is `has` or `not`.** Matching is a domain suffix only: `yandex.ru` covers
+  the domain and its subdomains, `.yandex.ru` and `*.yandex.ru` cover only subdomains, and
+  `ru`/`.ru`/`*.ru` cover every `.ru` name. The order is the priority: the first match wins.
+  A negated rule is compiled as a `logical` **and** of the listener scope and the inverted domain,
+  because sing-box's `invert` negates the whole rule: a flat
+  `{inbound, domain_suffix, invert}` leaks onto every other listener. That leak is what looped the
+  AUX in the live chain test (`!(inbound=aux-socks-in-1 domain_suffix=.ru)` on `aux-socks-in-2`).
+- **The inbound set is the scope.** The settings screen lists every active channel (Primary, AUX and
+  third level); the checked ones are the ports whose traffic the rules may redirect. Every other
+  listener keeps its own upstream. An empty set is the parked shape.
+- **`Off` is row 0 and the base state.** It is persisted as `routing_off` on the active row, not as
+  the absence of a row: parking keeps the router's id, inbound set and remembered node, and the `*`
+  moves to `Off`. Selecting a router turns routing on. Fresh and upgraded databases start parked.
+- **An inbound target moves every other inbound.** `not .ru → 2081` with `2080` and `2081` both
+  inbound sends 2080's traffic out the channel on 2081; only 2081's own listener omits the rule.
+  The dialog offers every active channel — the target is a destination, not a scope — and the table
+  does not mark such a rule `no change`.
+- **A shuffle hop enters a private listener.** While routing is on, every channel also binds a
+  loopback-only `shuffle-in` SOCKS entry on an internal port from the `chain-in` window, with one
+  rule: that channel's own upstream, hop included. `to-<port>` dials it, so a flow is shuffled at
+  most once and no rule — self-target, cycle or overlapping pattern — can send it back into the
+  table. Public listeners stay anonymous; users see and type nothing new. The entries exist only
+  while the router emits rules, so a parked router compiles the pre-router shape byte for byte.
+- **The settings screen is three entered sections.** The form (name, inbound, rules, save), the
+  inbound list and the shuffle table; the table stays visible while the ports are chosen. The cursor
+  is a full-width highlight, the WARP panel's idiom. `Enter` enters a half, `Esc` leaves one level,
+  `Space` toggles, `a` adds, `Enter` edits, `d` deletes and `J`/`K` reorder. `r` no longer opens a
+  second copy of the same screen; `e` does.
+- **A missing target is a warning.** The active router's name is red in `P`, the rule row says
+  `! missing`, and routing keeps working for every destination that does not name the dead port.
+- **A parked router can be deleted, and a deleted router cannot block a restore.** While `Off` is
+  selected the active row is memory, not the plan: `D` deletes it and the next row takes the active
+  flag. A snapshot whose router was deleted still restores every connection it holds, applies with
+  routing off, and writes one `warn` line at the end saying the shuffle router is gone. Losing a
+  router never costs the user their session.
+- **Enter on a router can no longer end the process.** The event loop catches a refusal from
+  `handle_modal_key`, keeps the window and paints the sentence in it. Switching to another router
+  while the runtime is up reapplies the plan; a failed apply rolls the active row back. Editing the
+  active router or its rules reapplies too.
+- **DNS stays on the tunnel.** The only resolver block is `plain_dns` (`final: remote`); the shuffle
+  is decided from the destination name, so it needs no DNS-side rule and a hijacked TUN query never
+  reaches the system resolver. `off` removes the rules, not the channel's transport.
+- **`f`/`F` snapshots carry the router and its posture.** A restore activates the saved router
+  before the apply and restores `routing_off`; a stale or refused operation never switches the row,
+  a rollback puts the previous one back, and a deleted router still refuses by name. A JSON
+  configuration backup carries the inbound set and the shuffle rules too.
+- **Old profile rules are dropped, not misread.** Migration `0035` rebuilds `split_rules` around a
+  required `target_port` and `negate`, drops `action`/`kind`, and removes `mode`,
+  `final_outbound` and `final_port` from `profiles`. Rows that cannot name a port are deleted; the
+  profiles and their inbound sets survive. A legacy backup does the same and reports how many rules
+  it dropped.
+- **A subscription's refresh yield is grey.** `Subscription (325)` is metadata about the last
+  refresh; the live `190 srv` stays yellow, and it is the only number on the row that is.
+
 ## Unreleased — iteration 94
 
 ### The mega-chain mode is a context, and the tester's report fits

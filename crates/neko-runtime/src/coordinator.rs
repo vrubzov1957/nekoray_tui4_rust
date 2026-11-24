@@ -160,6 +160,10 @@ impl RuntimeManager {
             // Kept across applies because the number is part of the parent AUX's config: choosing a
             // new one would restart the AUX — and every child — for no visible reason.
             let mut mega_ins: HashMap<(u16, u16), u16> = HashMap::new();
+            // The private loopback entry each channel was given, keyed by its public port. Kept for
+            // the same reason as `mega_ins`: the number is part of the channel's config, so choosing
+            // a new one on every apply would restart it for no visible reason.
+            let mut shuffle_ins: HashMap<u16, u16> = HashMap::new();
             // Counts `chain-in` (re)starts for the life of the actor (`CD-09`). It survives applies
             // that do not restart the Primary, because `apply_slot` reuses a slot whose semantic
             // hash is unchanged.
@@ -193,6 +197,7 @@ impl RuntimeManager {
                                     &mut aux,
                                     &mut mega,
                                     &mut mega_ins,
+                                    &mut shuffle_ins,
                                     &mut chain_epoch,
                                     &current,
                                     desired,
@@ -1110,6 +1115,7 @@ async fn apply(
     aux: &mut Option<RunningSlot>,
     mega: &mut Vec<RunningSlot>,
     mega_ins: &mut HashMap<(u16, u16), u16>,
+    shuffle_ins: &mut HashMap<u16, u16>,
     chain_epoch: &mut u64,
     current: &RuntimeSnapshot,
     desired: DesiredRuntime,
@@ -1215,7 +1221,30 @@ async fn apply(
     }
     // The internal ports each child enters its parent through (`ADR-0240`). Chosen here, before the
     // configs are built, and remembered between applies.
-    let mega_in = match assign_mega_in_ports(&desired, current, mega, mega_ins, socks_port) {
+    let mega_in =
+        match assign_mega_in_ports(&desired, current, mega, mega_ins, shuffle_ins, socks_port) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(apply_failure(
+                    current, desired, error, primary, tun, aux, mega, plane,
+                ));
+            }
+        };
+    // The private entry each channel can be shuffled into (`ADR-0247`). Chosen only while the router
+    // actually emits rules: with the router off the plan must stay byte-for-byte the pre-router one,
+    // and a private listener nothing can name would be a port with no sender.
+    let shuffle_in = match assign_shuffle_in_ports(
+        &desired,
+        &profile,
+        &split_rules,
+        current,
+        primary.as_ref(),
+        aux.as_ref(),
+        mega,
+        shuffle_ins,
+        socks_port,
+        &mega_in,
+    ) {
         Ok(value) => value,
         Err(error) => {
             return Err(apply_failure(
@@ -1348,6 +1377,7 @@ async fn apply(
         chain: chain_route,
         sidecar_nodes,
         mega_in_ports: mega_in,
+        shuffle_in_ports: shuffle_in,
     }) {
         Ok(plan) => plan,
         Err(message) => {
@@ -1990,6 +2020,7 @@ fn assign_mega_in_ports(
     current: &RuntimeSnapshot,
     mega: &[RunningSlot],
     mega_ins: &mut HashMap<(u16, u16), u16>,
+    shuffle_ins: &HashMap<u16, u16>,
     base: u16,
 ) -> Result<HashMap<u16, u16>, PublicError> {
     let mut wanted = desired
@@ -2006,6 +2037,10 @@ fn assign_mega_in_ports(
     if let Some(session) = desired.chain.as_ref() {
         reserved.push(session.port);
     }
+    // The private shuffle entries of the previous apply are ours and still bound while the new
+    // configs are built: never hand one to a `mega-in`, and the reverse is enforced by
+    // `assign_shuffle_in_ports` reserving the new `mega-in` set.
+    reserved.extend(shuffle_ins.values().copied());
     let owned = owned_ports(current, mega).into_iter().collect::<Vec<_>>();
     let remembered = mega_ins
         .iter()
@@ -2019,6 +2054,73 @@ fn assign_mega_in_ports(
         .into_iter()
         .map(|((_, child), mega_in)| (child, mega_in))
         .collect())
+}
+
+/// The private loopback entry every channel can be shuffled into (`ADR-0247`).
+///
+/// Allocated only while the router emits rules, and then for **every** connection: the target list is
+/// any active channel, not only a served one. The ports are internal — never shown, never stored in
+/// the snapshot — and remembered between applies so an unchanged plan keeps its config hash.
+///
+/// `shuffle_ins` is the actor's memory; it is replaced with this answer, which is what releases the
+/// port of a channel that left the plan.
+fn assign_shuffle_in_ports(
+    desired: &DesiredRuntime,
+    profile: &Profile,
+    split_rules: &[SplitRule],
+    current: &RuntimeSnapshot,
+    primary: Option<&RunningSlot>,
+    aux: Option<&RunningSlot>,
+    mega: &[RunningSlot],
+    shuffle_ins: &mut HashMap<u16, u16>,
+    base: u16,
+    mega_in: &HashMap<u16, u16>,
+) -> Result<HashMap<u16, u16>, PublicError> {
+    let emits_rules = !profile.ports.is_empty()
+        && split_rules
+            .iter()
+            .any(|rule| rule.enabled && rule.target_port != 0 && !rule.value.trim().is_empty());
+    if !emits_rules {
+        shuffle_ins.clear();
+        return Ok(HashMap::new());
+    }
+    let mut wanted = desired
+        .connections
+        .iter()
+        .filter_map(|conn| conn.socks_port)
+        .collect::<Vec<_>>();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut reserved = wanted.clone();
+    reserved.push(neko_domain::tun_bridge_port(base));
+    if let Some(session) = desired.chain.as_ref() {
+        reserved.push(session.port);
+    }
+    reserved.extend(mega_in.values().copied());
+    // The ports the current runtime already binds are ours to reuse even while a probe calls them
+    // busy: the slot they belong to is about to be replaced with the config that names them.
+    let owned = primary
+        .into_iter()
+        .chain(aux)
+        .chain(mega.iter())
+        .flat_map(|slot| slot.plan.expected_listeners.iter())
+        .map(SocketAddr::port)
+        .chain(
+            current
+                .applied
+                .connections
+                .iter()
+                .map(|conn| conn.socks_addr.port()),
+        )
+        .collect::<Vec<_>>();
+    let remembered = shuffle_ins
+        .iter()
+        .map(|(public, private)| (*public, *private))
+        .collect::<Vec<_>>();
+    let chosen =
+        crate::ports::choose_shuffle_in_ports(base, &reserved, &wanted, &remembered, &owned)?;
+    *shuffle_ins = chosen.clone();
+    Ok(chosen)
 }
 
 fn find_available_port(
@@ -3168,6 +3270,7 @@ mod tests {
             &RuntimeSnapshot::default(),
             &[],
             &mut memory,
+            &HashMap::new(),
             TEST_BASE,
         )
         .expect("the window has room");
@@ -3177,6 +3280,7 @@ mod tests {
             &RuntimeSnapshot::default(),
             &[],
             &mut memory,
+            &HashMap::new(),
             TEST_BASE,
         )
         .expect("the remembered ports are reused");
@@ -3191,11 +3295,105 @@ mod tests {
             &RuntimeSnapshot::default(),
             &[],
             &mut memory,
+            &HashMap::new(),
             TEST_BASE,
         )
         .expect("one child remains");
         assert_eq!(pruned.len(), 1);
         assert_eq!(memory.len(), 1, "the removed child's port is forgotten");
+    }
+
+    /// Private shuffle entries exist exactly while the router emits rules, cover every channel (the
+    /// target list is not limited to the served set), and keep their numbers across applies.
+    #[test]
+    fn shuffle_entries_follow_the_rules_and_are_remembered() {
+        let mut desired = three_level_plan();
+        assign_missing_ports(&mut desired, &RuntimeSnapshot::default(), &[], TEST_BASE)
+            .expect("the block has room");
+        let ports: Vec<u16> = desired
+            .connections
+            .iter()
+            .filter_map(|conn| conn.socks_port)
+            .collect();
+        let router = neko_domain::Profile {
+            id: neko_domain::ProfileId::new(),
+            name: "router".into(),
+            selected_group_id: None,
+            selected_server_id: None,
+            ports: ports.clone(),
+            active: true,
+        };
+        let rule = neko_domain::SplitRule {
+            id: neko_domain::RuleId::new(),
+            profile_id: router.id,
+            value: ".ru".into(),
+            negate: true,
+            enabled: true,
+            sort_order: 0,
+            target_port: ports[0],
+        };
+        let mut memory = HashMap::new();
+        let first = assign_shuffle_in_ports(
+            &desired,
+            &router,
+            std::slice::from_ref(&rule),
+            &RuntimeSnapshot::default(),
+            None,
+            None,
+            &[],
+            &mut memory,
+            TEST_BASE,
+            &HashMap::new(),
+        )
+        .expect("the window has room");
+        assert_eq!(first.len(), ports.len(), "every channel can be a target");
+        assert_eq!(
+            first
+                .values()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            ports.len(),
+            "one private entry per channel"
+        );
+        for (public, private) in &first {
+            assert!(
+                neko_domain::is_chain_port(TEST_BASE, *private),
+                "{public} -> {private}"
+            );
+        }
+        let again = assign_shuffle_in_ports(
+            &desired,
+            &router,
+            std::slice::from_ref(&rule),
+            &RuntimeSnapshot::default(),
+            None,
+            None,
+            &[],
+            &mut memory,
+            TEST_BASE,
+            &HashMap::new(),
+        )
+        .expect("the remembered entries are reused");
+        assert_eq!(again, first, "an unchanged plan must not restart a channel");
+
+        let none = assign_shuffle_in_ports(
+            &desired,
+            &router,
+            &[],
+            &RuntimeSnapshot::default(),
+            None,
+            None,
+            &[],
+            &mut memory,
+            TEST_BASE,
+            &HashMap::new(),
+        )
+        .expect("no rules, no entries");
+        assert!(none.is_empty());
+        assert!(
+            memory.is_empty(),
+            "the entries are released with their rules"
+        );
     }
 
     /// The aggregate is `Stopped` with nothing planned, `Running` when all are up, `Degraded` when

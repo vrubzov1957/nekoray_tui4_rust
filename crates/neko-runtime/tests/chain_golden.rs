@@ -18,8 +18,8 @@
 
 use neko_domain::{
     CHAIN_USER, ChainRoute, ChainSession, DesiredRuntime, Endpoint, GroupId, ImportFormat, Profile,
-    ProfileId, ProfileMode, RuleAction, RuntimeConnection, RuntimeSlot, SecretString, ServerId,
-    ServerSpec, SourceKind, SourceMeta, TlsMode, TlsOptions, Transport, VlessSpec,
+    ProfileId, RuntimeConnection, RuntimeSlot, SecretString, ServerId, ServerSpec, SourceKind,
+    SourceMeta, TlsMode, TlsOptions, Transport, VlessSpec,
 };
 use neko_runtime::singbox::{CompileInput, compile_plan, compile_test_config};
 use std::collections::HashMap;
@@ -56,10 +56,9 @@ fn global_profile() -> Profile {
     Profile {
         id: ProfileId::new(),
         name: "p".into(),
-        mode: ProfileMode::GlobalProxy,
         selected_group_id: None,
         selected_server_id: None,
-        final_outbound: RuleAction::Proxy,
+        ports: vec![2080],
         active: true,
     }
 }
@@ -127,6 +126,7 @@ fn input(chain: Option<ChainRoute>, aux_is_sidecar: bool) -> CompileInput {
             Vec::new()
         },
         mega_in_ports: HashMap::new(),
+        shuffle_in_ports: HashMap::new(),
     }
 }
 
@@ -500,6 +500,7 @@ fn mega_input() -> CompileInput {
         chain: Some(route()),
         sidecar_nodes: Vec::new(),
         mega_in_ports: HashMap::from([(3081, 20_017)]),
+        shuffle_in_ports: HashMap::new(),
     }
 }
 

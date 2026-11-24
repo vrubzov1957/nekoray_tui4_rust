@@ -38,12 +38,15 @@ const MIGRATION_29: &str = include_str!("../migrations/0029_warp_devices_endpoin
 const MIGRATION_30: &str = include_str!("../migrations/0030_group_last_test.sql");
 const MIGRATION_31: &str = include_str!("../migrations/0031_runtime_journal_mega_slot.sql");
 const MIGRATION_32: &str = include_str!("../migrations/0032_group_row_facts.sql");
+const MIGRATION_33: &str = include_str!("../migrations/0033_router_ports_and_targets.sql");
+const MIGRATION_34: &str = include_str!("../migrations/0034_router_off.sql");
+const MIGRATION_35: &str = include_str!("../migrations/0035_router_shuffle.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
 /// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
 /// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 32;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 35;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -611,6 +614,85 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 33 {
+        // `0033` — the router's port set and its two target columns (`ADR-0247`). Three
+        // additive columns: `ports` is a JSON array with an empty default, which is exactly the new
+        // "off everywhere" state, and the two target columns are nullable. Nothing is rebuilt and
+        // nothing cascades.
+        //
+        // Each column is guarded by `column_exists` rather than run as one batch. The steps are
+        // additive but not idempotent, and the store's own rewind tests delete a migration's
+        // *record* without undoing every column a later step added (`migration_26` does exactly
+        // that). A duplicate-column error there would be a failure of the test's upkeep, not of the
+        // step, and this guard is what makes the step safe to re-run.
+        let tx = conn.unchecked_transaction()?;
+        let fresh = !column_exists(&tx, "profiles", "ports")?
+            && !column_exists(&tx, "profiles", "final_port")?
+            && !column_exists(&tx, "split_rules", "target_port")?;
+        if fresh {
+            tx.execute_batch(MIGRATION_33)?;
+        } else {
+            if !column_exists(&tx, "profiles", "ports")? {
+                tx.execute_batch(
+                    "ALTER TABLE profiles ADD COLUMN ports TEXT NOT NULL DEFAULT '[]';",
+                )?;
+            }
+            if !column_exists(&tx, "profiles", "final_port")? {
+                tx.execute_batch("ALTER TABLE profiles ADD COLUMN final_port INTEGER;")?;
+            }
+            if !column_exists(&tx, "split_rules", "target_port")? {
+                tx.execute_batch("ALTER TABLE split_rules ADD COLUMN target_port INTEGER;")?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(33, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 34 {
+        // `0034` — the routers list's `Off` entry (`ADR-0247`). One additive column on the singleton
+        // row, defaulting to "routing on". Guarded like `0033`: a rewind test can remove the record
+        // without undoing the column, and a duplicate-column error there would be the test's upkeep
+        // failing rather than the step.
+        let tx = conn.unchecked_transaction()?;
+        if !column_exists(&tx, "app_state", "routing_off")? {
+            tx.execute_batch(MIGRATION_34)?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(34, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 35 {
+        // `0035` — the profile is a router-shuffle table (`ADR-0247`): the rules drop `action` and
+        // `kind` in favour of a required `target_port` plus `negate`, and the profile drops `mode`,
+        // `final_outbound` and `final_port`. `split_rules` is rebuilt because SQLite cannot add a
+        // `NOT NULL` constraint in place; nothing references it, so the drop has no cascade. The
+        // three profile columns are dropped in place.
+        //
+        // Both halves are guarded: a rewind test can remove the record without undoing the schema,
+        // and `DROP COLUMN` is a hard error on a column that is already gone.
+        let tx = conn.unchecked_transaction()?;
+        if column_exists(&tx, "split_rules", "action")?
+            || column_exists(&tx, "split_rules", "kind")?
+            || !column_exists(&tx, "split_rules", "negate")?
+        {
+            tx.execute_batch(MIGRATION_35)?;
+        } else {
+            for column in ["mode", "final_outbound", "final_port"] {
+                if column_exists(&tx, "profiles", column)? {
+                    tx.execute_batch(&format!("ALTER TABLE profiles DROP COLUMN {column};"))?;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(35, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
 }
@@ -834,7 +916,7 @@ fn ensure_seed_data(conn: &Connection) -> rusqlite::Result<()> {
             .and_then(|s| s.parse().ok())
         });
         conn.execute(
-            "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,'Default','global_proxy',?2,NULL,'proxy',1,?3,?3)",
+            "INSERT INTO profiles(id,name,selected_group_id,selected_server_id,active,ports,created_at,updated_at) VALUES(?1,'Default',?2,NULL,1,'[]',?3,?3)",
             params![id.to_string(), group.map(|g| g.to_string()), now],
         )?;
         current_profile = Some(id);
@@ -990,6 +1072,8 @@ mod tests {
         }
         // Four tables reference `groups`; a rebuild that got the rename wrong would strand these.
         let profile = ProfileId::new();
+        // The fixture is a v3 database, so it must write the v3 shape: `0033` adds `ports` and
+        // `0035` reshapes the row (`ADR-0247`).
         conn.execute(
             "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,'Default','global_proxy',?2,NULL,'proxy',1,?3,?3)",
             params![profile.to_string(), group.to_string(), now],
@@ -2775,6 +2859,96 @@ mod tests {
             assert_eq!(after, *expected, "{id} must not move twice");
             assert_eq!(marked != 0, *unencrypted, "{id} must not re-mark twice");
         }
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0035`: a v34 database becomes a router-shuffle database without losing a profile.
+    ///
+    /// The old `split_rules` had `action`/`kind` and an optional target; the new one has a required
+    /// `target_port` and `negate`. A row with no target cannot be expressed, so it is dropped; a row
+    /// with one survives and becomes a positive condition. The profile keeps its id, name, inbound
+    /// set, selection and active flag.
+    #[test]
+    fn the_router_shuffle_step_keeps_profiles_and_expressible_rules() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-35-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = Connection::open(&path).expect("open db");
+        migrate(&conn).expect("fresh schema");
+
+        // Put the database back into the v34 shape. The columns 0035 drops are added back, and
+        // `split_rules` is recreated as 0033 left it.
+        conn.execute_batch(
+            "ALTER TABLE profiles ADD COLUMN mode TEXT NOT NULL DEFAULT 'rule_based';
+             ALTER TABLE profiles ADD COLUMN final_outbound TEXT NOT NULL DEFAULT 'proxy';
+             ALTER TABLE profiles ADD COLUMN final_port INTEGER;
+             DROP TABLE split_rules;
+             CREATE TABLE split_rules (
+                 id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                 action TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                 sort_order INTEGER NOT NULL,
+                 target_port INTEGER,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE INDEX idx_split_rules_profile_order
+                 ON split_rules(profile_id, sort_order, id);",
+        )
+        .expect("v34 shape");
+        let profile: String = conn
+            .query_row("SELECT id FROM profiles LIMIT 1", [], |row| row.get(0))
+            .expect("seed profile");
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,target_port,created_at,updated_at) VALUES(?1,?2,'proxy','suffix','yandex.ru',1,10,2081,?3,?3)",
+            params![uuid::Uuid::now_v7().to_string(), profile, now],
+        )
+        .expect("a rule with a target");
+        conn.execute(
+            "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,target_port,created_at,updated_at) VALUES(?1,?2,'direct','domain','old.example',1,20,NULL,?3,?3)",
+            params![uuid::Uuid::now_v7().to_string(), profile, now],
+        )
+        .expect("a legacy rule without a target");
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 35", [])
+            .expect("rewind the record");
+
+        migrate(&conn).expect("upgrade to the shuffle schema");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        for column in ["mode", "final_outbound", "final_port"] {
+            assert!(
+                !column_exists(&conn, "profiles", column).expect("probe"),
+                "{column} is not part of the shuffle row"
+            );
+        }
+        for column in ["action", "kind"] {
+            assert!(
+                !column_exists(&conn, "split_rules", column).expect("probe"),
+                "{column} is not part of the shuffle rule"
+            );
+        }
+        assert!(column_exists(&conn, "split_rules", "negate").expect("probe"));
+        assert!(column_exists(&conn, "split_rules", "target_port").expect("probe"));
+        let (value, negate, target): (String, i64, i64) = conn
+            .query_row(
+                "SELECT value,negate,target_port FROM split_rules",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the expressible rule survives");
+        assert_eq!((value.as_str(), negate, target), ("yandex.ru", 0, 2081));
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM split_rules"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM profiles"), 1);
 
         drop(conn);
         let _ = std::fs::remove_file(path);

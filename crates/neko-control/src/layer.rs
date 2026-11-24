@@ -31,7 +31,7 @@
 use crate::app::{AppService, LayerStage};
 use crate::zapret::{ZapretExitRow, ZapretExitTarget};
 use neko_domain::{
-    ChainOutcome, DesiredRuntime, EngineFamily, ErrorCode, LAYER_LOG_CANCELLED,
+    ChainOutcome, DesiredRuntime, EngineFamily, ErrorCode, Event, LAYER_LOG_CANCELLED,
     LAYER_LOG_CAPTURE_REFUSED, LAYER_LOG_CAPTURED, LAYER_LOG_LEGACY_TUN, LAYER_LOG_PARTIAL,
     LAYER_LOG_PREVIEWED, LAYER_LOG_RECOVERY_NEEDED, LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED,
     LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET, LAYER_SCHEMA_VERSION, LayerExit, LayerMegaMember,
@@ -448,11 +448,6 @@ pub(crate) fn refusal_text(refusal: &RestoreRefusal) -> String {
         RestoreRefusal::CorruptLayer { reason } => {
             format!("the snapshot is corrupt and cannot be used ({reason})")
         }
-        RestoreRefusal::NoProfile => "the snapshot's profile no longer exists".to_owned(),
-        RestoreRefusal::ProfileMismatch { wanted, active } => format!(
-            "the snapshot belongs to profile \"{wanted}\" but \"{active}\" is active — \
-             switch profiles and try again"
-        ),
         RestoreRefusal::PrimaryMissingForChain { name_hint } => {
             let name = if name_hint.is_empty() {
                 "the primary".to_owned()
@@ -708,6 +703,7 @@ impl AppService {
             saved_at_ms: now_ms(),
             profile_id: profile.id,
             profile_name_hint: profile.name.clone(),
+            routing_off: self.inner.db.routing_off().await?,
             socks: intent.as_ref().is_some_and(|desired| desired.socks_enabled),
             tun: intent.as_ref().is_some_and(|desired| desired.tun_enabled),
             tun_slot,
@@ -866,10 +862,7 @@ impl AppService {
         let journal = self.inner.db.load_system_proxy_journal().await?;
         let system_proxy_free =
             !(journal.enabled_by_us && journal.status == PROXY_EXTERNALLY_MODIFIED);
-        let active_profile = self.active_profile().await?;
         Ok(RestoreFacts {
-            active_profile_id: active_profile.id,
-            active_profile_name: active_profile.name,
             profile_exists: self
                 .inner
                 .db
@@ -1138,6 +1131,9 @@ impl AppService {
         cancellation: CancellationToken,
     ) {
         self.set_layer_stage(LayerStage::Planning);
+        // Read before the layer is moved into the re-plan: the snapshot's posture is part of what
+        // the restore brings back (`ADR-0247`).
+        let t0_routing_off = t0_layer.routing_off;
         // T1 — re-plan, from the row this restore was planned against (see `begin_restore`).
         let reloaded = if auto {
             Ok(Some(t0_layer))
@@ -1339,9 +1335,60 @@ impl AppService {
                 (plan, target)
             }
         };
-        let profile = match self.active_profile().await {
+        // `ADR-0247`: a snapshot carries the router it ran with, and restoring it restores that
+        // router. The switch is here — once the plan is known to run and before the apply reads the
+        // active row — rather than at `T0`, so a stale generation or a cancelled operation leaves
+        // the active row alone. `rollback` puts the previous router back with the previous plan.
+        //
+        // A **deleted** router is not a refusal: the snapshot's subject is the connections, and the
+        // router is a property of the run. Skip the switch and park instead; the plan already
+        // carries the `ShuffleProfileGone` warning, and T11 writes it as one yellow `warn` line.
+        let mut routing_off = t0_routing_off;
+        let snapshot_profile_exists = self
+            .inner
+            .db
+            .list_profiles()
+            .await
+            .ok()
+            .is_some_and(|profiles| profiles.iter().any(|row| row.id == plan.profile_id));
+        if !snapshot_profile_exists {
+            routing_off = true;
+        } else if let Ok(active) = self.active_profile().await
+            && active.id != plan.profile_id
+        {
+            match self.inner.db.set_active_profile(plan.profile_id).await {
+                Ok(_) => {
+                    self.inner
+                        .events
+                        .emit(Event::ProfilesChanged {
+                            revision: crate::app::revision_ms(),
+                        })
+                        .await;
+                }
+                Err(error) => {
+                    self.restore_stopped_exits(&stopped, &prev_exits).await;
+                    self.finish_restore_error(operation, error.message.clone(), error)
+                        .await;
+                    return;
+                }
+            }
+        }
+        // The snapshot's own posture (`ADR-0247`): `Off` is a state of the router of the run that
+        // was captured, and a restore must not silently turn routing back on. A deleted router is
+        // the same posture taken to its limit: there is nothing to shuffle, so the restore runs
+        // parked. The flag is applied here, after the plan is known to run, and restored by
+        // `rollback` if the apply fails.
+        let previous_routing_off = self.inner.db.routing_off().await.unwrap_or(false);
+        if let Err(error) = self.inner.db.set_routing_off(routing_off).await {
+            self.restore_stopped_exits(&stopped, &prev_exits).await;
+            self.finish_restore_error(operation, error.message.clone(), error)
+                .await;
+            return;
+        }
+        let profile = match self.plan_profile().await {
             Ok(profile) => profile,
             Err(error) => {
+                let _ = self.inner.db.set_routing_off(previous_routing_off).await;
                 self.restore_stopped_exits(&stopped, &prev_exits).await;
                 self.finish_restore_error(operation, error.message.clone(), error)
                     .await;
@@ -1361,6 +1408,7 @@ impl AppService {
                     &prev_exits,
                     &stopped,
                     prev_tier_armed,
+                    previous_routing_off,
                 )
                 .await;
                 return;
@@ -1376,6 +1424,7 @@ impl AppService {
                 &prev_exits,
                 &stopped,
                 prev_tier_armed,
+                previous_routing_off,
             )
             .await;
             return;
@@ -1685,6 +1734,7 @@ impl AppService {
     /// The rollback generation is computed **at the moment of the rollback** from the runtime's
     /// current applied generation (`F-03`) — not from the value the target used, which is already
     /// applied and would make the rollback a no-op.
+    #[allow(clippy::too_many_arguments)]
     async fn rollback(
         &self,
         operation: OperationId,
@@ -1693,10 +1743,31 @@ impl AppService {
         prev_exits: &[ZapretExitRow],
         stopped: &[u16],
         prev_tier_armed: bool,
+        prev_routing_off: bool,
     ) {
         let current = self.inner.runtime.snapshot();
         let generation = current.applied.generation.saturating_add(1);
-        let profile = match self.active_profile().await {
+        // `ADR-0247`: put the router back with the plan it belonged to. `run_restore` activated the
+        // snapshot's router, and a rolled-back restore must not leave that switch behind — the
+        // previous plan is about to be applied with the active row.
+        if let Some(previous) = prev_desired.as_ref().map(|desired| desired.profile_id)
+            && self
+                .active_profile()
+                .await
+                .is_ok_and(|profile| profile.id != previous)
+            && self.inner.db.set_active_profile(previous).await.is_ok()
+        {
+            self.inner
+                .events
+                .emit(Event::ProfilesChanged {
+                    revision: crate::app::revision_ms(),
+                })
+                .await;
+        }
+        // The parked state belongs to the same switch: the previous plan is about to be applied,
+        // and it was compiled under the previous flag.
+        let _ = self.inner.db.set_routing_off(prev_routing_off).await;
+        let profile = match self.plan_profile().await {
             Ok(profile) => profile,
             Err(error) => {
                 self.recovery_needed(operation, cause, error).await;
@@ -2263,11 +2334,6 @@ mod tests {
             RestoreRefusal::CorruptLayer {
                 reason: "bad".into(),
             },
-            RestoreRefusal::NoProfile,
-            RestoreRefusal::ProfileMismatch {
-                wanted: "A".into(),
-                active: "B".into(),
-            },
             RestoreRefusal::PrimaryMissingForChain {
                 name_hint: "node".into(),
             },
@@ -2739,9 +2805,7 @@ mod remedy_tests {
     #[allow(deprecated)]
     async fn auto_restore_re_plans_from_the_auto_snapshot() {
         use crate::app::AppServiceConfig;
-        use neko_domain::{
-            BackendMode, InstanceId, OperationState, ProfileMode, RuleAction, RuntimeOwner,
-        };
+        use neko_domain::{BackendMode, InstanceId, OperationState, RuntimeOwner};
         use neko_platform::{AppConfig, AppPaths};
         use neko_runtime::{RuntimeManager, SingBoxInfo, ZapretEngineResolver, ZapretPlacement};
         use neko_store::DbHandle;
@@ -2759,13 +2823,9 @@ mod remedy_tests {
         paths.ensure().expect("create the temporary root");
 
         let db = DbHandle::open(paths.db_file()).expect("open the catalog database");
-        db.create_profile(
-            "default".to_owned(),
-            ProfileMode::GlobalProxy,
-            RuleAction::Proxy,
-        )
-        .await
-        .expect("create a profile");
+        db.create_profile("default".to_owned(), vec![2080])
+            .await
+            .expect("create a profile");
         let profile = db
             .active_profile()
             .await
@@ -2827,6 +2887,7 @@ mod remedy_tests {
             saved_at_ms: 1_700_000_000_000,
             profile_id: profile,
             profile_name_hint: "default".into(),
+            routing_off: false,
             socks,
             tun: false,
             tun_slot: None,

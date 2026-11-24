@@ -201,7 +201,10 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow>
         // surviving `srv` count follows on the same line, and the pair is the whole comparison.
         if let Some(valid) = g.subscription_valid {
             row.push("Subscription", muted);
-            row.push(format!(" ({valid})"), count);
+            // The number of nodes the subscription produced is a **fact about the last refresh**, not
+            // the size of the group: grey, like the rest of the row's metadata. Only the live count
+            // below is yellow, because it is the number the eye scans for (iteration 95).
+            row.push(format!(" ({valid})"), muted);
         } else {
             row.push(format!("{:?}", g.kind), muted);
         }
@@ -226,6 +229,143 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow>
         }
     }));
     rows
+}
+
+/// The rows of the `P` window: the routers (`ADR-0247`).
+///
+/// Row `0` is the fixed **Off** entry and is never stored or deletable: selecting it parks the
+/// active router, and the `*` leaves every router row. The stored routers follow in creation order,
+/// which is the store's order — selecting one marks it and never moves it.
+///
+/// A stored row says what the router's default output is, how many channels it serves and how many
+/// rules it holds. A router whose active self names a port nothing is listening on is **red**
+/// (`ADR-0247`): routing keeps working for every other destination, and the colour is the one place
+/// the window can say that one rule cannot be honoured. The name is green for the router in use and
+/// white otherwise; red wins over both, because a broken active router is the thing to fix.
+pub(crate) fn profile_manager_rows(state: &UiState, index: usize) -> Vec<GroupRow> {
+    let muted = Style::default().fg(theme::MUTED);
+    let name = Style::default().fg(theme::TEXT);
+    let active = Style::default()
+        .fg(theme::GREEN)
+        .add_modifier(Modifier::BOLD);
+    let broken = Style::default().fg(theme::RED).add_modifier(Modifier::BOLD);
+    let count = Style::default().fg(theme::YELLOW);
+    // Position `0` is the virtual **Off** entry (`ADR-0247`): it is always there, it is the base
+    // state, and selecting it drops the `*` from every router. The stored routers follow in creation
+    // order — a fixed list, so selecting one never moves a row under the cursor.
+    let mut rows = Vec::with_capacity(state.profiles.len() + 1);
+    let off = state.routing_off() || state.status.active_profile_id.is_none();
+    let mut row = RowText::default();
+    row.push(
+        if off { "*" } else { " " },
+        if off { active } else { muted },
+    );
+    row.push(format!(" {:>2}. ", 0), if off { active } else { muted });
+    row.push(format!("{:<22}", "Off"), if off { active } else { name });
+    row.push(format!("{:<9}", "—"), muted);
+    row.push("no shuffling is applied", muted);
+    rows.push(GroupRow {
+        text: row.text,
+        spans: row.spans,
+        selected: index == 0,
+    });
+    for (position, profile) in state.profiles.iter().enumerate() {
+        // "In use" is the same predicate the header uses: the flag must not mark a parked router as
+        // the one whose rules are on the wire.
+        let current = profile.active && !state.routing_off();
+        let missing = if current {
+            state.router_missing_ports(profile)
+        } else {
+            Vec::new()
+        };
+        let rules = state.profile_rules.get(&profile.id).map_or(0, Vec::len);
+        let ports = profile.ports.len();
+        let mut row = RowText::default();
+        row.push(
+            if current { "*" } else { " " },
+            if current { active } else { muted },
+        );
+        row.push(
+            format!(" {:>2}. ", position + 1),
+            if current { active } else { muted },
+        );
+        row.push(
+            format!("{:<22}", profile.name),
+            if !missing.is_empty() {
+                broken
+            } else if current {
+                active
+            } else {
+                name
+            },
+        );
+        row.push(
+            format!("{:<9}", format!("{ports} inbound")),
+            if ports == 0 { muted } else { count },
+        );
+        row.push(
+            format!("{rules} rule{}", if rules == 1 { "" } else { "s" }),
+            muted,
+        );
+        if !missing.is_empty() {
+            row.push(
+                format!(
+                    " · missing {}",
+                    missing
+                        .iter()
+                        .map(|port| format!(":{port}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                broken,
+            );
+        }
+        rows.push(GroupRow {
+            text: row.text,
+            spans: row.spans,
+            selected: position + 1 == index,
+        });
+    }
+    rows
+}
+
+/// The channel behind a local SOCKS port: its role and the node it dials.
+///
+/// The port list's whole question is "what is on 2081?", and a bare number cannot answer it. The
+/// facts come from the **applied** runtime (that is the only place a listener is a fact) — the
+/// second-level channels from `applied.connections`, a third-level one from the chain snapshot
+/// (`ADR-0242`) — and the catalogue, which is the current group's names. A port the plan offers but
+/// no channel holds is `None`, and the row says so instead of pretending a listener exists.
+fn channel_of(state: &UiState, port: u16) -> Option<(&'static str, String)> {
+    if let Some(connection) = state
+        .runtime
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.socks_addr.port() == port)
+    {
+        let role = if connection.primary { "primary" } else { "aux" };
+        return Some((
+            role,
+            state.catalog.row(connection.server_id).map_or_else(
+                || "a node outside this group".to_owned(),
+                |row| row.name.to_string(),
+            ),
+        ));
+    }
+    let child = state
+        .runtime
+        .chain
+        .mega
+        .iter()
+        .find(|child| child.port == port)?;
+    Some((
+        "third level",
+        state.catalog.row(child.server).map_or_else(
+            || "a node outside this group".to_owned(),
+            |row| row.name.to_string(),
+        ),
+    ))
 }
 
 /// The tester mark on a group row: the type icon, then either the run in flight or the last run's
@@ -392,6 +532,10 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         // first thing to shrink (`ADR-0217`).
         #[cfg(feature = "warp")]
         ModalState::WarpAdd { .. } => (88, 80),
+        // The router settings screen is a form, a port list and a live rule table; the table needs
+        // the room, and the default 72 % cuts the footer (`ADR-0247`).
+        ModalState::ProfileEdit { .. } => (88, 88),
+        ModalState::ProfileManager { .. } => (78, 70),
         _ => (74, 72),
     };
     let area = centered(px, py, frame.area());
@@ -406,8 +550,8 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
     match modal {
         ModalState::Help { scroll } => {
             let mut lines = Vec::new();
-            for context in [HotkeyContext::Global, HotkeyContext::Servers, HotkeyContext::Runtime, HotkeyContext::Groups, HotkeyContext::Profiles, HotkeyContext::Modal] {
-                lines.push(Line::from(Span::styled(format!(" {context:?} "), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
+            for context in [HotkeyContext::Global, HotkeyContext::Servers, HotkeyContext::Runtime, HotkeyContext::Groups, HotkeyContext::Shuffle, HotkeyContext::Modal] {
+                lines.push(Line::from(Span::styled(format!(" {} ", context.title()), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
                 for b in bindings().filter(|b| b.context == context) {
                     lines.push(Line::from(vec![
                         Span::styled(format!("{:>12}", b.key), Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)),
@@ -643,36 +787,413 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 chunks[1],
             );
         }
-        ModalState::ProfileManager { index } => {
-            let body = state.profiles.iter().enumerate().map(|(i, p)| {
-                format!("{} {} · {:?} · final {:?}{}", if i == *index { ">" } else { " " }, p.name, p.mode, p.final_outbound, if p.active { "  [active]" } else { "" })
-            }).collect::<Vec<_>>().join("\n");
-            frame.render_widget(Paragraph::new(format!("{body}\n\n↑↓ select · Enter activate · N new · e edit · r rules · D delete · Esc close")).block(block.title(" Profiles ")), area);
+        ModalState::ProfileManager {
+            index,
+            scroll,
+            error,
+        } => {
+            let rows = profile_manager_rows(state, *index);
+            let error_line = error
+                .as_deref()
+                .map_or(String::new(), |value| format!("\n! {value}"));
+            let hint = format!(
+                " * active · ↑↓ select · Enter apply · N new · e edit · D delete · Esc close{error_line}"
+            );
+            let inner = area.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            });
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let footer = format!("\n{hint}");
+            let footer_height = wrapped_line_count(&footer, inner.width)
+                .min(inner.height.saturating_sub(2).max(1));
+            let chunks = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(footer_height),
+            ])
+            .split(inner);
+            frame.render_widget(block.title(" Router shuffling "), area);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(
+                        "   #  {:<22} {:<9} {}",
+                        "router", "inbound", "rules"
+                    ),
+                    Style::default().fg(theme::MUTED),
+                ))),
+                chunks[0],
+            );
+            let list = chunks[1];
+            let line_counts: Vec<u16> = rows
+                .iter()
+                .map(|row| wrapped_line_count(row, list.width))
+                .collect();
+            let cursor_start = line_counts
+                .iter()
+                .take(*index)
+                .fold(0u16, |acc, &n| acc.saturating_add(n));
+            let cursor_height = line_counts.get(*index).copied().unwrap_or(1);
+            let total_lines = line_counts.iter().fold(0u16, |acc, &n| acc.saturating_add(n));
+            let offset = group_list_offset(
+                *scroll,
+                cursor_start,
+                cursor_height,
+                list.height,
+                total_lines,
+            );
+            clamped_scroll = Some(offset);
+            let lines: Vec<Line> = rows.iter().map(|row| row.line(list.width)).collect();
+            frame.render_widget(
+                Paragraph::new(Text::from(lines))
+                    .wrap(Wrap { trim: false })
+                    .scroll((offset, 0)),
+                list,
+            );
+            frame.render_widget(
+                Paragraph::new(footer).wrap(Wrap { trim: false }),
+                chunks[2],
+            );
         }
-        ModalState::ProfileEdit { profile_id, name, mode, final_outbound, field } => {
-            let active = match *field { 0 => "name", 1 => "mode", _ => "final" };
-            let title = if profile_id.is_some() { " Edit profile " } else { " New profile " };
-            frame.render_widget(Paragraph::new(format!(
-                "Name: {name}\nMode: {mode:?}\nFinal outbound: {final_outbound:?}\n\nField: {active} · Tab switches · ←/→ changes enum · Ctrl+Enter/F2 saves"
-            )).block(block.title(title)), area);
+        ModalState::ProfileEdit {
+            profile_id,
+            name,
+            candidates,
+            served,
+            ports_index,
+            rules,
+            rules_index,
+            section,
+            field,
+            scroll: _scroll,
+            error,
+        } => {
+            let title = if profile_id.is_some() {
+                " Router shuffling · settings "
+            } else {
+                " Router shuffling · new "
+            };
+            frame.render_widget(block.title(title), area);
+            let inner = area.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            });
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let width = usize::from(inner.width);
+            let live = state.listening_ports();
+            let muted = Style::default().fg(theme::MUTED);
+            let plain = Style::default().fg(theme::TEXT);
+            let invert = Style::default()
+                .bg(theme::SELECTION)
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD);
+            // Full-width rows, the WARP panel's cursor (`ADR-0217`): a `>` marker next to a value
+            // says nothing about which row the arrows are about to change. The background is the
+            // cursor.
+            let row = |text: String, focused: bool, base: Style| {
+                Line::from(Span::styled(
+                    fill_row(text, width),
+                    if focused {
+                        invert
+                    } else if *section == 0 {
+                        base
+                    } else {
+                        muted
+                    },
+                ))
+            };
+            let footer = match *section {
+                1 => " ↑↓ port · Space/Enter in/out · Esc back · Ctrl+Enter/F2 save".to_owned(),
+                2 => {
+                    " ↑↓ rule · Space on/off · a add · Enter edit · d delete · J/K order · Esc back"
+                        .to_owned()
+                }
+                _ => " ↑↓ row · Enter open · Ctrl+Enter/F2 save · Esc back".to_owned(),
+            };
+            let footer = match error {
+                Some(value) => format!("! {value}\n{footer}"),
+                None => footer,
+            };
+            let footer_height = wrapped_line_count(&footer, inner.width).clamp(1, 4);
+            let ports_visible = candidates.len().clamp(1, 6);
+            let chunks = Layout::vertical([
+                Constraint::Length(5),
+                Constraint::Length(u16::try_from(ports_visible + 1).unwrap_or(7)),
+                Constraint::Min(4),
+                Constraint::Length(footer_height),
+            ])
+            .split(inner);
+
+            // The form. `Inbound ports` and `Shuffle rules` are **doors**, drawn as rows of the same
+            // cursor: `Enter` on one enters that table, and `Esc` there comes back to the same row
+            // (`ADR-0247`). There is no mode and no default target: the whole router is this pair.
+            let general = Text::from(vec![
+                row(
+                    format!(" Name           [ {name:<44} ]"),
+                    *section == 0 && *field == 0,
+                    plain,
+                ),
+                Line::from(""),
+                row(
+                    format!(
+                        " Inbound ports  {} of {} · Enter to choose   rules apply to traffic arriving here",
+                        served.len(),
+                        candidates.len()
+                    ),
+                    *section == 0 && *field == 1,
+                    if served.is_empty() {
+                        Style::default().fg(theme::YELLOW)
+                    } else {
+                        plain
+                    },
+                ),
+                row(
+                    format!(
+                        " Shuffle rules  {} rule{} · Enter to edit   match a domain, leave through another port",
+                        rules.len(),
+                        if rules.len() == 1 { "" } else { "s" }
+                    ),
+                    *section == 0 && *field == 2,
+                    plain,
+                ),
+                row(
+                    " Save           Ctrl+Enter / F2".to_owned(),
+                    *section == 0 && *field == 3,
+                    muted,
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(general), chunks[0]);
+
+            // The inbound ports. A port the plan no longer offers is still listed (it is in
+            // `served`), so a router that outlived a channel can be repaired rather than silently
+            // losing a port.
+            let ports_title = if *section == 1 {
+                " Inbound ports · Space in/out · Esc back"
+            } else {
+                " Inbound ports"
+            };
+            let port_offset = ports_index
+                .saturating_sub(ports_visible.saturating_sub(1))
+                .min(candidates.len().saturating_sub(ports_visible));
+            let mut port_lines = vec![Line::from(Span::styled(
+                format!(" {ports_title}"),
+                muted,
+            ))];
+            if candidates.is_empty() {
+                port_lines.push(Line::from(Span::styled(
+                    "   (no channels in the plan)",
+                    muted,
+                )));
+            } else {
+                for (position, port) in candidates
+                    .iter()
+                    .enumerate()
+                    .skip(port_offset)
+                    .take(ports_visible)
+                {
+                    let on = served.contains(port);
+                    let focused = *section == 1 && position == *ports_index;
+                    let channel = channel_of(state, *port).map_or_else(
+                        || "not connected".to_owned(),
+                        |(role, name)| format!("{role} · {name}"),
+                    );
+                    let listening = if live.contains(port) {
+                        "listening"
+                    } else {
+                        "offline"
+                    };
+                    port_lines.push(Line::from(Span::styled(
+                        fill_row(
+                            format!(
+                                "   [{}] :{port}  {channel:<34} {listening}",
+                                if on { "x" } else { " " }
+                            ),
+                            width,
+                        ),
+                        if focused {
+                            invert
+                        } else if on {
+                            Style::default().fg(theme::GREEN)
+                        } else {
+                            muted
+                        },
+                    )));
+                }
+            }
+            frame.render_widget(Paragraph::new(port_lines), chunks[1]);
+
+            // The shuffle table is always visible, in both sections: the user must be able to read
+            // the rules while choosing ports (`ADR-0247`). Order is priority, and there is no
+            // fallback row: a flow no rule matches keeps the channel it dialled.
+            let table_title = " Shuffle rules · first match wins";
+            let mut rule_lines = vec![
+                Line::from(Span::styled(format!(" {table_title}"), muted)),
+                Line::from(Span::styled(
+                    format!(
+                        "   #  {:<4} {:<28} → {:<7} on",
+                        "match", "domain pattern", "target"
+                    ),
+                    muted,
+                )),
+            ];
+            let visible = usize::from(chunks[2].height.saturating_sub(3)).max(1);
+            let offset = rules_index
+                .saturating_sub(visible.saturating_sub(1))
+                .min(rules.len().saturating_sub(visible));
+            clamped_scroll = Some(u16::try_from(offset).unwrap_or(0));
+            if rules.is_empty() {
+                rule_lines.push(Line::from(Span::styled(
+                    "   (no rules — every port keeps its own channel)",
+                    muted,
+                )));
+            } else {
+                for (position, rule) in rules.iter().enumerate().skip(offset).take(visible) {
+                    let focused = *section == 2 && position == *rules_index;
+                    // A target on an inbound port is a normal rule: it moves the **other**
+                    // inbounds and keeps its own listener unchanged (`ADR-0247`). Only a port
+                    // nothing listens on is marked.
+                    let missing =
+                        rule.enabled && !live.is_empty() && !live.contains(&rule.target_port);
+                    let text = format!(
+                        "   {:>2} {:<4} {:<28} → :{:<6} {}{}",
+                        position + 1,
+                        if rule.negate { "not" } else { "has" },
+                        rule.value,
+                        rule.target_port,
+                        if rule.enabled { "x" } else { " " },
+                        if missing { "  ! missing" } else { "" },
+                    );
+                    let style = if focused {
+                        invert
+                    } else if missing {
+                        Style::default().fg(theme::RED)
+                    } else if rule.enabled {
+                        plain
+                    } else {
+                        muted
+                    };
+                    rule_lines.push(Line::from(Span::styled(
+                        if focused {
+                            fill_row(text, width)
+                        } else {
+                            text
+                        },
+                        style,
+                    )));
+                }
+            }
+            rule_lines.push(Line::from(Span::styled(
+                "   no match → the port that was dialled keeps its own channel",
+                muted,
+            )));
+            frame.render_widget(Paragraph::new(rule_lines), chunks[2]);
+            frame.render_widget(
+                Paragraph::new(footer).wrap(Wrap { trim: false }),
+                chunks[3],
+            );
         }
-        ModalState::SplitRules { profile_name, rules, index, .. } => {
-            let body = rules.iter().enumerate().map(|(i, r)| format!(
-                "{} {:>2}. [{}] {:?}/{:?}  {}",
-                if i == *index { ">" } else { " " }, i + 1, if r.enabled { "x" } else { " " }, r.action, r.kind, r.value
-            )).collect::<Vec<_>>().join("\n");
-            let body = if body.is_empty() { "(no rules)".into() } else { body };
-            frame.render_widget(Paragraph::new(format!(
-                "{body}\n\nFirst match wins. ↑↓ select · a add · e edit · Space enable/disable · D delete · Esc close"
-            )).block(block.title(format!(" Split rules · {profile_name} "))).wrap(Wrap { trim: false }), area);
-        }
-        ModalState::SplitRuleEdit { rule_id, action, kind, value, enabled, field, .. } => {
-            let active = match *field { 0 => "action", 1 => "kind", 2 => "value", _ => "enabled" };
-            let title = if rule_id.is_some() { " Edit split rule " } else { " New split rule " };
-            frame.render_widget(Paragraph::new(format!(
-                "Action: {action:?}\nKind: {kind:?}\nValue: {value}\nEnabled: {}\n\nField: {active} · Tab switches · ←/→ changes enum · Space toggles enabled · Ctrl+Enter/F2 saves",
-                if *enabled { "yes" } else { "no" }
-            )).block(block.title(title)).wrap(Wrap { trim: false }), area);
+        ModalState::SplitRuleEdit {
+            rule_id,
+            value,
+            negate,
+            target_port,
+            enabled,
+            allowed,
+            field,
+            ..
+        } => {
+            let title = if rule_id.is_some() {
+                " Shuffle rule · edit "
+            } else {
+                " Shuffle rule · new "
+            };
+            let field_style = |index: u8| {
+                if *field == index {
+                    Style::default()
+                        .fg(theme::BLUE)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::TEXT)
+                }
+            };
+            let marker = |index: u8| if *field == index { ">" } else { " " };
+            let target = if *target_port == 0 {
+                "(no channel)".to_owned()
+            } else {
+                format!(":{}", target_port)
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(format!("{} Condition  ", marker(0)), field_style(0)),
+                    Span::styled(
+                        if *negate { "not" } else { "has" },
+                        Style::default().fg(if *negate { theme::YELLOW } else { theme::GREEN }),
+                    ),
+                    Span::styled("  ←/→ · has / not", Style::default().fg(theme::MUTED)),
+                ]),
+            ];
+            // `not` is the catch-all of the table: it matches every domain the earlier rules left
+            // alone, so it belongs at the bottom (`ADR-0247`). Said only when it is chosen — the
+            // `has` line stays one line wide.
+            if *negate {
+                lines.push(Line::from(Span::styled(
+                    "    `not` matches every other domain — keep it last",
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
+            lines.extend([
+                Line::from(vec![
+                    Span::styled(format!("{} Domain     ", marker(1)), field_style(1)),
+                    Span::styled(value.clone(), Style::default().fg(theme::TEXT)),
+                ]),
+                Line::from(Span::styled(
+                    "    yandex.ru · .yandex.ru · *.yandex.ru · ru · .ru · *.ru",
+                    Style::default().fg(theme::MUTED),
+                )),
+                Line::from(vec![
+                    Span::styled(format!("{} Target     ", marker(2)), field_style(2)),
+                    Span::styled(target, Style::default().fg(theme::TEXT)),
+                    Span::styled(
+                        if allowed.is_empty() {
+                            "  no channel in the plan — add one first"
+                        } else {
+                            "  ←/→ · any active channel"
+                        },
+                        Style::default().fg(if allowed.is_empty() {
+                            theme::RED
+                        } else {
+                            theme::MUTED
+                        }),
+                    ),
+                ]),
+            ]);
+            lines.push(Line::from(Span::styled(
+                "    an inbound target moves the other inbounds; its own listener keeps its channel",
+                Style::default().fg(theme::MUTED),
+            )));
+            lines.extend([
+                Line::from(vec![
+                    Span::styled(format!("{} Enabled    ", marker(3)), field_style(3)),
+                    Span::styled(
+                        if *enabled { "yes" } else { "no" },
+                        Style::default().fg(if *enabled { theme::GREEN } else { theme::MUTED }),
+                    ),
+                    Span::styled("  Space", Style::default().fg(theme::MUTED)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Tab field · ↑↓ field · Enter save · Esc back to settings",
+                    Style::default().fg(theme::MUTED),
+                )),
+            ]);
+            frame.render_widget(
+                Paragraph::new(Text::from(lines)).block(block.title(title)),
+                area,
+            );
         }
         ModalState::Connections { error, scroll } => {
             // The machine's own LAN address, shown once at the top and substituted into every
@@ -1502,7 +2023,8 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         Some(
             ModalState::Connections { scroll, .. }
             | ModalState::Help { scroll }
-            | ModalState::GroupManager { scroll, .. },
+            | ModalState::GroupManager { scroll, .. }
+            | ModalState::ProfileEdit { scroll, .. },
         ),
     ) = (clamped_scroll, state.modal.as_mut())
     {
@@ -2628,7 +3150,15 @@ mod tests {
             .iter()
             .find(|span| span.content.as_ref() == " (325)")
             .expect("the offered count is its own span");
-        assert_eq!(count.style.fg, Some(theme::YELLOW), "{:?}", rows[1].spans);
+        // Grey, like the rest of the metadata: the number belongs to the last refresh, not to the
+        // group's current size. The live `190` below is the yellow one (iteration 95).
+        assert_eq!(count.style.fg, Some(theme::MUTED), "{:?}", rows[1].spans);
+        let live = rows[1]
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "190")
+            .expect("the live count is its own span");
+        assert_eq!(live.style.fg, Some(theme::YELLOW));
     }
 
     /// A measurement newer than the group's last opening is a result the user has not read, and the
@@ -4518,7 +5048,7 @@ mod share_render_tests {
 ///
 /// The list of bindings is taller than the window on any ordinary terminal, and the modal swallows
 /// every press — so before this the bottom of it was unreachable: the arrows did nothing and the last
-/// contexts (Groups, Profiles, Modal) could not be read at all. The three tests below hold the three
+/// contexts (Groups, Shuffle, Modal) could not be read at all. The three tests below hold the three
 /// halves of the fix: the offset is stored, it reaches the last row, and it is clamped rather than
 /// allowed past the end.
 #[cfg(test)]
@@ -4677,5 +5207,310 @@ mod window_render_tests {
         assert!(text.contains("server installation"), "{text}");
         assert!(text.contains("Nothing to import"), "{text}");
         assert!(!text.contains("Enter applies atomically"), "{text}");
+    }
+}
+
+/// The `P` window's red-name rule (`ADR-0247`).
+#[cfg(test)]
+mod router_row_tests {
+    use super::profile_manager_rows;
+    use crate::state::test_state;
+    use crate::theme;
+    use neko_domain::{Profile, ProfileId, RuleId, SplitRule};
+
+    fn router() -> Profile {
+        Profile {
+            id: ProfileId::new(),
+            name: "office".into(),
+            selected_group_id: None,
+            selected_server_id: None,
+            ports: vec![2080],
+            active: true,
+        }
+    }
+
+    fn rule(profile_id: ProfileId, target_port: u16) -> SplitRule {
+        SplitRule {
+            id: RuleId::new(),
+            profile_id,
+            value: "yandex.ru".into(),
+            negate: false,
+            enabled: true,
+            sort_order: 0,
+            target_port,
+        }
+    }
+
+    /// Row `0` is the fixed `Off` entry; the router under test is row `1`, and its name is padded to
+    /// the column width.
+    fn name_span(rows: &[super::GroupRow]) -> &ratatui::text::Span<'static> {
+        rows[1]
+            .spans
+            .iter()
+            .find(|span| span.content.trim() == "office")
+            .expect("the name span")
+    }
+
+    /// `ADR-0247`: `Off` is row `0`, always present, and parking the router moves the `*` to it.
+    #[test]
+    fn the_off_row_is_first_and_takes_the_star_while_parked() {
+        let mut state = test_state();
+        state.profiles = vec![router()];
+        let rows = profile_manager_rows(&state, 0);
+        assert!(rows[0].contains("Off"), "{}", rows[0]);
+        assert!(
+            rows[0].contains("no shuffling is applied"),
+            "the row says what it means on its right: {}",
+            rows[0]
+        );
+        assert!(rows[1].starts_with('*'), "{}", rows[1]);
+
+        state.status.routing_off = true;
+        let rows = profile_manager_rows(&state, 0);
+        assert!(rows[0].starts_with('*'), "{}", rows[0]);
+        assert!(
+            !rows[1].starts_with('*'),
+            "the selection falls off the routers: {}",
+            rows[1]
+        );
+    }
+
+    /// `Off` is a row of the same table, not a caption above it: the number column and the name
+    /// column line up with the stored rows (`ADR-0247`).
+    #[test]
+    fn the_off_row_lines_up_with_the_stored_rows() {
+        let mut state = test_state();
+        state.profiles = vec![router()];
+        let rows = profile_manager_rows(&state, 0);
+        assert_eq!(
+            rows[0].text.find("0. "),
+            rows[1].text.find("1. "),
+            "the number column is the stored rows' column:\n{}\n{}",
+            rows[0].text,
+            rows[1].text
+        );
+        assert_eq!(
+            rows[0].text.find("Off"),
+            rows[1].text.find("office"),
+            "the names start in one column:\n{}\n{}",
+            rows[0].text,
+            rows[1].text
+        );
+    }
+
+    /// The stored row says how many inbound ports it shuffles and how many rules it holds.
+    #[test]
+    fn a_router_row_names_its_inbound_and_shuffle_count() {
+        let mut state = test_state();
+        let profile = router();
+        state.profile_rules.insert(
+            profile.id,
+            vec![rule(profile.id, 2081), rule(profile.id, 2082)],
+        );
+        state.profiles = vec![profile];
+        let rows = profile_manager_rows(&state, 1);
+        assert!(rows[1].contains("1 inbound"), "{}", rows[1]);
+        assert!(rows[1].contains("2 rules"), "{}", rows[1]);
+        assert!(
+            !rows[1].contains("node") && !rows[1].contains("direct"),
+            "there is no default target: {}",
+            rows[1]
+        );
+    }
+
+    /// A target nothing is listening on paints the active router's name red; the row keeps saying
+    /// which port is missing.
+    #[test]
+    fn an_active_router_with_a_missing_target_is_red() {
+        let mut state = test_state();
+        let profile = router();
+        state.profiles = vec![profile.clone()];
+        state.runtime.applied.status = neko_domain::RuntimeStatus::Running;
+        state.runtime.applied.connections = vec![neko_domain::AppliedConnection {
+            server_id: neko_domain::ServerId::new(),
+            socks_addr: "127.0.0.1:2080".parse().expect("addr"),
+            primary: true,
+            share_lan: false,
+        }];
+        state
+            .profile_rules
+            .insert(profile.id, vec![rule(profile.id, 2082)]);
+        let rows = profile_manager_rows(&state, 1);
+        assert_eq!(name_span(&rows).style.fg, Some(theme::RED), "{}", rows[1]);
+        assert!(rows[1].contains("missing :2082"), "{}", rows[1]);
+
+        // The same router with the target listening is the ordinary active colour.
+        state
+            .runtime
+            .applied
+            .connections
+            .push(neko_domain::AppliedConnection {
+                server_id: neko_domain::ServerId::new(),
+                socks_addr: "127.0.0.1:2082".parse().expect("addr"),
+                primary: false,
+                share_lan: false,
+            });
+        let rows = profile_manager_rows(&state, 1);
+        assert_eq!(name_span(&rows).style.fg, Some(theme::GREEN));
+        assert!(!rows[1].contains("missing"));
+    }
+}
+
+/// The router settings screen, asserted on a rendered buffer (`ADR-0247`).
+#[cfg(test)]
+mod router_modal_render_tests {
+    use super::render;
+    use crate::state::{ModalState, test_state};
+    use neko_domain::{ProfileId, RuleId, SplitRule};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 100;
+    const HEIGHT: u16 = 40;
+
+    fn screen(state: &mut crate::state::UiState) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, state, None))
+            .expect("draw the router settings");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn rule(profile_id: ProfileId, value: &str, negate: bool, target_port: u16) -> SplitRule {
+        SplitRule {
+            id: RuleId::new(),
+            profile_id,
+            value: value.into(),
+            negate,
+            enabled: true,
+            sort_order: 0,
+            target_port,
+        }
+    }
+
+    /// The inbound half is entered, not guessed: its title says what the keys do, and the shuffle
+    /// table keeps standing beside it (`ADR-0247`).
+    #[test]
+    fn the_entered_port_section_says_how_to_toggle_and_the_rules_stay_visible() {
+        let mut state = test_state();
+        let profile_id = ProfileId::new();
+        state.modal = Some(ModalState::ProfileEdit {
+            profile_id: Some(profile_id),
+            name: "office".into(),
+            candidates: vec![2080, 2081],
+            served: vec![2080],
+            ports_index: 0,
+            rules: Vec::new(),
+            rules_index: 0,
+            section: 1,
+            field: 1,
+            scroll: 0,
+            error: None,
+        });
+        let screen = screen(&mut state);
+        for needle in [
+            "Inbound ports · Space in/out · Esc back",
+            "[x] :2080",
+            "[ ] :2081",
+            "Shuffle rules · first match wins",
+            "no match →",
+        ] {
+            assert!(
+                screen.contains(needle),
+                "{needle:?} missing from:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_screen_shows_the_form_and_the_shuffle_table() {
+        let mut state = test_state();
+        let profile_id = ProfileId::new();
+        state.modal = Some(ModalState::ProfileEdit {
+            profile_id: Some(profile_id),
+            name: "office".into(),
+            candidates: vec![2080, 2081],
+            served: vec![2080],
+            ports_index: 1,
+            rules: vec![rule(profile_id, "yandex.ru", true, 2081)],
+            rules_index: 0,
+            section: 2,
+            field: 2,
+            scroll: 0,
+            error: None,
+        });
+        let screen = screen(&mut state);
+        for needle in [
+            "Router shuffling · settings",
+            "Name",
+            "office",
+            "Inbound ports",
+            "1 of 2",
+            "Shuffle rules",
+            "domain pattern",
+            "yandex.ru",
+            "not",
+            ":2081",
+            "no match →",
+            "Ctrl+Enter",
+            "Enter to choose",
+            "Enter to edit",
+        ] {
+            assert!(
+                screen.contains(needle),
+                "{needle:?} missing from:\n{screen}"
+            );
+        }
+        for gone in ["Default", "otherwise", "Mode"] {
+            assert!(
+                !screen.contains(gone),
+                "{gone:?} belongs to the removed model:\n{screen}"
+            );
+        }
+    }
+
+    /// A target equal to an inbound port is a normal rule — it moves the other inbounds — and only
+    /// a target nothing listens on says `! missing` (`ADR-0247`).
+    #[test]
+    fn an_inbound_target_is_ordinary_and_a_missing_target_is_marked() {
+        let mut state = test_state();
+        let profile_id = ProfileId::new();
+        state.runtime.applied.status = neko_domain::RuntimeStatus::Running;
+        state.runtime.applied.connections = vec![neko_domain::AppliedConnection {
+            server_id: neko_domain::ServerId::new(),
+            socks_addr: "127.0.0.1:2080".parse().expect("addr"),
+            primary: true,
+            share_lan: false,
+        }];
+        state.modal = Some(ModalState::ProfileEdit {
+            profile_id: Some(profile_id),
+            name: "office".into(),
+            candidates: vec![2080, 2081],
+            served: vec![2080],
+            ports_index: 0,
+            rules: vec![
+                rule(profile_id, "self.ru", false, 2080),
+                rule(profile_id, "gone.ru", true, 2082),
+            ],
+            rules_index: 0,
+            section: 2,
+            field: 2,
+            scroll: 0,
+            error: None,
+        });
+        let screen = screen(&mut state);
+        assert!(
+            !screen.contains("no change"),
+            "an inbound target is a real redirect, not a no-op: {screen}"
+        );
+        assert!(screen.contains(":2080"), "{screen}");
+        assert!(screen.contains("! missing"), "{screen}");
     }
 }

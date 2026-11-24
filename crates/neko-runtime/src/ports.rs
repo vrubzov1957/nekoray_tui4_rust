@@ -1,4 +1,5 @@
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{CHAIN_PORT_FIRST, CHAIN_PORT_LAST, ErrorCode, PublicError, is_chain_port};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 
 pub fn allocate(preferred: u16, span: u16) -> Result<u16, PublicError> {
@@ -31,6 +32,69 @@ pub fn allocate_reserved(preferred: u16, span: u16, reserved: &[u16]) -> Result<
         ErrorCode::PortBusy,
         format!("no free port in range starting at {preferred}"),
     ))
+}
+
+/// Choose the **private** loopback entry of every channel the active router can name (`ADR-0247`).
+///
+/// The number is not part of the model — the model names the public `208n` — and it is not a public
+/// listener: it is the address a shuffle rule's `to-<port>` outbound dials so the flow does not
+/// re-enter a listener that applies the table. Like [`crate::chain::choose_mega_in_ports`], it lives
+/// in the `chain-in` window (admissible means [`is_chain_port`], so it can never be a public port),
+/// and `existing` is the previous apply's answer, reused for the same reason: a different number
+/// changes the channel's config and restarts it for no visible reason.
+///
+/// `reserved` is every port this plan already owns (`chain-in`, each `mega-in`, the public channels,
+/// the TUN bridge). `owned` is the set the current runtime already binds, which is reusable even
+/// though a bind probe would call it busy — the slot is about to be replaced.
+///
+/// # Errors
+///
+/// [`ErrorCode::PortBusy`] when the window has no admissible, unplanned and free port left.
+pub fn choose_shuffle_in_ports(
+    base: u16,
+    reserved: &[u16],
+    wanted: &[u16],
+    existing: &[(u16, u16)],
+    owned: &[u16],
+) -> Result<HashMap<u16, u16>, PublicError> {
+    let owned: HashSet<u16> = owned.iter().copied().collect();
+    let mut chosen: HashMap<u16, u16> = HashMap::with_capacity(wanted.len());
+    let mut taken: HashSet<u16> = HashSet::with_capacity(wanted.len());
+    for public in wanted {
+        let Some((_, port)) = existing.iter().find(|(known, _)| known == public) else {
+            continue;
+        };
+        if taken.contains(port) || reserved.contains(port) {
+            continue;
+        }
+        chosen.insert(*public, *port);
+        taken.insert(*port);
+    }
+    for public in wanted {
+        if chosen.contains_key(public) {
+            continue;
+        }
+        let mut found = None;
+        for port in CHAIN_PORT_FIRST..=CHAIN_PORT_LAST {
+            if !is_chain_port(base, port) || reserved.contains(&port) || taken.contains(&port) {
+                continue;
+            }
+            if !owned.contains(&port) && !is_free(port) {
+                continue;
+            }
+            found = Some(port);
+            break;
+        }
+        let port = found.ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::PortBusy,
+                format!("no free shuffle-in port in {CHAIN_PORT_FIRST}..={CHAIN_PORT_LAST}"),
+            )
+        })?;
+        chosen.insert(*public, port);
+        taken.insert(port);
+    }
+    Ok(chosen)
 }
 
 /// [`allocate_reserved`] searched **downward**, from `preferred` to `preferred - span`.
@@ -107,6 +171,47 @@ mod tests {
         let allocated = allocate_reserved(port, 1, &[]).expect("a free neighbour");
         assert_ne!(allocated, port);
         assert_eq!(allocated, port + 1);
+    }
+
+    /// A shuffle-in port is remembered, because a different number would restart the channel for a
+    /// reason the user cannot see.
+    #[test]
+    fn the_shuffle_in_allocator_reuses_its_previous_answer() {
+        let wanted = [2080u16, 2081, 2083];
+        let first =
+            choose_shuffle_in_ports(2080, &[], &wanted, &[], &[]).expect("the window has room");
+        assert_eq!(first.len(), wanted.len());
+        assert_ne!(first[&2080], first[&2081]);
+        let remembered = first.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>();
+        let again = choose_shuffle_in_ports(2080, &[], &wanted, &remembered, &[])
+            .expect("the remembered answer is still usable");
+        assert_eq!(again, first);
+    }
+
+    /// The window is shared with `chain-in` and `mega-in`, so a port this plan already owns is never
+    /// handed out twice.
+    #[test]
+    fn a_reserved_shuffle_in_port_is_skipped() {
+        let first =
+            choose_shuffle_in_ports(2080, &[], &[2080], &[], &[]).expect("the first answer")[&2080];
+        let second = choose_shuffle_in_ports(2080, &[first], &[2080], &[], &[])
+            .expect("a port above the reserved one")[&2080];
+        assert_ne!(second, first);
+        assert!(is_chain_port(2080, second));
+    }
+
+    /// A window with nothing left is `PortBusy`, not a silent reuse of a reserved port.
+    #[test]
+    fn the_shuffle_in_allocator_reports_a_full_window() {
+        let all: Vec<u16> = (CHAIN_PORT_FIRST..=CHAIN_PORT_LAST)
+            .filter(|port| is_chain_port(2080, *port))
+            .collect();
+        assert_eq!(
+            choose_shuffle_in_ports(2080, &all, &[2080], &[], &[])
+                .expect_err("no free port")
+                .code,
+            ErrorCode::PortBusy
+        );
     }
 
     /// The downward search is the probe's half of the pool: the highest free port, not the lowest.

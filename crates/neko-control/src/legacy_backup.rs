@@ -18,8 +18,8 @@
 
 use crate::backup::{BACKUP_APP, BACKUP_FORMAT, RestoreDocument};
 use neko_domain::{
-    ErrorCode, GroupId, GroupKind, ImportFormat, Profile, ProfileId, ProfileMode, PublicError,
-    RuleAction, RuleId, RuleKind, ServerId, SourceKind, SourceMeta, SplitRule, SubscriptionId,
+    ErrorCode, GroupId, GroupKind, ImportFormat, Profile, ProfileId, PublicError, ServerId,
+    SourceKind, SourceMeta, SplitRule, SubscriptionId,
 };
 use neko_import::structured::parse_legacy_neko_server;
 use neko_platform::AppConfig;
@@ -285,20 +285,14 @@ impl Conversion {
                 profile: Profile {
                     id: profile_id,
                     name: name.to_owned(),
-                    mode: legacy
-                        .mode
-                        .as_deref()
-                        .and_then(profile_mode)
-                        .unwrap_or(ProfileMode::RuleBased),
                     selected_group_id,
                     // The legacy key is not a UUID and the legacy document has no per-server key,
                     // so no server selection can be reconstructed.
                     selected_server_id: None,
-                    final_outbound: legacy
-                        .final_outbound
-                        .as_deref()
-                        .and_then(rule_action)
-                        .unwrap_or(RuleAction::Proxy),
+                    // A legacy document has no inbound port set. The router is imported parked,
+                    // which is the safe base state of `ADR-0247`; the user assigns the channels in
+                    // the settings screen.
+                    ports: Vec::new(),
                     active,
                 },
                 rules,
@@ -312,16 +306,13 @@ impl Conversion {
         profiles
     }
 
-    fn convert_rules(&mut self, legacy: &LegacyProfile, profile_id: ProfileId) -> Vec<SplitRule> {
-        let mut rules = Vec::with_capacity(legacy.rules.len());
-        for (index, rule) in legacy.rules.iter().enumerate() {
-            let Some(mapped) = rule.to_split_rule(profile_id, index) else {
-                self.skipped_rules = self.skipped_rules.saturating_add(1);
-                continue;
-            };
-            rules.push(mapped);
-        }
-        rules
+    fn convert_rules(&mut self, legacy: &LegacyProfile, _profile_id: ProfileId) -> Vec<SplitRule> {
+        // A legacy rule names an action (proxy/direct/block) and a matcher kind, never a local
+        // channel. The shuffle model has no way to express it: every rule must name the port the
+        // flow leaves through. They are dropped and counted rather than turned into a rule that
+        // points nowhere (`ADR-0247`).
+        self.skipped_rules = self.skipped_rules.saturating_add(legacy.rules.len());
+        Vec::new()
     }
 
     fn record_skip(&mut self, reason: String) {
@@ -361,7 +352,7 @@ impl Conversion {
         }
         if self.skipped_rules > 0 {
             notes.push(format!(
-                "{} legacy split rule(s) were skipped as empty or unknown",
+                "{} legacy split rule(s) could not name a shuffle port and were dropped",
                 self.skipped_rules
             ));
         }
@@ -467,12 +458,10 @@ struct LegacySubscription {
 #[serde(default)]
 struct LegacyProfile {
     name: String,
-    mode: Option<String>,
-    final_outbound: Option<String>,
     active: bool,
     selected_group_name: Option<String>,
     selected_server_key: Option<String>,
-    rules: Vec<LegacyRule>,
+    rules: Vec<Value>,
 }
 
 impl LegacyProfile {
@@ -491,78 +480,12 @@ impl LegacyProfile {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct LegacyRule {
-    action: Option<String>,
-    kind: Option<String>,
-    value: String,
-    enabled: Option<bool>,
-}
-
-impl LegacyRule {
-    fn to_split_rule(&self, profile_id: ProfileId, index: usize) -> Option<SplitRule> {
-        let value = self.value.trim();
-        if value.is_empty() {
-            return None;
-        }
-        let kind = self.kind.as_deref().and_then(rule_kind)?;
-        Some(SplitRule {
-            id: RuleId::new(),
-            profile_id,
-            action: self
-                .action
-                .as_deref()
-                .and_then(rule_action)
-                .unwrap_or(RuleAction::Direct),
-            kind,
-            value: value.to_owned(),
-            enabled: self.enabled.unwrap_or(true),
-            sort_order: i64::try_from(index).unwrap_or(i64::MAX),
-        })
-    }
-}
-
 /// The restore transaction only accepts `auto`, `file` or `http` as a subscription source type.
 fn normalize_source_type(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "http" | "https" | "url" | "remote" => Some("http".to_owned()),
         "file" | "local" => Some("file".to_owned()),
         "auto" => Some("auto".to_owned()),
-        _ => None,
-    }
-}
-
-fn profile_mode(raw: &str) -> Option<ProfileMode> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "global_proxy" | "global" | "proxy" => Some(ProfileMode::GlobalProxy),
-        "direct" => Some(ProfileMode::Direct),
-        "block" => Some(ProfileMode::Block),
-        "rule_based" | "rule" | "rules" => Some(ProfileMode::RuleBased),
-        _ => None,
-    }
-}
-
-fn rule_action(raw: &str) -> Option<RuleAction> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "direct" | "bypass" => Some(RuleAction::Direct),
-        "proxy" | "proxied" => Some(RuleAction::Proxy),
-        "block" | "reject" => Some(RuleAction::Block),
-        _ => None,
-    }
-}
-
-fn rule_kind(raw: &str) -> Option<RuleKind> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "domain" | "domain_full" => Some(RuleKind::Domain),
-        "suffix" | "domain_suffix" => Some(RuleKind::Suffix),
-        "keyword" | "domain_keyword" => Some(RuleKind::Keyword),
-        "regex" | "domain_regex" => Some(RuleKind::Regex),
-        "ip" | "cidr" | "ip_cidr" => Some(RuleKind::IpCidr),
-        "process" | "process_name" | "processname" => Some(RuleKind::ProcessName),
-        "package" | "package_name" | "packagename" => Some(RuleKind::PackageName),
-        "geosite" => Some(RuleKind::Geosite),
-        "geoip" => Some(RuleKind::GeoIp),
         _ => None,
     }
 }
@@ -667,19 +590,15 @@ mod tests {
             .find(|restored| restored.profile.active)
             .expect("active profile");
         assert_eq!(active.profile.name, "AllProxy");
-        assert_eq!(active.profile.mode, ProfileMode::RuleBased);
-        assert_eq!(active.profile.final_outbound, RuleAction::Proxy);
         assert_eq!(active.profile.selected_group_id, Some(http_group.id));
         assert_eq!(active.profile.selected_server_id, None);
-        // The empty-value regex rule is dropped; the remaining three survive in source order.
-        assert_eq!(active.rules.len(), 3);
-        assert_eq!(active.rules[0].kind, RuleKind::Domain);
-        assert_eq!(active.rules[0].value, "google.com");
-        assert_eq!(active.rules[0].action, RuleAction::Direct);
-        assert_eq!(active.rules[0].profile_id, active.profile.id);
-        assert_eq!(active.rules[1].kind, RuleKind::ProcessName);
-        assert_eq!(active.rules[2].kind, RuleKind::PackageName);
-        assert!(!active.rules[2].enabled);
+        assert!(
+            active.profile.ports.is_empty(),
+            "a legacy profile has no inbound port set and imports parked"
+        );
+        // Legacy rules name an action, never a local channel, so the shuffle model cannot express
+        // them (`ADR-0247`). The profiles survive; the rules are dropped and counted.
+        assert!(active.rules.is_empty());
 
         let inactive = document
             .plan
@@ -688,11 +607,16 @@ mod tests {
             .find(|restored| !restored.profile.active)
             .expect("inactive profile");
         assert_eq!(inactive.profile.name, "Default");
-        assert_eq!(inactive.profile.mode, ProfileMode::GlobalProxy);
         assert_eq!(inactive.profile.selected_group_id, Some(default.id));
 
         // The legacy document has no current group, so the active profile's selection wins.
         assert_eq!(document.plan.current_group_id, http_group.id);
+        assert!(
+            document
+                .notes
+                .iter()
+                .any(|note| note.contains("could not name a shuffle port"))
+        );
         assert!(
             document
                 .notes
@@ -773,7 +697,10 @@ mod tests {
         assert_eq!(result.profiles, 2);
         assert_eq!(result.subscriptions, 2);
         assert_eq!(result.servers, 6);
-        assert_eq!(result.rules, 3);
+        assert_eq!(
+            result.rules, 0,
+            "legacy rules name no shuffle port and are dropped"
+        );
 
         let mut stored = 0usize;
         for group in db.list_groups().await.expect("groups") {

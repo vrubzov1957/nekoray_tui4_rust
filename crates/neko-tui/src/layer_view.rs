@@ -290,11 +290,6 @@ pub fn refusal_sentence(refusal: &RestoreRefusal) -> String {
         RestoreRefusal::CorruptLayer { reason } => {
             format!("the snapshot is corrupt and cannot be used ({reason})")
         }
-        RestoreRefusal::NoProfile => "the snapshot's profile no longer exists".to_owned(),
-        RestoreRefusal::ProfileMismatch { wanted, active } => format!(
-            "the snapshot belongs to profile \"{wanted}\" but \"{active}\" is active — \
-             switch profiles and try again"
-        ),
         RestoreRefusal::PrimaryMissingForChain { name_hint } => {
             let name = if name_hint.is_empty() {
                 "the primary".to_owned()
@@ -549,11 +544,6 @@ mod tests {
             RestoreRefusal::UnknownSchema { found: 4 },
             RestoreRefusal::CorruptLayer {
                 reason: "bad".into(),
-            },
-            RestoreRefusal::NoProfile,
-            RestoreRefusal::ProfileMismatch {
-                wanted: "A".into(),
-                active: "B".into(),
             },
             RestoreRefusal::PrimaryMissingForChain {
                 name_hint: "entry".into(),

@@ -129,11 +129,7 @@ impl TempRoot {
             .is_none()
         {
             self.db
-                .create_profile(
-                    "default".to_owned(),
-                    neko_domain::ProfileMode::GlobalProxy,
-                    neko_domain::RuleAction::Proxy,
-                )
+                .create_profile("default".to_owned(), Vec::new())
                 .await
                 .expect("create a profile");
         }

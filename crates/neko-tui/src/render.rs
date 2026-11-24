@@ -609,6 +609,13 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
     } else {
         segments.push("RUNTIME OFF".to_owned());
     }
+    // The router, when one is actually routing (`ADR-0247`). `off` and a router with no port serve
+    // nothing, and saying `SHUFFLE` for them would be the header claiming a behaviour the engine does
+    // not have — the one thing this row must never do. It sits right after the channels because it
+    // is a property **of** them: which of these listeners the active router touches.
+    if state.active_router().is_some() {
+        segments.push("SHUFFLE".to_owned());
+    }
     if state.tun_active() {
         segments.push("TUN".to_owned());
     }
@@ -758,7 +765,7 @@ fn bar_hints(subscription: bool, layer_capable: bool) -> Vec<BarHint> {
         BarHint::hint("[", "prev"),
         BarHint::hint("]", "next"),
         BarHint::hint("G", "groups"),
-        BarHint::hint("P", "profiles"),
+        BarHint::hint("P", "shuffle"),
         BarHint::hint("N", "new"),
         BarHint::hint("R", "refresh all"),
         BarHint::hint("?", "help"),
@@ -1514,6 +1521,54 @@ mod tests {
         assert!(
             !text.contains("[Embedded]") && !text.contains("[Daemon]"),
             "the backend is the right-hand buttons' business now: {text}"
+        );
+    }
+
+    /// The router is named **after the channels it touches**, and only while it touches any
+    /// (`ADR-0247`). `off`, a router with no port and an inactive router all say nothing: the header
+    /// states what is routing, not what is stored.
+    #[test]
+    fn the_shuffle_is_named_after_the_channels_only_while_it_applies() {
+        use neko_domain::{Profile, ProfileId};
+
+        let router = |ports: Vec<u16>| Profile {
+            id: ProfileId::new(),
+            name: "office".into(),
+            selected_group_id: None,
+            selected_server_id: None,
+            ports,
+            active: true,
+        };
+
+        let mut state = with_primary();
+        state.profiles = vec![router(vec![2080])];
+        assert_eq!(
+            header_text(&state),
+            " 🐱 NekoTUI — Proxy Servers | 1 SOCKS | SHUFFLE",
+            "the shuffle is a property of the channel count, so it follows it"
+        );
+
+        // The `Off` entry parks the active router without changing its row (`ADR-0247`).
+        state.profiles = vec![router(vec![2080])];
+        state.status.routing_off = true;
+        assert!(
+            !header_text(&state).contains("SHUFFLE"),
+            "a parked router applies nothing, so the header says nothing"
+        );
+
+        state.status.routing_off = false;
+        state.profiles = vec![router(Vec::new())];
+        assert!(
+            !header_text(&state).contains("SHUFFLE"),
+            "a router that serves no port shuffles nothing"
+        );
+
+        let mut inactive = router(vec![2080]);
+        inactive.active = false;
+        state.profiles = vec![inactive];
+        assert!(
+            !header_text(&state).contains("SHUFFLE"),
+            "only the active router is the one the plan uses"
         );
     }
 

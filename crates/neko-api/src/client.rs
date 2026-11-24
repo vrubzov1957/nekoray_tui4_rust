@@ -207,23 +207,26 @@ impl Client {
             }
         }
     }
+
+    /// Park the active router — the `Off` row of the routers list (`ADR-0247`).
+    pub async fn set_routing_off(&self) -> Result<Profile, PublicError> {
+        match self {
+            Self::Embedded(a) => a.set_routing_off().await,
+            Self::Remote(r) => r.request(Method::POST, "/v1/profiles/off", None).await,
+        }
+    }
     pub async fn create_profile(
         &self,
         name: String,
-        mode: neko_domain::ProfileMode,
-        final_outbound: neko_domain::RuleAction,
+        ports: Vec<u16>,
     ) -> Result<Profile, PublicError> {
         match self {
-            Self::Embedded(a) => a.create_profile(name, mode, final_outbound).await,
+            Self::Embedded(a) => a.create_profile(name, ports).await,
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
                     "/v1/profiles",
-                    Some(value(&ProfileDraft {
-                        name,
-                        mode,
-                        final_outbound,
-                    })?),
+                    Some(value(&ProfileDraft { name, ports })?),
                 )
                 .await
             }
@@ -233,23 +236,15 @@ impl Client {
         &self,
         profile_id: ProfileId,
         name: String,
-        mode: neko_domain::ProfileMode,
-        final_outbound: neko_domain::RuleAction,
+        ports: Vec<u16>,
     ) -> Result<Profile, PublicError> {
         match self {
-            Self::Embedded(a) => {
-                a.update_profile(profile_id, name, mode, final_outbound)
-                    .await
-            }
+            Self::Embedded(a) => a.update_profile(profile_id, name, ports).await,
             Self::Remote(r) => {
                 r.request(
                     Method::PATCH,
                     &format!("/v1/profiles/{profile_id}"),
-                    Some(value(&ProfileDraft {
-                        name,
-                        mode,
-                        final_outbound,
-                    })?),
+                    Some(value(&ProfileDraft { name, ports })?),
                 )
                 .await
             }

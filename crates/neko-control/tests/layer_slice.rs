@@ -29,10 +29,10 @@
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{
     BackendMode, ChainOutcome, Endpoint, ErrorCode, GroupKind, ImportFormat, InstanceId,
-    LAYER_SCHEMA_VERSION, LayerMember, OperationKind, OperationState, ProfileId, ProfileMode,
-    RestoreRefusal, RestoreVerdict, RuleAction, RuntimeCompatibility, RuntimeLayer, RuntimeOwner,
-    SecretString, ServerDraft, ServerId, ServerSpec, SkipReason, Skipped, SourceKind, SourceMeta,
-    TlsMode, TlsOptions, Transport, VlessSpec,
+    LAYER_SCHEMA_VERSION, LayerMember, OperationKind, OperationState, ProfileId, RestoreRefusal,
+    RestoreVerdict, RuntimeCompatibility, RuntimeLayer, RuntimeOwner, SecretString, ServerDraft,
+    ServerId, ServerSpec, SkipReason, Skipped, SourceKind, SourceMeta, TlsMode, TlsOptions,
+    Transport, VlessSpec,
 };
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::singbox::capabilities::SingBoxCapabilities;
@@ -139,11 +139,7 @@ impl TempRoot {
             .is_none()
         {
             self.db
-                .create_profile(
-                    "default".to_owned(),
-                    ProfileMode::GlobalProxy,
-                    RuleAction::Proxy,
-                )
+                .create_profile("default".to_owned(), Vec::new())
                 .await
                 .expect("create a profile");
         }
@@ -317,6 +313,7 @@ fn layer(profile: ProfileId, primary: Option<LayerMember>, aux: Vec<LayerMember>
         saved_at_ms: 1_700_000_000_000,
         profile_id: profile,
         profile_name_hint: "default".into(),
+        routing_off: false,
         socks: true,
         tun: false,
         tun_slot: None,
@@ -457,20 +454,15 @@ async fn preview_skips_a_missing_server() {
     assert_eq!(preview.summary.aux_count, 1);
 }
 
-/// `P5`: a layer from another profile is refused, and the sentence names both.
+/// `ADR-0247`: a layer from another **existing** router is planned, and restoring it activates that
+/// router. P5 is no longer a refusal; the one case that still refuses is a deleted router (P4).
 #[tokio::test]
-async fn preview_refuses_a_profile_mismatch() {
+async fn restore_of_another_router_activates_it() {
     let root = TempRoot::new("preview-profile");
     let service = root.service().await;
     let active = root.active_profile_id().await;
-    // A **second** profile, so the layer's profile exists (P4 passes) and is not the active one
-    // (P5 fires). A made-up id would be refused one rule earlier, which is a different test.
     let other = service
-        .create_profile(
-            "other".to_owned(),
-            ProfileMode::GlobalProxy,
-            RuleAction::Proxy,
-        )
+        .create_profile("other".to_owned(), Vec::new())
         .await
         .expect("create a second profile")
         .id;
@@ -487,19 +479,224 @@ async fn preview_refuses_a_profile_mismatch() {
         .await
         .expect("save the layer");
     let preview = service.preview_layer().await.expect("preview");
-    match preview.verdict {
-        RestoreVerdict::Refused(RestoreRefusal::ProfileMismatch {
-            wanted,
-            active: active_name,
-        }) => {
-            assert_eq!(wanted, "default");
-            assert_ne!(
-                active_name, "",
-                "the active profile is named in the refusal"
-            );
-        }
-        other => panic!("expected a profile mismatch, got {other:?}"),
+    assert!(
+        matches!(preview.verdict, RestoreVerdict::Ready(_)),
+        "another router's snapshot is a plan, not a refusal: {:?}",
+        preview.verdict
+    );
+    let operation = service
+        .restore_layer(preview.expected_generation)
+        .await
+        .expect("the restore starts");
+    let _ = wait_terminal(&service, operation.id).await;
+    assert_eq!(
+        root.active_profile_id().await,
+        other,
+        "the snapshot's router is the active one once the restore has run"
+    );
+}
+
+/// `ADR-0247`: a refused operation does not switch the router.
+///
+/// The activation has to sit after the plan is known to run, not at `T0`: a stale generation is an
+/// HTTP error and nothing has happened, so the active row must be exactly what it was.
+#[tokio::test]
+async fn a_stale_restore_does_not_switch_the_router() {
+    let root = TempRoot::new("stale-keeps-router");
+    let service = root.service().await;
+    let active = root.active_profile_id().await;
+    let other = service
+        .create_profile("other".to_owned(), Vec::new())
+        .await
+        .expect("create a second profile")
+        .id;
+    service
+        .set_active_profile(active)
+        .await
+        .expect("restore the active profile");
+    let mut saved = layer(other, None, Vec::new());
+    saved.socks = false;
+    root.db
+        .save_runtime_layer(saved)
+        .await
+        .expect("save the layer");
+    let error = service
+        .restore_layer(u64::MAX)
+        .await
+        .expect_err("a stale generation is refused");
+    assert_eq!(error.code, neko_domain::ErrorCode::StaleRevision);
+    assert_eq!(
+        root.active_profile_id().await,
+        active,
+        "a refusal must not leave the snapshot's router active"
+    );
+}
+
+/// `ADR-0247`: the routers list's `Off` entry is a **persisted** state.
+///
+/// The base state is off, selecting a router turns routing on, and parking it again keeps the row
+/// active (its remembered node belongs to the row, not to the rules). A capture taken while parked
+/// records the posture, so `f`/`F` bring back what was running rather than quietly routing again.
+#[tokio::test]
+async fn the_off_entry_parks_routing_and_a_capture_remembers_it() {
+    let root = TempRoot::new("routing-off");
+    let service = root.service().await;
+    assert!(
+        service.status().await.expect("status").routing_off,
+        "off is the base state"
+    );
+
+    let router = service
+        .create_profile("office".to_owned(), vec![root.base])
+        .await
+        .expect("create a router")
+        .id;
+    service
+        .set_active_profile(router)
+        .await
+        .expect("select the router");
+    let status = service.status().await.expect("status");
+    assert!(!status.routing_off, "selecting a router turns routing on");
+    assert_eq!(status.active_profile_id, Some(router));
+
+    service.set_routing_off().await.expect("park the router");
+    service.capture_layer(false).await.expect("capture");
+    let layer = root
+        .db
+        .load_runtime_layer()
+        .await
+        .expect("read the layer")
+        .expect("the capture saved one");
+    assert_eq!(layer.profile_id, router);
+    assert!(layer.routing_off, "the snapshot carries the parked state");
+
+    let status = service.status().await.expect("status");
+    assert!(status.routing_off);
+    assert_eq!(
+        status.active_profile_id,
+        Some(router),
+        "the row is still the active one while parked"
+    );
+}
+
+/// `ADR-0247`: deleting the **active** row depends on the posture, not on the flag alone.
+///
+/// While the router is routing, the row is the plan and the service refuses to pull it from under
+/// the engines. While routing is parked, the row is memory: it deletes, the next row takes the
+/// active flag, and the parked state is untouched — so `D` on `Default` works exactly when `Off`
+/// is the selected row.
+#[tokio::test]
+async fn a_parked_router_can_be_deleted_and_a_routed_one_cannot() {
+    let root = TempRoot::new("delete-parked-router");
+    let service = root.service().await;
+    let seeded = root
+        .db
+        .active_profile()
+        .await
+        .expect("active")
+        .expect("the seeded row");
+    let office = service
+        .create_profile("office".to_owned(), vec![root.base])
+        .await
+        .expect("create a router")
+        .id;
+    root.db
+        .set_active_profile(office)
+        .await
+        .expect("select the router");
+
+    let refused = service
+        .delete_profile(office)
+        .await
+        .expect_err("a routed active row is the plan");
+    assert!(
+        refused.message.contains("active"),
+        "the refusal says why: {}",
+        refused.message
+    );
+
+    service.set_routing_off().await.expect("park the router");
+    service
+        .delete_profile(office)
+        .await
+        .expect("a parked active row is memory, not the plan");
+    let active = root
+        .db
+        .active_profile()
+        .await
+        .expect("active")
+        .expect("the successor takes over");
+    assert_eq!(active.id, seeded.id);
+    assert!(
+        service.status().await.expect("status").routing_off,
+        "deleting a parked row does not turn routing on"
+    );
+}
+
+/// `ADR-0247`: a deleted router never blocks a restore.
+///
+/// The snapshot's subject is the connections it remembers; the router is a property of the run. A
+/// restore of a snapshot whose row is gone applies the connections with routing **off** and reports
+/// one warning at the end — no modal, no refusal. The user deletes a router, then presses `f`, and
+/// gets the session back.
+#[tokio::test]
+async fn a_snapshot_whose_router_was_deleted_restores_with_routing_off() {
+    let root = TempRoot::new("restore-deleted-router");
+    let service = root.service().await;
+    let seeded = root.active_profile_id().await;
+    let office = service
+        .create_profile("office".to_owned(), vec![root.base])
+        .await
+        .expect("create a router")
+        .id;
+    service
+        .set_active_profile(office)
+        .await
+        .expect("select the router");
+    service
+        .capture_layer(false)
+        .await
+        .expect("capture with routing on");
+    service.set_routing_off().await.expect("park the router");
+    service
+        .delete_profile(office)
+        .await
+        .expect("a parked router is deletable");
+    assert_eq!(
+        root.active_profile_id().await,
+        seeded,
+        "the successor takes the active flag"
+    );
+
+    let preview = service.preview_layer().await.expect("the preview answers");
+    match &preview.verdict {
+        RestoreVerdict::Ready(plan) => assert!(
+            plan.warnings
+                .contains(&neko_domain::LayerWarning::ShuffleProfileGone),
+            "the plan says routing is off: {:?}",
+            plan.warnings
+        ),
+        other => panic!("a missing router is a warning, not a refusal: {other:?}"),
     }
+    let operation = service
+        .restore_layer(preview.expected_generation)
+        .await
+        .expect("the transaction starts");
+    assert_eq!(
+        wait_terminal(&service, operation.id).await,
+        OperationState::Finished,
+        "the connections are restored, not refused"
+    );
+    let finished = service.operation(operation.id).await.expect("read");
+    let message = finished.message.expect("the outcome message");
+    assert!(
+        message.contains("shuffle router no longer exists"),
+        "the warning names the deleted router: {message}"
+    );
+    assert!(
+        service.status().await.expect("status").routing_off,
+        "a run with no router is parked"
+    );
 }
 
 /// `P6`/`F-09`: a chain saved with no Primary is storable and refused on restore.
@@ -768,33 +965,19 @@ async fn bootstrap_carries_layer_summary() {
     assert!(!summary.socks, "a fresh runtime has nothing connected");
 }
 
-/// `P5`/`§16.3`: the profile moved between the save and the read.
-///
-/// The refusal is asserted on **both** doors — the preview the interface shows and the transaction the
-/// confirmation starts — because a refusal that only one of them knows about is a modal that promises a
-/// restore the call then performs anyway.
+/// `ADR-0247`/`§16.3`: the router moved between the save and the restore, and the restore puts it
+/// back — that is what `f`/`F` mean now. The preview still answers Ready and the transaction runs.
 #[tokio::test]
-async fn profile_switch_between_capture_and_restore_refused() {
+async fn restore_brings_back_the_saved_router() {
     let root = TempRoot::new("restore-profile-moved");
     let service = root.service().await;
+    let saved = root.active_profile_id().await;
     service
         .capture_layer(false)
         .await
         .expect("the capture succeeds");
-    // The name the refusal must quote is the saved layer's own hint, read back rather than spelled:
-    // a literal here would make the test about the seed's capitalisation.
-    let saved_name = service
-        .layer_summary()
-        .await
-        .expect("read the summary")
-        .expect("a layer is saved")
-        .profile_name_hint;
     let other = service
-        .create_profile(
-            "moved".to_owned(),
-            ProfileMode::GlobalProxy,
-            RuleAction::Proxy,
-        )
+        .create_profile("moved".to_owned(), Vec::new())
         .await
         .expect("create a second profile")
         .id;
@@ -802,23 +985,23 @@ async fn profile_switch_between_capture_and_restore_refused() {
         .set_active_profile(other)
         .await
         .expect("switch the active profile");
+    assert_ne!(saved, other);
 
     let preview = service.preview_layer().await.expect("the preview answers");
-    match &preview.verdict {
-        RestoreVerdict::Refused(RestoreRefusal::ProfileMismatch { wanted, active }) => {
-            assert_eq!(
-                wanted, &saved_name,
-                "the refusal names the snapshot's profile"
-            );
-            assert_eq!(active, "moved", "and the one the user switched to");
-        }
-        other => panic!("expected a profile mismatch, got {other:?}"),
-    }
-    let error = service
+    assert!(
+        matches!(preview.verdict, RestoreVerdict::Ready(_)),
+        "a snapshot of a router that still exists is restorable"
+    );
+    let operation = service
         .restore_layer(preview.expected_generation)
         .await
-        .expect_err("the transaction refuses the same way");
-    assert_eq!(error.code, ErrorCode::LayerRefused);
+        .expect("the transaction starts");
+    let _ = wait_terminal(&service, operation.id).await;
+    assert_eq!(
+        root.active_profile_id().await,
+        saved,
+        "the saved router is active again"
+    );
 }
 
 /// `§11.6`/`§16.3`: a second restore of the same snapshot is a success, not a conflict.
