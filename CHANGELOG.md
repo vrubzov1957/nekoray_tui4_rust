@@ -7,11 +7,11 @@
 The footer showed the details of two running tests and dropped the rest without a word, although a
 tester can run on several groups at once.
 
-- **One full description, the rest compact.** The newest sweep keeps `latency 15/133 · light 2 ·
-  full 4`; every older one prints `⏱ 15/133 (2+4)` (or `⇅…` for a speed sweep), with the `light` count
-  blue and the `full` count green — the same numbers and colours at one size smaller. A single `|`
-  separates the full description from the compact block; the compact entries keep two spaces among
-  themselves.
+- **One compact shape for every tester, the leftmost included.** The footer prints `⏱ 15/133
+  (2+4)` (or `⇅ 7/133 (3+1)` for a speed sweep): the glyph names the tester, `15/133` is probes
+  finished of the sweep, and the pair is the sweep's counters — **blue** is *light* (nodes that
+  answered the relaxed probe), **green** is *full* (nodes that also passed the strict one). The words
+  (`latency`, `light`, `full`) are gone; entries keep two spaces between them.
 - **The budget is the terminal's.** The test items take at most three quarters of the footer's
   width, so a wide terminal shows more sweeps and a narrow one fewer. The first draft's fixed limit
   of five is gone.
@@ -19,6 +19,13 @@ tester can run on several groups at once.
   `N tests hidden` — or `N hidden` when a snapshot restore or a zapret sweep was the one left out,
   because a restore is a phase, not a test. A restore keeps its own `snapshot 3/6 · applied` form and
   does not push a tester into the compact shape. `ADR-0250`.
+- **The strip names its blocks with inverted chips.** A solid grey ` TESTING ` chip opens a sweep
+  block and a solid grey ` RESTORING ` chip opens the snapshot's phase (`snapshot 3/6 · applied`) —
+  the footer's inverted-chip form, like `CHAIN ACTIVE (2)` on the right, but neutral: the colours in
+  the strip belong to the counters. A zapret sweep gets none: it reports a strategy verdict through
+  its message.
+- **The legend is written down.** What the glyph means and what the blue and green counters are is
+  documented in `footer_strip`'s doc comment and in `ADR-0250`, next to the code that draws them.
 
 ## Unreleased — iteration 96
 
