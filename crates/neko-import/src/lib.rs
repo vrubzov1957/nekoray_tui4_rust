@@ -430,6 +430,12 @@ const PROXY_SCHEMES: &[&str] = &[
     // WireGuard is intentionally detected and surfaced as unsupported instead of being silently
     // dropped. It is not an MVP ServerSpec/runtime protocol (handbook §14.3).
     "wireguard://",
+    // Mieru's two share forms. `mieru://` is decoded by a dedicated branch before candidate
+    // extraction, but `mierus://` is a normal hierarchical URL and reaches the URI parser through
+    // the candidate list. Without these entries a line that the detector correctly names `Uri`
+    // is dropped as "no supported proxy entries found".
+    "mieru://",
+    "mierus://",
 ];
 
 fn extract_candidates(input: &str) -> Vec<String> {
@@ -605,6 +611,17 @@ mod tests {
     fn mixed_text_extracts_embedded_uri() {
         let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
         assert_eq!(p.servers.len(), 1);
+    }
+
+    /// `mierus://` is a normal URI, not the opaque protobuf `mieru://` form. The detector knew
+    /// the scheme but the candidate scanner did not, so a line the detector named `Uri` was
+    /// dropped as "no supported proxy entries found" before the URI parser ever saw it.
+    #[test]
+    fn mierus_share_link_reaches_the_uri_parser() {
+        let input = "mierus://primary:HNOfSCJDgjBrKWpGWnyZuBC6UFqM0EX4vOVBTVzqR1w=@203.0.113.10:24443?mtu=1280&port=24443&profile=mu1&protocol=UDP#mu1";
+        let p = preview_text(input, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(p.servers.len(), 1, "invalid={:?}", p.invalid);
+        assert!(p.invalid.is_empty(), "invalid={:?}", p.invalid);
     }
 
     /// A `.conf` is a file the smart importer understands as well as JSON or a URI list. The preview

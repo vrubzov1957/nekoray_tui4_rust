@@ -35,6 +35,7 @@ use neko_domain::{
     MieruSpec, MieruTcpFragment, MieruTrafficPattern, MieruTransport, MieruUser, SecretString,
     ServerSpec, SourceMeta,
 };
+use percent_encoding::percent_decode_str;
 use url::Url;
 
 /// Parse one `mierus://` link.
@@ -43,8 +44,15 @@ pub fn parse_mierus(input: &str, source: SourceMeta) -> Result<ParsedDraft, Stri
     if !url.scheme().eq_ignore_ascii_case("mierus") {
         return Err(format!("unrecognized mieru URL scheme: {}", url.scheme()));
     }
-    let user = url.username();
-    let password = url.password().unwrap_or_default();
+    // `Url::username()` and `Url::password()` return percent-encoded text, not the decoded
+    // credential. A Mieru password is usually standard base64, which contains `/`, `+` and `=`;
+    // using the encoded slice verbatim would authenticate with `%2F...` and fail.
+    let user = percent_decode_str(url.username())
+        .decode_utf8_lossy()
+        .into_owned();
+    let password = percent_decode_str(url.password().unwrap_or_default())
+        .decode_utf8_lossy()
+        .into_owned();
     if user.is_empty() {
         return Err("mierus URL has no user name".into());
     }
@@ -830,6 +838,26 @@ mod tests {
 
     /// The example measured against upstream `mieru export config simple`.
     const SIMPLE: &str = "mierus://u:p@example.com?handshake-mode=HANDSHAKE_STANDARD&mtu=1400&multiplexing=MULTIPLEXING_LOW&port=20000-20010&port=20011&profile=probe&protocol=TCP&protocol=UDP&traffic-pattern=CCoQARoECAEQCiIICAEQARgGIAgqBQhAEIABMgQIARAH";
+
+    #[test]
+    fn percent_encoded_credentials_are_decoded_once() {
+        let link = "mierus://u:ab%2Fcd%3D%3D@example.com:24443?port=24443&profile=p&protocol=TCP#p";
+        let parsed = parse_mierus(link, source()).expect("a profile");
+        let ServerSpec::Mieru(spec) = &parsed.draft.spec else {
+            panic!("a mieru spec");
+        };
+        assert_eq!(spec.user.password.expose(), "ab/cd==");
+        assert!(
+            !parsed
+                .draft
+                .canonical_uri
+                .as_deref()
+                .unwrap_or_default()
+                .contains("%25"),
+            "canonical URI double-encoded: {:?}",
+            parsed.draft.canonical_uri
+        );
+    }
 
     #[test]
     fn the_readable_link_round_trips_ports_protocols_and_knobs() {
