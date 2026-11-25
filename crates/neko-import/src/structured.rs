@@ -43,6 +43,42 @@ pub enum StructuredItem {
     Invalid(String),
 }
 
+/// A `mieru` `ClientConfig` JSON document (`ADR-0251`).
+///
+/// Recognised by `profiles` plus `activeProfile`, which is the exact root of upstream's
+/// `describe config`/`export config` output. Every profile becomes a node: the product's model is
+/// one profile per row, and dropping all but the first would be a silent loss.
+pub fn parse_mieru_json(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
+    if value.get("profiles").is_none() || value.get("activeProfile").is_none() {
+        return None;
+    }
+    let profiles = crate::protocols::mieru::from_json(value, source)?;
+    let mut warnings = crate::protocols::mieru::json_warnings(value);
+    let mut items = Vec::with_capacity(profiles.len() + warnings.len());
+    for spec in profiles {
+        let name = spec.profile_name.clone();
+        match finish_draft(&name, ServerSpec::Mieru(spec)) {
+            Ok((draft, extra)) => {
+                if !extra.is_empty() {
+                    warnings.extend(extra.clone());
+                    for warning in extra {
+                        items.push(StructuredItem::Warning(warning));
+                    }
+                }
+                items.push(StructuredItem::Server(ParsedDraft {
+                    draft,
+                    warnings: Vec::new(),
+                }));
+            }
+            Err(error) => items.push(StructuredItem::Invalid(error)),
+        }
+    }
+    for warning in warnings {
+        items.push(StructuredItem::Warning(warning));
+    }
+    Some(items)
+}
+
 /// Maps the stable JSON export shape used by the legacy Go `NekoTUI` into the Rust normalized
 /// domain model. This is intentionally field-based instead of depending on legacy Go types so the
 /// clean reimplementation boundary stays intact. The normalizer below performs the final repair

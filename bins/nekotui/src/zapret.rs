@@ -1044,11 +1044,18 @@ fn session(
     }
     .resolve_optional(neko_domain::SidecarEngineKind::SingBoxLx, cfg)
     .unwrap_or(None);
+    let mieru = SidecarResolver {
+        install_root: root.to_path_buf(),
+        release_mode: false,
+    }
+    .resolve_optional(neko_domain::SidecarEngineKind::Mieru, cfg)
+    .unwrap_or(None);
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing,
         xray,
         sing_box_lx,
+        mieru,
         ZapretEngineResolver {
             install_root: root.to_path_buf(),
             release_mode: false,

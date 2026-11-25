@@ -543,6 +543,8 @@ fn protocol_badge(server: &neko_domain::ServerSummary) -> String {
             neko_domain::RequiredBackend::SingBox => {}
             neko_domain::RequiredBackend::Xray => label.push('x'),
             neko_domain::RequiredBackend::SingBoxLx => label.push_str("lx"),
+            // The protocol and the engine share the name, so a suffix would be noise (`ADR-0251`).
+            neko_domain::RequiredBackend::Mieru => {}
         }
     }
     // And the last mark is the one the user needs before sending anything: `!` means the node has no

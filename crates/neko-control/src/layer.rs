@@ -2918,6 +2918,7 @@ mod remedy_tests {
             },
             None,
             None,
+            None,
             ZapretEngineResolver::new(root.join("install"), false),
             ZapretPlacement::Embed,
             RuntimeOwner::EmbeddedTui,

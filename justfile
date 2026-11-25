@@ -39,6 +39,11 @@ xray:
 sing-box-lx:
     cargo run -p xtask --locked -- sing-box-lx
 
+# The `mieru` client (`ADR-0251`). A fourth engine, not an outbound: it runs as a loopback SOCKS5
+# sidecar, and the pinned sing-box/Xray have no mieru protocol.
+mieru:
+    cargo run -p xtask --locked -- mieru
+
 # zapret2's `nfqws2` **and** the `lua/` directory it loads, from one pinned release.
 #
 # Both, not just the binary: the engine resolves every `--lua-desync` name against those modules when
@@ -118,7 +123,7 @@ zapret-pack-check:
 # both WARP transports (`ADR-0203`), and sing-box-lx for AmneziaWG only (`ADR-0209`). Xray is what
 # makes WARP the emergency channel that needs no download when the network is already gone, so there
 # is still no third *WARP* binary (`ADR-0207`) — the lx build is not a WARP engine.
-upstreams: sing-box xray sing-box-lx
+upstreams: sing-box xray sing-box-lx mieru
 
 # ── The container exit's raw tier (`zapret-ctr-*`) ──────────────────────────────────────────────
 #

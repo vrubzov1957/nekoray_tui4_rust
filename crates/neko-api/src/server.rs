@@ -1,17 +1,18 @@
 use crate::{
     auth::require_local_auth,
     wire::{
-        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
-        DISCONNECT_PATH, DNS_DISABLE_PATH, DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup,
-        GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
-        LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction, MEGA_PATH,
-        MegaAction, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
-        ReorderGroups, ReplaceRules, SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest,
-        SystemProxyAction, SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire,
-        TunAuxAction, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH,
-        ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH,
-        ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown,
-        ZapretExitLan, ZapretTestRequest,
+        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction,
+        CloseGroupAction, CreateGroup, DISCONNECT_PATH, DNS_DISABLE_PATH, DNS_DOCTOR_PATH,
+        DNS_ENABLE_PATH, DeleteGroup, GROUP_CLOSE_PATH, GroupUris, LAN_SET_PATH,
+        LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction,
+        LayerCaptureAction, LayerRestoreAction, MEGA_PATH, MegaAction, PreviewImport,
+        ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules,
+        SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest, SystemProxyAction,
+        SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire, TunAuxAction, UpdateGroup,
+        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
+        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
+        ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -147,6 +148,7 @@ impl ApiServer {
             .route(CHAIN_PATH, post(set_chain))
             .route(MEGA_PATH, post(toggle_mega))
             .route(DISCONNECT_PATH, post(disconnect_primary))
+            .route(GROUP_CLOSE_PATH, post(close_group))
             .route("/v1/runtime/flows", get(runtime_flows))
             // The snapshot layer (snapshot handbook §10.1). Two reads and two writes; the reads
             // take no lock, and the restore answers with an operation rather than waiting.
@@ -608,6 +610,13 @@ async fn disconnect_primary(
     State(s): State<ApiState>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.disconnect_primary().await?))
+}
+/// `POST /v1/runtime/group/close` — disconnect a group's nodes and their dependents (`ADR-0252`).
+async fn close_group(
+    State(s): State<ApiState>,
+    Json(action): Json<CloseGroupAction>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(s.app.close_group(action.group_id).await?))
 }
 /// `GET /v1/layer` — the saved snapshot's summary, or `null` (snapshot handbook §10.1).
 ///

@@ -60,6 +60,9 @@ enum Command {
         /// The AUX nodes whose plan entry is a sidecar bridge (`CD-04`). The caller resolves them for
         /// the same reason as the endpoints above.
         sidecar_nodes: Vec<ServerId>,
+        /// Bridge nodes whose sidecar forwards a destination name (`ADR-0251`). Empty reproduces the
+        /// pre-`mieru` configuration.
+        name_forwarding_sidecars: Vec<ServerId>,
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
     Stop {
@@ -134,6 +137,7 @@ impl RuntimeManager {
         sing_box: SingBoxInfo,
         xray: Option<XrayInfo>,
         sing_box_lx: Option<SidecarInfo>,
+        mieru: Option<SidecarInfo>,
         zapret_engines: ZapretEngineResolver,
         // Where the raw-tier engine lives on the one platform that has a choice (D1): an embedded
         // runtime's daemon is its child, a daemon runtime's is the installed service. Ignored off
@@ -201,12 +205,14 @@ impl RuntimeManager {
                                 split_rules,
                                 tun_route_exclude_endpoints,
                                 sidecar_nodes,
+                                name_forwarding_sidecars,
                                 reply,
                             } => {
                                 let result = apply(
                                     &paths,
                                     &sing_box,
                                     xray.as_ref(),
+                                    mieru.as_ref(),
                                     &mut primary,
                                     &mut primary_xray,
                                     &mut tun,
@@ -222,6 +228,7 @@ impl RuntimeManager {
                                     split_rules,
                                     tun_route_exclude_endpoints,
                                     sidecar_nodes,
+                                    name_forwarding_sidecars,
                                     socks_port,
                                     controller_port,
                                     linux_auto_redirect,
@@ -577,6 +584,7 @@ impl RuntimeHandle {
         split_rules: Vec<SplitRule>,
         tun_route_exclude_endpoints: Vec<Endpoint>,
         sidecar_nodes: Vec<ServerId>,
+        name_forwarding_sidecars: Vec<ServerId>,
     ) -> Result<RuntimeSnapshot, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -587,6 +595,7 @@ impl RuntimeHandle {
                 split_rules,
                 tun_route_exclude_endpoints,
                 sidecar_nodes,
+                name_forwarding_sidecars,
                 reply: tx,
             })
             .await
@@ -1170,6 +1179,7 @@ async fn apply(
     paths: &AppPaths,
     sing: &SingBoxInfo,
     xray: Option<&XrayInfo>,
+    mieru: Option<&SidecarInfo>,
     primary: &mut Option<RunningSlot>,
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
@@ -1185,6 +1195,7 @@ async fn apply(
     split_rules: Vec<SplitRule>,
     tun_route_exclude_endpoints: Vec<Endpoint>,
     mut sidecar_nodes: Vec<ServerId>,
+    name_forwarding_sidecars: Vec<ServerId>,
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
@@ -1412,6 +1423,12 @@ async fn apply(
     if let Some(info) = xray {
         runtime_process_paths.push(info.path.to_string_lossy().into_owned());
     }
+    // The `mieru` process dials its `mita` server directly; under the TUN that dial must not enter
+    // the capture (`ADR-0251` decision 5). Xray is already here; the lx build shares the sing-box
+    // binary's role, so only the two distinct engine paths are named.
+    if let Some(info) = mieru.as_ref() {
+        runtime_process_paths.push(info.path.to_string_lossy().into_owned());
+    }
     // Handbook §13.3: the sidecar dials out directly, so it must be in the TUN rule's
     // `process_path` list beside sing-box and this process. Without it, `Primary = WARP` with TUN on
     // would route the tunnel's own packets back into the tunnel. Since `ADR-0203` the sidecar **is**
@@ -1437,6 +1454,7 @@ async fn apply(
         tun_route_exclude_endpoints,
         chain: chain_route,
         sidecar_nodes,
+        name_forwarding_sidecars,
         mega_in_ports: mega_in,
         shuffle_in_ports: shuffle_in,
     }) {

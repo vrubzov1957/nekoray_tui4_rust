@@ -61,6 +61,18 @@ pub struct SidecarLaunch {
     pub argv: Vec<String>,
     /// What the snapshot calls this run — see the type docs.
     pub label: String,
+    /// Environment variables the engine needs **instead of** a config argument (`ADR-0251`).
+    ///
+    /// `mieru` has no `-c` and reads `MIERU_CONFIG_JSON_FILE`; every other engine renders its path
+    /// into `argv`. The process owner applies these after clearing the two `MIERU_*` variables, so an
+    /// inherited value cannot win over the file this run wrote.
+    pub env: Vec<(String, String)>,
+    /// Whether stdout carries the engine's diagnostics and must be copied into `engine.log` and the
+    /// tracing stream instead of being sent straight to the file (`ADR-0251`).
+    ///
+    /// `mieru` logs to stdout; Xray and the sing-box builds log to stderr. Redirecting stdout to a
+    /// file would make `mieru`'s `FATAL … unknown field` invisible to the interface.
+    pub capture_stdout: bool,
     /// Which engine's binary this argv belongs to.
     pub engine: SidecarEngineKind,
 }
@@ -360,6 +372,8 @@ mod tests {
         let launch = SidecarLaunch {
             config_json: "{}".to_owned(),
             argv: vec!["run".to_owned()],
+            env: Vec::new(),
+            capture_stdout: false,
             label: "h3".to_owned(),
             engine: SidecarEngineKind::Xray,
         };

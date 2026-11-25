@@ -410,6 +410,9 @@ struct LoadedRuntimeSpecs {
     /// The plan entries that are bridges to a sidecar this process owns (`CD-04`). Empty in a build
     /// without the `warp` feature, where no such bridge can exist, and for a plan of ordinary nodes.
     sidecar_nodes: Vec<ServerId>,
+    /// The bridge nodes whose engine forwards a destination name rather than resolving it locally
+    /// (`ADR-0251`). Its one reader is the compiler's `action:"resolve"` decision.
+    name_forwarding_sidecars: Vec<ServerId>,
     /// The far side of each WARP node's own tunnel, in connection order and **possibly repeating**:
     /// two rows may name one endpoint, and the compiler is where the list is sorted and
     /// deduplicated. Empty for a plan of ordinary servers, which is what keeps the TUN's config
@@ -2766,6 +2769,75 @@ impl AppService {
         self.apply_runtime(desired, profile).await
     }
 
+    /// Drop connections whose server is no longer in the catalogue, and say so once.
+    ///
+    /// The persisted plan is not a cache of the catalogue: a subscription re-import replaces its
+    /// rows with new ids, and a restore from an older database can name a row that a later import
+    /// removed. Every runtime move reads that plan, so a missing row used to turn every `t`,
+    /// `shift+t`, `_` and `Enter` into the same `server not found` — the live defect this iteration
+    /// diagnosed. Pruning here is the plan healing itself rather than a TUN special case.
+    async fn prune_missing_connections(
+        &self,
+        desired: &mut DesiredRuntime,
+        _profile: &neko_domain::Profile,
+    ) -> Result<(), PublicError> {
+        let connections = std::mem::take(&mut desired.connections);
+        let mut kept = Vec::with_capacity(connections.len());
+        for connection in connections {
+            match self.inner.db.get_server(connection.server_id).await {
+                Ok(Some(_)) => kept.push(connection),
+                Ok(None) => {
+                    tracing::warn!(
+                        target: "nekoray_diag",
+                        server = %connection.server_id,
+                        primary = connection.primary,
+                        "dropping a plan connection whose server no longer exists"
+                    );
+                    self.inner
+                        .events
+                        .log(
+                            "warn",
+                            format!(
+                                "the plan named server {} which no longer exists; its connection was dropped",
+                                connection.server_id
+                            ),
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        desired.connections = kept;
+        Ok(())
+    }
+
+    /// Promote the first connection that can hold the Primary role, and say whether one existed.
+    ///
+    /// The role is mutually exclusive with a third-level membership (`normalize` refuses a member that
+    /// claims both), so the first **root** connection is chosen; a set made only of children still gets
+    /// its first row rather than a refusal, and that row is detached from its parent as part of becoming
+    /// the root. The caller is the last resort of [`AppService::ensure_primary`], after a remembered
+    /// selection turned out to name a deleted row.
+    fn promote_first_connection(desired: &mut DesiredRuntime) -> bool {
+        let Some(index) = desired
+            .connections
+            .iter()
+            .position(|connection| connection.parent_port.is_none())
+            .or(if desired.connections.is_empty() {
+                None
+            } else {
+                Some(0)
+            })
+        else {
+            return false;
+        };
+        let connection = &mut desired.connections[index];
+        connection.primary = true;
+        connection.socks_port = None;
+        connection.parent_port = None;
+        true
+    }
+
     /// Give `desired` a Primary, resolving one the way the empty-runtime path always did.
     ///
     /// # The precedence, and why it is shared
@@ -2805,7 +2877,22 @@ impl AppService {
                 conn.socks_port = None;
                 return Ok(true);
             }
-            let server = self.load_compatible_server(server_id).await?;
+            // A remembered selection is a hint, not a promise: the row may have been deleted by a
+            // later import. Falling through to "the first connection up" is the behaviour the
+            // caller wants, and a hard `server not found` here is what made TUN unstartable on a
+            // machine whose selection had gone.
+            let server = match self.load_compatible_server(server_id).await {
+                Ok(server) => server,
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    tracing::warn!(
+                        target: "nekoray_diag",
+                        server = %server_id,
+                        "the remembered primary no longer exists; resolving another"
+                    );
+                    return Ok(Self::promote_first_connection(desired));
+                }
+                Err(error) => return Err(error),
+            };
             desired.connections.push(RuntimeConnection {
                 group_id: server.summary.group_id,
                 server_id,
@@ -2817,12 +2904,7 @@ impl AppService {
             });
             return Ok(true);
         }
-        let Some(conn) = desired.connections.first_mut() else {
-            return Ok(false);
-        };
-        conn.primary = true;
-        conn.socks_port = None;
-        Ok(true)
+        Ok(Self::promote_first_connection(desired))
     }
 
     /// Point the machine's system proxy at `server_id`'s **AUX channel** (`ADR-0200`, `shift+o`).
@@ -5059,9 +5141,40 @@ impl AppService {
 
     pub(crate) async fn apply_runtime(
         &self,
-        desired: DesiredRuntime,
+        mut desired: DesiredRuntime,
         profile: Profile,
     ) -> Result<RuntimeSnapshot, PublicError> {
+        // A plan is a list of **existing** nodes. The persisted plan can outlive a catalogue row —
+        // a subscription re-import replaces its rows, and a restore or an older build can leave a
+        // connection pointing at an id the store no longer holds. Every runtime move passes here,
+        // so this is the one place the plan heals: prune the missing entries, then resolve a
+        // Primary if the pruned plan is meant to run TUN. Without it the whole interface fails at
+        // the first missing row with `server not found` — measured on the live instance this
+        // iteration diagnosed, where one stale connection blocked every `t` and `shift+t`.
+        self.prune_missing_connections(&mut desired, &profile)
+            .await?;
+        // The plan belongs to the active profile. A stored plan from a deleted profile would
+        // otherwise keep naming it in every snapshot.
+        desired.profile_id = profile.id;
+        // A TUN with no connection behind it is not a plan: pruning can leave exactly that when the
+        // stale rows were the whole target, and a capture with nowhere to exit is not a state to
+        // apply. Any other empty target is applied normally — a snapshot restore of an empty plan
+        // expects its generation, and `verify_applied` reads that number (`V-1`).
+        if desired.tun_enabled && desired.connections.is_empty() {
+            return self.stop_runtime().await;
+        }
+        if desired.tun_enabled
+            && !desired
+                .connections
+                .iter()
+                .any(|connection| connection.primary)
+            && !self.ensure_primary(&mut desired, &profile).await?
+        {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "select a server before enabling TUN",
+            ));
+        }
         // `ADR-0248`: a sidecar-carried third-level child keeps the chain by dialling the parent
         // AUX's `mega-in` **from inside its own config**, so that port has to exist before the
         // sidecar is rendered. The coordinator answers with the number it would choose anyway, and
@@ -5083,6 +5196,7 @@ impl AppService {
                 split_rules,
                 loaded.tun_route_exclude_endpoints,
                 loaded.sidecar_nodes,
+                loaded.name_forwarding_sidecars,
             )
             .await
         {
@@ -5307,6 +5421,10 @@ impl AppService {
         let mut sidecar_nodes: Vec<ServerId> = Vec::new();
         #[cfg(not(feature = "warp"))]
         let sidecar_nodes: Vec<ServerId> = Vec::new();
+        #[cfg(feature = "warp")]
+        let mut name_forwarding_sidecars: Vec<ServerId> = Vec::new();
+        #[cfg(not(feature = "warp"))]
+        let name_forwarding_sidecars: Vec<ServerId> = Vec::new();
         // `CD-04`/`CD-09`: the hop a **sidecar** carries. Only an AUX sidecar carries one — the
         // Primary's own sidecar dials its node directly, because chaining it through its own
         // `chain-in` would be a loop — and only while a chain is applied (`I2`).
@@ -5331,9 +5449,11 @@ impl AppService {
             // Pushed without looking for a repeat: two rows can name one endpoint, and the compiler
             // sorts and deduplicates the list before it becomes a route (`tun_route_exclusions`).
             // Doing it here as well would be a second, weaker copy of that guarantee.
-            if let Some(endpoint) = stored.spec.warp_tunnel() {
-                tun_route_exclude_endpoints.push(endpoint.clone());
-            }
+            // `ADR-0251`: a sidecar's own dial — a WARP tunnel's far side, or a `mieru` server
+            // address — must not enter the capture. The domain list is one answer for both; a
+            // `mieru` profile contributes only its IP literals, because the compiler refuses a
+            // non-literal route exclusion and `process_path` covers the rest.
+            tun_route_exclude_endpoints.extend(stored.spec.tun_bypass_endpoints());
             // A WARP node is a SOCKS dial to its own sidecar from the plan's point of view
             // (`ADR-0117`): the sidecar is started first, and the plan receives the **bridged**
             // loopback spec - the compiler itself refuses an unbridged `WGx`/`MASQUEx`.
@@ -5356,6 +5476,9 @@ impl AppService {
             {
                 Some(port) => {
                     sidecar_nodes.push(connection.server_id);
+                    if matches!(stored.spec, neko_domain::ServerSpec::Mieru(_)) {
+                        name_forwarding_sidecars.push(connection.server_id);
+                    }
                     neko_runtime::synthetic_socks_spec(&stored.spec, port)
                 }
                 None => stored.spec,
@@ -5381,6 +5504,7 @@ impl AppService {
             specs,
             tun_route_exclude_endpoints,
             sidecar_nodes,
+            name_forwarding_sidecars,
         })
     }
 
@@ -7681,6 +7805,126 @@ impl AppService {
         self.apply_runtime(desired, profile).await
     }
 
+    /// The plan left after a group's nodes are removed: the survivors and whether the Primary went.
+    ///
+    /// Pure so the dependency walk can be asserted without a runtime: a third-level child names its
+    /// parent by **port**, and the port of a removed parent is the only link the plan carries. The walk
+    /// repeats because a child can itself be a parent one level further down.
+    fn reduce_group_connections(
+        connections: &[RuntimeConnection],
+        group_nodes: &std::collections::HashSet<ServerId>,
+    ) -> (Vec<RuntimeConnection>, bool) {
+        let mut removed_ports = std::collections::HashSet::new();
+        let mut kept = Vec::with_capacity(connections.len());
+        let mut primary_removed = false;
+        for connection in connections {
+            if group_nodes.contains(&connection.server_id) {
+                primary_removed |= connection.primary;
+                if let Some(port) = connection.socks_port {
+                    removed_ports.insert(port);
+                }
+            } else {
+                kept.push(connection.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            let mut survivors = Vec::with_capacity(kept.len());
+            for connection in kept {
+                let orphan = connection
+                    .parent_port
+                    .is_some_and(|port| removed_ports.contains(&port));
+                if orphan {
+                    if let Some(port) = connection.socks_port {
+                        removed_ports.insert(port);
+                    }
+                    changed = true;
+                } else {
+                    survivors.push(connection);
+                }
+            }
+            kept = survivors;
+            if !changed {
+                break;
+            }
+        }
+        (kept, primary_removed)
+    }
+
+    /// Close one group: disconnect every node in it and every plan entry that depends on one.
+    ///
+    /// `w`/`z` asked to "close" a live group must mean that, not only "hide the row". The two are
+    /// different operations and the interface asks which one; this is the first (`ADR-0252`).
+    ///
+    /// # What depends on a group's node
+    ///
+    /// * A **Primary** carries the whole plan. Removing it stops the runtime rather than leaving
+    ///   channels dialling a role that no longer exists.
+    /// * A third-level child names its parent by **port** (`parent_port`), and a port is not a
+    ///   server id: the dependency is resolved here, where the plan is, by removing a child whose
+    ///   `parent_port` belonged to a removed AUX. The walk repeats, because a child can itself carry
+    ///   one more level.
+    /// * An AUX TUN whose channel was removed loses its target; the plane is taken down with it
+    ///   rather than pointed at a dead port.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store or [`Self::apply_runtime`] reports.
+    pub async fn close_group(&self, group_id: GroupId) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
+        let _move = self.inner.move_gate.lock().await;
+        let profile = self.plan_profile().await?;
+        let current = self.inner.runtime.snapshot();
+        let (_, rows) = self.inner.db.list_summaries(group_id).await?;
+        let mut group_nodes = rows
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<std::collections::HashSet<_>>();
+        let Some(desired) = current.desired.clone() else {
+            return Ok(current);
+        };
+        // The plan records the group at connect time, so it can also name the group for a row the
+        // store has since moved or removed. Both answers are "a node of this group" for the purpose
+        // of closing it.
+        group_nodes.extend(
+            desired
+                .connections
+                .iter()
+                .filter(|connection| connection.group_id == group_id)
+                .map(|connection| connection.server_id),
+        );
+        if group_nodes.is_empty() {
+            return Ok(current);
+        }
+        let (connections, primary_removed) =
+            Self::reduce_group_connections(&desired.connections, &group_nodes);
+        if primary_removed || connections.is_empty() {
+            return self.stop_runtime().await;
+        }
+        let surviving_ports = connections
+            .iter()
+            .filter_map(|connection| connection.socks_port)
+            .collect::<std::collections::HashSet<_>>();
+        let tun_aux_port = desired
+            .tun_aux_port
+            .filter(|port| surviving_ports.contains(port));
+        let tun_enabled = desired.tun_enabled
+            && (tun_aux_port.is_some() || connections.iter().any(|connection| connection.primary));
+        self.apply_runtime(
+            DesiredRuntime {
+                generation: current.applied.generation.saturating_add(1),
+                profile_id: profile.id,
+                socks_enabled: desired.socks_enabled,
+                tun_enabled,
+                tun_aux_port,
+                connections,
+                chain: desired.chain,
+            },
+            profile,
+        )
+        .await
+    }
+
     /// The server holding the Primary role, if any — the one place this answer is produced.
     #[must_use]
     pub fn current_primary(&self) -> Option<ServerId> {
@@ -9628,6 +9872,112 @@ fn member_hop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Promoting a fallback Primary never creates the two roles the plan forbids at once.
+    ///
+    /// `normalize` refuses a member that is both `primary` and a third-level child. The old
+    /// last-resort promoted `connections[0]` blindly, so an AUX-only set whose first row happened to
+    /// be a child became an invalid plan. The root row is chosen instead, and its parent is cleared
+    /// if the set has no root at all.
+    #[test]
+    fn a_fallback_primary_is_a_root_and_never_a_child() {
+        let mut desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            tun_aux_port: None,
+            connections: vec![RuntimeConnection {
+                group_id: GroupId::new(),
+                server_id: ServerId::new(),
+                profile_id: ProfileId::new(),
+                socks_port: Some(3081),
+                primary: false,
+                share_lan: false,
+                parent_port: Some(2081),
+            }],
+            chain: None,
+        };
+        assert!(AppService::promote_first_connection(&mut desired));
+        let promoted = &desired.connections[0];
+        assert!(promoted.primary);
+        assert_eq!(
+            promoted.socks_port, None,
+            "a Primary owns the preferred port"
+        );
+        assert_eq!(
+            promoted.parent_port, None,
+            "the two roles are mutually exclusive"
+        );
+
+        assert!(
+            !AppService::promote_first_connection(&mut DesiredRuntime {
+                connections: Vec::new(),
+                ..desired
+            }),
+            "nothing to promote"
+        );
+    }
+
+    /// Closing a group removes its nodes and everything chained **through their ports**
+    /// (`ADR-0252`).
+    ///
+    /// A third-level child names its parent by port, not by server id, so a plan walk that only
+    /// matched server ids would leave a child dialling a listener that the same operation just
+    /// removed. The walk repeats for the same reason one level deeper.
+    #[test]
+    fn a_closed_group_takes_its_chained_children_with_it() {
+        let group = GroupId::new();
+        let other = GroupId::new();
+        let profile = ProfileId::new();
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        let child = ServerId::new();
+        let grandchild = ServerId::new();
+        let unrelated = ServerId::new();
+        let connection =
+            |group_id, server_id, socks_port, primary, parent_port| RuntimeConnection {
+                group_id,
+                server_id,
+                profile_id: profile,
+                socks_port,
+                primary,
+                share_lan: false,
+                parent_port,
+            };
+        let connections = vec![
+            connection(other, primary, Some(2080), true, None),
+            connection(group, aux, Some(2081), false, None),
+            connection(group, child, Some(3081), false, Some(2081)),
+            connection(other, grandchild, Some(3082), false, Some(3081)),
+            connection(other, unrelated, Some(2082), false, None),
+        ];
+        let nodes = std::collections::HashSet::from([aux]);
+        let (kept, primary_removed) = AppService::reduce_group_connections(&connections, &nodes);
+
+        let kept_ids = kept.iter().map(|c| c.server_id).collect::<Vec<_>>();
+        assert_eq!(
+            kept_ids,
+            vec![primary, unrelated],
+            "the AUX went, and so did both levels chained through its port"
+        );
+        assert!(
+            !primary_removed,
+            "the Primary lives in another group, so the runtime survives"
+        );
+
+        let nodes = std::collections::HashSet::from([primary]);
+        let (kept, primary_removed) = AppService::reduce_group_connections(&connections, &nodes);
+        assert!(
+            primary_removed,
+            "a closed group that held the Primary stops the plan"
+        );
+        assert_eq!(
+            kept.len(),
+            4,
+            "everything except the Primary: nothing hangs off its port"
+        );
+    }
 
     /// The three answers of [`member_hop`] (`ADR-0248`).
     ///

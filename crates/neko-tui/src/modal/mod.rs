@@ -722,6 +722,46 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
                 .wrap(Wrap { trim: false }),
             area,
         ),
+        ModalState::GroupClose {
+            group_id,
+            name,
+            cursor,
+        } => {
+            // A live group can be closed or merely hidden, and the difference is the whole point of
+            // the question (`ADR-0252`): closing disconnects, hiding only takes the row away. The
+            // `zapret` arm names the key that brings each back, because the reported defect was a
+            // hidden group nobody could find again.
+            let subject = if group_id.is_some() {
+                format!("group '{name}'")
+            } else {
+                "the zapret tier".to_owned()
+            };
+            let marker = |row: u8| if *cursor == row { ">" } else { " " };
+            let close = if group_id.is_some() {
+                "Close the group and disconnect its nodes (and anything chained through them)"
+            } else {
+                "Stop the zapret tier"
+            };
+            let hide = if group_id.is_some() {
+                "Hide only — keep connections running, `w` brings the group back"
+            } else {
+                "Hide only — keep packets steered, `z` brings the entry back"
+            };
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{subject} is live.\n\n{marker0} 1. {close}\n{marker1} 2. {hide}\n{marker2} 3. Cancel\n\nUp/Down select · Enter confirms · Esc cancels",
+                    subject = subject,
+                    marker0 = marker(0),
+                    close = close,
+                    marker1 = marker(1),
+                    hide = hide,
+                    marker2 = marker(2),
+                ))
+                .block(block.title(" Close live group? "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         ModalState::GroupManager {
             index,
             scroll,

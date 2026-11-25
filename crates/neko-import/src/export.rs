@@ -304,7 +304,57 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         // `wireguard://` form would keep the keys and silently drop `Jc`/`S*`/`H*`, producing a link
         // that imports as a tunnel which never comes up. The projection that *is* lossless is the
         // `.conf` ([`neko_domain::AwgSpec::to_awg_conf`]), which is what the details window copies.
-        ServerSpec::Awg(_) | ServerSpec::Wg(_) | ServerSpec::Masque(_) => None,
+        // `mieru` has a lossless readable form for **one** server; several servers in one profile
+        // are represented by one link per server upstream, and a single canonical string cannot
+        // carry that without inventing a merge. `None` is the honest answer and the details pane
+        // lists the servers.
+        ServerSpec::Mieru(v) if v.servers.len() == 1 => {
+            let server = &v.servers[0];
+            let mut q = vec![
+                ("profile", v.profile_name.clone()),
+                ("mtu", v.mtu.map(|mtu| mtu.to_string()).unwrap_or_default()),
+                (
+                    "multiplexing",
+                    v.multiplexing
+                        .map(|value| value.level.as_str().to_owned())
+                        .unwrap_or_default(),
+                ),
+                (
+                    "handshake-mode",
+                    v.handshake_mode
+                        .map(|mode| mode.as_str().to_owned())
+                        .unwrap_or_default(),
+                ),
+            ];
+            q.retain(|(_, value)| !value.is_empty());
+            if let Some(pattern) = &v.traffic_pattern
+                && !pattern.is_empty()
+            {
+                q.push(("traffic-pattern", STANDARD.encode(pattern.to_proto_bytes())));
+            }
+            for binding in &server.port_bindings {
+                let port = match binding {
+                    neko_domain::MieruPortBinding::Single { port, .. } => port.to_string(),
+                    neko_domain::MieruPortBinding::Range { begin, end, .. } => {
+                        format!("{begin}-{end}")
+                    }
+                };
+                q.push(("port", port));
+                q.push(("protocol", binding.protocol().as_str().to_owned()));
+            }
+            Some(format!(
+                "mierus://{}:{}@{}:{}{}#{}",
+                utf8_percent_encode(&v.user.name, NON_ALPHANUMERIC),
+                utf8_percent_encode(v.user.password.expose(), NON_ALPHANUMERIC),
+                host_for_uri(server.host.as_str()),
+                server.first_port(),
+                query(q),
+                fragment
+            ))
+        }
+        ServerSpec::Awg(_) | ServerSpec::Wg(_) | ServerSpec::Masque(_) | ServerSpec::Mieru(_) => {
+            None
+        }
     }
 }
 

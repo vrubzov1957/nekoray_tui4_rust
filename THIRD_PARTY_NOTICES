@@ -28,6 +28,22 @@ endpoint and Xray's `wireguard` outbound has no field for it. See
 SHA-256 pin before extraction. The digests in `upstream/sing-box-lx.toml` are the GitHub release
 API's own asset digests, not values copied from a build log.
 
+mieru
+-----
+Upstream: https://github.com/enfein/mieru
+Pinned bootstrap version: 3.40.0
+License: GPL-3.0 (see LICENSES/GPL-3.0.txt; the pin and source offer are recorded in
+         LICENSES/mieru.txt)
+Runtime model: external executable; not linked into the Rust application.
+The `mieru` client is a fourth sidecar engine, started as a loopback SOCKS5 process. It is not a
+replacement for sing-box or Xray and neither of them can render the protocol; the binary owns
+mieru's transport, cipher and traffic-pattern implementation. See
+`docs/adr/ADR-0251-mieru-is-a-fourth-sidecar-engine.md`.
+
+`just mieru`/`xtask mieru` downloads the exact version and verifies the target-specific SHA-256 pin
+before extraction. The digests in `upstream/mieru.toml` are the GitHub release API's own asset
+digests, not values copied from a build log.
+
 Xray-core
 ---------
 Upstream: https://github.com/XTLS/Xray-core

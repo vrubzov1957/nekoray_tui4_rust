@@ -77,6 +77,7 @@ impl SidecarResolver {
                     }))
             }
             SidecarEngineKind::SingBoxLx => self.resolve_sing_box_lx(cfg).map(Some),
+            SidecarEngineKind::Mieru => self.resolve_mieru(cfg).map(Some),
         }
     }
 
@@ -133,6 +134,89 @@ impl SidecarResolver {
             version,
         })
     }
+
+    /// The `mieru` client.
+    ///
+    /// Configuration → the bundled `bin/mieru` → `NEKOTUI_MIERU` (development only). `mieru version`
+    /// prints a bare version (`3.40.0`), and the first non-empty line is kept whole for the log, the
+    /// same way the sing-box families' banner is.
+    fn resolve_mieru(&self, cfg: &AppConfig) -> Result<SidecarInfo, PublicError> {
+        let name = if cfg!(windows) { "mieru.exe" } else { "mieru" };
+        let candidate = if let Some(path) = cfg
+            .mieru_path
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            PathBuf::from(path)
+        } else {
+            let bundled = self.install_root.join("bin").join(name);
+            if bundled.exists() {
+                bundled
+            } else if !self.release_mode {
+                std::env::var_os("NEKOTUI_MIERU")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        missing(SidecarEngineKind::Mieru).detail(format!(
+                            "no bundled {} and NEKOTUI_MIERU is not set",
+                            bundled.display()
+                        ))
+                    })?
+            } else {
+                return Err(missing(SidecarEngineKind::Mieru).detail(format!(
+                    "the release bundle has no {}; the pinned sing-box and Xray have no mieru \
+                     outbound, so there is no fallback",
+                    bundled.display()
+                )));
+            }
+        };
+        let absolute = std::fs::canonicalize(&candidate).map_err(|error| {
+            PublicError::new(ErrorCode::NotFound, "the mieru binary cannot be resolved")
+                .detail(format!("{}: {error}", candidate.display()))
+        })?;
+        let version = inspect_mieru(&absolute)?;
+        Ok(SidecarInfo {
+            engine: SidecarEngineKind::Mieru,
+            path: absolute,
+            version,
+        })
+    }
+}
+
+/// Run `<binary> version` for `mieru` and read its one-line answer.
+fn inspect_mieru(path: &Path) -> Result<String, PublicError> {
+    let mut command = std::process::Command::new(path);
+    command.arg("version");
+    neko_platform::process::no_console_window(&mut command);
+    let output = command.output().map_err(|error| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "failed to execute mieru version",
+        )
+        .detail(format!("{}: {error}", path.display()))
+    })?;
+    if !output.status.success() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "mieru version command failed",
+        )
+        .detail(format!("exit status {:?}", output.status.code())));
+    }
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .lines()
+    .map(str::trim)
+    .find(|line| !line.is_empty())
+    .map(str::to_owned)
+    .ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "cannot parse mieru version output",
+        )
+        .detail(format!("{} printed no version line", path.display()))
+    })
 }
 
 /// The refusal for an engine this installation does not have.
@@ -155,6 +239,15 @@ fn missing(engine: SidecarEngineKind) -> PublicError {
              `sing_box_lx_path` in the configuration. It is not a fallback to plain WireGuard or to \
              Xray: neither can express the obfuscation the node's peer requires, and a tunnel that \
              starts without it never carries traffic",
+        ),
+        SidecarEngineKind::Mieru => PublicError::new(
+            ErrorCode::SidecarEngineUnavailable,
+            "the mieru engine is not installed",
+        )
+        .detail(
+            "a mieru node needs the `mieru` binary from the release bundle, `mieru_path` in the \
+             configuration, or NEKOTUI_MIERU in a development build. The pinned sing-box and Xray \
+             have no mieru outbound, so there is no fallback engine",
         ),
     }
 }

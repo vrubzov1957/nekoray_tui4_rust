@@ -59,6 +59,13 @@ pub struct AppConfig {
     /// `bin/sing-box-lx`; a development build can point at a binary `just sing-box-lx` fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sing_box_lx_path: Option<String>,
+    /// Where the `mieru` client is, for `mieru` nodes (`ADR-0251`).
+    ///
+    /// The same shape as the other two engine paths: normally unset because the release bundle
+    /// carries `bin/mieru`; a development build can point at the upstream binary, or
+    /// `NEKOTUI_MIERU` names one when the code is not a release build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mieru_path: Option<String>,
     /// The TLS server name a MASQUE node presents, when the node itself does not name one.
     ///
     /// One of the four levels `neko_runtime::warp::sni` documents; `auto` means "walk
@@ -145,6 +152,7 @@ impl Default for AppConfig {
             sing_box_path: None,
             xray_path: None,
             sing_box_lx_path: None,
+            mieru_path: None,
             warp_masque_sni: None,
             warp_masque_sni_candidates: Vec::new(),
             warp_unwanted_colos: Vec::new(),

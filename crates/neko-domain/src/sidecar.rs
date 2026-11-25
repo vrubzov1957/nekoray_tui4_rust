@@ -41,6 +41,12 @@ pub enum SidecarEngineKind {
     /// Not to be confused with [`neko_domain::RequiredBackend::SingBox`], which is the *stock*
     /// binary that runs the plan itself.
     SingBoxLx,
+    /// The `mieru` client (`ADR-0251`): a loopback SOCKS5 process speaking `mieru`'s own protocol.
+    ///
+    /// A fourth engine rather than a protocol implementation. The upstream binary owns the wire
+    /// format, the traffic patterns and the cipher; this product owns the lifecycle, the port and
+    /// the plan bridge, exactly as it does for every other sidecar.
+    Mieru,
 }
 
 impl SidecarEngineKind {
@@ -50,6 +56,7 @@ impl SidecarEngineKind {
         match self {
             Self::Xray => "xray",
             Self::SingBoxLx => "sing-box-lx",
+            Self::Mieru => "mieru",
         }
     }
 
@@ -62,6 +69,7 @@ impl SidecarEngineKind {
         match self {
             Self::Xray => "xray",
             Self::SingBoxLx => "sing-box-lx",
+            Self::Mieru => "mieru",
         }
     }
 
@@ -69,7 +77,7 @@ impl SidecarEngineKind {
     ///
     /// Kept as a slice so a future engine is added in one place and every iteration over the engines
     /// picks it up.
-    pub const ALL: &'static [Self] = &[Self::Xray, Self::SingBoxLx];
+    pub const ALL: &'static [Self] = &[Self::Xray, Self::SingBoxLx, Self::Mieru];
 }
 
 #[cfg(test)]
@@ -83,7 +91,11 @@ mod tests {
         assert_eq!(SidecarEngineKind::SingBoxLx.binary_name(), "sing-box-lx");
         assert_eq!(
             SidecarEngineKind::ALL,
-            [SidecarEngineKind::Xray, SidecarEngineKind::SingBoxLx]
+            [
+                SidecarEngineKind::Xray,
+                SidecarEngineKind::SingBoxLx,
+                SidecarEngineKind::Mieru
+            ]
         );
         // The serde spelling is the same one the column uses.
         assert_eq!(

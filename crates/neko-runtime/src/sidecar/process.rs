@@ -169,6 +169,8 @@ pub struct RunningSidecar {
     port: u16,
     variant: String,
     log_task: Option<JoinHandle<()>>,
+    /// Drains a piped stdout into the log (`mieru`). `None` for every engine that writes to stderr.
+    stdout_task: Option<JoinHandle<()>>,
 }
 
 impl RunningSidecar {
@@ -253,6 +255,16 @@ impl RunningSidecar {
             .detail(format!("{}: {error}", paths.log.display()))
         })?;
 
+        // `mieru` reads its configuration from an environment variable and has no `-c`; its stdout
+        // carries the diagnostics every other engine writes to stderr (`ADR-0251`). A capture means
+        // the pipe is drained into the same `0600` log by a task below.
+        let capture_stdout = launch.capture_stdout;
+        let stdout = if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::from(log)
+        };
+
         let mut command = Command::new(binary);
         // The sidecar must not inherit the ambient proxy configuration: an `HTTPS_PROXY` the user set
         // for something else is a policy for that program, not for this tunnel, and a MASQUE dial
@@ -260,6 +272,12 @@ impl RunningSidecar {
         // (iteration 52, `ADR-0143`).
         crate::engine_env::without_proxy_environment(&mut command);
         command
+            // `MIERU_CONFIG_FILE` is a **protobuf** path and is checked before the JSON variable, so
+            // an inherited value would win over the file this run wrote. Both are cleared before the
+            // renderer's own variables are applied, which is what makes the JSON file authoritative.
+            .env_remove("MIERU_CONFIG_FILE")
+            .env_remove("MIERU_CONFIG_JSON_FILE")
+            .envs(launch.env.iter().map(|(key, value)| (key, value)))
             // The **whole** argv, not `argv[1..]`: `SidecarLaunch::argv` is `["run", …]`, where
             // `argv[0]` is the engine's subcommand rather than the binary's own name (a renderer
             // never names the binary — the caller already chose it). Stripping the first token
@@ -270,7 +288,7 @@ impl RunningSidecar {
             // Null stdin: ADR-0057 — a child must never inherit the terminal, or a `w` press leaves
             // the engine reading from the TUI's own input.
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
+            .stdout(stdout)
             .stderr(Stdio::piped());
         // The engine is a console application on all three platforms and the TUI has no console to
         // pass down, so without this the loader gives it a visible empty one (ADR-0057).
@@ -349,6 +367,48 @@ impl RunningSidecar {
                 }
             })
         });
+        // `mieru` writes `FATAL` and every `[metrics]` line to **stdout**. A pipe is drained into
+        // the sidecar's own `0600` log and, redacted, into tracing, so the interface and a `tail`
+        // of `engine.log` see the same words the engine printed. The log is opened append-only here
+        // because the create/truncate happened above.
+        let stdout_task = if capture_stdout {
+            child.stdout.take().map(|stdout| {
+                let log_path = paths.log.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stdout).lines();
+                    let mut log = match tokio::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&log_path)
+                        .await
+                    {
+                        Ok(file) => Some(file),
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "warp",
+                                path = %log_path.display(),
+                                message = %error,
+                                "cannot append the sidecar's stdout to its log"
+                            );
+                            None
+                        }
+                    };
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(file) = log.as_mut() {
+                            use tokio::io::AsyncWriteExt as _;
+                            let _ = file.write_all(line.as_bytes()).await;
+                            let _ = file.write_all(b"\n").await;
+                        }
+                        tracing::debug!(
+                            target: "warp",
+                            stream = "stdout",
+                            message = %crate::warp::redact::redact(&line)
+                        );
+                    }
+                })
+            })
+        } else {
+            None
+        };
 
         let mut running = Self {
             child,
@@ -356,6 +416,7 @@ impl RunningSidecar {
             port,
             variant: launch.label.clone(),
             log_task,
+            stdout_task,
         };
         match running.wait_ready(cancellation).await {
             Ok(()) => Ok(running),
@@ -456,6 +517,9 @@ impl RunningSidecar {
         if let Some(task) = self.log_task.take() {
             task.abort();
         }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
         self.paths.sweep();
     }
 
@@ -510,6 +574,9 @@ impl Drop for RunningSidecar {
     /// replaced, and a config file that outlives its process is the leak this subsystem must not have.
     fn drop(&mut self) {
         if let Some(task) = self.log_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stdout_task.take() {
             task.abort();
         }
         self.paths.sweep();
@@ -932,6 +999,70 @@ mod tests {
             !paths.config.exists() && !paths.run_pid.exists(),
             "the secret and the pid record go when the sidecar does"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `mieru` launch is driven by **environment**, and its stdout belongs in `engine.log`
+    /// (`ADR-0251`).
+    ///
+    /// The renderer names the file through `MIERU_CONFIG_JSON_FILE` rather than `-c`, so this proves
+    /// the process owner applies the launch's variables. The protobuf variable is cleared first
+    /// because `mieru` checks it **before** the JSON one: an inherited value would silently win over
+    /// the file this run wrote. `mieru` also logs to stdout, so a launch that did not capture it
+    /// would put its `FATAL` lines somewhere the interface cannot read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mieru_launch_applies_its_env_and_captures_stdout() {
+        let dir = scratch("mieru-env");
+        let port = free_port();
+        let body = format!(
+            "echo \"json=$MIERU_CONFIG_JSON_FILE\"\n\
+             echo \"proto=${{MIERU_CONFIG_FILE-unset}}\"\n\
+             exec nc -l 127.0.0.1 {port}"
+        );
+        let binary = fake_engine(&dir, &body);
+        let paths = SidecarRuntimePaths::under(dir.join("run"));
+        let launch = SidecarLaunch {
+            config_json: "{\"rpcPort\":0}\n".to_owned(),
+            argv: Vec::new(),
+            label: "mieru".to_owned(),
+            env: vec![(
+                "MIERU_CONFIG_JSON_FILE".to_owned(),
+                paths.config.display().to_string(),
+            )],
+            capture_stdout: true,
+            engine: crate::sidecar::SidecarEngineKind::Mieru,
+        };
+        let running = RunningSidecar::start(
+            &binary,
+            &launch,
+            port,
+            paths.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the fake engine binds");
+
+        // The drain task runs beside the readiness wait, so the file may take a tick to fill.
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        let mut log = String::new();
+        while StdInstant::now() < deadline {
+            log = std::fs::read_to_string(&paths.log).unwrap_or_default();
+            if log.contains("proto=") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            log.contains(&format!("json={}", paths.config.display())),
+            "the launch's variable reached the engine: {log:?}"
+        );
+        assert!(
+            log.contains("proto=unset"),
+            "the inherited protobuf variable was cleared first: {log:?}"
+        );
+
+        running.stop().await.expect("stop");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

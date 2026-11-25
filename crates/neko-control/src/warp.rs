@@ -966,7 +966,10 @@ impl Actor {
         //
         // An ordinary lx node (`ADR-0212`) is the same kind of process as the Xray AUX: a proxy to a
         // remote node, not a tunnel this machine owns, so it is admitted on its listener too.
-        if matches!(job, SidecarJob::Xray(_) | SidecarJob::Lx(_)) {
+        if matches!(
+            job,
+            SidecarJob::Xray(_) | SidecarJob::Lx(_) | SidecarJob::Mieru(_)
+        ) {
             self.running.insert(
                 key.to_owned(),
                 Live {
@@ -2403,10 +2406,18 @@ pub fn sidecar_job_for(
             secrets_from_spec(spec).map(|secrets| SidecarJob::Warp(Box::new(secrets)))
         }
         neko_domain::ServerSpec::Awg(node) => Some(SidecarJob::Awg(node.clone())),
+        // A `mieru` node is **always** a sidecar, Primary included (`ADR-0251`): the plan's own
+        // binary has no such outbound, and the profile is the engine's own JSON. This is the same
+        // answer `Lx` gives a Primary, and it is why the coordinator needs no `mieru` slot.
+        neko_domain::ServerSpec::Mieru(profile) => {
+            Some(SidecarJob::Mieru(Box::new(profile.clone())))
+        }
         _ => match stored_backend {
             RequiredBackend::SingBoxLx => Some(SidecarJob::Lx(Box::new(spec.clone()))),
             RequiredBackend::Xray if !is_primary => Some(SidecarJob::Xray(Box::new(spec.clone()))),
-            RequiredBackend::Xray | RequiredBackend::SingBox => None,
+            // A stored `mieru` backend belongs to a `Mieru` spec, which is matched above. A row
+            // whose column and spec disagree is a storage inconsistency, not a job.
+            RequiredBackend::Mieru | RequiredBackend::Xray | RequiredBackend::SingBox => None,
         },
     }
 }

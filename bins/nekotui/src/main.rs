@@ -412,11 +412,24 @@ async fn embedded(
             None
         }
     };
+    let mieru = match (SidecarResolver {
+        install_root: install_root(),
+        release_mode: false,
+    })
+    .resolve_optional(neko_domain::SidecarEngineKind::Mieru, &cfg)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(message=%error.message, detail=?error.detail, "mieru backend is unavailable");
+            None
+        }
+    };
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
         sing_box_lx,
+        mieru,
         // See `nekotuid`: the raw-tier engine is searched for lazily, on the first `ZapretApply`.
         ZapretEngineResolver {
             install_root: install_root(),

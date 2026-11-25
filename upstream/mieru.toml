@@ -1,0 +1,43 @@
+version = "3.40.0"
+source_repository = "https://github.com/enfein/mieru"
+github_repository = "enfein/mieru"
+license = "GPL-3.0-or-later"
+
+# The `mieru` client, the fourth sidecar engine (`ADR-0251`). It is **not** a replacement for
+# sing-box or Xray and has no outbound either of them can render: the binary owns `mieru`'s own
+# transport, cipher and traffic-pattern implementation, and this product starts it as a loopback
+# SOCKS5 process exactly as it does the other sidecars.
+#
+# Each `sha256` is the GitHub release API's `digest` for that asset. The archives contain the single
+# binary at the root (`mieru`, or `mieru.exe` in the Windows zip), so the member is the bare name.
+# A leading slash would match nothing: the extractor compares the archive path with `ends_with`.
+
+[target.x86_64-unknown-linux-gnu]
+url = "https://github.com/enfein/mieru/releases/download/v3.40.0/mieru_3.40.0_linux_amd64.tar.gz"
+sha256 = "f08a4fd67eaa2819a30dda62ad6c2955dfd898563da133040f800b9ad3e2401f"
+archive = "tar.gz"
+member = "mieru"
+
+[target.aarch64-unknown-linux-gnu]
+url = "https://github.com/enfein/mieru/releases/download/v3.40.0/mieru_3.40.0_linux_arm64.tar.gz"
+sha256 = "64e18982ad5a4bace2b055acea7269d900ba8259377630051aca9066046b879c"
+archive = "tar.gz"
+member = "mieru"
+
+[target.x86_64-apple-darwin]
+url = "https://github.com/enfein/mieru/releases/download/v3.40.0/mieru_3.40.0_macos_amd64.tar.gz"
+sha256 = "0f6c995d1af1c65a07014e03a3bd89cf7b81dd264f52968ea37f18483d6ccc9f"
+archive = "tar.gz"
+member = "mieru"
+
+[target.aarch64-apple-darwin]
+url = "https://github.com/enfein/mieru/releases/download/v3.40.0/mieru_3.40.0_macos_arm64.tar.gz"
+sha256 = "5dabc4af43b04ece6973fc0f578d5e726fb9eca6351834f8ce93954fdc3d6e4e"
+archive = "tar.gz"
+member = "mieru"
+
+[target.x86_64-pc-windows-msvc]
+url = "https://github.com/enfein/mieru/releases/download/v3.40.0/mieru_3.40.0_windows_amd64.zip"
+sha256 = "c0dfebc250678257a61dc371e9bae9be6789ec455d4e78cacbdb3450a32cce38"
+archive = "zip"
+member = "mieru.exe"

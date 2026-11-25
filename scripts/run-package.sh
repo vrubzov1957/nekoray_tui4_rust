@@ -30,13 +30,14 @@ daemon="$dir/nekotuid$exe"
 sing_box="$dir/bin/sing-box$exe"
 sing_box_lx="$dir/bin/sing-box-lx$exe"
 xray="$dir/bin/xray$exe"
+mieru="$dir/bin/mieru$exe"
 
 if [ ! -d "$dir" ]; then
     echo "no staged release bundle for $platform: $dir" >&2
     echo "run: just package" >&2
     exit 1
 fi
-for required in "$ui" "$daemon" "$sing_box" "$sing_box_lx" "$xray"; do
+for required in "$ui" "$daemon" "$sing_box" "$sing_box_lx" "$xray" "$mieru"; do
     if [ ! -f "$required" ]; then
         echo "staged bundle is incomplete: missing $required" >&2
         echo "run: just package" >&2

@@ -35,6 +35,7 @@ you are bumping.
 | sing-box | `upstream/sing-box.toml` | GPL-3.0-or-later | yes — `bin/sing-box` |
 | sing-box-lx | `upstream/sing-box-lx.toml` | GPL-3.0-or-later | yes — `bin/sing-box-lx` (AmneziaWG only, `ADR-0209`) |
 | Xray-core | `upstream/xray.toml` | MPL-2.0 | yes — `bin/xray` |
+| mieru | `upstream/mieru.toml` | GPL-3.0 | yes — `bin/mieru` (`ADR-0251`) |
 | zapret (bol-van) | `upstream/zapret.toml` | MIT (asserted by upstream's notices; the repository has **no** LICENSE file) | **no** — fetched at install time |
 | zapret2 (bol-van) | `upstream/zapret2.toml` | MIT (`docs/LICENSE.txt` inside the pinned release) | **no** — fetched at **image build** time, together with its `lua/` directory |
 | zapret-for-mac | `upstream/zapret-for-mac.toml` | MIT | **no** — fetched at install time |
@@ -239,6 +240,20 @@ The notifications and screenshots are not needed here: `scripts/verify-static.py
 manifest covers the five targets, that `bin/sing-box-lx` appears in the archive, the bundle verifier,
 both installers and both `run-package` scripts, and that no build treats it as a replacement for
 `bin/sing-box`.
+
+### mieru
+
+The fourth sidecar engine (`ADR-0251`). Upstream publishes one client binary per platform in a
+root-level archive member (`mieru`, or `mieru.exe` in the Windows zip), so the pin's `member` is the
+bare name — a leading slash would match nothing because the extractor compares with `ends_with`.
+
+1. `just upstream-check`.
+2. Read the release's asset digests from the GitHub API (`digest` per asset), not from a build log.
+3. Edit `upstream/mieru.toml`: `version`, and every target's `url` and `sha256`.
+4. Edit `THIRD_PARTY_NOTICES` and `LICENSES/mieru.txt`: the pinned version.
+5. `just mieru`, then a live check against a `mita` server (the renderer and the import path are
+   covered by tests; the wire handshake is not).
+6. `just verify`.
 
 ### Xray-core
 

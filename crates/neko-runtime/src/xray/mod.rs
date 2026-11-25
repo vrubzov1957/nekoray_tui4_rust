@@ -440,6 +440,8 @@ pub(crate) fn sidecar_config(
             config_path.display().to_string(),
         ],
         label: format!("xray:{}:{}", endpoint.host, endpoint.port),
+        env: Vec::new(),
+        capture_stdout: false,
         engine: SidecarEngineKind::Xray,
     })
 }
@@ -541,7 +543,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
         // the sidecar subsystem, not by the plan (`ADR-0113`). The arm exists because the match is
         // total, and it refuses rather than emits a config that would dial Cloudflare from this
         // process.
-        ServerSpec::Wg(_) | ServerSpec::Awg(_) | ServerSpec::Masque(_) => {
+        ServerSpec::Wg(_) | ServerSpec::Awg(_) | ServerSpec::Masque(_) | ServerSpec::Mieru(_) => {
             return Err(unsupported(format!(
                 "protocol {} is built by its own sidecar, not by the Xray plan",
                 spec.protocol()

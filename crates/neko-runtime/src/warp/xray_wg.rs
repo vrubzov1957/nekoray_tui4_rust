@@ -164,6 +164,8 @@ pub fn render(
         // the sidecar — one is what this process listens on, the other is what it dials — and a label
         // that named the listener would make a sweep report four endpoints it never tried.
         label: format!("wg:{host}:{peer_port}"),
+        env: Vec::new(),
+        capture_stdout: false,
         engine: SidecarEngineKind::Xray,
     })
 }

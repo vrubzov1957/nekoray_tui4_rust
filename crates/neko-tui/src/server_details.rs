@@ -432,6 +432,56 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 rows.push(("HTTP/2 endpoint", node.account.endpoint_h2_v4.clone()));
             }
         }
+        // The profile, not a single endpoint: the first server is the catalogue's address, and the
+        // whole list is here because a `mieru` profile may name several (`ADR-0251`).
+        ServerSpec::Mieru(node) => {
+            rows.push(("Engine", "mieru (sidecar)".to_owned()));
+            rows.push(("Profile", node.profile_name.clone()));
+            rows.push(("User", node.user.name.clone()));
+            rows.push(("Servers", node.servers.len().to_string()));
+            for (index, server) in node.servers.iter().enumerate() {
+                rows.push((
+                    if index == 0 { "#1" } else { "" },
+                    format!("{} {}", server.host.as_str(), server.ports_summary()),
+                ));
+            }
+            rows.push((
+                "MTU",
+                node.mtu
+                    .map_or_else(|| "default (1400)".to_owned(), |value| value.to_string()),
+            ));
+            if let Some(multiplexing) = node.multiplexing {
+                rows.push(("Multiplex", format!("{:?}", multiplexing.level)));
+            }
+            if let Some(handshake) = node.handshake_mode {
+                rows.push(("Handshake", format!("{handshake:?}")));
+            }
+            if let Some(pattern) = &node.traffic_pattern {
+                rows.push((
+                    "Traffic pattern",
+                    if pattern.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        format!(
+                            "seed {} · unlockAll {}",
+                            pattern
+                                .seed
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            pattern
+                                .unlock_all
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string())
+                        )
+                    },
+                ));
+            }
+            if node.has_domain_server() {
+                rows.push((
+                    "TUN note",
+                    "a domain server is protected by process_path only; an IP literal also gets a route exclusion"
+                        .to_owned(),
+                ));
+            }
+        }
     }
 }
 

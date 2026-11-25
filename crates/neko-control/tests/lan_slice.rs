@@ -75,6 +75,7 @@ impl TempRoot {
             },
             None,
             None,
+            None,
             ZapretEngineResolver::new(self.root.join("install"), false),
             ZapretPlacement::Embed,
             RuntimeOwner::EmbeddedTui,

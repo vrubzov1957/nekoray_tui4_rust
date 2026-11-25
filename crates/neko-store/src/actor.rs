@@ -2102,6 +2102,8 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         // A MASQUE row is `masque`; `mx` and `mu` are the pre-iteration-88 spellings of the same row
         // and stay readable forever (`ADR-0236`).
         "masque" | "mx" | "mu" => Ok(ProtocolKind::Masque),
+        // The `mieru` protocol, carried by the `mieru` sidecar (`ADR-0251`).
+        "mieru" => Ok(ProtocolKind::Mieru),
         // AmneziaWG, built by the `sing-box-lx` sidecar (`ADR-0209`).
         "awg" => Ok(ProtocolKind::Awg),
         other => Err(invalid_db(format!("unknown protocol {other}"))),
@@ -2113,6 +2115,7 @@ pub(crate) fn backend_to_db(value: RequiredBackend) -> &'static str {
         RequiredBackend::SingBox => "sing_box",
         RequiredBackend::Xray => "xray",
         RequiredBackend::SingBoxLx => "sing_box_lx",
+        RequiredBackend::Mieru => "mieru",
     }
 }
 
@@ -2120,6 +2123,7 @@ fn backend_from_db(value: &str) -> rusqlite::Result<RequiredBackend> {
     match value {
         "sing_box" => Ok(RequiredBackend::SingBox),
         "xray" => Ok(RequiredBackend::Xray),
+        "mieru" => Ok(RequiredBackend::Mieru),
         // The `sing-box-lx` build (`ADR-0209`). `0003`'s CHECK is widened by `0025`; a database that
         // predates it cannot hold this value, which is the point of the migration.
         "sing_box_lx" => Ok(RequiredBackend::SingBoxLx),
@@ -2147,6 +2151,7 @@ pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
         ProtocolKind::Wg => "wg",
         ProtocolKind::Masque => "masque",
         ProtocolKind::Awg => "awg",
+        ProtocolKind::Mieru => "mieru",
     }
 }
 

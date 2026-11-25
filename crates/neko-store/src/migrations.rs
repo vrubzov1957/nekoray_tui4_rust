@@ -41,12 +41,13 @@ const MIGRATION_32: &str = include_str!("../migrations/0032_group_row_facts.sql"
 const MIGRATION_33: &str = include_str!("../migrations/0033_router_ports_and_targets.sql");
 const MIGRATION_34: &str = include_str!("../migrations/0034_router_off.sql");
 const MIGRATION_35: &str = include_str!("../migrations/0035_router_shuffle.sql");
+const MIGRATION_36: &str = include_str!("../migrations/0036_mieru_backend.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
 /// `0026` is a **data** step, not a schema one: `0025` already widened the CHECK, so there is no SQL
 /// file. It moves only the rows whose stored engine cannot render their own spec (`ADR-0213`).
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 35;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 36;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -693,6 +694,17 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 36 {
+        // `0036` — a fourth engine name, `mieru` (`ADR-0251`). The rebuild only widens
+        // `servers.runtime_backend`'s CHECK; no row changes value. The pragma dance is `0025`'s:
+        // `profiles.selected_server_id` is `ON DELETE SET NULL`, and `DROP TABLE servers` would blank
+        // it with enforcement on.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let outcome = apply_servers_mieru_migration(conn);
+        let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        outcome?;
+        restored?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
 }
@@ -767,6 +779,18 @@ fn apply_servers_backend_migration(conn: &Connection) -> rusqlite::Result<()> {
 ///   `sing_box` for an ordinary no-TLS node, `sing_box_lx` for XHTTP.
 ///
 /// Everything else is deliberately left alone, including an `xray` row that Xray can render.
+/// `0036`: widen `servers.runtime_backend` for the `mieru` engine (`ADR-0251`).
+fn apply_servers_mieru_migration(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(MIGRATION_36)?;
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(36, ?1)",
+        [now_ms()],
+    )?;
+    tx.commit()?;
+    verify_foreign_keys(conn, "0036")
+}
+
 fn apply_xhttp_backend_migration(conn: &Connection) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
     // The file is comments only; executing it is what keeps the step's file and its version coupled.
@@ -2949,6 +2973,134 @@ mod tests {
         assert_eq!((value.as_str(), negate, target), ("yandex.ru", 0, 2081));
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM split_rules"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM profiles"), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0036`: the v35 catalog accepts a `mieru` backend, and the rebuild keeps every later column.
+    ///
+    /// The interesting half is not the widened CHECK — it is the rebuild. `servers` gained six
+    /// columns after `0025` (the encryption bit, the WARP test degree and `colo`), and a
+    /// `CREATE TABLE … SELECT` copy that forgot one of them would upgrade the database and silently
+    /// drop user data. The row below fills each of those columns so the assertion can tell a real
+    /// copy from a `DEFAULT`-filled one.
+    #[test]
+    fn the_mieru_backend_step_widens_the_check_without_losing_a_column() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-36-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = Connection::open(&path).expect("open db");
+        migrate(&conn).expect("fresh schema");
+
+        // Back to the v25 table shape: the three-value CHECK and none of the later columns.
+        conn.execute_batch(MIGRATION_25)
+            .expect("rebuild the servers table as 0025 left it");
+        conn.execute_batch(
+            "ALTER TABLE servers ADD COLUMN unencrypted INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE servers ADD COLUMN test_answered INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE servers ADD COLUMN test_total INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE servers ADD COLUMN test_clear_groups TEXT NOT NULL DEFAULT '';
+             ALTER TABLE servers ADD COLUMN test_partial_groups TEXT NOT NULL DEFAULT '';
+             ALTER TABLE servers ADD COLUMN colo TEXT;",
+        )
+        .expect("restore the columns 0027-0029 added");
+
+        let group: String = conn
+            .query_row("SELECT id FROM groups LIMIT 1", [], |row| row.get(0))
+            .expect("the seed group");
+        let id = ServerId::new();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,             search_key,spec_schema_version,spec_json,created_at,updated_at,runtime_backend,             unencrypted,test_answered,test_total,test_clear_groups,test_partial_groups,colo)              VALUES(?1,?2,'vless','example.com',443,'kept',?3,0,'kept',1,'{}',?4,?4,'xray',1,9,9,'a,b','c','ARN')",
+            params![id.to_string(), group, "vless:example.com:443", now],
+        )
+        .expect("a row that predates the widening");
+        conn.execute(
+            "UPDATE profiles SET selected_server_id=?1",
+            [id.to_string()],
+        )
+        .expect("select the row");
+        // The old CHECK still refuses the new value, which is what makes the migration meaningful.
+        let refused = conn.execute(
+            "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,             search_key,spec_schema_version,spec_json,created_at,updated_at,runtime_backend)              VALUES(?1,?2,'mieru','example.com',443,'new',?3,0,'new',1,'{}',?4,?4,'mieru')",
+            params![ServerId::new().to_string(), group, "mieru:example.com:443", now],
+        );
+        assert!(refused.is_err(), "a v35 CHECK cannot hold `mieru`");
+
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 36", [])
+            .expect("rewind the record");
+        migrate(&conn).expect("apply 0036");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        let (backend, unencrypted, answered, total, clear, partial, colo): (
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT runtime_backend,unencrypted,test_answered,test_total,                 test_clear_groups,test_partial_groups,colo FROM servers WHERE id=?1",
+                [id.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .expect("the row survives the rebuild");
+        assert_eq!(backend, "xray");
+        assert_eq!(
+            (
+                unencrypted,
+                answered,
+                total,
+                clear.as_str(),
+                partial.as_str(),
+                colo.as_str()
+            ),
+            (1, 9, 9, "a,b", "c", "ARN"),
+            "every post-0025 column kept its value, not its default"
+        );
+        let selected: Option<String> = conn
+            .query_row(
+                "SELECT selected_server_id FROM profiles LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the selection is still there");
+        assert_eq!(
+            selected.as_deref(),
+            Some(id.to_string().as_str()),
+            "the rebuild must not blank the selected server"
+        );
+
+        conn.execute(
+            "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,             search_key,spec_schema_version,spec_json,created_at,updated_at,runtime_backend)              VALUES(?1,?2,'mieru','example.com',443,'new',?3,0,'new',1,'{}',?4,?4,'mieru')",
+            params![ServerId::new().to_string(), group, "mieru:example.com:443", now],
+        )
+        .expect("the widened CHECK admits mieru");
+        assert!(
+            conn.execute(
+                "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,                 search_key,spec_schema_version,spec_json,created_at,updated_at,runtime_backend)                  VALUES(?1,?2,'socks','example.com',443,'bad',?3,0,'bad',1,'{}',?4,?4,'bogus')",
+                params![ServerId::new().to_string(), group, "socks:example.com:443", now],
+            )
+            .is_err(),
+            "the CHECK still refuses a value no engine can serve"
+        );
 
         drop(conn);
         let _ = std::fs::remove_file(path);

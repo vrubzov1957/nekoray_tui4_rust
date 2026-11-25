@@ -117,6 +117,18 @@ pub fn terminal_safe_single_line(input: &str) -> String {
 
 pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<MappingOutcome, String> {
     let mut warnings = Vec::new();
+    // A `mieru` profile carries its own server list, and every entry is an endpoint the catalogue
+    // may show. Trim and validate each one before the single cached endpoint is derived.
+    if let ServerSpec::Mieru(mieru) = &mut spec {
+        for server in &mut mieru.servers {
+            match &mut server.host {
+                neko_domain::MieruHost::Ip(host) | neko_domain::MieruHost::Domain(host) => {
+                    *host = host.trim().to_owned();
+                }
+            }
+        }
+        mieru.refresh_endpoint();
+    }
     normalize_endpoint(&mut spec);
     validate_endpoint(spec.endpoint().host.as_str(), spec.endpoint().port)?;
 
@@ -540,6 +552,45 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
         // one-shot fold, and both already validate the account. One `Masque` kind now; the old
         // `mx`/`mu` spellings are aliases, and the renderer validates the node (`ADR-0236`).
         ServerSpec::Masque(_) => {}
+        // A `mieru` profile: the upstream client refuses an empty server list, an out-of-range MTU
+        // and an empty port binding at start-up, so the same facts are refused here where the
+        // message can name the profile.
+        ServerSpec::Mieru(v) => {
+            if v.servers.is_empty() {
+                return Err("a mieru profile needs at least one server".into());
+            }
+            if v.profile_name.trim().is_empty() {
+                return Err("a mieru profile needs a profile name".into());
+            }
+            if v.user.name.trim().is_empty() {
+                return Err("a mieru profile needs a user name".into());
+            }
+            if v.user.password.expose().is_empty() {
+                return Err("a mieru profile needs a password".into());
+            }
+            if let Some(mtu) = v.mtu
+                && !(1280..=1500).contains(&mtu)
+            {
+                return Err(format!(
+                    "mieru mtu must be between 1280 and 1500, got {mtu}"
+                ));
+            }
+            for server in &v.servers {
+                if server.port_bindings.is_empty() {
+                    return Err(format!(
+                        "mieru server {} has no port binding",
+                        server.host.as_str()
+                    ));
+                }
+                for binding in &server.port_bindings {
+                    if binding.first_port() == 0 {
+                        return Err("mieru port binding is invalid".into());
+                    }
+                }
+                validate_endpoint(server.host.as_str(), server.first_port())?;
+            }
+            v.refresh_endpoint();
+        }
     }
 
     apply_transport_host_as_sni(&mut spec, &mut warnings);
@@ -911,6 +962,8 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         ServerSpec::Wg(v) => &mut v.tunnel,
         ServerSpec::Awg(v) => &mut v.tunnel,
         ServerSpec::Masque(v) => &mut v.tunnel,
+        // The cached endpoint is the first server's; the servers were normalised just above.
+        ServerSpec::Mieru(v) => &mut v.endpoint,
     };
     endpoint.host = endpoint
         .host

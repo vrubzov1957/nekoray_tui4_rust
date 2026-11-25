@@ -683,6 +683,7 @@ fn s6_the_pinned_sing_box_accepts_the_third_level_shapes() {
             password: SecretString::new(SESSION_PASSWORD),
         }),
         sidecar_nodes: Vec::new(),
+        name_forwarding_sidecars: Vec::new(),
         mega_in_ports: HashMap::from([(3081, 20_017)]),
         shuffle_in_ports: HashMap::new(),
     };

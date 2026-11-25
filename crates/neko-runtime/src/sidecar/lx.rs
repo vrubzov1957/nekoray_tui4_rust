@@ -60,6 +60,8 @@ pub fn render(
             config_path.display().to_string(),
         ],
         label: format!("lx:{}:{}", endpoint.host, endpoint.port),
+        env: Vec::new(),
+        capture_stdout: false,
         engine: SidecarEngineKind::SingBoxLx,
     })
 }

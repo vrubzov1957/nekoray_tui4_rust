@@ -147,6 +147,8 @@ pub fn render(
         // The variant id — `h2`/`h3` — exactly as the previous engine wrote it, so a remembered
         // `last_ok_variant` keeps meaning what it meant.
         label: variant.id.to_owned(),
+        env: Vec::new(),
+        capture_stdout: false,
         engine: SidecarEngineKind::Xray,
     })
 }

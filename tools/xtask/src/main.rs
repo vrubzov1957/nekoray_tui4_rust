@@ -36,6 +36,14 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Fetch the `mieru` client (`ADR-0251`).
+    ///
+    /// A fourth engine, not a protocol renderer: the binary owns `mieru`'s transport and is started
+    /// as a loopback SOCKS5 sidecar.
+    Mieru {
+        #[arg(long)]
+        target: Option<String>,
+    },
     /// Fetch the raw-tier zapret engine for a target (handbook §18.1, §22.1).
     ///
     /// Nothing is compiled: every platform's engine is taken from a pinned upstream release. See
@@ -269,6 +277,10 @@ async fn main() -> Result<()> {
         }
         Command::SingBoxLx { target } => {
             let path = fetch_sing_box_lx(target.as_deref()).await?;
+            println!("{}", path.display());
+        }
+        Command::Mieru { target } => {
+            let path = fetch_mieru(target.as_deref()).await?;
             println!("{}", path.display());
         }
         Command::ZapretEngine { target, family } => match family {
@@ -509,6 +521,11 @@ async fn fetch_sing_box_lx(target: Option<&str>) -> Result<PathBuf> {
         target,
     )
     .await
+}
+
+/// The `mieru` client (`ADR-0251`).
+async fn fetch_mieru(target: Option<&str>) -> Result<PathBuf> {
+    fetch_upstream("mieru", "upstream/mieru.toml", "mieru", target).await
 }
 
 /// Fetch the raw-tier zapret engine for `target`.
@@ -1215,6 +1232,9 @@ async fn package(target: Option<&str>) -> Result<()> {
     // ordinary server row, and an AmneziaWG import that cannot start is a refusal at connect time
     // for a binary the bundle could have carried.
     let sing_box_lx = fetch_sing_box_lx(Some(target)).await?;
+    // The `mieru` client (`ADR-0251`): a node of that kind cannot run without it, and a bundle that
+    // omitted it would refuse the node at connect time for a file it could have carried.
+    let mieru = fetch_mieru(Some(target)).await?;
     // Xray is the WARP engine for both transports (`ADR-0203`), so the emergency channel ships through
     // it: an emergency channel that has to be downloaded when the network is already gone is not an
     // emergency channel. Iteration 76 removed the second WARP binary (`ADR-0207`).
@@ -1299,6 +1319,14 @@ async fn package(target: Option<&str>) -> Result<()> {
             "sing-box-lx"
         }),
     )?;
+    std::fs::copy(
+        mieru,
+        root.join("bin").join(if target.contains("windows") {
+            "mieru.exe"
+        } else {
+            "mieru"
+        }),
+    )?;
     for name in ["THIRD_PARTY_NOTICES", "README.md"] {
         if Path::new(name).exists() {
             std::fs::copy(name, root.join(name))?;
@@ -1371,6 +1399,7 @@ async fn upstream_check() -> Result<()> {
         ("sing-box", "upstream/sing-box.toml"),
         ("sing-box-lx", "upstream/sing-box-lx.toml"),
         ("xray", "upstream/xray.toml"),
+        ("mieru", "upstream/mieru.toml"),
         ("zapret", "upstream/zapret.toml"),
         ("zapret-for-mac", "upstream/zapret-for-mac.toml"),
         ("zapret2", "upstream/zapret2.toml"),

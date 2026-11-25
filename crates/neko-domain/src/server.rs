@@ -61,6 +61,12 @@ pub enum ProtocolKind {
     /// not rejected (`ADR-0236`).
     #[serde(rename = "masque", alias = "mx", alias = "mu")]
     Masque,
+    /// The `mieru` protocol, carried by the `mieru` sidecar (`ADR-0251`).
+    ///
+    /// A protocol label, not a tunnel kind: a `mieru` node is an ordinary row whose plan entry is a
+    /// loopback SOCKS5 bridge, exactly like a WARP node. The badge is `MIERU` with no engine suffix
+    /// because the protocol and the engine share the name.
+    Mieru,
 }
 
 impl fmt::Display for ProtocolKind {
@@ -80,6 +86,7 @@ impl fmt::Display for ProtocolKind {
             Self::Wg => "WG",
             Self::Awg => "AWG",
             Self::Masque => "MASQUE",
+            Self::Mieru => "MIERU",
         };
         f.write_str(label)
     }
@@ -98,6 +105,11 @@ pub enum RequiredBackend {
     /// resolution both ask "which engine", and a node that needs the fork must say so in the stored
     /// summary — the TUI never sees the spec.
     SingBoxLx,
+    /// The `mieru` sidecar (`ADR-0251`): a loopback SOCKS5 process speaking `mieru`'s own protocol.
+    ///
+    /// Its own value rather than `SingBoxLx` because the engine is a different binary with a
+    /// different configuration language, and the stored column is what the resolver reads.
+    Mieru,
 }
 
 impl fmt::Display for RequiredBackend {
@@ -106,6 +118,7 @@ impl fmt::Display for RequiredBackend {
             Self::SingBox => "sing-box",
             Self::Xray => "xray",
             Self::SingBoxLx => "sing-box-lx",
+            Self::Mieru => "mieru",
         })
     }
 }
@@ -991,6 +1004,13 @@ pub enum ServerSpec {
     /// label is `MASQUE`, and the badge composes `MASQUEx` from it and the engine suffix.
     #[serde(rename = "masque", alias = "mx", alias = "mu")]
     Masque(MasqueWarpSpec),
+    /// A `mieru` profile carried by the `mieru` sidecar (`ADR-0251`).
+    ///
+    /// The spec is the whole upstream `ClientProfile` — a user, an ordered server list and the
+    /// protocol knobs — because the sidecar is handed that profile verbatim. Local listener
+    /// settings (`socks5Port`, `rpcPort`, `socks5ListenLAN`) are **not** part of it: the renderer
+    /// chooses them for each run.
+    Mieru(crate::MieruSpec),
 }
 
 impl fmt::Debug for ServerSpec {
@@ -1010,6 +1030,16 @@ impl fmt::Debug for ServerSpec {
             Self::Wg(v) => v.fmt(f),
             Self::Awg(v) => v.fmt(f),
             Self::Masque(v) => v.fmt(f),
+            Self::Mieru(v) => f
+                .debug_struct("MieruSpec")
+                .field("profile_name", &v.profile_name)
+                .field("user", &v.user)
+                .field("servers", &v.servers)
+                .field("endpoint", &v.endpoint)
+                .field("mtu", &v.mtu)
+                .field("multiplexing", &v.multiplexing)
+                .field("handshake_mode", &v.handshake_mode)
+                .finish(),
         }
     }
 }
@@ -1039,6 +1069,7 @@ impl ServerSpec {
             Self::Wg(_) => ProtocolKind::Wg,
             Self::Awg(_) => ProtocolKind::Awg,
             Self::Masque(_) => ProtocolKind::Masque,
+            Self::Mieru(_) => ProtocolKind::Mieru,
         }
     }
 
@@ -1086,6 +1117,13 @@ impl ServerSpec {
         // different sing-box build, which is a third answer.
         if matches!(self, Self::Awg(_)) {
             return RequiredBackend::SingBoxLx;
+        }
+
+        // `mieru` is a fourth engine, not a stock outbound: the pinned sing-box and Xray have no
+        // `mieru` outbound at all, so the question is answered before the TLS/transport table
+        // (`ADR-0251`).
+        if matches!(self, Self::Mieru(_)) {
+            return RequiredBackend::Mieru;
         }
 
         // A transport only Xray speaks is an engine fact, not a per-protocol one. Asked before the
@@ -1137,7 +1175,8 @@ impl ServerSpec {
             | Self::AnyTls(_)
             | Self::Wg(_)
             | Self::Awg(_)
-            | Self::Masque(_) => false,
+            | Self::Masque(_)
+            | Self::Mieru(_) => false,
         } {
             return RequiredBackend::Xray;
         }
@@ -1233,7 +1272,9 @@ impl ServerSpec {
             // A SOCKS row has no TLS layer in the model, and its auth is cleartext; a WARP tunnel is
             // Noise (WireGuard) or TLS (MASQUE) by construction.
             Self::Socks(_) => false,
-            Self::Wg(_) | Self::Awg(_) | Self::Masque(_) => true,
+            // `mieru` has its own authenticated, encrypted transport; the WARP pair are Noise
+            // (WireGuard) or TLS (MASQUE) by construction.
+            Self::Wg(_) | Self::Awg(_) | Self::Masque(_) | Self::Mieru(_) => true,
         }
     }
 
@@ -1254,6 +1295,7 @@ impl ServerSpec {
             Self::Wg(v) => &v.source,
             Self::Awg(v) => &v.source,
             Self::Masque(v) => &v.source,
+            Self::Mieru(v) => &v.source,
         }
     }
 
@@ -1280,6 +1322,7 @@ impl ServerSpec {
             Self::Wg(v) => &v.tunnel,
             Self::Awg(v) => &v.tunnel,
             Self::Masque(v) => &v.tunnel,
+            Self::Mieru(v) => v.endpoint(),
         }
     }
 
@@ -1302,6 +1345,25 @@ impl ServerSpec {
             Self::Awg(v) => Some(&v.tunnel),
             Self::Masque(v) => Some(&v.tunnel),
             _ => None,
+        }
+    }
+
+    /// Addresses a sidecar dials **outside** the tunnel it carries, for the TUN's route exclusion
+    /// (`ADR-0251` decision 5).
+    ///
+    /// Distinct from [`Self::warp_tunnel`]: that one answers "this node *is* a tunnel whose far side
+    /// must not enter the capture". A `mieru` node is a proxy, not a tunnel; its own server address
+    /// still has to stay out of the TUN so the sidecar's dial does not re-enter the capture, and
+    /// only IP literals can become `route_exclude_address` — a domain is protected by
+    /// `process_path` alone.
+    #[must_use]
+    pub fn tun_bypass_endpoints(&self) -> Vec<Endpoint> {
+        match self {
+            Self::Wg(v) => vec![v.tunnel.clone()],
+            Self::Awg(v) => vec![v.tunnel.clone()],
+            Self::Masque(v) => vec![v.tunnel.clone()],
+            Self::Mieru(v) => v.tun_bypass_endpoints(),
+            _ => Vec::new(),
         }
     }
 }

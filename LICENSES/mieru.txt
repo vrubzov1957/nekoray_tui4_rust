@@ -1,0 +1,19 @@
+mieru — the fourth sidecar engine (`ADR-0251`)
+==============================================
+
+Upstream: https://github.com/enfein/mieru
+Pinned version: 3.40.0
+License: GPL-3.0, as asserted by the repository's own `LICENSE` and README. The full text is
+         `LICENSES/GPL-3.0.txt`, which also covers the two sing-box builds and Xray's separate notice.
+
+`mieru` is the client half of the mieru protocol; `mita` is its server. The product starts the
+client as a loopback SOCKS5 sidecar, exactly as it starts `sing-box`, `sing-box-lx` and Xray: an
+external executable, not linked into the Rust application.
+
+It is fetched by `xtask mieru` from the pinned upstream GitHub release and verified against the
+target-specific SHA-256 pins in `upstream/mieru.toml`; every digest there is the GitHub release API's
+own asset digest. The archives contain the single binary at the root (`mieru`, or `mieru.exe` in the
+Windows zip), which is why the pin's `member` is `/<binary>`.
+
+Source availability: https://github.com/enfein/mieru (the pinned tag is `v3.40.0`). The corresponding
+source for the pinned binary is that tag's tree, as offered by upstream.

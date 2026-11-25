@@ -4100,8 +4100,22 @@ fn perform_action(
             // than armed again. `zapret_plane_held` is consulted alongside it because a plane that is
             // starting or stopping still has to be told to stop: asking it to arm again on top of a
             // transition in flight would be a second start on top of the first.
+            // A hidden live tier is revealed by its own key (`ADR-0252`): the row is put away, not
+            // stopped, and `z` is the only way back to it. Revealing is not a toggle, so the tier
+            // keeps steering and the next `z` asks what to do with it.
+            if state.zapret_hidden {
+                state.set_zapret_hidden(false);
+                state.set_notice("zapret tier shown · z asks before closing".to_owned());
+                return Ok(());
+            }
             if zapret_toggle_stops(state) {
-                request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
+                // The same question `w` asks over a live WARP group: closing tears the tier down,
+                // hiding only takes the entry away.
+                state.modal = Some(ModalState::GroupClose {
+                    group_id: None,
+                    name: "zapret".to_owned(),
+                    cursor: 0,
+                });
             } else {
                 // `M-6` (`R7`, `CD-13`): zapret never goes through the chain. Confirming connects it
                 // **directly**, which is the fact the user has to have before it starts — the tier is
@@ -4736,10 +4750,38 @@ fn toggle_warp_group(
     pending: &mut PendingWork,
 ) -> Result<(), neko_domain::PublicError> {
     if state.warp_hidden {
-        reveal_warp_group(client, rt, state)
-    } else {
-        hide_warp_group(client, rt, state, pending)
+        return reveal_warp_group(client, rt, state);
     }
+    // A live group is not hidden on one keystroke (`ADR-0252`): hiding and disconnecting are
+    // different operations, and the reported defect was `w` leaving WARP connected on a row the
+    // user could no longer find. Ask first when there is anything running behind the group.
+    let warp = state.groups.iter().find(|group| group.warp_label);
+    if let Some(group) = warp
+        && group_has_plan_connection(state, group.id)
+    {
+        state.modal = Some(ModalState::GroupClose {
+            group_id: Some(group.id),
+            name: group.name.clone(),
+            cursor: 0,
+        });
+        return Ok(());
+    }
+    hide_warp_group(client, rt, state, pending)
+}
+
+/// Whether `group_id` has a connection in the applied plan.
+///
+/// The plan is the answer, not the group's `server_count`: a group can hold rows that were never
+/// connected, and asking about those would be a confirmation over an operation with nothing to
+/// undo. `RuntimeConnection::group_id` is recorded at connect time, so this is exactly "one of this
+/// group's nodes is part of what is running".
+#[cfg(feature = "warp")]
+fn group_has_plan_connection(state: &UiState, group_id: neko_domain::GroupId) -> bool {
+    state.runtime.desired.as_ref().is_some_and(|plan| {
+        plan.connections
+            .iter()
+            .any(|connection| connection.group_id == group_id)
+    })
 }
 
 /// What `w` says when it puts the group away.
@@ -5697,6 +5739,91 @@ fn handle_modal_key(
                     error: None,
                 });
             }
+            _ => {}
+        }
+        return Ok(true);
+    }
+    // The one modal with three answers rather than a confirm (`ADR-0252`). Handled before the
+    // generic confirm table because `Enter` means "the highlighted answer", and a number key means
+    // that answer directly — the two-keystroke shape a destructive question deserves. `Esc` was
+    // already accepted above and dropped the modal, which is the cancel answer.
+    if let ModalState::GroupClose {
+        group_id,
+        name,
+        cursor,
+    } = &modal
+    {
+        let mut chosen = *cursor;
+        let mut activate = key.code == KeyCode::Enter;
+        match key.code {
+            KeyCode::Up => chosen = chosen.saturating_sub(1),
+            KeyCode::Down => chosen = (chosen + 1).min(2),
+            KeyCode::Char('1') => {
+                chosen = 0;
+                activate = true;
+            }
+            KeyCode::Char('2') => {
+                chosen = 1;
+                activate = true;
+            }
+            KeyCode::Char('3') => {
+                chosen = 2;
+                activate = true;
+            }
+            KeyCode::Enter => {}
+            _ => {
+                state.modal = Some(ModalState::GroupClose {
+                    group_id: *group_id,
+                    name: name.clone(),
+                    cursor: chosen,
+                });
+                return Ok(true);
+            }
+        }
+        if !activate {
+            state.modal = Some(ModalState::GroupClose {
+                group_id: *group_id,
+                name: name.clone(),
+                cursor: chosen,
+            });
+            return Ok(true);
+        }
+        // A destructive answer must not stack on a plane or snapshot move already in flight; the
+        // modal stays open so the user can answer again when it settles.
+        if chosen != 2 && refuse_while_switching(state, pending) {
+            state.modal = Some(ModalState::GroupClose {
+                group_id: *group_id,
+                name: name.clone(),
+                cursor: chosen,
+            });
+            return Ok(true);
+        }
+        match (chosen, group_id) {
+            // Close: the backend owns the dependency walk, because a third-level child names its
+            // parent by port and only the plan knows that link (`ADR-0252`).
+            (0, Some(group_id)) => {
+                let snapshot = rt.block_on(client.close_group(*group_id))?;
+                state.replace_runtime(snapshot);
+                state.set_flash(format!("group closed: {name}"));
+            }
+            (0, None) => {
+                request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
+                state.set_flash("zapret tier stopping".to_owned());
+            }
+            // Hide only. The WARP group steps off itself if it was the selection; the zapret entry
+            // leaves the walk and the tier keeps steering. A build without the subsystem can never
+            // reach the `Some` answer (nothing creates it), so the arm simply does not exist there.
+            #[cfg(feature = "warp")]
+            (1, Some(_)) => {
+                hide_warp_group(client, rt, state, pending)?;
+            }
+            (1, None) => {
+                state.set_zapret_hidden(true);
+                state.reconcile_zapret_view();
+                state.set_notice("zapret tier hidden · z shows it again".to_owned());
+            }
+            // Cancel, and any pair that is not one of the three answers. `Esc` also lands here as a
+            // modal the caller has already dropped.
             _ => {}
         }
         return Ok(true);
@@ -10274,6 +10401,184 @@ mod group_manager_tests {
 /// point being that nothing here depends on a backend answering. A request that is *started* is
 /// observable in the pending slot, and that is what is asserted; what the backend would answer is the
 /// control crate's business, tested there.
+/// The live-group question `w`/`z` asks before anything is torn down (`ADR-0252`).
+#[cfg(all(test, feature = "warp"))]
+mod group_close_tests {
+    use super::*;
+    use crate::state::{ModalState, test_state};
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use neko_domain::{
+        GroupId, GroupKind, GroupSummary, ProfileId, RuntimeConnection, RuntimeStatus,
+        ZapretEngineSnapshot, ZapretEngineStatus,
+    };
+
+    /// A client whose remote end refuses everything: none of the paths below reaches a backend.
+    fn closed_client() -> Client {
+        Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+                .expect("a remote client to a closed port"),
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn live_tier(state: &mut UiState) {
+        state.zapret = ZapretEngineSnapshot {
+            status: ZapretEngineStatus::Armed,
+            ..ZapretEngineSnapshot::default()
+        };
+    }
+
+    /// `z` on a live tier opens the three-answer question. Hiding keeps it armed and out of the
+    /// walk; `z` reveals it; a third `z` asks again and `3` cancels. The reported defect was a
+    /// hide that nobody could undo, so the reveal is asserted as part of the same gesture.
+    #[test]
+    fn z_asks_before_closing_a_live_tier_and_hides_only_when_chosen() {
+        // A plain test with its own runtime: `z` refreshes the engine snapshot through
+        // `Handle::block_on`, which a `#[tokio::test]` thread must not do.
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime.handle().clone();
+        let client = closed_client();
+        let mut state = test_state();
+        live_tier(&mut state);
+        let mut pending = PendingWork::default();
+
+        perform_action(&client, &rt, &mut state, &mut pending, Action::Zapret)
+            .expect("the question is a local decision");
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::GroupClose {
+                group_id: None,
+                cursor: 0,
+                ..
+            })
+        ));
+
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
+            .expect("the cursor moves");
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::GroupClose { cursor: 1, .. })
+        ));
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
+            .expect("hide is local");
+
+        assert!(state.modal.is_none());
+        assert!(state.zapret_hidden);
+        assert_eq!(
+            state.zapret.status,
+            ZapretEngineStatus::Armed,
+            "hide only: the tier was not stopped"
+        );
+        assert!(!state.zapret_entry_present());
+
+        // `z` is the way back to a hidden live entry.
+        perform_action(&client, &rt, &mut state, &mut pending, Action::Zapret)
+            .expect("revealing is local");
+        assert!(!state.zapret_hidden);
+        assert!(state.zapret_entry_present());
+        assert!(state.modal.is_none(), "revealing is not a toggle");
+
+        // A second `z` asks again; the cancel answer leaves everything as it was.
+        perform_action(&client, &rt, &mut state, &mut pending, Action::Zapret)
+            .expect("the question is local");
+        handle_modal_key(
+            &client,
+            &rt,
+            &mut state,
+            &mut pending,
+            key(KeyCode::Char('3')),
+        )
+        .expect("cancel is local");
+        assert!(state.modal.is_none());
+        assert!(!state.zapret_hidden);
+        assert_eq!(state.zapret.status, ZapretEngineStatus::Armed);
+    }
+
+    /// `w` over a group that is **carrying a connection** asks instead of hiding (`ADR-0252`).
+    ///
+    /// The group's row count is deliberately irrelevant: two stored nodes that were never connected
+    /// are a group with nothing to disconnect, and confirming there would be modal fatigue. Only the
+    /// plan decides.
+    #[tokio::test]
+    async fn w_asks_only_when_the_group_carries_a_connection() {
+        let rt = tokio::runtime::Handle::current();
+        let client = closed_client();
+        let mut state = test_state();
+        let group_id = GroupId::new();
+        state.groups = vec![GroupSummary {
+            id: group_id,
+            name: "WARP".to_owned(),
+            kind: GroupKind::Manual,
+            revision: 0,
+            server_count: 2,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+            warp_label: true,
+            last_test_at_ms: None,
+            last_test_kind: None,
+            subscription_valid: None,
+            last_opened_at_ms: None,
+        }];
+        state.status.current_group_id = Some(group_id);
+        let mut pending = PendingWork::default();
+
+        // No connection in the plan: this is the old hide path, which needs a catalogue read. The
+        // assertion is that no question is raised, because there is nothing to tear down.
+        assert!(
+            super::group_has_plan_connection(&state, group_id) == false,
+            "the premise: two rows, none connected"
+        );
+
+        state.runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            tun_aux_port: None,
+            connections: vec![RuntimeConnection {
+                group_id,
+                server_id: neko_domain::ServerId::new(),
+                profile_id: ProfileId::new(),
+                socks_port: None,
+                primary: true,
+                share_lan: false,
+                parent_port: None,
+            }],
+            chain: None,
+        });
+        state.runtime.applied.slots.primary = RuntimeStatus::Running;
+
+        perform_action(&client, &rt, &mut state, &mut pending, Action::WarpGroup)
+            .expect("the question is a local decision");
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::GroupClose {
+                group_id: Some(id),
+                cursor: 0,
+                ..
+            }) if id == group_id
+        ));
+
+        // Cancel leaves the group visible and untouched.
+        handle_modal_key(
+            &client,
+            &rt,
+            &mut state,
+            &mut pending,
+            key(KeyCode::Char('3')),
+        )
+        .expect("cancel is local");
+        assert!(state.modal.is_none());
+        assert!(!state.warp_hidden);
+    }
+}
+
 #[cfg(test)]
 mod share_gesture_tests {
     use super::*;
@@ -10799,6 +11104,7 @@ mod raw_tier_tests {
                     version: "1.14.3".to_owned(),
                     capabilities: SingBoxCapabilities::default(),
                 },
+                None,
                 None,
                 None,
                 ZapretEngineResolver::new(self.root.join("install"), false),

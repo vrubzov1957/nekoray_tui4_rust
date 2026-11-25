@@ -144,11 +144,24 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             None
         }
     };
+    let mieru = match (SidecarResolver {
+        install_root: install_root(),
+        release_mode: false,
+    })
+    .resolve_optional(SidecarEngineKind::Mieru, &cfg)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(message=%error.message, detail=?error.detail, "mieru backend is unavailable");
+            None
+        }
+    };
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
         sing_box_lx,
+        mieru,
         // The raw-tier engine is resolved lazily by the coordinator, on the first `ZapretApply`, so
         // an installation without zapret pays nothing at startup and gains no new startup failure
         // mode. Only the *search* is deferred: it is the one step that must not repeat per apply.

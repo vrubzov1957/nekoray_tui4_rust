@@ -23,9 +23,11 @@ const URI_SCHEMES: &[&str] = &[
     "naive://",
     "naive+https://",
     "naive+quic://",
-    // Recognised so the importer can refuse them by name instead of misclassifying a line as
-    // Base64 or Mixed text. None of these exists in the pinned runtimes.
+    // `mieru`'s two share forms (`ADR-0251`). The protobuf form is decoded locally; the readable
+    // form is a native parser. The remaining schemes are recognised so the importer can refuse
+    // them by name instead of misclassifying a line as Base64 or Mixed text.
     "mieru://",
+    "mierus://",
     "juicity://",
     "ssr://",
     "tg://",

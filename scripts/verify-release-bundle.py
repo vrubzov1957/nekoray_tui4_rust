@@ -96,9 +96,12 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
         # time, which is exactly the "install is complete but the node cannot run" state this
         # checker exists to catch.
         "bin/sing-box-lx",
+        # The `mieru` client (`ADR-0251`): a `mieru` node cannot start without it, and the bundle
+        # would otherwise refuse the node at connect time for a file it could have carried.
+        "bin/mieru",
     ]
     # The launch pair (iteration 64). Its members carry their own extension, so they are checked
-    # without the executable suffix the three binaries get.
+    # without the executable suffix the four binaries get.
     launch = ["start_nekotui.cmd", "start_nekotui_sticky.cmd"] if suffix else ["start_nekotui.sh", "start_nekotui_sticky.sh"]
     if suffix:
         required.append("nekotui-win-helper")

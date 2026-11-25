@@ -138,6 +138,51 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
             w.field("key_digest", &digest(v.account.private_key.expose()));
             w.field("masque_sni", v.masque_sni.as_deref().unwrap_or_default());
         }
+        // A `mieru` node is one profile: the user, every server and port binding, and the optional
+        // protocol knobs are all part of what the node is. The password is hashed rather than
+        // written, like every other credential in this key.
+        ServerSpec::Mieru(v) => {
+            w.field("auth_identity", &digest(v.user.password.expose()));
+            w.field("user", &v.user.name);
+            w.field("profile", &v.profile_name);
+            w.field(
+                "servers",
+                &v.servers
+                    .iter()
+                    .map(|server| {
+                        format!(
+                            "{}|{}",
+                            server.host.as_str().to_ascii_lowercase(),
+                            server.ports_summary()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            );
+            w.field(
+                "mtu",
+                &v.mtu.map(|value| value.to_string()).unwrap_or_default(),
+            );
+            w.field(
+                "multiplexing",
+                &v.multiplexing
+                    .map(|value| value.level.as_str().to_owned())
+                    .unwrap_or_default(),
+            );
+            w.field(
+                "handshake",
+                &v.handshake_mode
+                    .map(|value| value.as_str().to_owned())
+                    .unwrap_or_default(),
+            );
+            w.field(
+                "traffic_pattern",
+                &v.traffic_pattern
+                    .as_ref()
+                    .map(|pattern| hex::encode(pattern.to_proto_bytes()))
+                    .unwrap_or_default(),
+            );
+        }
     }
     hex::encode(Sha256::digest(w.buf))
 }

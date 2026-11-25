@@ -262,6 +262,15 @@ impl ServerTester {
                 return self.run_lx(spec, mode, cancellation, chain).await;
             }
             RequiredBackend::Xray => {}
+            // A `mieru` node is only ever measured through its own sidecar, whose port the caller
+            // passes as `warp_socks_port` (`ADR-0251`). Reaching here means the caller tried to
+            // compile the profile into `sing-box`, which has no `mieru` outbound.
+            RequiredBackend::Mieru => {
+                return Err(PublicError::new(
+                    ErrorCode::SidecarEngineUnavailable,
+                    "a mieru node is measured through its sidecar, not compiled into this plan",
+                ));
+            }
         }
         let xray = self.xray.as_ref().ok_or_else(|| {
             PublicError::new(

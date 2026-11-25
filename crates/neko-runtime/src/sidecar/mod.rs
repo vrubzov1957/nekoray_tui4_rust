@@ -35,6 +35,7 @@
 
 pub mod awg;
 pub mod lx;
+pub mod mieru;
 pub mod process;
 pub mod resolver;
 
@@ -43,7 +44,9 @@ pub use resolver::{SidecarInfo, SidecarResolver};
 use crate::warp::SidecarLaunch;
 use crate::warp::profile::WarpSecrets;
 use crate::warp::spec::render_for;
-use neko_domain::{AwgSpec, ChainHop, ErrorCode, PublicError, ServerSpec, SidecarEngineKind};
+use neko_domain::{
+    AwgSpec, ChainHop, ErrorCode, MieruSpec, PublicError, ServerSpec, SidecarEngineKind,
+};
 
 /// What one sidecar is carrying. The four answers are the node kinds the product runs outside the
 /// plan's own binary.
@@ -68,6 +71,10 @@ pub enum SidecarJob {
     /// and Xray refuses the no-TLS VLESS shape 281 live rows carry. The renderer is the stock
     /// outbound builder with that one transport enabled.
     Lx(Box<ServerSpec>),
+    /// A `mieru` profile, on the `mieru` client (`ADR-0251`).
+    ///
+    /// The profile is carried whole: the renderer writes it verbatim into the client's JSON config.
+    Mieru(Box<MieruSpec>),
 }
 
 impl SidecarJob {
@@ -77,6 +84,7 @@ impl SidecarJob {
         match self {
             Self::Warp(_) | Self::Xray(_) => SidecarEngineKind::Xray,
             Self::Awg(_) | Self::Lx(_) => SidecarEngineKind::SingBoxLx,
+            Self::Mieru(_) => SidecarEngineKind::Mieru,
         }
     }
 
@@ -89,7 +97,7 @@ impl SidecarJob {
     pub fn requires_warp_probe(&self) -> bool {
         match self {
             Self::Warp(secrets) => secrets.requires_warp_probe(),
-            Self::Awg(_) | Self::Xray(_) | Self::Lx(_) => false,
+            Self::Awg(_) | Self::Xray(_) | Self::Lx(_) | Self::Mieru(_) => false,
         }
     }
 
@@ -108,6 +116,10 @@ impl SidecarJob {
             Self::Lx(spec) => {
                 let endpoint = spec.endpoint();
                 format!("lx:{}:{}", endpoint.host, endpoint.port)
+            }
+            Self::Mieru(spec) => {
+                let endpoint = spec.endpoint();
+                format!("mieru:{}:{}", endpoint.host, endpoint.port)
             }
         }
     }
@@ -156,6 +168,7 @@ pub fn render(
             crate::sidecar::xray_aux_render(spec, port, config_path, hop)
         }
         (SidecarJob::Lx(spec), _) => lx::render(spec, port, config_path, hop),
+        (SidecarJob::Mieru(spec), _) => mieru::render(spec, port, config_path, hop),
     }
 }
 

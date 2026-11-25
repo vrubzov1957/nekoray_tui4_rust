@@ -1,11 +1,11 @@
 use crate::wire::{
-    ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
-    DISCONNECT_PATH, DeleteGroup, GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH,
-    LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction,
-    MEGA_PATH, MegaAction, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
-    ReorderGroups, ReplaceRules, SYSTEM_PROXY_AUX_PATH, ServerAction, SetGroup, StartTest,
-    SystemProxyAction, SystemProxyAuxAction, TUN_AUX_PATH, TestModeWire, TestScopeWire,
-    TunAuxAction, UpdateGroup, UpdateServerText,
+    ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CloseGroupAction,
+    CreateGroup, DISCONNECT_PATH, DeleteGroup, GROUP_CLOSE_PATH, GroupUris, LAN_SET_PATH,
+    LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction,
+    LayerCaptureAction, LayerRestoreAction, MEGA_PATH, MegaAction, PreviewImport, ProfileAction,
+    ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, SYSTEM_PROXY_AUX_PATH,
+    ServerAction, SetGroup, StartTest, SystemProxyAction, SystemProxyAuxAction, TUN_AUX_PATH,
+    TestModeWire, TestScopeWire, TunAuxAction, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -972,6 +972,32 @@ impl Client {
         match self {
             Self::Embedded(a) => a.disconnect_primary().await,
             Self::Remote(r) => r.request(Method::POST, DISCONNECT_PATH, None).await,
+        }
+    }
+
+    /// Close a group: disconnect its nodes and the plan entries that depend on them (`ADR-0252`).
+    ///
+    /// The daemon owns the dependency walk because a third-level child names its parent by port and
+    /// only the plan knows that link.
+    pub async fn close_group(&self, group_id: GroupId) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.close_group(group_id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    GROUP_CLOSE_PATH,
+                    Some(
+                        serde_json::to_value(CloseGroupAction { group_id }).map_err(|error| {
+                            PublicError::new(
+                                neko_domain::ErrorCode::Internal,
+                                "cannot serialise the close-group request",
+                            )
+                            .detail(error.to_string())
+                        })?,
+                    ),
+                )
+                .await
+            }
         }
     }
 

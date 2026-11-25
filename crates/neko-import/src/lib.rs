@@ -17,7 +17,7 @@ use crate::{
     source::{SourceLimits, validate_source},
     structured::{
         StructuredItem, decode_amnezia, decode_happ_payload, parse_clash, parse_legacy_neko_server,
-        parse_singbox, parse_xray, strip_happ_metadata,
+        parse_mieru_json, parse_singbox, parse_xray, strip_happ_metadata,
     },
 };
 use neko_domain::{
@@ -247,6 +247,26 @@ fn parse_container(
         }
     }
 
+    // `mieru`'s protobuf link is not a URL a generic parser can read: it is opaque base64. It is
+    // decoded here so one link with several profiles becomes several nodes (`ADR-0251`).
+    if starts_with_ascii_case_insensitive(trimmed, "mieru://") {
+        match crate::protocols::mieru::parse_mieru_items(trimmed, &source) {
+            Ok(drafts) => {
+                let items = drafts
+                    .into_iter()
+                    .map(StructuredItem::Server)
+                    .collect::<Vec<_>>();
+                state.structured(items)?;
+                return Ok(());
+            }
+            Err(error) => {
+                state.bump()?;
+                state.bad(error);
+                return Ok(());
+            }
+        }
+    }
+
     let json_candidate = matches!(
         state.detected,
         ImportFormat::SingBoxJson | ImportFormat::XrayJson | ImportFormat::NekoJson
@@ -260,6 +280,10 @@ fn parse_container(
                     return Ok(());
                 }
                 if let Some(items) = parse_xray(&value, &source) {
+                    state.structured(items)?;
+                    return Ok(());
+                }
+                if let Some(items) = parse_mieru_json(&value, &source) {
                     state.structured(items)?;
                     return Ok(());
                 }

@@ -193,6 +193,8 @@ pub fn render(
             config_path.display().to_string(),
         ],
         label: format!("awg:{}:{}", spec.tunnel.host, spec.tunnel.port),
+        env: Vec::new(),
+        capture_stdout: false,
         engine: SidecarEngineKind::SingBoxLx,
     })
 }

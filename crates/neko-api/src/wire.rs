@@ -320,6 +320,19 @@ pub const MEGA_PATH: &str = "/v1/runtime/mega";
 /// naming the wrong one is exactly the mistake the role lookup prevents.
 pub const DISCONNECT_PATH: &str = "/v1/runtime/disconnect";
 
+/// Close one group: disconnect its nodes and the plan entries that depend on them (`ADR-0252`).
+///
+/// Its own route rather than a TUI loop over `toggle_aux`: a third-level child names its parent by
+/// **port**, and only the plan knows which children depend on a group whose AUX is going away. The
+/// body names the group; the daemon resolves the rest.
+pub const GROUP_CLOSE_PATH: &str = "/v1/runtime/group/close";
+
+/// The payload for [`GROUP_CLOSE_PATH`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloseGroupAction {
+    pub group_id: GroupId,
+}
+
 /// The absolute LAN-sharing route (`nekotui-lan-share-implementation-handbook-v1.md` `D-17`, `R-09`).
 ///
 /// A **sibling** of `/v1/runtime/lan` rather than a replacement for it, and the reason is the whole

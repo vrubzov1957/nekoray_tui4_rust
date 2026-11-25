@@ -2794,7 +2794,7 @@ def check_dns_subsystem() -> None:
             and "WarpNodeSpec" not in read("crates/neko-domain/src/server.rs")
             and "sidecar_endpoint" not in read("crates/neko-domain/src/server.rs")
             # The data plane: the compiler refuses an unbridged node; the caller bridges.
-            and "a WARP node must be bridged" in read("crates/neko-runtime/src/singbox/compiler.rs")
+            and "a sidecar node must be bridged" in read("crates/neko-runtime/src/singbox/compiler.rs")
             and "warp_socks_port" in read("crates/neko-runtime/src/tester.rs")
             and '"server":v.sidecar.host' not in read("crates/neko-runtime/src/singbox/compiler.rs")
             and "fn secrets_from_spec" in read("crates/neko-control/src/warp.rs")
@@ -2802,7 +2802,7 @@ def check_dns_subsystem() -> None:
             # A `WGx`/`MASQUEx` node has no share-link form, so `y`/`Y` copy nothing. Repointed by
             # `ADR-0203`: `Masque` joined the arm when MASQUE moved to Xray; `ADR-0236` collapsed the
             # two spellings into one variant.
-            and "ServerSpec::Awg(_) | ServerSpec::Wg(_) | ServerSpec::Masque(_) => None,"
+            and "ServerSpec::Awg(_) | ServerSpec::Wg(_) | ServerSpec::Masque(_) | ServerSpec::Mieru(_) => {"
             in read("crates/neko-import/src/export.rs"),
         ),
         (
@@ -4170,9 +4170,9 @@ def check_sidecar_engines() -> None:
         "engines: the kind names its stored spelling and its file name in one place (ADR-0209)",
         'Self::Xray => "xray"' in engines
         and 'Self::SingBoxLx => "sing-box-lx"' in engines
-        and "pub const ALL: &'static [Self] = &[Self::Xray, Self::SingBoxLx];" in engines
+        and "pub const ALL: &'static [Self] = &[Self::Xray, Self::SingBoxLx, Self::Mieru];" in engines
         and '"sing_box_lx"' in engines,
-        "crates/neko-domain/src/sidecar.rs does not carry the three engine facts",
+        "crates/neko-domain/src/sidecar.rs does not carry the four engine facts",
     )
     require(
         "engines: AmneziaWG is a node kind that requires lx, and its badge ends in `lx`",
@@ -4311,7 +4311,7 @@ def check_lx_ordinary_nodes() -> None:
         and "stored_backend: neko_domain::RequiredBackend," in app
         and "crate::warp::sidecar_job_for(spec, stored_backend, is_primary)" in app
         and "stored.summary.required_backend," in app
-        and "matches!(job, SidecarJob::Xray(_) | SidecarJob::Lx(_))" in warp,
+        and "SidecarJob::Xray(_) | SidecarJob::Lx(_) | SidecarJob::Mieru(_)" in warp,
         "an lx node is not selected from its stored backend, or is not admitted on its listener",
     )
     require(

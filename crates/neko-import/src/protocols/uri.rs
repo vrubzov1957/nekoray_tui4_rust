@@ -59,6 +59,16 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     if raw.is_empty() {
         return Err("empty proxy URI".into());
     }
+    // `mieru` has two grammars that are not `url::Url` shapes: `mieru://` is opaque base64 of a
+    // protobuf `ClientConfig`, and `mierus://` is untouched by the generic credential repair below
+    // (its own parser reads the whole profile). Both leave before `prepare_opaque_base64_vless`,
+    // which would otherwise try to decode a protobuf as a VLESS payload (`ADR-0251`).
+    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("mieru://") {
+        return crate::protocols::mieru::parse_mieru(raw, source);
+    }
+    if raw.len() >= 9 && raw[..9].eq_ignore_ascii_case("mierus://") {
+        return crate::protocols::mieru::parse_mierus(raw, source);
+    }
 
     let (control_safe, stripped_controls) = strip_uri_controls(raw);
     let (entity_safe, decoded_entities) = decode_html_entities(&control_safe);
@@ -103,7 +113,6 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
             "naive" | "naive+https" => ServerSpec::Naive(parse_naive(&url, false, source)?),
             "naive+quic" => ServerSpec::Naive(parse_naive(&url, true, source)?),
             "anytls" => ServerSpec::AnyTls(parse_anytls(&url, source)?),
-            "mieru" => return Err(unsupported_protocol_message("Mieru", "mieru")),
             "juicity" => return Err(unsupported_protocol_message("Juicity", "juicity")),
             "ssr" => return Err(unsupported_protocol_message("ShadowsocksR", "ssr")),
             "tg" => return Err(unsupported_protocol_message("Telegram MTProto", "tg")),
@@ -2260,15 +2269,13 @@ mod tests {
     }
 
     /// A profile the pinned runtimes cannot run is refused by name, not packed and failed later.
+    /// `mieru` is no longer in this list: it is carried by its own sidecar (`ADR-0251`).
     #[test]
-    fn mieru_and_juicity_are_refused_by_name() {
-        for (scheme, name) in [("mieru", "Mieru"), ("juicity", "Juicity")] {
-            let error =
-                parse_uri_with_warnings(&format!("{scheme}://secret@example.com:443#x"), source())
-                    .expect_err("must be refused");
-            assert!(error.contains(name), "unexpected message: {error}");
-            assert!(error.contains("not supported"));
-        }
+    fn juicity_is_refused_by_name() {
+        let error = parse_uri_with_warnings("juicity://secret@example.com:443#x", source())
+            .expect_err("must be refused");
+        assert!(error.contains("Juicity"), "unexpected message: {error}");
+        assert!(error.contains("not supported"));
     }
 
     #[test]

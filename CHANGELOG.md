@@ -1,6 +1,45 @@
 # Changelog
 
-## Unreleased — iteration 97
+## Unreleased — iteration 98
+
+### `mieru` is a fourth engine, and a live group cannot be closed by accident
+
+Two changes that belong to the same report: a protocol the product could not carry, and a group that
+disappeared while its tunnel stayed up.
+
+- **`mieru` nodes run on the upstream client, as a loopback SOCKS5 sidecar.** The plan gains
+  `RequiredBackend::Mieru`, the bundle gains `bin/mieru`, and the process owner gained environment
+  variables and a stdout drain — `mieru` reads `MIERU_CONFIG_JSON_FILE` instead of `-c`, and logs to
+  stdout instead of stderr. `just mieru` fetches the version pinned in `upstream/mieru.toml`
+  (3.40.0) and verifies the GitHub API digests; the licence is recorded in `LICENSES/mieru.txt` and
+  `THIRD_PARTY_NOTICES`. `ADR-0251`.
+- **`mieru://` and `mierus://` links import without running the binary.** A small protobuf wire
+  reader decodes the `ClientConfig` (and the optional `TrafficPattern`) locally, so a link's password
+  never appears in `ps` through `mieru explain`. `mieru://` imports as `mieru`, `mierus://` as the
+  same protocol with its shared-key/traffic-pattern fields, JSON `ClientConfig` is accepted, and
+  export writes `mierus://`.
+- **Names are forwarded, not pre-resolved.** A `mieru` bridge hands the destination to `mita`; the
+  compiler emits no `action:"resolve"` rule for it, while the WARP/AWG bridges keep theirs
+  (`ADR-0164`). The exception is the named list, not a dead rule.
+- **`w`/`z` ask before ending a live group.** A live WARP group or an armed/running zapret tier opens
+  a three-answer question: **close** and disconnect every node (plus everything chained through
+  them), **hide only** and keep everything running, or **cancel**. Hiding is the session flag it was;
+  the same key brings the row back, and `z` on a hidden tier reveals it without stopping it.
+  `ADR-0252`.
+- **Closing a group is one backend operation.** `POST /v1/runtime/group/close` removes the group's
+  plan entries, walks third-level children by parent **port**, stops the runtime when the Primary
+  went with the group, and clears a TUN whose channel was removed. The TUI cannot do that alone
+  because a child names its parent by port, not by server id.
+- **A stale plan no longer breaks every runtime move.** `apply_runtime` prunes connections whose
+  server was deleted (a subscription re-import replaces ids), rewrites a deleted `profile_id`, and
+  resolves a Primary when the plan is meant to run TUN. On the diagnosed live instance one deleted
+  server made every `t`/`shift+t` fail with `server not found`; the plan now heals at the funnel
+  every move passes. A remembered selection that no longer exists reads as "no selection" instead of
+  a hard error.
+- **Migration `0036` widens the backend CHECK to `mieru`.** The rebuild restates the columns added
+  after `0025` (the encryption bit, the WARP test degree and `colo`) so the upgrade cannot drop user
+  data; no stored row changes meaning.
+
 
 ### The footer test strip fits any terminal and says what it hid
 

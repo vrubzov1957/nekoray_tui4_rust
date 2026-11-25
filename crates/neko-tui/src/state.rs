@@ -654,6 +654,22 @@ pub enum ModalState {
         /// the row the user was on rather than to the top of the list.
         manager_index: usize,
     },
+    /// The question `w`/`z` asks before a live group goes away (`ADR-0252`).
+    ///
+    /// Closing and hiding are different operations and the interface must not choose one on the
+    /// user's behalf: closing tears down the connections (and everything chained through them),
+    /// while hiding only takes the row out of the walk so it can be brought back. The reported
+    /// defect was exactly this ambiguity — `w` hid the group while WARP stayed connected, and the
+    /// group then could not be found.
+    ///
+    /// `group_id` is `None` for the virtual `Zapret` entry, which has no stored group: closing it
+    /// stops the raw tier, hiding it keeps the tier on and puts the entry away for the session.
+    /// `cursor` is the highlighted row: `0` close · `1` hide · `2` cancel.
+    GroupClose {
+        group_id: Option<GroupId>,
+        name: String,
+        cursor: u8,
+    },
     GroupManager {
         index: usize,
         /// The first visible line of the row list, clamped and written back by the draw.
@@ -1261,6 +1277,15 @@ pub struct UiState {
     /// and [`is_warp_group`] answers `false` there, so the filter this drives is inert rather than
     /// absent.
     pub warp_hidden: bool,
+    /// Whether the user put the virtual `Zapret` entry away **in this session** while the tier kept
+    /// running (`ADR-0252`).
+    ///
+    /// The counterpart of [`Self::warp_hidden`], and it exists for the same reason: hiding a live
+    /// group must not be indistinguishable from stopping it. The tier's own state is untouched —
+    /// packets are still steered — and the entry comes back with `z`. It is cleared whenever the tier
+    /// leaves the order on its own (stopped from another path), so the next arm shows the entry
+    /// again instead of starting hidden.
+    pub zapret_hidden: bool,
     /// The QUIC rows the chain warning has already been shown for **in this session** (`§7.5` M-10).
     ///
     /// A set of rows rather than one `bool`: the handbook says *first per session*, and a user who
@@ -1614,6 +1639,7 @@ impl UiState {
             // walk order reads directly. A machine that has nodes therefore sees the group again after
             // a restart, which is the reported defect; a machine that has none has no row to hide.
             warp_hidden: false,
+            zapret_hidden: false,
             chain_quic_warned: HashSet::new(),
             mega_control: None,
             sort: ServerSort::Original,
@@ -2063,6 +2089,15 @@ impl UiState {
     /// blink for the length of a host-engine transition.
     #[must_use]
     pub fn zapret_entry_present(&self) -> bool {
+        self.zapret_entry_available() && !self.zapret_hidden
+    }
+
+    /// Whether the tier is on at all, regardless of the session's hide (`ADR-0252`).
+    ///
+    /// Split from [`Self::zapret_entry_present`] so the key handler can tell "there is a live tier
+    /// behind a hidden row" from "the tier is off": the first is a reveal, the second is an arm.
+    #[must_use]
+    pub fn zapret_entry_available(&self) -> bool {
         self.zapret_enabled()
             || self.zapret_plane_held()
             || self.zapret.status == ZapretEngineStatus::Failed
@@ -2182,11 +2217,24 @@ impl UiState {
     /// the bar and the table return to the real group that was already selected. Returns whether
     /// anything changed, so the caller can repaint only when it did.
     pub fn reconcile_zapret_view(&mut self) -> bool {
+        // A tier that left the order on its own — stopped from another path, or a reset — also
+        // releases the session's hide. Keeping the flag set would start the *next* arm hidden,
+        // which is the one state the user never asked for.
+        if !self.zapret_entry_available() {
+            self.zapret_hidden = false;
+        }
         if self.zapret_view && !self.zapret_entry_present() {
             self.zapret_view = false;
             return true;
         }
         false
+    }
+
+    /// Record the session's own hide of the virtual `Zapret` entry (`ADR-0252`).
+    ///
+    /// One setter, the counterpart of [`Self::set_warp_hidden`]. Hiding does not touch the tier.
+    pub fn set_zapret_hidden(&mut self, hidden: bool) {
+        self.zapret_hidden = hidden;
     }
 
     /// Record the session's own hide (`ADR-0106`, `ADR-0112`).
@@ -3918,6 +3966,38 @@ mod armed_tier_tests {
         assert!(!state.zapret_plane_held());
         assert!(!state.zapret_strategy_steering());
         assert!(!state.runtime_owns_live_plane());
+    }
+
+    /// Hiding a live tier is a session fact, not an off switch (`ADR-0252`).
+    ///
+    /// The reported defect was the opposite reading: `w` put a live WARP group away and nothing
+    /// said the connections were still up, so the group became unfindable. The virtual entry has
+    /// the same two operations, and the flag must leave every liveness answer untouched.
+    #[test]
+    fn hiding_a_live_tier_keeps_it_on_and_leaves_the_walk() {
+        let mut state = armed(test_state());
+        state.set_zapret_hidden(true);
+
+        assert!(
+            !state.zapret_entry_present(),
+            "the entry is out of the walk"
+        );
+        assert_eq!(state.group_count(), 0, "and the bar agrees");
+        assert!(
+            state.zapret_enabled() && !state.zapret_active(),
+            "hiding is not stopping: the tier is still armed"
+        );
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // A refresh in the same session must not undo the hide, exactly like `warp_hidden`.
+        state.reconcile_zapret_view();
+        assert!(state.zapret_hidden);
+
+        // The tier leaving the order on its own releases the hide, so the next arm shows the entry.
+        state.zapret = ZapretEngineSnapshot::default();
+        state.reconcile_zapret_view();
+        assert!(!state.zapret_hidden);
+        assert!(!state.zapret_entry_present());
     }
 
     /// `ADR-0160`: a failed start is a **result**, not an off switch. The engine watch publishes

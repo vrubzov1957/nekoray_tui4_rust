@@ -100,6 +100,16 @@ pub struct CompileInput {
     /// knows a spec was replaced with a synthetic SOCKS dial. Empty is a normal value and reproduces
     /// the ordinary configuration exactly.
     pub sidecar_nodes: Vec<ServerId>,
+    /// Bridge nodes whose engine **forwards** a destination name to its far side instead of resolving
+    /// it locally (`ADR-0251`).
+    ///
+    /// `sidecar_nodes` answers "the plan dials a loopback bridge". This answers the other half:
+    /// "the sidecar will hand the name to the remote endpoint". A `mieru` sidecar does, so
+    /// `sing-box` must **not** add the `action:"resolve"` rule `ADR-0164` needs for WireGuard/MASQUE
+    /// bridges — that rule would resolve the name through DoH before the profile sees it, losing the
+    /// remote resolver's geo/split-DNS and adding a round trip. Empty is a normal value and
+    /// reproduces the pre-`mieru` configuration exactly.
+    pub name_forwarding_sidecars: Vec<ServerId>,
     /// The **internal** loopback port each third-level child enters its parent AUX through
     /// (`ADR-0240`), keyed by the child's public `308n` port.
     ///
@@ -189,6 +199,11 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         // through `internet.DialSystem`, i.e. outside the tunnel). So for a bridge the name has to be
         // resolved **here**, through the tunnel, and the bridge has to be handed an address.
         let primary_is_sidecar = input.sidecar_nodes.contains(&primary_conn.server_id);
+        // `ADR-0251`: a bridge that forwards the name must not also be pre-resolved here.
+        let primary_resolves_locally = primary_is_sidecar
+            && !input
+                .name_forwarding_sidecars
+                .contains(&primary_conn.server_id);
         let primary_routed = input.profile.serves(primary_port);
         let primary_shuffle_in = input.shuffle_in_ports.get(&primary_port).copied();
         let primary_config = single_config(
@@ -200,7 +215,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             &input.shuffle_in_ports,
             bridge_port,
             chain,
-            primary_is_sidecar,
+            primary_resolves_locally,
             primary_routed,
         )?;
         let mut primary_listeners = vec![SocketAddr::new(
@@ -239,6 +254,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         input.controller_port.saturating_add(AUX_CONTROLLER_OFFSET),
         chain,
         &input.sidecar_nodes,
+        &input.name_forwarding_sidecars,
         &input.mega_in_ports,
         &input.shuffle_in_ports,
         &input.profile,
@@ -404,7 +420,7 @@ fn single_config(
     shuffle_in_ports: &HashMap<u16, u16>,
     tun_bridge_port: Option<u16>,
     chain: Option<&ChainRoute>,
-    base_is_sidecar: bool,
+    base_resolves_locally: bool,
     routed: bool,
 ) -> Result<Value, String> {
     let mut proxy = outbound(spec)?;
@@ -447,7 +463,7 @@ fn single_config(
     // are untouched. The private entry needs it too: a shuffle hop may name this sidecar channel, and
     // the entry's one rule is the same sidecar dial, so without the resolve the name would reach the
     // sidecar unresolved (`ADR-0164`).
-    if base_is_sidecar {
+    if base_resolves_locally {
         let mut inbounds = vec!["socks-in"];
         if shuffle_in.is_some() {
             inbounds.push("shuffle-in");
@@ -528,6 +544,7 @@ fn compile_aux(
     controller_port: u16,
     chain: Option<&ChainRoute>,
     sidecar_nodes: &[ServerId],
+    name_forwarding_sidecars: &[ServerId],
     mega_in_ports: &HashMap<u16, u16>,
     shuffle_in_ports: &HashMap<u16, u16>,
     profile: &Profile,
@@ -595,7 +612,11 @@ fn compile_aux(
         // `detour` is the bridge outbound, whose destination is a literal address, so the lookup cannot
         // recurse. A chained sidecar bridge is no exception — its hop lives inside the sidecar's config
         // (`CD-04`), so the same detour rides the chain and the name never leaves the tunnel.
-        if sidecar_nodes.contains(&conn.server_id) {
+        // A bridge that forwards the name (a `mieru` profile) needs no `resolve` rule: the far side
+        // resolves it (`ADR-0251`). A WireGuard/MASQUE bridge does, for the reason above.
+        if sidecar_nodes.contains(&conn.server_id)
+            && !name_forwarding_sidecars.contains(&conn.server_id)
+        {
             let resolver_tag = format!("aux-remote-{}", idx + 1);
             dns_servers.push(remote_doh(&resolver_tag, &out_tag));
             let mut inbounds = vec![in_tag.clone()];
@@ -1360,9 +1381,9 @@ fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> 
         // cannot be read here. The caller bridges the node first —
         // `synthetic_socks_spec(&spec, sidecar_port)` — and compiles **that**; reaching this arm
         // unbridged is a caller bug, refused rather than silently dialled somewhere.
-        ServerSpec::Wg(_) | ServerSpec::Awg(_) | ServerSpec::Masque(_) => {
+        ServerSpec::Wg(_) | ServerSpec::Awg(_) | ServerSpec::Masque(_) | ServerSpec::Mieru(_) => {
             return Err(
-                "a WARP node must be bridged to its sidecar's SOCKS listener before compilation"
+                "a sidecar node must be bridged to its SOCKS listener before compilation"
                     .to_owned(),
             );
         }
@@ -1987,6 +2008,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes,
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports: HashMap::new(),
         })
@@ -2119,6 +2141,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: vec![primary_id],
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports: HashMap::new(),
         })
@@ -2251,6 +2274,86 @@ mod tests {
         assert_eq!(rules[0]["outbound"], "aux-proxy-1");
     }
 
+    /// A sidecar whose engine **forwards the name** gets no `action:"resolve"` rule (`ADR-0251`).
+    ///
+    /// `mieru` hands the destination to `mita`, which resolves it on the far side. Pre-resolving it
+    /// here would lose the remote resolver's geo/split-DNS and add a DoH round trip the protocol does
+    /// not need — the one place a `mieru` bridge differs from the WireGuard/MASQUE bridges
+    /// `ADR-0164` was written for. The contrast half proves the exemption is the list and not a
+    /// silently dead rule.
+    #[test]
+    fn a_name_forwarding_sidecar_has_no_resolve_rule() {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        specs.insert(primary_id, bridge_spec(40_101));
+        specs.insert(aux_id, bridge_spec(40_102));
+        let compile = |forwarding: Vec<ServerId>| {
+            compile_plan(&CompileInput {
+                desired: DesiredRuntime {
+                    generation: 1,
+                    profile_id: ProfileId::new(),
+                    socks_enabled: true,
+                    tun_enabled: false,
+                    tun_aux_port: None,
+                    connections: vec![
+                        runtime_connection(primary_id, 2080, true),
+                        runtime_connection(aux_id, 2081, false),
+                    ],
+                    chain: None,
+                },
+                specs: specs.clone(),
+                profile: global_profile(),
+                split_rules: Vec::new(),
+                primary_preferred_port: 2080,
+                controller_port: 9090,
+                linux_auto_redirect: false,
+                runtime_process_paths: Vec::new(),
+                tun_exclude_interfaces: Vec::new(),
+                tun_route_exclude_endpoints: Vec::new(),
+                chain: None,
+                sidecar_nodes: vec![primary_id, aux_id],
+                name_forwarding_sidecars: forwarding,
+                mega_in_ports: HashMap::new(),
+                shuffle_in_ports: HashMap::new(),
+            })
+            .expect("a plan")
+        };
+        let has_resolve = |config: &serde_json::Value| {
+            config["route"]["rules"]
+                .as_array()
+                .expect("route rules")
+                .iter()
+                .any(|rule| rule["action"] == json!("resolve"))
+        };
+
+        let forwarding = compile(vec![primary_id, aux_id]);
+        let primary = forwarding.primary.expect("a Primary").config;
+        let aux = forwarding.aux.expect("an AUX").config;
+        assert!(
+            !has_resolve(&primary),
+            "the Primary forwards the name to mita: {primary}"
+        );
+        assert!(
+            !has_resolve(&aux),
+            "the AUX forwards the name to mita: {aux}"
+        );
+        assert!(
+            !aux["dns"]["servers"]
+                .as_array()
+                .expect("dns servers")
+                .iter()
+                .any(|server| server["tag"] == "aux-remote-1"),
+            "no resolver is emitted for a lookup nothing performs: {aux}"
+        );
+
+        let local = compile(Vec::new());
+        assert!(
+            has_resolve(&local.primary.expect("a Primary").config),
+            "a bridge that resolves locally still needs the rule (ADR-0164)"
+        );
+    }
+
     /// A sidecar bridge's private shuffle entry resolves the destination name too (`ADR-0164`).
     ///
     /// The entry's only rule is the same bridge dial as the public listener. Without its own
@@ -2289,6 +2392,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: vec![aux_id],
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports: HashMap::from([(2080, 20_080), (2081, 20_081)]),
         })
@@ -3101,6 +3205,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: Vec::new(),
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports,
         })
@@ -3578,6 +3683,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: Vec::new(),
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports: HashMap::new(),
         })
@@ -3721,6 +3827,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: Some(route),
             sidecar_nodes: Vec::new(),
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports: HashMap::new(),
         })
@@ -3807,6 +3914,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: Some(route),
             sidecar_nodes: Vec::new(),
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports,
             shuffle_in_ports: HashMap::new(),
         })
@@ -3864,6 +3972,7 @@ mod tests {
             tun_route_exclude_endpoints: Vec::new(),
             chain: None,
             sidecar_nodes: Vec::new(),
+            name_forwarding_sidecars: Vec::new(),
             mega_in_ports: HashMap::new(),
             shuffle_in_ports: HashMap::new(),
         };

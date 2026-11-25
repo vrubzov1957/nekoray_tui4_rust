@@ -125,6 +125,7 @@ fn input(chain: Option<ChainRoute>, aux_is_sidecar: bool) -> CompileInput {
         } else {
             Vec::new()
         },
+        name_forwarding_sidecars: Vec::new(),
         mega_in_ports: HashMap::new(),
         shuffle_in_ports: HashMap::new(),
     }
@@ -499,6 +500,7 @@ fn mega_input() -> CompileInput {
         tun_route_exclude_endpoints: Vec::new(),
         chain: Some(route()),
         sidecar_nodes: Vec::new(),
+        name_forwarding_sidecars: Vec::new(),
         mega_in_ports: HashMap::from([(3081, 20_017)]),
         shuffle_in_ports: HashMap::new(),
     }
