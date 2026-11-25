@@ -21,3 +21,6 @@
 /.workbuddy-ai
 .workbuddy-ai/
 target-head/
+
+# Project memory (local agent notes; see the project-memory skill)
+/.agent-memory/
