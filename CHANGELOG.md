@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased — iteration 99
+
+### A config reaches the engine that can run it, and a dead node is not an `error`
+
+The live `All_Configs_Sub.txt` group showed 10 `vlessx` rows as `error` and 5 `vlesslx` rows as
+skipped (`unknown`). Both were the product's verdicts, not the nodes'. `ADR-0253`.
+
+- **XHTTP `xmux` is rendered in `sing-box-lx`'s spelling.** The renderer copied Xray's
+  `cMaxLifetimeMs` into `c_max_lifetime_ms`, a key lx does not have, and lx's decoder rejects the
+  whole config (`unknown field "c_max_lifetime_ms"`). The sidecar therefore never started and the
+  row kept its previous verdict — the silent skip. Ranges (`"16-32"`) are now passed through as
+  `XmuxRange` spellings instead of being coerced to integers, and `maxConcurrency` /
+  `cMaxReuseTimes` / `hMaxRequestTimes` survive. All 5 stored XHTTP specs pass `sing-box-lx check`.
+- **Xray's removed `allowInsecure` is dropped, not refused.** Xray 26 deleted the key
+  (`infra/conf/transport_security.go:362`), and the renderer refused every node that carried it.
+  That is a client preference — most of the corpus pastes `allowInsecure=1` without needing it — and
+  Xray is the only backend that speaks `tcp`+`headerType=http`, so the refusal left the row
+  permanently red with nothing else to route it to. The key is simply not written: verification
+  stays on, the config starts, and a certificate that genuinely cannot verify reads `unavailable`.
+  `ADR-0244`'s rule for NaiveProxy now covers Xray.
+- **A proxy-generated 502 is not a reachable node.** The measurement client spoke HTTP to its own
+  `mixed` test inbound; when the node fails, sing-box fabricates `502 Bad Gateway`
+  (`transport/http/forward.go`), and the relaxed discovery tier counts any response as traffic. All
+  10 Xray rows measured blue `reachable` at ~2 011 ms while `curl` through the same sidecar got
+  `Connection reset`. The client now speaks `socks5h` to the same inbound, where a failed dial is a
+  failed dial.
+- **The importer no longer panics on a subscription line that starts with a multi-byte character.**
+  The `mieru://`/`mierus://` probe sliced `raw[..8]`/`raw[..9]`, which can cut through a character;
+  one such line in the live file aborted the whole import. The probe is a byte-prefix compare now.
+
 ## Unreleased — iteration 98
 
 ### `mieru` is a fourth engine, and a live group cannot be closed by accident

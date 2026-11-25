@@ -600,7 +600,15 @@ fn proxy_client(port: u16, mode: ServerTestMode) -> Result<Client, PublicError> 
         ServerTestMode::Latency => LATENCY_TIMEOUT,
         ServerTestMode::Speed => SPEED_TIMEOUT,
     };
-    let proxy = Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|error| {
+    // SOCKS, not the HTTP side of the same `mixed` inbound. sing-box's HTTP forward answers a
+    // failed upstream with a **locally generated `502 Bad Gateway`** (`transport/http/forward.go`),
+    // and the relaxed discovery tier accepts *any* HTTP response as proof of application traffic.
+    // A dead node therefore measured as blue `reachable` with a suspiciously round latency — the
+    // 10 `tcp`+`headerType=http` rows in the live group all reported ~2 011 ms while curl through
+    // the same sidecar got `Connection reset`. The SOCKS half reports the failure as a failed
+    // handshake/dial instead of manufacturing a response, so the tier measures the node and not our
+    // own proxy. `socks5h` resolves at the proxy, which is what the test config does anyway.
+    let proxy = Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|error| {
         PublicError::new(ErrorCode::Internal, "invalid local test proxy URL")
             .detail(error.to_string())
     })?;
@@ -1432,7 +1440,38 @@ fn with_process_log(mut error: PublicError, process_log: &str) -> PublicError {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_geoip;
+    use super::{ServerTestMode, normalize_geoip, probe_latency_relaxed, proxy_client};
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::sync::CancellationToken;
+
+    /// A failure inside the test proxy is not application traffic.
+    ///
+    /// sing-box's HTTP forward turns a failed upstream into a local `502 Bad Gateway`. The relaxed
+    /// discovery tier accepts any HTTP response, so routing the measurement over the HTTP half of
+    /// the `mixed` inbound turned every dead node into a blue `reachable` row — measured on the live
+    /// `tcp`+`headerType=http` rows, which all reported ~2 011 ms while the same sidecar reset the
+    /// connection. The client speaks SOCKS to the same inbound instead, where a failed dial is a
+    /// failed dial.
+    #[tokio::test]
+    async fn a_proxy_that_answers_502_is_not_a_reachable_node() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("a loopback listener");
+        let port = listener.local_addr().expect("a bound port").port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let client = proxy_client(port, ServerTestMode::Latency).expect("a test client");
+        let result = probe_latency_relaxed(&client, CancellationToken::new()).await;
+        assert!(
+            result.is_err(),
+            "a proxy-side 502 is not a reachable node: {result:?}"
+        );
+    }
 
     #[test]
     fn normalize_geoip_accepts_country_and_optional_city() {

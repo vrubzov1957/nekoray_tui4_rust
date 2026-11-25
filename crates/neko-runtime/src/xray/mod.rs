@@ -661,24 +661,18 @@ fn stream_settings(
         TlsMode::Tls => {
             // Xray 26 **removed** `allowInsecure` and refuses to start when it is `true`
             // (`infra/conf/transport_security.go:361` → `PrintRemovedFeatureError`). Measured on the
-            // pinned 26.3.27: `xray run -test` answers `The feature "allowInsecure" has been removed
+            // pinned binary: `xray run -test` answers `The feature "allowInsecure" has been removed
             // and migrated to "pinnedPeerCertSha256"`. Both replacements the engine names need
             // **more** trust information than a skip does, so "do not verify this certificate" has
-            // no expression here at all — and a config that carries the key anyway is one the engine
-            // rejects at start. The refusal replaces that silent start failure; it is the same class
-            // of answer `normalize.rs` gives a Hysteria2 pin beside `allow_insecure`, and the same
-            // class `outbound` gives a legacy HTTP transport.
-            if tls.allow_insecure {
-                return Err(unsupported(
-                    "TLS certificate verification cannot be disabled on the pinned Xray",
-                )
-                .detail(
-                    "`allowInsecure` was removed in Xray 26 and has no equivalent: its replacements \
-                     (`pinnedPeerCertSha256`, `verifyPeerCertByName`) pin the certificate rather \
-                     than skip it. Give the node a certificate pin, or use a node whose certificate \
-                     verifies",
-                ));
-            }
+            // no expression here at all.
+            //
+            // The client preference is therefore **dropped, not refused** (`ADR-0244`, the same rule
+            // `normalize.rs` applies to NaiveProxy): `allowInsecure=1` is pasted into most of the
+            // subscription corpus without the cert ever needing it, Xray is the only backend that
+            // speaks some of these transports (`tcp`+`headerType=http`), and a refusal left the row
+            // permanently red for a preference rather than a node defect. Verification stays on, so
+            // this is strictly stricter than the link asked for; a node whose certificate genuinely
+            // cannot verify now fails as `unavailable`, which is the honest verdict.
             stream["security"] = json!("tls");
             // No `allowInsecure` key at all — not even `false`. It is a removed key, and the engine
             // is the authority on that; the only spelling that is certainly accepted is its absence.
@@ -973,17 +967,22 @@ mod tests {
         assert_eq!(stream["kcpSettings"]["seed"], "seed");
     }
 
-    /// `allowInsecure` has no Xray equivalent, so the node is refused **by name** rather than handed
-    /// to the engine as a config it will reject at start. The message must carry both the removed
-    /// key and the replacement the engine itself names (`ADR-0094`: a refusal whose reason is not in
-    /// the text is the defect).
+    /// `allowInsecure` has no Xray equivalent, so it is **dropped** and the node still renders
+    /// (`ADR-0244`'s client-preference rule).
+    ///
+    /// The alternative — refusing the node — made every `allowInsecure=1` row that only Xray can
+    /// speak (`tcp` + `headerType=http`) permanently red for a preference the engine removed. What
+    /// must survive is the part the engine cares about: the removed key is not written, so the
+    /// config starts, and verification is the engine's default.
     #[test]
-    fn an_insecure_xray_node_is_refused_with_the_removed_key_and_the_replacement() {
-        let error = generate_config(&tls_vless(true), 10809, None)
-            .expect_err("Xray 26 cannot disable certificate verification");
-        assert_eq!(error.code, ErrorCode::UnsupportedProtocol);
-        let text = format!("{} {}", error.message, error.detail.unwrap_or_default());
-        assert!(text.contains("allowInsecure"), "{text}");
-        assert!(text.contains("pinnedPeerCertSha256"), "{text}");
+    fn an_insecure_xray_node_renders_with_verification_on_and_without_the_removed_key() {
+        let config = generate_config(&tls_vless(true), 10809, None)
+            .expect("a node that asks to skip verification still renders");
+        let tls = &config["outbounds"][0]["streamSettings"]["tlsSettings"];
+        assert!(
+            tls.get("allowInsecure").is_none(),
+            "a removed key must not be written: {tls}"
+        );
+        assert_eq!(tls["serverName"], "example.com");
     }
 }

@@ -1618,6 +1618,19 @@ fn json_as_int(value: &Value) -> Option<i64> {
     }
 }
 
+/// Xray's `XMUX` block, in the spelling `sing-box-lx` decodes (`option/v2ray_xhttp.go`).
+///
+/// Two rules the engine enforces and a naive key-for-key copy violates:
+///
+/// * **No `cMaxLifetimeMs`.** Xray has that field; lx does not (`V2RayXHTTPXmuxOptions` in
+///   `option/v2ray_xhttp.go`), and lx's decoder rejects an unknown key outright — the whole config
+///   fails with `unknown field "c_max_lifetime_ms"`, which is how every XHTTP row in the live
+///   catalogue became unstartable. `h_max_reusable_secs` is a different quantity (seconds, not a
+///   cosmetic millisecond lifetime) and is **not** a substitute.
+/// * **Ranges stay ranges.** `maxConcurrency: "16-32"` is `XmuxRange`, which accepts the
+///   `"min-max"` string, a bare number or a `[min,max]` array (`option/v2ray_xhttp_xmux_range.go`).
+///   Coercing it to an integer, as the old mapping did, silently dropped every range and turned a
+///   tuned pool into "unlimited". The value is passed through in the spelling lx accepts.
 fn xhttp_xmux(value: &Value) -> Option<Value> {
     let object = value.as_object()?;
     let mut rendered = serde_json::Map::new();
@@ -1628,15 +1641,42 @@ fn xhttp_xmux(value: &Value) -> Option<Value> {
             "cMaxReuseTimes" => "c_max_reuse_times",
             "hMaxRequestTimes" => "h_max_request_times",
             "hMaxReusableSecs" => "h_max_reusable_secs",
-            "hKeepAlivePeriod" => "h_keep_alive_period",
-            "cMaxLifetimeMs" => "c_max_lifetime_ms",
+            // The one lx field that is a plain `int64`, not an `XmuxRange`
+            // (`option/v2ray_xhttp.go:195`).
+            "hKeepAlivePeriod" => {
+                if let Some(value) = json_as_int(value) {
+                    rendered.insert("h_keep_alive_period".to_owned(), json!(value));
+                }
+                continue;
+            }
+            // Deliberately unmapped: Xray's `cMaxLifetimeMs` has no lx counterpart, and the engine
+            // refuses a key it does not know.
             _ => continue,
         };
-        if let Some(value) = json_as_int(value) {
-            rendered.insert(mapped.to_owned(), json!(value));
+        if let Some(value) = xmux_range(value) {
+            rendered.insert(mapped.to_owned(), value);
         }
     }
     (!rendered.is_empty()).then(|| Value::Object(rendered))
+}
+
+/// One `XmuxRange` in a spelling `sing-box-lx` accepts: `"min-max"`, a bare integer or `[min,max]`.
+fn xmux_range(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| json!(text))
+        }
+        Value::Number(_) => json_as_int(value).map(|value| json!(value)),
+        Value::Array(items) => {
+            let mut numbers = Vec::with_capacity(items.len());
+            for item in items {
+                numbers.push(json_as_int(item)?);
+            }
+            matches!(numbers.len(), 1 | 2).then(|| json!(numbers))
+        }
+        _ => None,
+    }
 }
 
 /// The TLS block a `NaiveProxy` outbound accepts, and nothing else.
@@ -2708,6 +2748,40 @@ mod tests {
         assert!(
             transport.get("unrepresentable").is_none(),
             "an unknown key is dropped, not copied: {transport}"
+        );
+    }
+
+    /// The live corpus's `xmux` block, in the spelling `sing-box-lx` decodes.
+    ///
+    /// The regression: the renderer mapped Xray's `cMaxLifetimeMs` to a key lx does not have, and
+    /// `sing-box-lx check` refused the whole config with `unknown field "c_max_lifetime_ms"` — every
+    /// XHTTP row in the live catalogue exited before it could be measured. The same mapping also
+    /// coerced `"16-32"`-style ranges to integers, silently replacing a tuned pool with "unlimited".
+    #[test]
+    fn xhttp_xmux_is_rendered_in_the_spelling_lx_decodes() {
+        let mut spec = vless_spec("x.example");
+        let ServerSpec::Vless(v) = &mut spec else {
+            unreachable!()
+        };
+        v.transport = Transport::Xhttp {
+            path: "/".into(),
+            host: Some("cdn.example".into()),
+            mode: XhttpMode::Auto,
+            extra: Some(
+                r#"{"xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":"64-128","cMaxLifetimeMs":0,"hMaxRequestTimes":"800-900","hKeepAlivePeriod":0}}"#
+                    .into(),
+            ),
+        };
+        let mapped = outbound_with(&spec, true).expect("lx renders xhttp");
+        let xmux = &mapped["transport"]["xmux"];
+        assert_eq!(xmux["max_concurrency"], "16-32");
+        assert_eq!(xmux["max_connections"], 0);
+        assert_eq!(xmux["c_max_reuse_times"], "64-128");
+        assert_eq!(xmux["h_max_request_times"], "800-900");
+        assert_eq!(xmux["h_keep_alive_period"], 0);
+        assert!(
+            xmux.get("c_max_lifetime_ms").is_none(),
+            "lx has no such field and refuses the whole config: {xmux}"
         );
     }
 

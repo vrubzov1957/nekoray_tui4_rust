@@ -63,10 +63,13 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     // protobuf `ClientConfig`, and `mierus://` is untouched by the generic credential repair below
     // (its own parser reads the whole profile). Both leave before `prepare_opaque_base64_vless`,
     // which would otherwise try to decode a protobuf as a VLESS payload (`ADR-0251`).
-    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("mieru://") {
+    // Byte-prefix checks, not `raw[..n]`: the input is arbitrary user text, and a line that begins
+    // with a multi-byte character can put byte 8 or 9 **inside** that character. Slicing there
+    // panics the importer on a subscription line rather than reporting it invalid.
+    if crate::detector::starts_with_ascii_case_insensitive(raw, "mieru://") {
         return crate::protocols::mieru::parse_mieru(raw, source);
     }
-    if raw.len() >= 9 && raw[..9].eq_ignore_ascii_case("mierus://") {
+    if crate::detector::starts_with_ascii_case_insensitive(raw, "mierus://") {
         return crate::protocols::mieru::parse_mierus(raw, source);
     }
 
@@ -2674,6 +2677,16 @@ mod tests {
                 "{scheme}"
             );
         }
+    }
+
+    /// The scheme probe is a byte compare, not a slice: an entry can begin with any character, and
+    /// `raw[..9]` cuts through a multi-byte one. The live `All_Configs_Sub.txt` contains such a
+    /// line, and the old probe panicked the importer on it instead of reporting the entry invalid.
+    #[test]
+    fn a_line_that_starts_with_a_multibyte_character_is_refused_not_panicked() {
+        let error = parse_uri_with_warnings("👉❤❤not a link", source())
+            .expect_err("no scheme is a parse error, not a panic");
+        assert!(error.contains("URI"), "{error}");
     }
 
     #[test]
