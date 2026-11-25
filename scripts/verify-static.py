@@ -22,6 +22,12 @@ FAILURES: list[str] = []
 PASSES: list[str] = []
 WARNINGS: list[str] = []
 
+# The scanner lives beside this file because the structural script and this verifier must agree on
+# where a `#[cfg(test)] mod` begins and ends. A naive "first cfg(test) to the end of the file" rule
+# reads production functions declared after an early test module as if they did not exist.
+sys.path.insert(0, str(ROOT / "scripts"))
+from rs_metrics import strip_code, test_module_spans  # noqa: E402
+
 # One character, one escape, or a `\\u{…}` escape — see `_char_literal_end`. The trailing `'` and the
 # exclusion of a bare newline are what keep a lifetime (`'a`) from matching.
 _CHAR_LITERAL = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'")
@@ -64,7 +70,63 @@ def warn(name: str, detail: str) -> None:
 
 
 def read(path: str) -> str:
+    """The file plus everything under its module directory, for a check about a *module*.
+
+    Iteration 100 split inline test modules out (`app.rs` -> `app/tests.rs`) and the modal render arms
+    into `modal/render/*.rs`. Most checks assert that a test name or a render arm exists, which is a
+    property of the module rather than of one file. Use `read_file` when the check is about *absence*
+    in production code, where a test file's text would be a false positive.
+    """
+    p = ROOT / path
+    text = p.read_text(encoding="utf-8")
+    if p.name == "mod.rs":
+        directory = p.parent
+    elif p.suffix == ".rs":
+        directory = p.with_suffix("")
+    else:
+        return text
+    if directory.is_dir() and directory != p:
+        for child in sorted(directory.rglob("*.rs")):
+            if child != p:
+                text += "\n" + child.read_text(encoding="utf-8")
+    return text
+
+
+def read_file(path: str) -> str:
+    """One file's text, for an absence check that must not see an extracted test module."""
     return (ROOT / path).read_text(encoding="utf-8")
+
+
+def read_tree(path: str) -> str:
+    """Alias kept for the few call sites that name the intent explicitly."""
+    p = ROOT / path
+    text = p.read_text(encoding="utf-8")
+    if p.name == "mod.rs":
+        directory = p.parent
+    elif p.suffix == ".rs":
+        directory = p.with_suffix("")
+    else:
+        return text
+    if directory.is_dir() and directory != p:
+        for child in sorted(directory.rglob("*.rs")):
+            if child != p:
+                text += "\n" + child.read_text(encoding="utf-8")
+    return text
+
+
+def read_control_app() -> str:
+    """`AppService`'s implementation: `app.rs` plus the modules iteration 100 moved blocks into."""
+    return "\n".join(
+        read(path)
+        for path in (
+            "crates/neko-control/src/app.rs",
+            "crates/neko-control/src/connect.rs",
+            "crates/neko-control/src/dns.rs",
+            "crates/neko-control/src/warp.rs",
+            "crates/neko-control/src/warp/app.rs",
+            "crates/neko-control/src/zapret.rs",
+        )
+    )
 
 
 def _function_body(source: str, name: str) -> str:
@@ -416,7 +478,7 @@ def _golden_ir_matches_allowlist() -> bool:
 
 def check_architecture_constants() -> None:
     actor = read("crates/neko-store/src/actor.rs")
-    control = read("crates/neko-control/src/app.rs")
+    control = read_control_app()
     runtime = read("crates/neko-runtime/src/coordinator.rs")
     event = read("crates/neko-control/src/event_hub.rs")
     tui = read("crates/neko-tui/src/app.rs") + read("crates/neko-tui/src/state.rs")
@@ -434,8 +496,12 @@ def check_architecture_constants() -> None:
     supervisor = read("crates/neko-runtime/src/supervisor.rs")
     runtime_log = read("crates/neko-runtime/src/runtime_log.rs") + read("crates/neko-runtime/src/coordinator.rs")
     tui_main = read("bins/nekotui/src/main.rs")
-    importer = read("crates/neko-import/src/lib.rs") + read("crates/neko-import/src/protocols/uri.rs")
-    detector = read("crates/neko-import/src/detector.rs")
+    importer = (
+        read("crates/neko-import/src/lib.rs")
+        + read_tree("crates/neko-import/src/protocols/uri.rs")
+        + read("crates/neko-import/src/tests.rs")
+    )
+    detector = read_file("crates/neko-import/src/detector.rs")
     normalize = read("crates/neko-import/src/normalize.rs")
     client = read("crates/neko-api/src/client.rs")
     store_catalog = read("crates/neko-store/src/catalog.rs")
@@ -540,7 +606,7 @@ def check_architecture_constants() -> None:
         (
             "a one-node local file is inserted into the selected group, not a subscription group",
             "is_single_node_file(preview.source_kind, preview.servers.len())"
-            in read("crates/neko-control/src/app.rs"),
+            in read_control_app(),
         ),
         (
             "the smart importer reads a wg-quick/AmneziaWG .conf by structure",
@@ -557,7 +623,7 @@ def check_architecture_constants() -> None:
         (
             "a WGx node writes an AmneziaWG .conf and the backend keeps it out of WARP/zapret groups",
             "to_amnezia_wg_conf" in read("crates/neko-domain/src/warp_node.rs")
-            and "wgx_import_destination_refusal" in read("crates/neko-control/src/app.rs"),
+            and "wgx_import_destination_refusal" in read_control_app(),
         ),
         (
             "import detector keeps cheap early classification and bounded malformed fallback",
@@ -915,7 +981,7 @@ def check_architecture_constants() -> None:
             in runtime
             # The AUX toggle never promotes: the shortcut that made the selected server Primary is gone.
             and "return self.connect_primary(server_id).await;"
-            not in read("crates/neko-control/src/app.rs")
+            not in read_control_app()
             # TUN and the system proxy RESOLVE a Primary on an empty or AUX-only set (the persisted
             # selection, or the connection already up) rather than refusing it — the behaviour the
             # empty-runtime path always had. Both call one shared resolver.
@@ -1456,7 +1522,7 @@ def check_dns_subsystem() -> None:
     warp_store = read("crates/neko-store/src/warp.rs")
     warp_migration = read("crates/neko-store/migrations/0012_warp_state.sql")
     coordinator = read("crates/neko-runtime/src/coordinator.rs")
-    app_service = read("crates/neko-control/src/app.rs")
+    app_service = read_control_app()
     warp_slice = read("crates/neko-control/tests/warp_slice.rs")
     archive_release = read("scripts/archive-release.py")
     verify_release = read("scripts/verify-release-bundle.py")
@@ -2187,7 +2253,7 @@ def check_dns_subsystem() -> None:
             and "WARP_ACQUIRE_PATH" in read("crates/neko-api/src/wire.rs")
             and "WARP_FORGET_PATH" in read("crates/neko-api/src/wire.rs")
             and "pub async fn warp_profile_add_generated"
-            in read("crates/neko-control/src/app.rs")
+            in read_control_app()
             and "KeyCode::Char('w') => Some(Action::WarpGroup)" in read("crates/neko-tui/src/input.rs")
             and "Action::WarpWindow" not in read("crates/neko-tui/src/input.rs")
             and "WARP_PROFILES_PATH" not in read("crates/neko-api/src/wire.rs")
@@ -2260,30 +2326,15 @@ def check_dns_subsystem() -> None:
             and "does **not** install the pack" not in read("packaging/zapret-pack/README.md"),
         ),
         (
-            "the WARP subsystem is behind a `warp` feature that is on by default (ADR-0105)",
-            # `ADR-0105` flips the default `ADR-0084` set, and it does so by discharging that ADR's
-            # own removal criterion 1: the WireGuard-through-Xray transport now passes on the measured
-            # network (`docs/architecture/warp-w0-findings.md` §12), so the channel has a job again
-            # and hiding it from every build stopped being the honest representation of what is known.
-            #
-            # Asserted as four facts that have to hold together. Every crate that carries the
-            # subsystem declares the feature **and** turns it on in `default`, because that is what
-            # makes "on" a property of the build rather than of the invocation: the product reaches
-            # WARP from `cargo run`, `just dev` and `just package` alike, with no recipe carrying a
-            # flag. The **turn-it-off instruction** has to be in the manifest itself, because the
-            # switch is meant to be a one-line edit by whoever decides to flip it back, and an
-            # instruction that lives only in an ADR is an instruction nobody finds — note that the
-            # quoted `default = []` is text in a comment, so a manifest whose real default was
-            # reverted would still contain it, which is why the first clause is asserted separately
-            # rather than inferred from this one. The forwarding chain has to reach every crate,
-            # because a feature that enables nothing is indistinguishable from one that was never
-            # declared. And the module declarations stay gated, because that is what makes the switch
-            # a real off rather than a cosmetic one.
+            "WARP is part of the product, not a cargo feature (ADR-0254)",
+            # `ADR-0084` put the subsystem behind a `warp` feature, `ADR-0105` turned it on by default,
+            # and iteration 100 removed the switch: 275 `#[cfg]` attributes and eight manifests were
+            # paid for by every build, while no CI job ever built the off configuration. The product
+            # needs WARP, so the honest representation is an ordinary module and ordinary dependencies.
+            # The guard is the inverse of the one it replaces: reintroducing the flag anywhere is the
+            # regression now.
             all(
-                'default = ["warp"]' in read(manifest)
-                and "warp = [" in read(manifest)
-                and "To turn it off" in read(manifest)
-                and "replace this line with `default = []`" in read(manifest)
+                "warp = [" not in read(manifest) and 'default = ["warp"]' not in read(manifest)
                 for manifest in (
                     "crates/neko-domain/Cargo.toml",
                     "crates/neko-store/Cargo.toml",
@@ -2295,44 +2346,20 @@ def check_dns_subsystem() -> None:
                     "bins/nekotuid/Cargo.toml",
                 )
             )
-            and "neko-domain/warp" in read("crates/neko-control/Cargo.toml")
-            and "neko-store/warp" in read("crates/neko-control/Cargo.toml")
-            and "neko-runtime/warp" in read("crates/neko-control/Cargo.toml")
-            and "neko-control/warp" in read("crates/neko-api/Cargo.toml")
-            and "neko-control/warp" in read("crates/neko-tui/Cargo.toml")
-            and "neko-api/warp" in read("bins/nekotui/Cargo.toml")
-            and "neko-tui/warp" in read("bins/nekotui/Cargo.toml")
-            # The daemon has no `w` key to enable, so it forwards five crates and not six — the
-            # asymmetry is the point of a per-crate flag, and asserting the absence keeps a later
-            # "make them match" edit from pulling the TUI into the daemon.
-            and "neko-api/warp" in read("bins/nekotuid/Cargo.toml")
-            and "neko-tui/warp" not in read("bins/nekotuid/Cargo.toml")
-            and all(
-                '#[cfg(feature = "warp")]\npub mod warp;' in read(lib)
-                for lib in (
-                    "crates/neko-domain/src/lib.rs",
-                    "crates/neko-runtime/src/lib.rs",
-                    "crates/neko-control/src/lib.rs",
-                )
-            )
-            and '#[cfg(feature = "warp")]\nmod warp;' in read("crates/neko-store/src/lib.rs")
-            # The plumbing the unconditional code is written against stays unconditional, and this
-            # is the half that is easy to get wrong: the **size of the shared AUX pool** is what a
-            # build must not change, so nothing here is gated.
-            #
-            # **Repointed by `ADR-0118` (iteration 39).** The guard used to assert that
-            # `ports::warp_port` existed and was ungated. It is the other way round now: the WARP port
-            # block is gone entirely, because a sidecar's port is chosen by the operating system per
-            # node. What must stay true is the fact the old clause existed for — the AUX pool did not
-            # shrink to make room for a subsystem, and its ceiling is still derived from the pool's
-            # own size rather than from a feature — plus the replacement mechanism, so that "the
-            # block is gone" cannot silently become "nothing chooses a port".
-            and '#[cfg(feature = "warp")]' not in read("crates/neko-domain/src/ports.rs")
-            and "pub const fn warp_port(" not in read("crates/neko-domain/src/ports.rs")
-            and "WARP_SLOTS" not in read("crates/neko-domain/src/ports.rs")
-            and "pub const fn aux_port(" in read("crates/neko-domain/src/ports.rs")
-            and "MAX_BASE_PORT" in read("crates/neko-domain/src/ports.rs")
-            and "pub fn ephemeral_loopback_port(" in read("crates/neko-runtime/src/sidecar/process.rs"),
+            and "p256 = { workspace = true }" in read("crates/neko-runtime/Cargo.toml")
+            and "x25519-dalek = { workspace = true }" in read("crates/neko-runtime/Cargo.toml")
+            and "pub mod warp;" in read("crates/neko-domain/src/lib.rs")
+            and "pub mod warp;" in read("crates/neko-runtime/src/lib.rs")
+            and "pub mod warp;" in read("crates/neko-control/src/lib.rs")
+            and "mod warp;" in read("crates/neko-store/src/lib.rs")
+            and "--features warp" not in read("justfile")
+            # No source file may carry the attribute again. `first` is filled by the loop below;
+            # a comprehension over the whole tree is the part that cannot rot into a file list.
+            and not any(
+                'feature = "warp"' in path.read_text(encoding="utf-8", errors="replace")
+                for root in ("crates", "bins", "tools")
+                for path in (ROOT / root).rglob("*.rs")
+            ),
         ),
         (
             "a zapret2 strategy's blobs and per-profile filters reach the exported bundle",
@@ -2798,7 +2825,7 @@ def check_dns_subsystem() -> None:
             and "warp_socks_port" in read("crates/neko-runtime/src/tester.rs")
             and '"server":v.sidecar.host' not in read("crates/neko-runtime/src/singbox/compiler.rs")
             and "fn secrets_from_spec" in read("crates/neko-control/src/warp.rs")
-            and "neko_runtime::synthetic_socks_spec(&stored.spec, port)" in read("crates/neko-control/src/app.rs")
+            and "neko_runtime::synthetic_socks_spec(&stored.spec, port)" in read_control_app()
             # A `WGx`/`MASQUEx` node has no share-link form, so `y`/`Y` copy nothing. Repointed by
             # `ADR-0203`: `Masque` joined the arm when MASQUE moved to Xray; `ADR-0236` collapsed the
             # two spellings into one variant.
@@ -2852,11 +2879,11 @@ def check_dns_subsystem() -> None:
             # applied runtime listener is known to belong to us and must not be misclassified by the
             # separate Zapret container lookup.
             "shifted_aux_digits_accept_both_terminal_encodings" in read("crates/neko-tui/src/input.rs")
-            and "runtime_owns_applied_port" in read("crates/neko-control/src/app.rs")
+            and "runtime_owns_applied_port" in read_control_app()
             and "runtime_owns_applied_port(&current.applied.connections, target)"
-            in read("crates/neko-control/src/app.rs")
+            in read_control_app()
             and "a_runtime_owned_aux_port_does_not_need_the_zapret_lookup"
-            in read("crates/neko-control/src/app.rs")
+            in read_control_app()
         ),
     ]
     for name, condition in checks:
@@ -3410,7 +3437,17 @@ def check_layer_invariants() -> None:
     #    capabilities are declared (`ADR-0145`). A minor version and its capabilities move together —
     #    a client that reads the version to decide whether a route exists has to find the name it is
     #    looking for, and this check is what keeps the two halves from drifting apart.
-    app = sources["crates/neko-control/src/app.rs"]
+    app = "\n".join(
+        sources.get(path, "")
+        for path in (
+            "crates/neko-control/src/app.rs",
+            "crates/neko-control/src/connect.rs",
+            "crates/neko-control/src/dns.rs",
+            "crates/neko-control/src/warp.rs",
+            "crates/neko-control/src/warp/app.rs",
+            "crates/neko-control/src/zapret.rs",
+        )
+    )
     require(
         "layer: api_minor is 3 and the `layer` and `lan_share` capabilities are declared (§10.3)",
         "api_minor: 3," in app
@@ -3468,7 +3505,7 @@ def check_layer_invariants() -> None:
     #    one. One hop only — a chain of delegations would make the rule unfalsifiable here.
     gated_helpers = {
         name
-        for name in re.findall(r"\n    (?:pub )?async fn (\w+)\(", app)
+        for name in re.findall(r"\n    (?:pub(?:\(crate\))? )?async fn (\w+)\(", app)
         if "ensure_runtime_free" in _function_body(app, name)
     }
     mutators = [
@@ -3528,6 +3565,12 @@ def check_layer_invariants() -> None:
     )
 
 
+def _is_test_module_file(rel: str) -> bool:
+    """Whether a source file is an extracted test module rather than production code."""
+    name = rel.rsplit("/", 1)[-1]
+    return name == "tests.rs" or name.endswith("_tests.rs") or "/tests/" in rel
+
+
 def check_lan_share_invariants() -> None:
     """LAN-share invariants from the implementation handbook (iteration 53, `HB` §12.3).
 
@@ -3544,6 +3587,10 @@ def check_lan_share_invariants() -> None:
         for path in sorted(
             list((ROOT / "crates").rglob("*.rs")) + list((ROOT / "bins").rglob("*.rs"))
         )
+        # Test bodies were inline when this check was written and `production()` cut them at the
+        # module. Since iteration 100 they are their own files, so the same rule is applied to the
+        # file list: a test may spell the string this check forbids, which is the point of a pin.
+        if not _is_test_module_file(path.relative_to(ROOT).as_posix())
     }
     tui = {rel: text for rel, text in sources.items() if rel.startswith("crates/neko-tui/")}
     domain_lan = "crates/neko-domain/src/lan.rs"
@@ -3691,11 +3738,11 @@ def check_lan_share_invariants() -> None:
     #    break the key — it would make it undiscoverable, which is how the key came to be asked for.
     require(
         "lan share: the `m` window's footer still names the key (D-01)",
-        re.search(
-            r'let hint = "[^"]*n share[^"]*";',
-            sources["crates/neko-tui/src/modal/mod.rs"],
-        )
-        is not None,
+        any(
+            re.search(r'let hint = "[^"]*n share[^"]*";', text) is not None
+            for rel, text in sources.items()
+            if rel.startswith("crates/neko-tui/src/modal/")
+        ),
         "the connections window's footer no longer advertises `n share`",
     )
 
@@ -3768,13 +3815,21 @@ def check_resync_invariants() -> None:
     the test set; this is what keeps a later refactor from quietly deleting it.
     """
     tui_app = "crates/neko-tui/src/app.rs"
-    text = read(tui_app)
-    module = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\(crate\))?\s*)?mod\s+\w+", text)
-    body = text[: module.start()] if module else text
-    production = "\n".join(
-        line for line in body.splitlines() if not line.lstrip().startswith("//")
+    text = read_file(tui_app)
+    # Remove every `#[cfg(test)] mod ... { }` by its real range. The file keeps production functions
+    # after the first test module (`apply_backend_event` is one), and truncating at the first
+    # attribute silently drops them from the set this check is about.
+    masked = strip_code(text)
+    spans = test_module_spans(text, masked)
+    skipped: set[int] = set()
+    for start, end in spans:
+        skipped.update(range(start - 1, end))
+    body = "\n".join(
+        line
+        for index, line in enumerate(text.splitlines())
+        if index not in skipped and not line.lstrip().startswith("//")
     )
-    functions = _top_level_functions(production)
+    functions = _top_level_functions(body)
 
     # 1. The read-back exists, and it is the two reads a bootstrap cannot answer. Both halves, because
     #    they are two different facts about the machine that no bootstrap carries: which servers the
@@ -3976,7 +4031,11 @@ def check_carrier_invariants() -> None:
     """
     carrier = "crates/neko-runtime/src/zapret/carrier.rs"
     rust = sorted((ROOT / "crates").rglob("*.rs")) + sorted((ROOT / "bins").rglob("*.rs"))
-    sources = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8") for p in rust}
+    sources = {
+        p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8")
+        for p in rust
+        if not _is_test_module_file(p.relative_to(ROOT).as_posix())
+    }
 
     # `--context` is the pin; `context` as a subcommand is `docker context use`. The token is quoted
     # exactly, so a doc comment that *names* the command is not an offender.
@@ -4016,9 +4075,11 @@ def check_carrier_invariants() -> None:
     require(
         "carrier: the wake is reached only from `exit_up_with`, `zapret_arm` and the startup "
         "restore's pre-transaction wait (ADR-0150, ADR-0166)",
+        # Iteration 100 moved `AppService`'s zapret methods out of `app.rs` into `zapret.rs`, so the
+        # wake no longer appears in `app.rs` at all. The rule this asserts is unchanged: the restore
+        # transaction (`layer.rs`) is not in the list and must stay out.
         callers
         == [
-            "crates/neko-control/src/app.rs",
             "crates/neko-control/src/auto_layer.rs",
             "crates/neko-control/src/zapret.rs",
             carrier,
@@ -4284,7 +4345,7 @@ def check_lx_ordinary_nodes() -> None:
     sidecar = read("crates/neko-runtime/src/sidecar/mod.rs")
     lx = read("crates/neko-runtime/src/sidecar/lx.rs")
     warp = read("crates/neko-control/src/warp.rs")
-    app = read("crates/neko-control/src/app.rs")
+    app = read_control_app()
     tester = read("crates/neko-runtime/src/tester.rs")
     migrations = read("crates/neko-store/src/migrations.rs")
     adr = read("docs/adr/ADR-0213-the-stored-backend-is-the-engine-and-the-repair-moves-only-what-cannot-run.md")
@@ -4493,7 +4554,7 @@ def check_warp_service_badge() -> None:
     """
     server = read("crates/neko-domain/src/server.rs")
     tester = read("crates/neko-runtime/src/zapret/tester.rs")
-    app = read("crates/neko-control/src/app.rs")
+    app = read_control_app()
     actor = read("crates/neko-store/src/actor.rs")
     migration = read("crates/neko-store/migrations/0028_server_test_degree.sql")
     table = read("crates/neko-tui/src/table.rs")
@@ -4540,7 +4601,7 @@ def check_chain_off_release() -> None:
     places it lives, so flipping the product answer cannot leave a second copy behind.
     """
     chain = read("crates/neko-control/src/chain.rs")
-    app = read("crates/neko-control/src/app.rs")
+    app = read_control_app()
     adr = read(
         "docs/adr/ADR-0216-chain-off-releases-its-aux-and-the-policy-is-one-constant.md"
     )
@@ -4571,7 +4632,7 @@ def check_warp_catalogues() -> None:
     migration = read("crates/neko-store/migrations/0029_warp_devices_endpoints.sql")
     store = read("crates/neko-store/src/warp.rs")
     control = read("crates/neko-control/src/warp.rs")
-    app = read("crates/neko-control/src/app.rs")
+    app = read_control_app()
     scan = read("crates/neko-runtime/src/warp/scan.rs")
     table = read("crates/neko-tui/src/table.rs")
     state = read("crates/neko-tui/src/state.rs")

@@ -10,7 +10,6 @@ use neko_platform::{
 // The WARP engine's resolver, imported separately from the group below because an attribute on a
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
-#[cfg(feature = "warp")]
 #[allow(deprecated)]
 use neko_runtime::{
     RuntimeManager, SidecarResolver, SingBoxResolver, XrayResolver, ZapretEngineResolver,
@@ -114,7 +113,6 @@ enum Command {
     /// Gated with the subsystem (`ADR-0084`). A subcommand that exists but has nothing behind it
     /// would be worse than an absent one: `nekotui warp status` would have to fail at runtime, and a
     /// shell script that probes for the command would be told it exists.
-    #[cfg(feature = "warp")]
     Warp {
         #[command(subcommand)]
         action: warp::WarpAction,
@@ -122,7 +120,6 @@ enum Command {
 }
 
 mod dns;
-#[cfg(feature = "warp")]
 mod warp;
 mod zapret;
 
@@ -181,7 +178,6 @@ async fn main() -> Result<()> {
             return zapret::run(&paths, cfg, install_root(), action).await;
         }
         Some(Command::Dns { action }) => return dns::run(&paths, action).await,
-        #[cfg(feature = "warp")]
         Some(Command::Warp { action }) => {
             return warp::run(&paths, cfg, install_root(), action).await;
         }
@@ -454,7 +450,6 @@ async fn embedded(
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
-            #[cfg(feature = "warp")]
             warp_xray_resolver: XrayResolver {
                 install_root: install_root(),
                 release_mode: false,
@@ -618,13 +613,10 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
     // simply absent — because a `warp: unavailable` row in a build that has no WARP would describe
     // the build rather than the machine, in the one command whose whole job is to describe the
     // machine.
-    #[cfg(feature = "warp")]
     let warp = format!(
         "\nwarp: {}",
         warp::doctor_line(paths, &cfg, &install_root()).await
     );
-    #[cfg(not(feature = "warp"))]
-    let warp = String::new();
     println!(
         "nekotui doctor\nversion: {}\nplatform: {}\nconfig: OK ({})\ndb: OK ({} groups)\ncurrent_group: {:?}\nsummary_query_plan: {:?}\nowner_lock: {}\ndaemon_discovery: {}\nsing-box: {}\nservice: {:?}{warp}",
         env!("CARGO_PKG_VERSION"),

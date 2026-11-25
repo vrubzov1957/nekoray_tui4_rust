@@ -205,7 +205,6 @@ struct PendingFlows {
 /// correctness requirement rather than a courtesy for the same reason the plane controls refuse: two
 /// sweeps of the same profile would each start that profile's sidecar and each write a verdict per
 /// variant, so the loser of the race would overwrite the winner's table with its own.
-#[cfg(feature = "warp")]
 struct PendingWarp {
     handle: tokio::task::JoinHandle<WarpOutcome>,
 }
@@ -223,7 +222,6 @@ struct PendingWarp {
 ///
 /// What is left is the one thing the interface genuinely cannot do without the subsystem: **obtain a
 /// profile**. That is the whole difference between the `WARP` group and an ordinary one.
-#[cfg(feature = "warp")]
 enum WarpIntent {
     /// The panel's top section: register a new device. No node is written.
     CreateDevice {
@@ -259,7 +257,6 @@ enum WarpIntent {
 /// There was a second field, `warp`, holding the subsystem snapshot the transition produced. It went
 /// with the snapshot itself (`ADR-0117`): the acquire writes a `servers` row and the ordinary
 /// `CatalogInvalidated` is what tells the interface, so there was nothing left for the field to carry.
-#[cfg(feature = "warp")]
 struct WarpOutcome {
     /// What to say.
     message: Option<WarpMessage>,
@@ -270,7 +267,6 @@ struct WarpOutcome {
 /// Two arms, both about the create. The two that went were the sweep's (`ADR-0113`): with the
 /// WARP-specific tester gone there is no variant table to report on, and a `WGx`/`MASQUEx` node's
 /// reachability is the ordinary `l`/`s` result the table already draws.
-#[cfg(feature = "warp")]
 enum WarpMessage {
     /// A device was registered or imported; the panel appends it and selects it.
     DeviceCreated {
@@ -374,7 +370,6 @@ struct PendingWork {
     layer: Option<PendingLayer>,
     /// The WARP transition slot. Gated with the subsystem it drives (`ADR-0084`) — the field is an
     /// `Option`, so a default build's `Default` is the same `None` either way.
-    #[cfg(feature = "warp")]
     warp: Option<PendingWarp>,
 }
 
@@ -437,10 +432,8 @@ impl PendingWork {
 
     /// Whether a WARP transition is in flight.
     ///
-    /// Cfg-free while the slot it reads is not, and that is the shape the `warp_group_shown` flag
-    /// already established: a predicate that every caller goes through must not force a `cfg` on
-    /// those callers. In a build without the feature the slot does not exist, so no transition can
-    /// ever be in flight — which is exactly what this answers.
+    /// A predicate rather than a field read at every call site, so a caller that only decides whether
+    /// the screen is busy does not need to know the shape of the slot (`ADR-0254`).
     /// Whether a snapshot-layer call is in flight.
     ///
     /// A correctness requirement like the others: two captures would race the singleton row, and a
@@ -451,11 +444,7 @@ impl PendingWork {
     }
 
     fn warp_in_flight(&self) -> bool {
-        #[cfg(feature = "warp")]
-        let in_flight = self.warp.is_some();
-        #[cfg(not(feature = "warp"))]
-        let in_flight = false;
-        in_flight
+        self.warp.is_some()
     }
 }
 
@@ -723,7 +712,6 @@ fn run_blocking(
     let mut last_flow_refresh = Instant::now();
     // The `Scan` row's dots are drawn from the batch's own start time, so the frame has to be
     // repainted while one runs; nothing else on the panel moves meanwhile.
-    #[cfg(feature = "warp")]
     let mut last_scan_dots = Instant::now();
     // How often the container router is re-checked while the raw tier is on. Slow on purpose: the
     // check shells out to the runtime's CLI, and the fact it watches (does Docker still answer) changes
@@ -887,7 +875,6 @@ fn run_blocking(
         // the five. `up` sweeps the attempt table under a 40-second budget, so this is the handle
         // whose being awaited inline was the reported freeze; it is also the reason a notice can now
         // appear one frame after the keypress instead of after the sweep.
-        #[cfg(feature = "warp")]
         if pending
             .warp
             .as_ref()
@@ -976,7 +963,6 @@ fn run_blocking(
                 dirty = true;
             }
         }
-        #[cfg(feature = "warp")]
         if matches!(
             state.modal.as_ref(),
             Some(ModalState::WarpAdd {
@@ -1003,7 +989,6 @@ fn run_blocking(
         if state.exit_requested {
             break;
         }
-        #[cfg(feature = "warp")]
         if hydrate_warp_panel(&client, &rt, &mut state) {
             dirty = true;
         }
@@ -1104,7 +1089,6 @@ fn is_backend_action(action: Action) -> bool {
     // `w` is here even though revealing the group is a local decision: it also re-reads the snapshot,
     // and a group that opened on a catalogue the backend has since changed would show rows that are
     // gone (`ADR-0104`). The local half runs in `reduce_local`, which the caller always runs first.
-    #[cfg(feature = "warp")]
     if action == Action::WarpGroup {
         return true;
     }
@@ -1182,10 +1166,6 @@ fn zapret_no_selector_notice(state: &UiState) -> String {
 /// registered is `warp setup`; TOS is the confirmation; no engine is the release bundle or
 /// `xray_path`; unreachable is the network or `--via`. A single "WARP failed" would send every one
 /// of those users to the same place, which is the wrong place for three of them.
-///
-/// Gated with the four error codes it reads (`ADR-0084`): `ErrorCode::Warp*` does not exist without
-/// the feature, and a notice for a key that cannot be pressed is unreachable code by construction.
-#[cfg(feature = "warp")]
 fn warp_notice(error: &neko_domain::PublicError) -> String {
     use neko_domain::ErrorCode;
     match error.code {
@@ -1258,7 +1238,6 @@ fn seed_after_bootstrap(client: &Client, rt: &tokio::runtime::Handle, state: &mu
 /// the panel is the thing that needs the answer, and a user who sees the list empty has to know why.
 ///
 /// Answers whether anything changed, so the caller repaints.
-#[cfg(feature = "warp")]
 fn hydrate_warp_panel(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) -> bool {
     let Some(mut modal) = state.modal.take() else {
         return false;
@@ -1495,9 +1474,9 @@ fn is_server_row_action(action: Action) -> bool {
 /// one place it is answered — the same argument as the two callers: a guard that exists in two places
 /// and reads from two places is a guard that will drift.
 ///
-/// The predicate is `cfg`-free, so this function is too, and the key guard can therefore sit *above*
-/// the `cfg`-gated dispatch in [`perform_action`] rather than inside it. In a default build no group is
-/// ever named `WARP` to the predicate, so the guard is inert rather than absent.
+/// The predicate lives here so the guard can sit *above* the dispatch in [`perform_action`] rather
+/// than inside it: "is this paste into the WARP group" is a question about the selection, and no
+/// branch of the action matters until it is answered.
 ///
 /// Before iteration 38 this was a **defect**, not a missing guard: `Action::Paste` ended at
 /// `state.status.current_group_id`, which the virtual view deliberately left naming the last *real*
@@ -1569,8 +1548,7 @@ impl ConnectIntent {
 /// key is instant on a VLESS row and not on a WARP one, and why the wait is worth naming rather than
 /// leaving the user to guess from a slow screen.
 ///
-/// The `cfg`-free predicate is deliberate, like [`paste_refusal`]'s: `ProtocolKind` names the node
-/// kind on every build, so this answers on every build.
+/// `ProtocolKind` names the node kind, and a `WGx`/`MASQUEx` row is the question this answers.
 fn is_warp_node(state: &UiState, id: neko_domain::ServerId) -> bool {
     state.catalog.row(id).is_some_and(|row| {
         matches!(
@@ -3654,10 +3632,10 @@ fn perform_action(
     // differences the maintainer listed — `a` (routed in `reduce_local`), the paste refusal below, and
     // the hide on `w`.
     //
-    // `ADR-0112` decision 2, and it is checked *above* the dispatch because it must not be a thing only
-    // an all-features build can do: the predicate is `cfg`-free and so is this guard. The commit is
-    // guarded a second time in the modal handler, because a preview can be opened before the group is
-    // entered and the commit is the only place text becomes servers.
+    // `ADR-0112` decision 2, and it is checked *above* the dispatch because it is a rule about the
+    // destination rather than a branch of any one action. The commit is guarded a second time in the
+    // modal handler, because a preview can be opened before the group is entered and the commit is
+    // the only place text becomes servers.
     if action == Action::Paste
         && let Some(warning) = paste_refusal(state)
     {
@@ -4222,7 +4200,6 @@ fn perform_action(
         // Gated with the `Action` variants they handle and the client methods they call
         // (`ADR-0084`). An arm for an `Action` that no key can produce would be unreachable, and the
         // compiler says so — which is why the `cfg` belongs on the arm rather than on the body.
-        #[cfg(feature = "warp")]
         Action::WarpGroup => {
             // `w` shows or puts away the group (`ADR-0104`, `ADR-0117`). Nothing is read first any
             // more: the group's **nodes** are ordinary `servers` rows the catalogue already carries,
@@ -4742,7 +4719,6 @@ fn enter_zapret_view(
 /// Whatever the `ensure` or the selection reports. Both are ordinary backend calls with ordinary
 /// diagnostics, and swallowing one here would leave the user on a group the interface only *thinks* it
 /// selected.
-#[cfg(feature = "warp")]
 fn toggle_warp_group(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -4775,7 +4751,6 @@ fn toggle_warp_group(
 /// connected, and asking about those would be a confirmation over an operation with nothing to
 /// undo. `RuntimeConnection::group_id` is recorded at connect time, so this is exactly "one of this
 /// group's nodes is part of what is running".
-#[cfg(feature = "warp")]
 fn group_has_plan_connection(state: &UiState, group_id: neko_domain::GroupId) -> bool {
     state.runtime.desired.as_ref().is_some_and(|plan| {
         plan.connections
@@ -4791,13 +4766,11 @@ fn group_has_plan_connection(state: &UiState, group_id: neko_domain::GroupId) ->
 /// report ("no notice when the group is enabled or disabled"), and a sentence inside a function that
 /// needs a `Client` is a sentence no test can read. The three notices below are the three ways this
 /// key can end.
-#[cfg(feature = "warp")]
 const fn warp_hidden_notice() -> &'static str {
     "WARP group hidden · w shows it again"
 }
 
 /// What `w` says when it shows the group, with the number of nodes the ensure produced.
-#[cfg(feature = "warp")]
 fn warp_shown_notice(nodes: usize) -> String {
     format!("WARP group shown · {nodes} node(s) · Enter connects · a creates a tunnel")
 }
@@ -4806,7 +4779,6 @@ fn warp_shown_notice(nodes: usize) -> String {
 ///
 /// Its own sentence rather than "shown" with a zero in it, because the two states differ in what the
 /// user has to do next: an empty group needs a profile, and the key that makes one is named here.
-#[cfg(feature = "warp")]
 const fn warp_empty_notice() -> &'static str {
     "no WARP profiles yet · `a` adds one — the group appears with its first profile"
 }
@@ -4817,7 +4789,6 @@ const fn warp_empty_notice() -> &'static str {
 /// says why: asking to show a group that does not exist yet would otherwise say "shown" over an
 /// unchanged bar, which is the state a fresh install is in and the one a user who pressed `w` and saw
 /// nothing would read as a broken key.
-#[cfg(feature = "warp")]
 fn reveal_warp_group(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -4844,7 +4815,6 @@ fn reveal_warp_group(
 /// because after it the walk has one fewer entry and the same index names a different group; the
 /// entry that took its place is exactly where the user should land, and the clamp covers hiding the
 /// last one.
-#[cfg(feature = "warp")]
 fn hide_warp_group(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -4878,7 +4848,6 @@ fn hide_warp_group(
 /// the request now has a place to speak from one frame after the keypress, rather than after the
 /// sweep — which is where the previous inline version had to stay silent, because there was no frame
 /// in between for a message to be drawn in.
-#[cfg(feature = "warp")]
 fn request_warp(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -4920,7 +4889,6 @@ fn request_warp(
 /// arm is the call the inline version made. The snapshot an arm answers with is carried out rather
 /// than applied, because the render thread owns the state and this task must not be a second writer
 /// of it.
-#[cfg(feature = "warp")]
 async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
     match intent {
         WarpIntent::CreateDevice { transport, via } => {
@@ -5005,7 +4973,6 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
 /// a group whose count grew. The caller re-reads the catalogue when this is `true`, because the
 /// re-read needs a `Client` — and keeping it out of here is what keeps this function testable
 /// without a backend, which is the same trade `apply_pending_zapret` makes.
-#[cfg(feature = "warp")]
 fn apply_pending_warp(
     state: &mut UiState,
     joined: Result<WarpOutcome, tokio::task::JoinError>,
@@ -5449,7 +5416,6 @@ fn public_error_text(error: &neko_domain::PublicError) -> String {
 /// A named function rather than the inline `if`/`else` it replaces, because the row is now flipped
 /// from **two** places — `Enter` on the row and `Left`/`Right`/`Space` on it — and two inline copies
 /// of a two-arm match is exactly how a third transport would come to be added to one of them.
-#[cfg(feature = "warp")]
 const fn flip_transport(current: neko_domain::WarpTunnelKind) -> neko_domain::WarpTunnelKind {
     use neko_domain::WarpTunnelKind;
     match current {
@@ -5468,7 +5434,6 @@ const fn flip_transport(current: neko_domain::WarpTunnelKind) -> neko_domain::Wa
 /// A named function rather than the arithmetic at two call sites because the row indices are the
 /// contract: a reordered row that kept an old index would activate the wrong thing, and only a pure
 /// function can be tested for that (`ADR-0109`).
-#[cfg(feature = "warp")]
 const fn warp_add_next_field(field: u8, direction: i8, generated: bool) -> u8 {
     if !generated {
         return if field == 0 { 3 } else { 0 };
@@ -5481,7 +5446,7 @@ const fn warp_add_next_field(field: u8, direction: i8, generated: bool) -> u8 {
     }
 }
 
-#[cfg(all(test, feature = "warp"))]
+#[cfg(test)]
 mod warp_add_navigation_tests {
     use super::warp_add_next_field;
 
@@ -5529,7 +5494,6 @@ mod warp_add_navigation_tests {
 /// The measured rows are deliberately absent: the list is walked only in the selection mode, and
 /// the caller handles the two ends by crossing into the device half (`Scan` ↔ the device action).
 /// The wrap here is a guard for a malformed starting row, not the edge behaviour the user sees.
-#[cfg(feature = "warp")]
 const fn warp_bottom_next_row(row: usize, direction: i8, rows: usize) -> usize {
     if direction < 0 {
         if row == 0 { rows - 1 } else { row - 1 }
@@ -5620,7 +5584,6 @@ fn handle_modal_key(
             }
             return Ok(true);
         }
-        #[cfg(feature = "warp")]
         if let ModalState::WarpNotice { previous, .. } = modal {
             state.modal = Some(*previous);
             return Ok(true);
@@ -5628,9 +5591,7 @@ fn handle_modal_key(
         // The selection mode owns `Esc`: it leaves the list and puts the cursor back on
         // `Select node`, so the same key that entered the mode leaves it. The panel is not closed
         // and nothing in flight is cancelled, because nothing is running.
-        #[cfg(feature = "warp")]
         let warp_picking = matches!(&modal, ModalState::WarpAdd { picking: true, .. });
-        #[cfg(feature = "warp")]
         if warp_picking {
             if let ModalState::WarpAdd {
                 picking,
@@ -5644,7 +5605,6 @@ fn handle_modal_key(
             state.modal = Some(modal);
             return Ok(true);
         }
-        #[cfg(feature = "warp")]
         if let ModalState::WarpAdd { busy, .. } = &mut modal {
             if busy.in_flight() {
                 // `Esc` cancels the work, not the panel (`ADR-0217`). A scan is stopped through the
@@ -5811,9 +5771,7 @@ fn handle_modal_key(
                 state.set_flash("zapret tier stopping".to_owned());
             }
             // Hide only. The WARP group steps off itself if it was the selection; the zapret entry
-            // leaves the walk and the tier keeps steering. A build without the subsystem can never
-            // reach the `Some` answer (nothing creates it), so the arm simply does not exist there.
-            #[cfg(feature = "warp")]
+            // leaves the walk and the tier keeps steering.
             (1, Some(_)) => {
                 hide_warp_group(client, rt, state, pending)?;
             }
@@ -6024,7 +5982,6 @@ fn handle_modal_key(
         // WARP panel only generates, which is why there is no source row and no path row to skip
         // over. A **selected** device keeps the Transport and Get Via rows on screen, read-only, so
         // the form does not appear to lose fields when the user switches to an existing account.
-        #[cfg(feature = "warp")]
         ModalState::WarpAdd {
             transport,
             via,
@@ -9132,7 +9089,7 @@ mod dns_gesture_tests {
 /// The key moves one `bool` on the walk order, and these tests pin the three notices that answer its
 /// outcomes. The WARP rows themselves stay in the ordinary group table; this module has no profile
 /// catalogue view.
-#[cfg(all(test, feature = "warp"))]
+#[cfg(test)]
 mod warp_notice_tests {
     use super::{warp_empty_notice, warp_hidden_notice, warp_shown_notice};
 
@@ -9194,233 +9151,8 @@ mod warp_notice_tests {
 /// through the ordinary tester's path. What is left is the create — and it is the one that answers
 /// "the catalogue moved" rather than "something was said", which is why this function returns a
 /// `bool` at all.
-#[cfg(all(test, feature = "warp"))]
-mod warp_transition_tests {
-    use super::{WarpMessage, WarpOutcome, apply_pending_warp};
-    use crate::state::{FlashSeverity, test_state};
-
-    /// The create is the **only** ending that asks the caller for a re-read, and it lands the cursor
-    /// on the node it made before it does.
-    ///
-    /// Both halves matter and they are asserted together: a create that reported "nothing moved"
-    /// would leave the user's own keystroke invisible in the table, and one that placed no cursor
-    /// would leave the row it just made unselected — the group would have grown and nothing on screen
-    /// would say where.
-    #[test]
-    fn the_create_asks_for_a_re_read_and_lands_the_cursor_on_its_node() {
-        let mut state = test_state();
-        let row = neko_domain::ServerId::new();
-        let reload = apply_pending_warp(
-            &mut state,
-            Ok(WarpOutcome {
-                message: Some(WarpMessage::Added {
-                    name: "one".to_owned(),
-                    server_id: Some(row),
-                }),
-            }),
-        );
-        assert!(reload, "the catalogue grew, so the caller has to read it");
-        assert_eq!(state.cursor_id, Some(row));
-        let flash = state.flash.as_deref().expect("a create must say something");
-        assert!(flash.contains("one"), "{flash}");
-        assert_eq!(
-            state.flash_severity,
-            FlashSeverity::Success,
-            "a create that worked is not an error"
-        );
-    }
-
-    /// A create whose `ensure` failed still added the profile, so it still asks for the re-read: the
-    /// row is what §11.3 heals on the next connect, and a caller told "nothing moved" would show a
-    /// group that has not grown while the profile behind it exists.
-    #[test]
-    fn a_create_without_a_node_still_asks_for_the_re_read() {
-        let mut state = test_state();
-        let reload = apply_pending_warp(
-            &mut state,
-            Ok(WarpOutcome {
-                message: Some(WarpMessage::Added {
-                    name: "one".to_owned(),
-                    server_id: None,
-                }),
-            }),
-        );
-        assert!(reload);
-        assert_eq!(state.cursor_id, None, "there is no row to select");
-    }
-
-    /// A refusal from the create comes back **inside the modal**, with the settings the task carried
-    /// back, and it asks for no re-read: nothing was created, so the catalogue is what it was.
-    #[test]
-    fn a_refused_create_reopens_the_modal_with_its_settings() {
-        use crate::state::ModalState;
-        use neko_domain::WarpTunnelKind;
-
-        let mut state = test_state();
-        let error = neko_domain::PublicError::new(
-            neko_domain::ErrorCode::WarpTosRequired,
-            "the terms were not accepted",
-        );
-        let reload = apply_pending_warp(
-            &mut state,
-            Ok(WarpOutcome {
-                message: Some(WarpMessage::DeviceRefused {
-                    error,
-                    transport: WarpTunnelKind::Masque,
-                    via: Some(2085),
-                }),
-            }),
-        );
-        assert!(!reload);
-        let Some(ModalState::WarpAdd {
-            transport,
-            via,
-            error,
-            ..
-        }) = state.modal.as_ref()
-        else {
-            panic!("the refusal has to reopen the modal it came from");
-        };
-        assert_eq!(
-            *transport,
-            WarpTunnelKind::Masque,
-            "the chosen transport survives, which is the property the synchronous version got by not closing"
-        );
-        assert_eq!(*via, Some(2085), "and so does the chosen via port");
-        assert!(
-            error
-                .as_deref()
-                .is_some_and(|text| text.contains("Cloudflare")),
-            "the refusal is shown inside the modal: {error:?}"
-        );
-    }
-    /// A panel with one device and the given rows, ready for a key.
-    fn panel(endpoints: Vec<neko_domain::WarpEndpointSummary>) -> crate::state::ModalState {
-        crate::state::ModalState::WarpAdd {
-            transport: neko_domain::WarpTunnelKind::WireGuard,
-            via: None,
-            field: 3,
-            error: None,
-            section: 1,
-            devices: vec![neko_domain::WarpDeviceSummary {
-                id: "row-1".to_owned(),
-                name: "2de4 (WireGuard)".to_owned(),
-                kind: neko_domain::WarpTunnelKind::WireGuard,
-                device_id: "dev-2de4".to_owned(),
-                created_at_ms: 0,
-                last_used_at_ms: None,
-            }],
-            device_index: 0,
-            devices_loaded: true,
-            endpoints,
-            endpoints_for: Some("row-1".to_owned()),
-            endpoint_index: 0,
-            bottom_row: 1,
-            picking: false,
-            busy: crate::state::WarpBusy::Idle,
-            seed: 1,
-            round: 0,
-        }
-    }
-
-    fn endpoint(
-        address: &str,
-        colo: Option<&str>,
-        latency: u32,
-    ) -> neko_domain::WarpEndpointSummary {
-        neko_domain::WarpEndpointSummary {
-            address: address.to_owned(),
-            port: 2408,
-            colo: colo.map(str::to_owned),
-            latency_ms: Some(latency),
-            measured_at_ms: 0,
-        }
-    }
-
-    /// A duplicate is a notice **over** the panel, and closing it puts the panel back ready for a
-    /// key — not stuck in the `Accepting` state the refusal ended.
-    #[test]
-    fn a_duplicate_wraps_the_panel_and_leaves_it_ready() {
-        use crate::state::{ModalState, WarpBusy};
-
-        let mut state = test_state();
-        state.modal = Some(panel(Vec::new()));
-        if let Some(ModalState::WarpAdd { busy, .. }) = state.modal.as_mut() {
-            *busy = WarpBusy::Accepting;
-        }
-        let reload = apply_pending_warp(
-            &mut state,
-            Ok(WarpOutcome {
-                message: Some(WarpMessage::Duplicate {
-                    message: "this device and endpoint already have a node".to_owned(),
-                }),
-            }),
-        );
-        assert!(!reload);
-        let Some(ModalState::WarpNotice {
-            title,
-            message,
-            previous,
-        }) = &state.modal
-        else {
-            panic!("a duplicate is its own modal, as the maintainer asked");
-        };
-        assert!(title.contains("Duplicate"), "{title}");
-        assert!(message.contains("already"), "{message}");
-        let ModalState::WarpAdd { busy, .. } = previous.as_ref() else {
-            panic!("the panel is the state underneath");
-        };
-        assert_eq!(*busy, WarpBusy::Idle);
-    }
-
-    /// A finished scan lands sorted, selects the best **desirable** row, and counts the round — so
-    /// `n` resumes rather than repeating the batch.
-    #[test]
-    fn a_finished_scan_selects_the_best_desirable_endpoint() {
-        use crate::state::{ModalState, WarpBusy};
-
-        let mut state = test_state();
-        state.status.warp_unwanted_colos = vec!["DME".to_owned()];
-        state.modal = Some(panel(Vec::new()));
-        let rows = vec![
-            endpoint("8.6.112.1", Some("DME"), 5),
-            endpoint("188.114.96.96", Some("ARN"), 90),
-            endpoint("162.159.195.1", Some("WAW"), 20),
-        ];
-        apply_pending_warp(
-            &mut state,
-            Ok(WarpOutcome {
-                message: Some(WarpMessage::Endpoints { endpoints: rows }),
-            }),
-        );
-        let Some(ModalState::WarpAdd {
-            endpoints,
-            endpoint_index,
-            bottom_row,
-            round,
-            busy,
-            ..
-        }) = &state.modal
-        else {
-            panic!("the panel stays open after a scan");
-        };
-        assert_eq!(
-            endpoints
-                .iter()
-                .map(|row| row.address.as_str())
-                .collect::<Vec<_>>(),
-            ["162.159.195.1", "188.114.96.96", "8.6.112.1"],
-            "a DME row at 5 ms is still below a desirable one at 90 ms"
-        );
-        assert_eq!(*endpoint_index, 0, "the top row is selected by default");
-        assert_eq!(
-            *bottom_row, 0,
-            "the cursor stays on Scan: the list is entered through Select node"
-        );
-        assert_eq!(*round, 1);
-        assert_eq!(*busy, WarpBusy::Idle);
-    }
-}
+#[cfg(test)]
+mod warp_transition_tests;
 
 #[cfg(test)]
 mod connect_intent_tests {
@@ -9513,723 +9245,11 @@ mod connect_intent_tests {
 /// client, a service or a terminal. What the *daemon* refuses (M-5, M-7) is not here at all: it
 /// arrives as an error and is presented by `show_error`, which is the `R8` split these tests share.
 #[cfg(test)]
-mod chain_intercept_tests {
-    use super::{aux_intercept, primary_switch_intercept, server_name_or, show_error};
-    use crate::chain_view::ChainIntercept;
-    use crate::state::{ServerSort, test_state};
-    use neko_domain::{
-        ChainSnapshot, ErrorCode, GroupId, ProtocolKind, PublicError, RequiredBackend, ServerId,
-        ServerSummary, TestStatus,
-    };
-    use std::sync::Arc;
-
-    /// A row for the catalogue, so the intercepts can name it.
-    fn row(id: ServerId, group: GroupId, name: &str, protocol: ProtocolKind) -> ServerSummary {
-        ServerSummary {
-            id,
-            group_id: group,
-            protocol,
-            required_backend: RequiredBackend::SingBox,
-            address: Arc::from("edge.example.com"),
-            port: 443,
-            name: Arc::from(name),
-            geo_country_code: None,
-            geo_city: None,
-            test_status: TestStatus::Unknown,
-            latency_ms: None,
-            speed_down_mbps: None,
-            speed_up_mbps: None,
-            traffic_up_total: 0,
-            traffic_down_total: 0,
-            sort_order: 0,
-            search_key: Arc::from("key"),
-            update_rev: 1,
-            measured_via_chain: false,
-            unencrypted: false,
-            test_degree: None,
-            colo: None,
-        }
-    }
-
-    /// A state whose catalogue holds `rows` and whose chain is `chain`.
-    ///
-    /// The chain snapshot is the whole fixture: M-4 reads who carries the chain from
-    /// `ChainSnapshot::primary`, which is set exactly when the chain is applied, so there is no
-    /// second fact to keep in step.
-    fn state_with(
-        rows: &[(ServerId, &str, ProtocolKind)],
-        chain: ChainSnapshot,
-    ) -> crate::state::UiState {
-        let group = GroupId::new();
-        let mut state = test_state();
-        state.catalog.replace(
-            1,
-            rows.iter()
-                .map(|(id, name, protocol)| row(*id, group, name, *protocol))
-                .collect(),
-            ServerSort::Original,
-            None,
-        );
-        state.runtime.chain = chain;
-        state
-    }
-
-    /// A plan whose connections are `(id, holds_the_primary_role)` pairs.
-    ///
-    /// The conditional QUIC line reads the **plan** rather than the chain's applied members, so a test
-    /// for it has to hold one.
-    fn plan(connections: &[(ServerId, bool)]) -> neko_domain::DesiredRuntime {
-        neko_domain::DesiredRuntime {
-            generation: 2,
-            profile_id: neko_domain::ProfileId::new(),
-            socks_enabled: true,
-            tun_enabled: false,
-            tun_aux_port: None,
-            connections: connections
-                .iter()
-                .map(|(server_id, primary)| neko_domain::RuntimeConnection {
-                    group_id: GroupId::new(),
-                    server_id: *server_id,
-                    profile_id: neko_domain::ProfileId::new(),
-                    socks_port: None,
-                    primary: *primary,
-                    share_lan: false,
-                    parent_port: None,
-                })
-                .collect(),
-            chain: None,
-        }
-    }
-
-    /// M-4 fires only while the chain is **applied**, names both ends, and does not fire for the row
-    /// that already holds the role.
-    #[test]
-    fn the_switch_prompt_fires_only_on_a_real_switch() {
-        let current = ServerId::new();
-        let other = ServerId::new();
-        let rows = vec![
-            (current, "Tokyo", ProtocolKind::Vless),
-            (other, "Oslo", ProtocolKind::Vless),
-        ];
-        let applied = ChainSnapshot {
-            intent: true,
-            applied: true,
-            primary: Some(current),
-            members: Vec::new(),
-            mega: Vec::new(),
-        };
-
-        let state = state_with(&rows, applied.clone());
-        assert!(
-            primary_switch_intercept(&state, current).is_none(),
-            "the row that already holds the role is not a switch"
-        );
-        match primary_switch_intercept(&state, other) {
-            Some(ChainIntercept::SwitchPrimary { id, from, to, .. }) => {
-                assert_eq!(id, other);
-                assert_eq!(from, "Tokyo");
-                assert_eq!(to, "Oslo");
-            }
-            other => panic!("expected a switch prompt, got {other:?}"),
-        }
-
-        // The intent alone is not enough: with nothing applied there is no chain to re-point.
-        let planned = state_with(
-            &rows,
-            ChainSnapshot {
-                intent: true,
-                ..ChainSnapshot::default()
-            },
-        );
-        assert!(primary_switch_intercept(&planned, other).is_none());
-    }
-
-    /// M-10 fires on a QUIC row, once per session, and only when the row is being **added** — the
-    /// same key removes a member, and a warning about a removal is a warning about nothing.
-    #[test]
-    fn the_quic_warning_fires_once_and_only_when_adding() {
-        let id = ServerId::new();
-        let rows = vec![(id, "Hy2", ProtocolKind::Hysteria2)];
-        let intent = ChainSnapshot {
-            intent: true,
-            ..ChainSnapshot::default()
-        };
-
-        let state = state_with(&rows, intent.clone());
-        assert_eq!(
-            aux_intercept(&state, id, None),
-            Some(ChainIntercept::QuicInChain { id, port: None }),
-            "the first QUIC connect of the session warns"
-        );
-
-        // Answered — either way — the question is not asked again this session.
-        let mut answered = state.clone();
-        answered.chain_quic_warned.insert(id);
-        assert_eq!(aux_intercept(&answered, id, None), None);
-
-        // A row that is already a member is being **removed** by this key, not added.
-        let mut member = state;
-        member.runtime.desired = Some(neko_domain::DesiredRuntime {
-            generation: 2,
-            profile_id: neko_domain::ProfileId::new(),
-            socks_enabled: true,
-            tun_enabled: false,
-            tun_aux_port: None,
-            connections: vec![neko_domain::RuntimeConnection {
-                group_id: GroupId::new(),
-                server_id: id,
-                profile_id: neko_domain::ProfileId::new(),
-                socks_port: Some(2081),
-                primary: false,
-                share_lan: false,
-                parent_port: None,
-            }],
-            chain: None,
-        });
-        assert_eq!(aux_intercept(&member, id, None), None);
-    }
-
-    /// An ordinary node is not warned about: the modal is about QUIC, and a warning on every connect
-    /// is a warning nobody reads.
-    #[test]
-    fn an_ordinary_node_is_not_intercepted() {
-        let id = ServerId::new();
-        let state = state_with(
-            &[(id, "VLESS", ProtocolKind::Vless)],
-            ChainSnapshot {
-                intent: true,
-                ..ChainSnapshot::default()
-            },
-        );
-        assert_eq!(aux_intercept(&state, id, Some(2081)), None);
-    }
-
-    /// With no chain intent at all, nothing is intercepted: chain's rules are chain's.
-    #[test]
-    fn without_an_intent_no_intercept_fires() {
-        let id = ServerId::new();
-        let state = state_with(
-            &[(id, "Hy2", ProtocolKind::Hysteria2)],
-            ChainSnapshot::default(),
-        );
-        assert_eq!(aux_intercept(&state, id, None), None);
-        assert!(primary_switch_intercept(&state, id).is_none());
-    }
-
-    /// A name the catalogue does not hold falls back to a phrase rather than to an empty string: the
-    /// catalogue lists the **current group**, so a Primary in another group is a real state.
-    #[test]
-    fn an_unnamed_row_falls_back_to_a_phrase() {
-        let state = state_with(&[], ChainSnapshot::default());
-        assert_eq!(
-            server_name_or(&state, ServerId::new(), "the primary"),
-            "the primary"
-        );
-    }
-
-    /// A row that holds the **Primary** role is not an add, so M-10 does not fire for it.
-    ///
-    /// The daemon refuses that connect with M-9, and warning about the QUIC pairing first would be two
-    /// modals for one press. The predicate is the plan model's own (`aux_key_intent`), which is the
-    /// one the daemon asks (`R12`) — a hand-written `plan.aux().any(…)` would answer `false` here for
-    /// the wrong reason and go on answering `false` when the two disagreed.
-    #[test]
-    fn a_row_holding_the_primary_role_is_not_warned_about_as_an_add() {
-        let id = ServerId::new();
-        let mut state = state_with(
-            &[(id, "Hy2", ProtocolKind::Hysteria2)],
-            ChainSnapshot {
-                intent: true,
-                ..ChainSnapshot::default()
-            },
-        );
-        state.runtime.desired = Some(plan(&[(id, true)]));
-        assert_eq!(
-            aux_intercept(&state, id, None),
-            None,
-            "the daemon refuses this connect, so there is nothing to warn about first"
-        );
-    }
-
-    /// M-4's conditional line: the pairing is the **new** primary and the AUX members the chain will
-    /// carry, so the verdict follows the row under the cursor rather than the row being replaced.
-    #[test]
-    fn the_switch_prompt_carries_the_quic_verdict_for_the_new_primary() {
-        let current = ServerId::new();
-        let other = ServerId::new();
-        let aux = ServerId::new();
-        let rows = vec![
-            (current, "Tokyo", ProtocolKind::Vless),
-            (other, "Oslo", ProtocolKind::Hysteria2),
-            (aux, "Lima", ProtocolKind::Tuic),
-        ];
-        let applied = ChainSnapshot {
-            intent: true,
-            applied: true,
-            primary: Some(current),
-            members: vec![neko_domain::ChainMember {
-                server: aux,
-                port: 2081,
-            }],
-            mega: Vec::new(),
-        };
-        let mut state = state_with(&rows, applied);
-        state.runtime.desired = Some(plan(&[(current, true), (aux, false)]));
-
-        match primary_switch_intercept(&state, other) {
-            Some(ChainIntercept::SwitchPrimary { quic_over_quic, .. }) => assert!(
-                quic_over_quic,
-                "a Hysteria2 primary over a TUIC AUX is the pairing"
-            ),
-            other => panic!("expected a switch prompt, got {other:?}"),
-        }
-
-        // A QUIC row with no AUX behind it is not the pairing, so the line stays away — the same
-        // verdict M-2 would reach for the same plan.
-        let mut state = state_with(&rows, applied_for(current, Vec::new()));
-        state.runtime.desired = Some(plan(&[(current, true)]));
-        match primary_switch_intercept(&state, other) {
-            Some(ChainIntercept::SwitchPrimary { quic_over_quic, .. }) => assert!(
-                !quic_over_quic,
-                "a QUIC primary with no AUX is not QUIC over QUIC"
-            ),
-            other => panic!("expected a switch prompt, got {other:?}"),
-        }
-    }
-
-    /// An applied chain snapshot carried by `primary`.
-    fn applied_for(primary: ServerId, members: Vec<ServerId>) -> ChainSnapshot {
-        ChainSnapshot {
-            intent: true,
-            applied: true,
-            primary: Some(primary),
-            members: members
-                .into_iter()
-                .enumerate()
-                .map(|(index, server)| neko_domain::ChainMember {
-                    server,
-                    port: 2081 + u16::try_from(index).expect("a test has fewer than 16 members"),
-                })
-                .collect(),
-            mega: Vec::new(),
-        }
-    }
-
-    /// The daemon's two chain refusals become the two modals the handbook names, and every other
-    /// error keeps the ordinary error modal (`R8`: the daemon decides, the interface presents).
-    #[test]
-    fn the_daemons_chain_refusals_become_their_modals() {
-        let mut state = test_state();
-        show_error(
-            &mut state,
-            PublicError::new(ErrorCode::ChainRequiresPrimary, "connect the primary first"),
-        );
-        assert!(
-            matches!(
-                state.modal,
-                Some(crate::state::ModalState::ChainIntercept(
-                    ChainIntercept::AuxNeedsPrimary
-                ))
-            ),
-            "the fail-closed refusal becomes M-5: {:?}",
-            state.modal
-        );
-
-        let mut state = test_state();
-        show_error(
-            &mut state,
-            PublicError::new(
-                ErrorCode::ChainUnsupportedProtocol,
-                "VLESS cannot be used through a chain",
-            )
-            .detail("this node needs a backend the chain does not carry"),
-        );
-        match state.modal {
-            Some(crate::state::ModalState::ChainIntercept(ChainIntercept::Unsupported {
-                reason,
-            })) => assert_eq!(
-                reason, "this node needs a backend the chain does not carry",
-                "the block's own sentence travels into the modal"
-            ),
-            other => panic!("expected M-7, got {other:?}"),
-        }
-
-        // `M-9`: the third refusal the daemon owns, and the same rule — its sentence is the body.
-        let mut state = test_state();
-        show_error(
-            &mut state,
-            PublicError::new(
-                ErrorCode::AuxMatchesPrimary,
-                "this server is the primary connection",
-            )
-            .detail("A chain of one server gives no benefit."),
-        );
-        match state.modal {
-            Some(crate::state::ModalState::ChainIntercept(ChainIntercept::AuxIsPrimary {
-                reason,
-            })) => assert_eq!(
-                reason, "A chain of one server gives no benefit.",
-                "the daemon's own sentence travels into the modal"
-            ),
-            other => panic!("expected M-9, got {other:?}"),
-        }
-
-        // Anything else is still an ordinary error, with the detail appended.
-        let mut state = test_state();
-        show_error(
-            &mut state,
-            PublicError::new(ErrorCode::PortBusy, "port 2081 is busy")
-                .detail("held by a container"),
-        );
-        match state.modal {
-            Some(crate::state::ModalState::Error { message }) => {
-                assert!(message.contains("port 2081 is busy"), "{message}");
-                assert!(message.contains("held by a container"), "{message}");
-            }
-            other => panic!("expected an ordinary error modal, got {other:?}"),
-        }
-    }
-}
+mod chain_intercept_tests;
 
 /// The snapshot layer's key handling, guards and outcome rule (snapshot handbook §13.3, §13.7, §16.6).
 #[cfg(test)]
-mod layer_key_tests {
-    use super::*;
-    use crate::state::{ZapretControl, test_state};
-
-    fn running_restore() -> neko_domain::OperationSnapshot {
-        neko_domain::OperationSnapshot {
-            id: neko_domain::OperationId::new(),
-            kind: OperationKind::LayerRestore,
-            state: OperationState::Running,
-            scope: None,
-            completed: 1,
-            total: Some(6),
-            message: None,
-            error: None,
-            test_progress: None,
-        }
-    }
-
-    /// §13.7: `Finished` **with** an error is red; without one it is green. A partial restore is the
-    /// first shape, and reading the state alone would paint it green.
-    #[test]
-    fn finished_with_error_is_error_severity() {
-        let mut operation = running_restore();
-        operation.state = OperationState::Finished;
-        assert_eq!(operation_flash_severity(&operation), FlashSeverity::Success);
-        operation.error = Some(neko_domain::PublicError::new(
-            neko_domain::ErrorCode::LayerPartial,
-            "restored in part",
-        ));
-        assert_eq!(operation_flash_severity(&operation), FlashSeverity::Error);
-
-        let mut failed = running_restore();
-        failed.state = OperationState::Failed;
-        assert_eq!(operation_flash_severity(&failed), FlashSeverity::Error);
-        let mut cancelled = running_restore();
-        cancelled.state = OperationState::Cancelled;
-        assert_eq!(operation_flash_severity(&cancelled), FlashSeverity::Neutral);
-    }
-
-    /// `UI-1`: while a restore runs the mutating keys are refused, and the refusal is announced.
-    #[test]
-    fn refuse_while_restore_running_for_all_mutating_keys() {
-        let mut state = test_state();
-        let pending = PendingWork::default();
-        assert!(
-            !refuse_while_switching(&mut state, &pending),
-            "an idle machine refuses nothing"
-        );
-        state.status.operations.push(running_restore());
-        assert!(state.layer_restore_running());
-        assert!(refuse_while_switching(&mut state, &pending));
-        assert!(
-            state
-                .flash
-                .as_deref()
-                .is_some_and(|notice| notice.contains("restore")),
-            "the refusal is said out loud: {:?}",
-            state.flash
-        );
-    }
-
-    /// `UI-2`/`F-17`: quitting is refused in embedded mode while a restore runs, and allowed in
-    /// daemon mode — where the daemon finishes the transaction without the interface.
-    #[test]
-    fn quit_refused_in_embedded_while_restore_running() {
-        let mut state = test_state();
-        state.status.operations.push(running_restore());
-        state.mode = neko_domain::BackendMode::Embedded;
-        assert!(quit_refused(&state));
-        state.mode = neko_domain::BackendMode::Daemon;
-        assert!(
-            !quit_refused(&state),
-            "a daemon carries the restore to its end without us"
-        );
-        state.mode = neko_domain::BackendMode::Embedded;
-        state.status.operations.clear();
-        assert!(!quit_refused(&state), "nothing is running");
-    }
-
-    /// `§13.1`/`F-16`: `Esc` finds the running restore and nothing else. Whether it may still be
-    /// cancelled is the daemon's answer, which arrives as the refusal of the cancel call.
-    #[test]
-    fn esc_cancels_restore_only_before_applying() {
-        let mut state = test_state();
-        assert_eq!(running_layer_restore_operation(&state), None);
-        let operation = running_restore();
-        let id = operation.id;
-        state.status.operations.push(operation);
-        assert_eq!(running_layer_restore_operation(&state), Some(id));
-        // A terminal operation is not a candidate: there is nothing left to cancel.
-        state.status.operations[0].state = OperationState::Finished;
-        assert_eq!(running_layer_restore_operation(&state), None);
-        // And an operation of another kind is never a candidate.
-        state.status.operations[0].state = OperationState::Running;
-        state.status.operations[0].kind = OperationKind::LatencyTest;
-        assert_eq!(running_layer_restore_operation(&state), None);
-    }
-
-    /// `UI-4`: the first confirmation closes the modal, so a second `Enter` has nothing to confirm.
-    ///
-    /// The remote client is pointed at a closed port on purpose: the call is **spawned**, not awaited,
-    /// so the assertion is about the modal and the slot — which is exactly the state the double press
-    /// has to find.
-    #[tokio::test]
-    async fn double_confirm_is_ignored() {
-        let client = neko_api::Client::Remote(
-            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
-                .expect("a client is buildable"),
-        );
-        let rt = tokio::runtime::Handle::current();
-        let mut state = test_state();
-        state.modal = Some(ModalState::LayerSaveConfirm {
-            body: "replace?".to_owned(),
-        });
-        let mut pending = PendingWork::default();
-        let key = crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            crossterm::event::KeyModifiers::NONE,
-        );
-        assert!(
-            handle_modal_key(&client, &rt, &mut state, &mut pending, key).expect("handled"),
-            "the modal took the key"
-        );
-        assert!(
-            state.modal.is_none(),
-            "the modal closed on the first confirm"
-        );
-        assert!(
-            pending.layer.is_some(),
-            "the capture was handed to the runtime"
-        );
-        assert!(
-            !handle_modal_key(&client, &rt, &mut state, &mut pending, key).expect("declined"),
-            "the second Enter finds no modal"
-        );
-    }
-
-    /// `§16.5`/`§13.3 UI-5`: a daemon that does not declare the capability hides the feature, so the
-    /// keys are not advertised and cannot appear to do nothing.
-    ///
-    /// An older daemon says nothing at all — it simply answers without the key — which is why the
-    /// capability, rather than the minor version, is what the interface reads.
-    #[test]
-    fn old_daemon_without_capability_hides_layer_ui() {
-        let mut state = test_state();
-        state.status.info.capabilities.push("layer".to_owned());
-        assert!(state.layer_capable(), "a current daemon declares it");
-        state
-            .status
-            .info
-            .capabilities
-            .retain(|capability| capability != "layer");
-        assert!(
-            !state.layer_capable(),
-            "an older daemon's silence must hide the button and the keys"
-        );
-    }
-
-    /// `§16.6`/`§13.5`, `§13.6`: the four modal texts carry what their templates require.
-    ///
-    /// The handbook's templates are written in Russian; every other string this interface prints is
-    /// English, so the texts are English too (`ADR-0141`, deviation 7). What is therefore asserted is
-    /// the **content** each template demands:
-    ///
-    /// * "no snapshot" names the key that saves;
-    /// * "replace?" prints *both* states, the saved one and the one that would replace it;
-    /// * the restore confirmation asks `Continue?` when nothing is skipped, and — when something is —
-    ///   names every skipped element **and its reason** before asking to restore the rest;
-    /// * a refusal is one sentence that names what the user can do about it.
-    #[test]
-    fn layer_texts_match_templates() {
-        let none = crate::layer_view::no_snapshot_body();
-        assert!(
-            none.contains("Shift+F"),
-            "the template's one instruction: {none}"
-        );
-        assert!(none.to_lowercase().contains("no snapshot"), "{none}");
-
-        let state = test_state();
-        let saved = neko_domain::LayerSummary {
-            saved_at_ms: 1_700_000_000_000,
-            profile_name_hint: "Default".to_owned(),
-            primary_name_hint: Some("edge".to_owned()),
-            aux_count: 2,
-            zapret_count: 1,
-            chain: true,
-            socks: true,
-            tun: false,
-            system_proxy: false,
-            saved_running: 3,
-            saved_planned: 3,
-        };
-        let confirm = crate::layer_view::save_confirm_body(&saved, &state.runtime);
-        assert!(
-            confirm.starts_with("SAVING: STATE > DB\n\n"),
-            "the header says which way the write goes: {confirm}"
-        );
-        assert!(
-            confirm.contains(&crate::layer_view::summary_line(&saved)),
-            "the replace prompt prints what was saved: {confirm}"
-        );
-        assert!(
-            confirm.contains(&crate::layer_view::current_line(&state.runtime)),
-            "and what would replace it: {confirm}"
-        );
-
-        let skipped = neko_domain::Skipped::Aux {
-            name_hint: "node".to_owned(),
-            group_hint: "servers".to_owned(),
-            reason: neko_domain::SkipReason::ServerGone,
-        };
-        let mut plan = neko_domain::RestorePlan {
-            profile_id: neko_domain::ProfileId::new(),
-            socks: true,
-            tun: false,
-            tun_slot: None,
-            tun_mega_slot: None,
-            system_proxy: false,
-            chain: neko_domain::ChainOutcome::Off,
-            primary: None,
-            aux: Vec::new(),
-            mega: Vec::new(),
-            zapret: Vec::new(),
-            tier_armed: false,
-            skipped: vec![skipped.clone()],
-            warnings: Vec::new(),
-        };
-        let preview = |plan: neko_domain::RestorePlan| neko_domain::LayerPreview {
-            summary: saved.clone(),
-            expected_generation: 0,
-            verdict: neko_domain::RestoreVerdict::Ready(plan),
-        };
-
-        // The partial prompt is the one that matters: a restore that drops half the snapshot without
-        // saying which half, and why, is the silent surprise §8 exists to prevent.
-        let partial = crate::layer_view::restore_confirm_body(&preview(plan.clone()));
-        assert!(
-            partial.starts_with("RESTORING: DB > STATE\n\n"),
-            "the header says which way the read goes: {partial}"
-        );
-        assert!(
-            partial.contains(&crate::layer_view::skipped_name(&skipped)),
-            "the element is named: {partial}"
-        );
-        assert!(
-            partial.contains(&crate::layer_view::reason_text(&skipped)),
-            "and so is its reason: {partial}"
-        );
-        assert!(partial.contains("Restore the rest"), "{partial}");
-
-        plan.skipped.clear();
-        let complete = crate::layer_view::restore_confirm_body(&preview(plan));
-        assert!(complete.contains("Continue?"), "{complete}");
-        assert!(!complete.contains('•'), "nothing is skipped: {complete}");
-
-        // Every refusal names an action, and the profile mismatch names both profiles.
-        for refusal in [
-            neko_domain::RestoreRefusal::UnknownSchema { found: 21 },
-            neko_domain::RestoreRefusal::CorruptLayer {
-                reason: "bad json".to_owned(),
-            },
-            neko_domain::RestoreRefusal::PrimaryMissingForChain {
-                name_hint: "edge".to_owned(),
-            },
-        ] {
-            let sentence = crate::layer_view::refusal_sentence(&refusal);
-            assert!(!sentence.is_empty(), "{refusal:?}");
-            let body = crate::layer_view::refusal_body(&refusal);
-            assert!(body.contains(&sentence), "{body}");
-        }
-    }
-
-    /// **`ADR-0149`: a restore is one transaction, so the raw tier does not answer "off" from the
-    /// transaction's own stop.**
-    ///
-    /// The restore's preparation stops every exit as its opening move and raises them again through
-    /// the container placement, which writes the store row and emits nothing (`ADR-0041`). The single
-    /// event the window therefore carries says `Idle`, and reading it as an answer is the reported
-    /// flicker: the control goes white and the virtual group leaves the walk for the whole restore,
-    /// then comes back.
-    #[test]
-    fn a_running_restore_holds_the_tier_it_is_rewriting() {
-        let mut state = test_state();
-        // The tier is steering when the transaction opens — the case the report describes.
-        state.zapret.status = neko_domain::ZapretEngineStatus::Running;
-        assert!(state.zapret_enabled(), "the premise");
-        let mut operation = running_restore();
-        upsert_operation(&mut state, operation.clone());
-        assert!(
-            state.restore_tier_hold,
-            "the hold is taken from the tier's answer as the transaction opens, before it touches one"
-        );
-
-        // What the transaction's preparation reports, and all it ever reports.
-        state.zapret.status = neko_domain::ZapretEngineStatus::Idle;
-        assert!(
-            state.zapret_enabled(),
-            "the report: the control is white and the group is gone mid-restore"
-        );
-        assert!(
-            state.zapret_entry_present(),
-            "the virtual group does not leave the walk for the length of a transaction"
-        );
-        assert_eq!(
-            state.zapret_control(),
-            ZapretControl::Armed,
-            "blue, because *on and waiting* is what a transaction in flight is; purple would claim \
-             traffic is steering over exits that are down"
-        );
-
-        // The transaction ends: the hold is dropped and the read-back lands the truth.
-        operation.state = OperationState::Finished;
-        upsert_operation(&mut state, operation);
-        assert!(
-            !state.restore_tier_hold,
-            "the hold is not carried past the end"
-        );
-        assert!(
-            !state.zapret_enabled(),
-            "with the tier genuinely off once it is over, it reads off again"
-        );
-        assert_eq!(state.zapret_control(), ZapretControl::Off);
-    }
-
-    /// ...and the hold is never taken for a tier that was **off**. Claiming "on and waiting" over a
-    /// restore whose snapshot leaves the tier off would be the same falsehood in the other
-    /// direction, which is why the tier's answer at the opening is what is remembered.
-    #[test]
-    fn the_hold_is_not_taken_for_a_tier_that_was_off() {
-        let mut state = test_state();
-        assert!(!state.zapret_enabled(), "the premise");
-        upsert_operation(&mut state, running_restore());
-        assert!(!state.restore_tier_hold);
-        assert!(!state.zapret_enabled());
-        assert_eq!(state.zapret_control(), ZapretControl::Off);
-    }
-}
+mod layer_key_tests;
 
 #[cfg(test)]
 mod group_manager_tests {
@@ -10402,7 +9422,7 @@ mod group_manager_tests {
 /// observable in the pending slot, and that is what is asserted; what the backend would answer is the
 /// control crate's business, tested there.
 /// The live-group question `w`/`z` asks before anything is torn down (`ADR-0252`).
-#[cfg(all(test, feature = "warp"))]
+#[cfg(test)]
 mod group_close_tests {
     use super::*;
     use crate::state::{ModalState, test_state};
@@ -10580,352 +9600,7 @@ mod group_close_tests {
 }
 
 #[cfg(test)]
-mod share_gesture_tests {
-    use super::*;
-    use crate::state::{ModalState, ShareState, test_state};
-    use crossterm::event::{KeyEvent, KeyModifiers};
-    use neko_domain::{AppliedConnection, RuntimeStatus, ServerId};
-
-    /// A client whose remote end refuses everything, so no test here waits on a backend.
-    fn client() -> Client {
-        Client::Remote(
-            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
-                .expect("a remote client to a closed port"),
-        )
-    }
-
-    /// A state that offers the feature, with one applied, ready, unshared connection.
-    fn shareable() -> (UiState, ServerId) {
-        let id = ServerId::new();
-        let mut state = test_state();
-        state
-            .status
-            .info
-            .capabilities
-            .push(neko_domain::CAP_LAN_SHARE.to_owned());
-        state.runtime.applied.slots.primary = RuntimeStatus::Running;
-        state
-            .runtime
-            .observed
-            .slots
-            .push(neko_domain::ObservedSlot {
-                slot: neko_domain::RuntimeSlot::Primary,
-                pid: Some(1),
-                ready: true,
-            });
-        state.runtime.applied.connections = vec![AppliedConnection {
-            server_id: id,
-            socks_addr: "0.0.0.0:2080".parse().expect("a literal address"),
-            primary: true,
-            share_lan: false,
-        }];
-        state.modal = Some(ModalState::Share(ShareState {
-            addresses: vec![neko_platform::net::LanInterface {
-                name: "en0".to_owned(),
-                address: "192.168.3.2".parse().expect("a literal address"),
-                prefix_len: 24,
-            }],
-            ..ShareState::default()
-        }));
-        (state, id)
-    }
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    /// `n` opens the modal on the main screen and from the `m` window, and is refused without the
-    /// capability (`D-01`, `D-17`, `HB` §10.2).
-    ///
-    /// The three facts are one test because they are one gate: the key exists, it works on both
-    /// surfaces, and a daemon that does not announce `lan_share` gets a sentence instead of a window
-    /// whose keys would do nothing.
-    #[tokio::test]
-    async fn n_opens_share_from_both_screens_and_needs_the_capability() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-
-        // No capability: a notice, and no modal.
-        let mut state = test_state();
-        let mut pending = PendingWork::default();
-        perform_action(&client, &rt, &mut state, &mut pending, Action::Share).expect("handled");
-        assert!(state.modal.is_none(), "the modal is not opened at all");
-        assert_eq!(
-            state.flash.as_deref(),
-            Some("LAN sharing needs an updated daemon.")
-        );
-
-        // From the main screen.
-        let (mut state, _id) = shareable();
-        let mut pending = PendingWork::default();
-        perform_action(&client, &rt, &mut state, &mut pending, Action::Share).expect("handled");
-        assert!(matches!(state.modal, Some(ModalState::Share(_))));
-        let ModalState::Share(share) = state.modal.as_ref().expect("opened") else {
-            unreachable!()
-        };
-        assert!(
-            share.return_scroll.is_none(),
-            "the main screen has no `m` window to return to"
-        );
-
-        // From the `m` window: the key is handled *inside* that modal, which swallows everything.
-        let (mut state, _id) = shareable();
-        state.modal = Some(ModalState::Connections {
-            error: None,
-            scroll: 7,
-        });
-        let mut pending = PendingWork::default();
-        let handled = handle_modal_key(
-            &client,
-            &rt,
-            &mut state,
-            &mut pending,
-            key(KeyCode::Char('n')),
-        )
-        .expect("handled");
-        assert!(handled, "the window consumes the key either way");
-        let Some(ModalState::Share(share)) = state.modal.as_ref() else {
-            panic!("`n` in the connections window opens Share");
-        };
-        assert_eq!(
-            share.return_scroll,
-            Some(7),
-            "the window's scroll travels so Esc can come back to it"
-        );
-    }
-
-    /// `Esc` never changes sharing, on any stage (`D-12`, `HB` §9.4).
-    ///
-    /// The three stages are checked together because the failure this prevents is a *branch*: one arm
-    /// that treated `Esc` as "stop sharing" would be invisible in a test that only pressed it on Pick.
-    /// The observable claim is that no runtime move was started and nothing was written to `desired`.
-    #[tokio::test]
-    async fn esc_never_changes_sharing() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-
-        for selected in [None, Some(())] {
-            let (mut state, id) = shareable();
-            if let Some(ModalState::Share(share)) = state.modal.as_mut() {
-                share.selected = selected.map(|()| id);
-            }
-            let mut pending = PendingWork::default();
-            handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
-                .expect("handled");
-            assert!(
-                !pending.connect_in_flight(),
-                "Esc started no move, whatever the stage"
-            );
-            assert!(
-                state.runtime.desired.is_none(),
-                "Esc wrote nothing to the plan"
-            );
-        }
-
-        // Ready → Pick, with the modal still open.
-        let (mut state, id) = shareable();
-        state.runtime.applied.connections[0].share_lan = true;
-        if let Some(ModalState::Share(share)) = state.modal.as_mut() {
-            share.selected = Some(id);
-        }
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
-            .expect("handled");
-        let Some(ModalState::Share(share)) = state.modal.as_ref() else {
-            panic!("Esc on Ready goes back to Pick, it does not close");
-        };
-        assert_eq!(share.selected, None);
-        assert!(!pending.connect_in_flight());
-    }
-
-    /// A chain change in flight is one of the moves the plane keys refuse, and the refusal names it
-    /// rather than saying "busy" without a subject.
-    #[tokio::test]
-    async fn a_chain_change_in_flight_refuses_another_move() {
-        let rt = tokio::runtime::Handle::current();
-        let mut state = crate::state::test_state();
-        let pending = PendingWork {
-            chain: Some(PendingChain {
-                handle: rt.spawn(async { unreachable!("the refusal must not poll this") }),
-                enable: false,
-            }),
-            ..PendingWork::default()
-        };
-        assert!(refuse_while_switching(&mut state, &pending));
-        assert!(
-            state
-                .flash
-                .as_deref()
-                .is_some_and(|flash| flash.contains("chain change is already in progress")),
-            "{:?}",
-            state.flash
-        );
-    }
-
-    /// The chain confirmation hands the transaction to the runtime and returns to the keys; it does
-    /// not await the backend on the event thread. This is the reported freeze, as a test: the slot is
-    /// filled before anything has answered.
-    #[tokio::test]
-    async fn the_chain_confirmation_returns_before_the_backend_answers() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let mut state = crate::state::test_state();
-        reduce_local(
-            &mut state,
-            Action::Chain,
-            crate::layout::NavigationRows { servers: 5, log: 5 },
-        );
-        assert!(matches!(state.modal, Some(ModalState::Chain(_))));
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
-            .expect("the confirmation is handled");
-        assert!(
-            pending.chain_in_flight(),
-            "the confirmation spawned the move instead of awaiting it"
-        );
-        assert_eq!(
-            state.flash.as_deref(),
-            Some("enabling chain mode…"),
-            "the notice names what is running before the answer arrives"
-        );
-    }
-
-    /// A busy runtime refuses the modal's `Enter` with a sentence, and stays on Pick (`HB` §10.2, C3).
-    ///
-    /// The refusal is returned rather than set as a notice because the modal has to show it: a footer
-    /// notice behind a modal is a message the user cannot read, which is the defect `D-07` closes.
-    #[tokio::test]
-    async fn a_busy_runtime_refuses_enter_and_the_modal_stays_on_pick() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let (mut state, id) = shareable();
-        // A move is already in flight — the slot the guard reads.
-        let mut pending = PendingWork {
-            connect: Some(PendingConnect {
-                handle: rt.spawn(async { unreachable!("the refusal must not poll this") }),
-                origin: ConnectOrigin::Key,
-            }),
-            ..PendingWork::default()
-        };
-        let refusal = try_request_lan(&client, &rt, &mut state, &mut pending, id, true)
-            .expect_err("a move is already running");
-        assert_eq!(
-            refusal,
-            "Wait for the current connection change to finish, then try again."
-        );
-        assert_eq!(
-            pending.connect.as_ref().map(|pending| pending.origin),
-            Some(ConnectOrigin::Key),
-            "the refusal replaced nothing"
-        );
-    }
-
-    /// A plane switch refuses the modal's `Enter` too, and says which kind of busy it is (`HB` §10.2).
-    #[tokio::test]
-    async fn a_plane_switch_refuses_enter_with_its_own_sentence() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let (mut state, id) = shareable();
-        let mut pending = PendingWork {
-            plane: Some(PendingPlane {
-                handle: rt.spawn(async { unreachable!("the refusal must not poll this") }),
-            }),
-            ..PendingWork::default()
-        };
-        let refusal = try_request_lan(&client, &rt, &mut state, &mut pending, id, true)
-            .expect_err("a plane switch is running");
-        assert_eq!(
-            refusal,
-            "A plane switch is in progress. Try again when it finishes."
-        );
-        assert!(!pending.connect_in_flight());
-    }
-
-    /// The stop key sends an **absolute** `false`, not a flip (`D-03`).
-    ///
-    /// The intent is what is asserted, because that is the whole of the decision: the same keypress
-    /// after a refused enable must still mean "stop", and a toggling request would mean "start" —
-    /// which is the defect the absolute intent exists to close.
-    #[tokio::test]
-    async fn the_stop_key_sends_an_absolute_intent() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let (mut state, id) = shareable();
-        state.runtime.applied.connections[0].share_lan = true;
-        if let Some(ModalState::Share(share)) = state.modal.as_mut() {
-            share.selected = Some(id);
-        }
-        let mut pending = PendingWork::default();
-        handle_modal_key(
-            &client,
-            &rt,
-            &mut state,
-            &mut pending,
-            key(KeyCode::Char('_')),
-        )
-        .expect("handled");
-        assert_eq!(
-            pending.connect.as_ref().map(|pending| pending.origin),
-            Some(ConnectOrigin::Share { enabled: false }),
-            "`_` in Ready states `false` rather than asking for a flip"
-        );
-    }
-
-    /// A Share failure stays inside the modal; a key failure replaces the screen (`D-07`, C4).
-    ///
-    /// The two halves are asserted together because the defect was one behaviour leaking into the
-    /// other: before `ConnectOrigin`, every failure went through `show_error`, which closes whatever is
-    /// open — including the modal the user was working in.
-    #[tokio::test]
-    async fn a_share_failure_stays_in_the_modal_and_a_key_failure_does_not() {
-        let error = || neko_domain::PublicError::new(ErrorCode::PortBusy, "port is busy");
-
-        let (mut state, _id) = shareable();
-        apply_pending_connect(
-            &mut state,
-            Ok(Err(error())),
-            ConnectOrigin::Share { enabled: true },
-        );
-        let Some(ModalState::Share(share)) = state.modal.as_ref() else {
-            panic!("the modal is still open");
-        };
-        assert!(
-            share
-                .error
-                .as_deref()
-                .is_some_and(|text| text.contains("port is busy")),
-            "the reason is inside the modal: {:?}",
-            share.error
-        );
-
-        let (mut state, _id) = shareable();
-        apply_pending_connect(&mut state, Ok(Err(error())), ConnectOrigin::Key);
-        assert!(
-            matches!(state.modal, Some(ModalState::Error { .. })),
-            "a key's failure is the error modal, as it always was"
-        );
-    }
-
-    /// A Share failure with the modal already closed falls back to the error modal (`HB` §9.4).
-    ///
-    /// `Esc` during Enabling closes the modal while the operation keeps running, so a failure can
-    /// arrive with nowhere to put it. Dropping it silently would be the one outcome the user cannot act
-    /// on — the operation genuinely failed and they need to know.
-    #[tokio::test]
-    async fn a_share_failure_with_the_modal_closed_is_still_reported() {
-        let (mut state, _id) = shareable();
-        state.modal = None;
-        apply_pending_connect(
-            &mut state,
-            Ok(Err(neko_domain::PublicError::new(
-                ErrorCode::PortBusy,
-                "port is busy",
-            ))),
-            ConnectOrigin::Share { enabled: true },
-        );
-        assert!(matches!(state.modal, Some(ModalState::Error { .. })));
-    }
-}
+mod share_gesture_tests;
 
 /// One physical press is one action, whichever half of it the terminal reports (`ADR-0155`).
 ///
@@ -11048,258 +9723,7 @@ mod key_kind_tests {
 /// `tests/layer_slice.rs` states the rule this follows: a scenario written against a fake engine
 /// asserts the fake.
 #[cfg(test)]
-mod raw_tier_tests {
-    use super::{UiInvalidation, apply_backend_event};
-    use crate::state::{UiState, test_state};
-    use neko_api::Client;
-    use neko_control::{AppService, AppServiceConfig};
-    use neko_domain::{
-        BackendMode, Event, EventEnvelope, InstanceId, RuntimeOwner, ZapretEngineSnapshot,
-        ZapretEngineStatus,
-    };
-    use neko_platform::{AppConfig, AppPaths};
-    use neko_runtime::singbox::capabilities::SingBoxCapabilities;
-    use neko_runtime::{RuntimeManager, SingBoxInfo, ZapretEngineResolver, ZapretPlacement};
-    use neko_store::DbHandle;
-    use std::path::PathBuf;
-
-    /// A private application root with a real database and a real coordinator, and **no engine
-    /// installed** — the shape `neko-control`'s own slice tests use, for the same reason: a raw tier
-    /// whose *report* is the thing under test does not need one.
-    struct Fixture {
-        root: PathBuf,
-        paths: AppPaths,
-        db: DbHandle,
-    }
-
-    impl Fixture {
-        fn new(label: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("nekotui-resync-{label}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            let paths = AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                state_dir: root.join("state"),
-                runtime_dir: root.join("runtime"),
-                log_dir: root.join("logs"),
-            };
-            paths.ensure().expect("create the temporary root");
-            let db = DbHandle::open(paths.db_file()).expect("open the catalog database");
-            Self { root, paths, db }
-        }
-
-        /// The service over the private root. Built inside the test's runtime, because
-        /// `RuntimeManager` spawns its actor and that needs a reactor to spawn onto.
-        #[allow(deprecated)]
-        async fn service(&self) -> AppService {
-            let cfg = AppConfig {
-                socks_port: neko_domain::ports::DEFAULT_BASE_PORT,
-                ..AppConfig::default()
-            };
-            let runtime = RuntimeManager::spawn(
-                self.paths.clone(),
-                SingBoxInfo {
-                    path: self.root.join("install/bin/sing-box"),
-                    version: "1.14.3".to_owned(),
-                    capabilities: SingBoxCapabilities::default(),
-                },
-                None,
-                None,
-                None,
-                ZapretEngineResolver::new(self.root.join("install"), false),
-                ZapretPlacement::Embed,
-                RuntimeOwner::EmbeddedTui,
-                InstanceId::new(),
-                cfg.socks_port,
-                cfg.controller_port,
-                false,
-            );
-            AppService::new(
-                AppServiceConfig {
-                    mode: BackendMode::Embedded,
-                    app_version: "0.1.2".to_owned(),
-                    sing_box_version: Some("1.14.3".to_owned()),
-                    xray_version: None,
-                    instance_id: InstanceId::new(),
-                    paths: self.paths.clone(),
-                    app_config: cfg,
-                    #[cfg(feature = "warp")]
-                    warp_xray_resolver: neko_runtime::XrayResolver {
-                        install_root: self.root.join("install"),
-                        release_mode: false,
-                    },
-                    recover_runtime: false,
-                    // No container runtime: the fixture must not reach the developer's live daemon
-                    // (`ADR-0150`). See `neko_runtime::zapret::NO_RUNTIME`.
-                    zapret_runtime: Some(neko_runtime::zapret::NO_RUNTIME.to_owned()),
-                },
-                self.db.clone(),
-                runtime,
-            )
-            .await
-            .expect("the service starts over an empty root")
-        }
-
-        /// Leave the row behind exactly as a container exit that is **still up** would have:
-        /// `status` `running`, a generation, and no engine process of this process's own.
-        async fn record_a_running_exit(&self) {
-            self.db
-                .zapret_save_engine_state(ZapretEngineSnapshot {
-                    status: ZapretEngineStatus::Running,
-                    generation: 2,
-                    ..ZapretEngineSnapshot::default()
-                })
-                .await
-                .expect("persist the running tier");
-        }
-    }
-
-    /// The envelope a fresh daemon client actually receives — `neko-api`'s `events` answers a replay
-    /// gap with exactly this, and `cursor = 0` against a ring whose front is far ahead is a gap.
-    fn resync() -> EventEnvelope {
-        EventEnvelope {
-            instance_id: InstanceId::new(),
-            seq: 0,
-            at_ms: 0,
-            event: Event::ResyncRequired {
-                reason: "event replay gap".to_owned(),
-            },
-        }
-    }
-
-    /// The trap itself: a bootstrap cannot describe the raw tier, and the snapshot it leaves behind
-    /// says `Idle` — which the interface reports as "the tier is off" rather than as "not looked".
-    ///
-    /// Cheap, and it is what makes the read-back load-bearing: if this were `true`, the resync's
-    /// rebuild would already be honest and no seeding would be needed.
-    #[test]
-    fn a_bootstrap_alone_reports_the_raw_tier_off() {
-        assert!(
-            !test_state().zapret_enabled(),
-            "`from_bootstrap` must leave the tier unclaimed, so that a caller which forgets to read \
-             it back is caught by the test below instead of passing silently"
-        );
-    }
-
-    /// **The regression.** A tier the backend reports as steering must still be reported as steering
-    /// after the rebuild a `ResyncRequired` performs.
-    ///
-    /// Before the fix the arm rebuilt the state and re-read only the bootstrap and the service
-    /// status, so the tier went back to `Idle` — the reported symptom, exactly. After it, the arm
-    /// goes through `seed_after_bootstrap` and the row is read back.
-    #[test]
-    fn a_resync_keeps_the_tier_the_backend_reports() {
-        let fixture = Fixture::new("resync");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("a test runtime");
-        let client = Client::Embedded(rt.block_on(fixture.service()));
-        rt.block_on(fixture.record_a_running_exit());
-
-        let bootstrap = rt.block_on(client.bootstrap()).expect("a bootstrap");
-        let mut state = UiState::from_bootstrap(bootstrap);
-        assert!(
-            !state.zapret_enabled(),
-            "the premise: a bootstrap over a steering container exit still says the tier is off"
-        );
-
-        let invalidation = apply_backend_event(&mut state, resync(), &client, rt.handle());
-
-        assert_eq!(
-            invalidation,
-            UiInvalidation::Full,
-            "a resync repaints, whatever it finds"
-        );
-        assert_eq!(
-            state.zapret.status,
-            ZapretEngineStatus::Running,
-            "the resync rebuilt the state from a source that cannot describe the raw tier and did \
-             not read it back"
-        );
-        assert!(
-            state.zapret_enabled(),
-            "this is the report: the virtual group is absent and `z` is white over a container exit \
-             that is steering, so the next `z` stops a tier the user meant to start"
-        );
-    }
-
-    /// **The restore's half of the same rule.** A finished restore moved the raw tier through the
-    /// container placement — which writes the store row and emits nothing — so the one
-    /// `ZapretEngineChanged` the restore *does* produce (its preparation's `disable` reaches the
-    /// coordinator) says `Idle` over a tier it has already raised again. The row is the record; read
-    /// it back.
-    ///
-    /// The state here is assembled to the *post-stop* reading on purpose: that is the only thing the
-    /// interface was told, and it is the lie the read-back exists to correct.
-    #[test]
-    fn a_finished_restore_reads_the_raw_tier_back() {
-        let fixture = Fixture::new("restore");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("a test runtime");
-        let client = Client::Embedded(rt.block_on(fixture.service()));
-        rt.block_on(fixture.record_a_running_exit());
-
-        let bootstrap = rt.block_on(client.bootstrap()).expect("a bootstrap");
-        let mut state = UiState::from_bootstrap(bootstrap);
-        // What the restore's preparation reported: the stop, and nothing since.
-        state.zapret = ZapretEngineSnapshot {
-            status: ZapretEngineStatus::Idle,
-            ..ZapretEngineSnapshot::default()
-        };
-        assert!(
-            !state.zapret_enabled(),
-            "the premise: the interface was told `Idle` and believes it"
-        );
-
-        let finished = EventEnvelope {
-            instance_id: InstanceId::new(),
-            seq: 1,
-            at_ms: 0,
-            event: Event::OperationFinished {
-                snapshot: neko_domain::OperationSnapshot {
-                    id: neko_domain::OperationId::new(),
-                    kind: neko_domain::OperationKind::LayerRestore,
-                    state: neko_domain::OperationState::Finished,
-                    scope: None,
-                    completed: 4,
-                    total: Some(4),
-                    // The message a whole restore carries once `ADR-0149` is in force: with the
-                    // warning no longer deciding the outcome, this is a success (`error: None`
-                    // above) that mentions what it has to say.
-                    message: Some(
-                        "snapshot restored with a warning: 3 of 3 connections, zapret 1 of 1; \
-                         zapret multidisorder runs directly, not through the chain"
-                            .to_owned(),
-                    ),
-                    error: None,
-                    test_progress: None,
-                },
-            },
-        };
-
-        let invalidation = apply_backend_event(&mut state, finished, &client, rt.handle());
-
-        assert_eq!(
-            invalidation,
-            UiInvalidation::Full,
-            "a finished restore repaints, whatever it finds"
-        );
-        assert_eq!(
-            state.zapret.status,
-            ZapretEngineStatus::Running,
-            "the restore raised the exit through the container placement, which writes the store \
-             row and emits no event — so the interface kept the `Idle` its preparation reported"
-        );
-        assert!(
-            state.zapret_enabled(),
-            "this is the report: the control is dark and the footer says the zapret was raised"
-        );
-    }
-}
+mod raw_tier_tests;
 
 #[cfg(test)]
 mod exit_key_tests {
@@ -11492,229 +9916,8 @@ mod termination_tests {
 
 /// The `a` panel's navigation: one ring over the device rows and the three bottom buttons, and a
 /// separate mode for the measured list (`ADR-0217` decisions 9a and 10).
-#[cfg(all(test, feature = "warp"))]
-mod warp_panel_key_tests {
-    use super::{PendingWork, handle_modal_key};
-    use crate::state::{ModalState, test_state};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn endpoint(address: &str, colo: &str, latency: u32) -> neko_domain::WarpEndpointSummary {
-        neko_domain::WarpEndpointSummary {
-            address: address.to_owned(),
-            port: 2408,
-            colo: Some(colo.to_owned()),
-            latency_ms: Some(latency),
-            measured_at_ms: 0,
-        }
-    }
-
-    /// A stored device with two measured rows, the cursor on `Scan` and the star on the first row.
-    fn panel() -> ModalState {
-        ModalState::WarpAdd {
-            transport: neko_domain::WarpTunnelKind::WireGuard,
-            via: None,
-            field: 0,
-            error: None,
-            section: 1,
-            devices: vec![neko_domain::WarpDeviceSummary {
-                id: "row-1".to_owned(),
-                name: "2de4 (WireGuard)".to_owned(),
-                kind: neko_domain::WarpTunnelKind::WireGuard,
-                device_id: "dev-2de4".to_owned(),
-                created_at_ms: 0,
-                last_used_at_ms: None,
-            }],
-            device_index: 0,
-            devices_loaded: true,
-            endpoints: vec![
-                endpoint("188.114.96.96", "ARN", 41),
-                endpoint("8.6.112.1", "WAW", 20),
-            ],
-            endpoints_for: Some("row-1".to_owned()),
-            endpoint_index: 0,
-            bottom_row: 0,
-            picking: false,
-            busy: crate::state::WarpBusy::Idle,
-            seed: 1,
-            round: 0,
-        }
-    }
-
-    fn press(
-        client: &neko_api::Client,
-        rt: &tokio::runtime::Handle,
-        state: &mut crate::state::UiState,
-        pending: &mut PendingWork,
-        code: KeyCode,
-    ) {
-        handle_modal_key(
-            client,
-            rt,
-            state,
-            pending,
-            KeyEvent::new(code, KeyModifiers::NONE),
-        )
-        .expect("the panel takes the key");
-    }
-
-    fn fields(state: &crate::state::UiState) -> (u8, usize, usize, bool) {
-        let Some(ModalState::WarpAdd {
-            section,
-            bottom_row,
-            endpoint_index,
-            picking,
-            ..
-        }) = state.modal.as_ref()
-        else {
-            panic!("the panel stays open");
-        };
-        (*section, *bottom_row, *endpoint_index, *picking)
-    }
-
-    /// The client is pointed at a closed port: these keys read and write the panel only, and a test
-    /// that reached the network would be testing something else.
-    fn client() -> neko_api::Client {
-        neko_api::Client::Remote(
-            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
-                .expect("a client is buildable"),
-        )
-    }
-
-    /// Without the selection mode the measured rows are not on the ring: `↓` walks
-    /// `Scan → Select node → Create` and then leaves the half, so no arrow can star a row.
-    #[tokio::test]
-    async fn arrows_walk_the_three_buttons_and_never_the_list() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let mut state = test_state();
-        state.modal = Some(panel());
-        let mut pending = PendingWork::default();
-
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
-        assert_eq!(fields(&state), (1, 1, 0, false), "Scan → Select node");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
-        assert_eq!(fields(&state), (1, 2, 0, false), "Select node → Create");
-        assert_eq!(
-            fields(&state).2,
-            0,
-            "passing the list did not star its second row"
-        );
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
-        assert_eq!(fields(&state).0, 0, "Create → the device half");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
-        assert_eq!(fields(&state).1, 2, "Up from the first device row → Create");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
-        assert_eq!(fields(&state), (1, 0, 0, false), "Select node → Scan");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
-        assert_eq!(fields(&state).0, 0, "Scan → the device action row");
-    }
-
-    /// Inside the list only `Enter` stars a row; walking, `y` and `Esc` leave the star alone, and
-    /// `Esc` leaves the mode instead of closing the panel.
-    #[tokio::test]
-    async fn the_star_moves_only_when_enter_lands_on_a_row() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let mut state = test_state();
-        state.modal = Some(panel());
-        let mut pending = PendingWork::default();
-
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
-        assert_eq!(
-            fields(&state),
-            (1, 0, 0, true),
-            "Select node opens the list on the starred row"
-        );
-
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
-        assert_eq!(fields(&state), (1, 1, 0, true), "the cursor moved");
-        assert_eq!(fields(&state).2, 0, "but the star did not");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Char('y'));
-        assert_eq!(
-            fields(&state),
-            (1, 1, 0, true),
-            "the mode refuses every key but navigation and Enter"
-        );
-
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
-        assert_eq!(
-            fields(&state),
-            (1, 1, 1, false),
-            "Enter stars the row it is on and leaves the list"
-        );
-
-        // Re-enter, walk to the other row and leave with `Esc`: no star change, panel still open.
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
-        assert_eq!(fields(&state), (1, 0, 1, true));
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Esc);
-        assert_eq!(
-            fields(&state),
-            (1, 1, 1, false),
-            "Esc leaves the list, keeps the star and keeps the panel"
-        );
-    }
-
-    /// `s` is the button's own hotkey: it opens the list from either half, like `n` and `y` work
-    /// without walking the ring first.
-    #[tokio::test]
-    async fn the_select_hotkey_opens_the_list_from_the_device_half() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let mut state = test_state();
-        state.modal = Some(panel());
-        if let Some(ModalState::WarpAdd {
-            section,
-            endpoint_index,
-            ..
-        }) = state.modal.as_mut()
-        {
-            *section = 0;
-            *endpoint_index = 1;
-        }
-        let mut pending = PendingWork::default();
-
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Char('s'));
-        assert_eq!(
-            fields(&state),
-            (1, 1, 1, true),
-            "the list opens on the starred row, from the top half"
-        );
-    }
-
-    /// The device selector answers to `[`/`]` as well as `←`/`→`, because that is the gesture the
-    /// group bar uses.
-    #[tokio::test]
-    async fn the_device_selector_also_walks_with_brackets() {
-        let rt = tokio::runtime::Handle::current();
-        let client = client();
-        let mut state = test_state();
-        state.modal = Some(panel());
-        let mut pending = PendingWork::default();
-
-        let index = |state: &crate::state::UiState| {
-            let Some(ModalState::WarpAdd { device_index, .. }) = state.modal.as_ref() else {
-                panic!("the panel stays open");
-            };
-            *device_index
-        };
-        if let Some(ModalState::WarpAdd { section, field, .. }) = state.modal.as_mut() {
-            *section = 0;
-            *field = 0;
-        }
-
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Char(']'));
-        assert_eq!(index(&state), 1, "] walks forward to `New`");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Char(']'));
-        assert_eq!(index(&state), 0, "and wraps");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Char('['));
-        assert_eq!(index(&state), 1, "[ walks back");
-        press(&client, &rt, &mut state, &mut pending, KeyCode::Right);
-        assert_eq!(index(&state), 0, "the arrows still do the same");
-    }
-}
+#[cfg(test)]
+mod warp_panel_key_tests;
 
 /// The mega-chain management mode's dispatch (`ADR-0243`).
 ///
@@ -11722,687 +9925,6 @@ mod warp_panel_key_tests {
 /// cannot be: which branch a number takes — an immediate gesture, a confirmation, or a refusal said
 /// as a notice — and the rule that **every** number leaves the mode.
 #[cfg(test)]
-mod mega_mode_tests {
-    use super::*;
-    use crate::state::{MegaControl, test_state};
-    use neko_domain::{
-        ChainSession, ChainSnapshot, DesiredRuntime, ProfileId, SecretString, ServerId,
-    };
-
-    /// A client that would answer if anything called it. Every path these tests reach returns before
-    /// the backend, and `127.0.0.1:1` is a port nothing listens on, so a call would fail loudly rather
-    /// than silently pass.
-    fn unreachable_client() -> Client {
-        Client::Remote(
-            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "token".to_owned())
-                .expect("a remote client builds without dialling"),
-        )
-    }
-
-    fn connection(
-        server_id: ServerId,
-        primary: bool,
-        port: Option<u16>,
-        parent: Option<u16>,
-    ) -> neko_domain::RuntimeConnection {
-        neko_domain::RuntimeConnection {
-            group_id: neko_domain::GroupId::new(),
-            server_id,
-            profile_id: ProfileId::new(),
-            socks_port: port,
-            primary,
-            share_lan: false,
-            parent_port: parent,
-        }
-    }
-
-    fn plan(connections: Vec<neko_domain::RuntimeConnection>) -> DesiredRuntime {
-        DesiredRuntime {
-            generation: 2,
-            profile_id: ProfileId::new(),
-            socks_enabled: true,
-            tun_enabled: false,
-            tun_aux_port: None,
-            connections,
-            chain: Some(ChainSession {
-                port: 20_417,
-                password: SecretString::new("session-secret"),
-                generation: 2,
-            }),
-        }
-    }
-
-    fn applied(primary: ServerId) -> ChainSnapshot {
-        ChainSnapshot {
-            intent: true,
-            applied: true,
-            primary: Some(primary),
-            members: Vec::new(),
-            mega: Vec::new(),
-        }
-    }
-
-    /// Replacing the node on a channel that carries a chain warns, with the count; replacing one
-    /// that carries nothing does not, and replacing a channel with its own row is not a replacement.
-    #[test]
-    fn replacing_a_channel_warns_only_when_a_chain_hangs_off_it() {
-        let primary = ServerId::new();
-        let parent = ServerId::new();
-        let child = ServerId::new();
-        let other = ServerId::new();
-        let mut state = test_state();
-        state.base_port = 2080;
-        state.runtime.chain = applied(primary);
-        state.runtime.desired = Some(plan(vec![
-            connection(primary, true, None, None),
-            connection(parent, false, Some(2082), None),
-            connection(child, false, Some(3081), Some(2082)),
-        ]));
-
-        let Some(ChainIntercept::AuxRebuilds { children, port, .. }) =
-            aux_replace_intercept(&state, other, 2082)
-        else {
-            panic!("a channel with a chain must warn");
-        };
-        assert_eq!(port, 2082);
-        assert_eq!(children, 1);
-
-        assert!(
-            aux_replace_intercept(&state, parent, 2082).is_none(),
-            "the row already on the channel replaces nothing"
-        );
-        let mut unoccupied = state.clone();
-        if let Some(plan) = unoccupied.runtime.desired.as_mut() {
-            plan.connections.retain(|conn| conn.server_id != child);
-        }
-        assert!(
-            aux_replace_intercept(&unoccupied, other, 2082).is_none(),
-            "a channel with no chain needs no warning"
-        );
-        let mut no_intent = state.clone();
-        no_intent.runtime.chain.intent = false;
-        assert!(aux_replace_intercept(&no_intent, other, 2082).is_none());
-    }
-
-    /// A number that cannot act — no row under the cursor — leaves the mode **armed** and says so
-    /// (`ADR-0246`). A refusal about one row must not cost the user the arming of the channel.
-    #[tokio::test]
-    async fn a_refused_number_keeps_the_mode_armed() {
-        let mut state = test_state();
-        state.base_port = 2080;
-        state.mega_control = Some(MegaControl { parent_port: 2082 });
-        state.cursor_id = None;
-        let mut pending = PendingWork::default();
-        mega_gesture(
-            &unreachable_client(),
-            &tokio::runtime::Handle::current(),
-            &mut state,
-            &mut pending,
-            2082,
-            3,
-        );
-        assert_eq!(state.mega_control, Some(MegaControl { parent_port: 2082 }));
-        assert!(pending.mega.is_none(), "nothing was sent");
-        assert!(
-            state
-                .flash
-                .as_deref()
-                .is_some_and(|text| text.contains("no server under the cursor")
-                    && text.contains("still armed on :2082")),
-            "{:?}",
-            state.flash
-        );
-    }
-
-    /// Move + rebuild is one confirmation. The row is a child of another channel, the target is held
-    /// by a second row, and the modal names both facts before anything moves.
-    #[tokio::test]
-    async fn a_move_onto_an_occupied_port_asks_once_and_names_both_chains() {
-        let primary = ServerId::new();
-        let old_parent = ServerId::new();
-        let new_parent = ServerId::new();
-        let row = ServerId::new();
-        let occupant = ServerId::new();
-        let mut state = test_state();
-        state.base_port = 2080;
-        state.runtime.chain = applied(primary);
-        state.runtime.desired = Some(plan(vec![
-            connection(primary, true, None, None),
-            connection(old_parent, false, Some(2081), None),
-            connection(new_parent, false, Some(2082), None),
-            connection(row, false, Some(3085), Some(2081)),
-            connection(occupant, false, Some(3081), Some(2082)),
-        ]));
-        state.cursor_id = Some(row);
-        state.mega_control = Some(MegaControl { parent_port: 2082 });
-        let mut pending = PendingWork::default();
-
-        mega_gesture(
-            &unreachable_client(),
-            &tokio::runtime::Handle::current(),
-            &mut state,
-            &mut pending,
-            2082,
-            1,
-        );
-
-        assert_eq!(
-            state.mega_control,
-            Some(MegaControl { parent_port: 2082 }),
-            "the confirmation does not disarm the channel it acts on"
-        );
-        assert!(pending.mega.is_none(), "nothing is sent before the confirm");
-        match &state.modal {
-            Some(ModalState::MegaConfirm {
-                server_id,
-                parent_port,
-                target_port,
-                body,
-                ..
-            }) => {
-                assert_eq!(*server_id, row);
-                assert_eq!(*parent_port, 2082);
-                assert_eq!(*target_port, 3081);
-                assert!(body.contains("replaced and rebuilt"), "{body}");
-                assert!(
-                    body.contains("already a third-level exit elsewhere"),
-                    "{body}"
-                );
-            }
-            other => panic!("expected the mega confirmation, got {other:?}"),
-        }
-    }
-
-    /// `Esc` leaves the mode before it can mean anything else, and says so.
-    #[tokio::test]
-    async fn esc_leaves_the_mode() {
-        let mut state = test_state();
-        state.mega_control = Some(MegaControl { parent_port: 2082 });
-        let mut pending = PendingWork::default();
-        perform_action(
-            &unreachable_client(),
-            &tokio::runtime::Handle::current(),
-            &mut state,
-            &mut pending,
-            Action::Cancel,
-        )
-        .expect("leaving a mode is not a backend call");
-        assert_eq!(state.mega_control, None);
-        assert!(
-            state
-                .flash
-                .as_deref()
-                .is_some_and(|text| text.contains("shift+m to arm it again")),
-            "{:?}",
-            state.flash
-        );
-    }
-
-    /// `Enter` on a third-level row is refused, because promoting it to the Primary would dismantle
-    /// the chain it belongs to — and the confirmation it would raise describes an AUX switch.
-    #[tokio::test]
-    async fn enter_on_a_third_level_row_names_the_mode_instead_of_promoting_it() {
-        let primary = ServerId::new();
-        let parent = ServerId::new();
-        let exit = ServerId::new();
-        let mut state = test_state();
-        state.base_port = 2080;
-        state.runtime.chain = applied(primary);
-        state.runtime.desired = Some(plan(vec![
-            connection(primary, true, None, None),
-            connection(parent, false, Some(2081), None),
-            connection(exit, false, Some(3081), Some(2081)),
-        ]));
-        state.cursor_id = Some(exit);
-        let mut pending = PendingWork::default();
-
-        perform_action(
-            &unreachable_client(),
-            &tokio::runtime::Handle::current(),
-            &mut state,
-            &mut pending,
-            Action::SelectConnect,
-        )
-        .expect("a notice is not an error");
-
-        assert!(state.modal.is_none(), "no confirmation is raised");
-        assert!(pending.connect.is_none(), "nothing is sent");
-        let notice = state.flash.clone().expect("a notice");
-        assert!(notice.contains("third-level exit"), "{notice}");
-        assert!(notice.contains("shift+m"), "{notice}");
-    }
-
-    /// Attaching a fresh row on a free port needs no confirmation: the gesture is the confirmation,
-    /// as it is for an AUX channel.
-    #[tokio::test]
-    async fn an_attach_on_a_free_port_goes_straight_to_the_backend() {
-        let primary = ServerId::new();
-        let parent = ServerId::new();
-        let row = ServerId::new();
-        let mut state = test_state();
-        state.base_port = 2080;
-        state.runtime.chain = applied(primary);
-        state.runtime.desired = Some(plan(vec![
-            connection(primary, true, None, None),
-            connection(parent, false, Some(2082), None),
-        ]));
-        state.cursor_id = Some(row);
-        state.mega_control = Some(MegaControl { parent_port: 2082 });
-        let mut pending = PendingWork::default();
-
-        mega_gesture(
-            &unreachable_client(),
-            &tokio::runtime::Handle::current(),
-            &mut state,
-            &mut pending,
-            2082,
-            3,
-        );
-
-        assert!(state.modal.is_none(), "no confirmation for a free port");
-        assert_eq!(
-            state.mega_control,
-            Some(MegaControl { parent_port: 2082 }),
-            "the mode stays armed for the next number"
-        );
-        assert!(
-            pending.mega.is_some(),
-            "the call was issued; the flash lands when it answers"
-        );
-    }
-}
+mod mega_mode_tests;
 #[cfg(test)]
-mod router_gesture_tests {
-    use super::*;
-    use crate::state::test_state;
-    use crossterm::event::{KeyEvent, KeyModifiers};
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn client() -> Client {
-        Client::Remote(
-            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
-                .expect("a remote client to a closed port"),
-        )
-    }
-
-    fn router(name: &str) -> neko_domain::Profile {
-        neko_domain::Profile {
-            id: neko_domain::ProfileId::new(),
-            name: name.into(),
-            selected_group_id: None,
-            selected_server_id: None,
-            ports: vec![2080],
-            active: false,
-        }
-    }
-
-    fn rule(profile_id: neko_domain::ProfileId, target_port: u16) -> neko_domain::SplitRule {
-        neko_domain::SplitRule {
-            id: neko_domain::RuleId::new(),
-            profile_id,
-            value: "yandex.ru".into(),
-            negate: false,
-            enabled: true,
-            sort_order: 0,
-            target_port,
-        }
-    }
-
-    /// `ADR-0247`: a refused router switch is a sentence in the window, not the end of the process.
-    /// The client points at a closed port, so the backend call fails for a real reason.
-    #[test]
-    fn a_refused_router_switch_stays_in_the_window() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        state.profiles = vec![router("office")];
-        state.modal = Some(ModalState::ProfileManager {
-            index: 1,
-            scroll: 0,
-            error: None,
-        });
-        let mut pending = PendingWork::default();
-        let handled = handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
-            .expect("a backend refusal is not an event-loop error");
-        assert!(handled);
-        let Some(ModalState::ProfileManager { error, .. }) = state.modal.as_ref() else {
-            panic!("the window stays open");
-        };
-        assert!(
-            error.as_deref().is_some_and(|text| !text.is_empty()),
-            "the refusal is said beside the list"
-        );
-    }
-
-    /// A refused rule write rebuilds the screen from the store's copy (`ADR-0247`): a toggle the
-    /// backend rejected must not stay drawn as applied.
-    #[test]
-    fn a_refused_rule_toggle_reopens_the_stored_copy() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        let profile = router("office");
-        let profile_id = profile.id;
-        state.profiles = vec![profile];
-        state
-            .profile_rules
-            .insert(profile_id, vec![rule(profile_id, 2081)]);
-        state.modal = Some(ModalState::ProfileEdit {
-            profile_id: Some(profile_id),
-            name: "office".into(),
-            candidates: vec![2080, 2081],
-            served: vec![2080],
-            ports_index: 0,
-            rules: state
-                .profile_rules
-                .get(&profile_id)
-                .cloned()
-                .unwrap_or_default(),
-            rules_index: 0,
-            section: 2,
-            field: 2,
-            scroll: 0,
-            error: None,
-        });
-        let mut pending = PendingWork::default();
-        let handled = handle_modal_key(
-            &client,
-            &rt,
-            &mut state,
-            &mut pending,
-            key(KeyCode::Char(' ')),
-        )
-        .expect("a backend refusal is not an event-loop error");
-        assert!(handled);
-        let Some(ModalState::ProfileEdit { rules, error, .. }) = state.modal.as_ref() else {
-            panic!("the settings screen is rebuilt, not closed");
-        };
-        assert!(
-            error.as_deref().is_some_and(|text| !text.is_empty()),
-            "the refusal is said in the screen it refused in"
-        );
-        assert_eq!(
-            rules.len(),
-            1,
-            "the rule list is the store's copy, not the refused toggle"
-        );
-        assert!(
-            rules[0].enabled,
-            "the refused toggle is not drawn as applied"
-        );
-    }
-
-    /// `Enter` saves the rule dialog from the pattern field, not only from the target row.
-    #[test]
-    fn enter_saves_the_rule_dialog_from_the_pattern_field() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        let profile = router("office");
-        let profile_id = profile.id;
-        state.profiles = vec![profile];
-        state.modal = Some(ModalState::SplitRuleEdit {
-            profile_id,
-            rule_id: None,
-            value: "yandex.ru".into(),
-            negate: false,
-            target_port: 2081,
-            enabled: true,
-            allowed: vec![2081],
-            field: 0,
-        });
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
-            .expect("a backend refusal is not an event-loop error");
-        let Some(ModalState::ProfileEdit { error, field, .. }) = state.modal.as_ref() else {
-            panic!("the save was attempted and the settings screen came back");
-        };
-        assert_eq!(*field, 2, "the rules row is where the refusal is said");
-        assert!(
-            error.as_deref().is_some_and(|text| !text.is_empty()),
-            "the refusal is carried back to the settings screen"
-        );
-    }
-
-    /// A dialog with no valid target does not reach the backend at all: it says what is missing and
-    /// keeps the typed pattern. This is the local half of the loop guard (`ADR-0247`).
-    #[test]
-    fn a_rule_without_a_target_does_not_leave_the_dialog() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        let profile = router("office");
-        let profile_id = profile.id;
-        state.profiles = vec![profile];
-        state.modal = Some(ModalState::SplitRuleEdit {
-            profile_id,
-            rule_id: None,
-            value: "yandex.ru".into(),
-            negate: false,
-            target_port: 0,
-            enabled: true,
-            allowed: Vec::new(),
-            field: 1,
-        });
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
-            .expect("a local refusal");
-        let Some(ModalState::SplitRuleEdit {
-            value, target_port, ..
-        }) = state.modal.as_ref()
-        else {
-            panic!("the dialog stays open with the pattern");
-        };
-        assert_eq!(value, "yandex.ru");
-        assert_eq!(*target_port, 0);
-    }
-
-    /// `Esc` walks up one window at a time, never the whole stack (`ADR-0247`).
-    #[test]
-    fn esc_walks_up_one_window_at_a_time() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        let profile = router("office");
-        let profile_id = profile.id;
-        state.profiles = vec![profile];
-        let rule = rule(profile_id, 2081);
-        let rule_id = rule.id;
-        state.profile_rules.insert(profile_id, vec![rule]);
-        state.modal = Some(ModalState::SplitRuleEdit {
-            profile_id,
-            rule_id: Some(rule_id),
-            value: "yandex.ru".into(),
-            negate: false,
-            target_port: 2081,
-            enabled: true,
-            allowed: vec![2081],
-            field: 0,
-        });
-        let mut pending = PendingWork::default();
-        // Four levels, four presses: the dialog, the table half of the settings screen, the settings
-        // form, the list. A child window never closes the list (`ADR-0247`).
-        for expected in ["rules", "form", "list", "closed"] {
-            handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
-                .expect("a local key");
-            match (expected, state.modal.as_ref()) {
-                (
-                    "rules",
-                    Some(ModalState::ProfileEdit {
-                        section,
-                        field,
-                        rules_index,
-                        ..
-                    }),
-                ) => {
-                    assert_eq!(*section, 2, "the rules table stays focused");
-                    assert_eq!(
-                        *field, 2,
-                        "the `Shuffle rules` row is the one `Esc` returns to"
-                    );
-                    assert_eq!(*rules_index, 0, "the cursor is on the edited rule");
-                }
-                ("form", Some(ModalState::ProfileEdit { section, field, .. })) => {
-                    assert_eq!(*section, 0, "the form is the settings screen's own level");
-                    assert_eq!(*field, 2, "the cursor is still on the `Shuffle rules` row");
-                }
-                ("list", Some(ModalState::ProfileManager { index, .. })) => {
-                    assert_eq!(*index, 1, "the cursor is on the edited router, past `Off`");
-                }
-                ("closed", None) => {}
-                (_, other) => panic!("expected {expected}, got {other:?}"),
-            }
-        }
-    }
-
-    /// The inbound list is **entered** from the `Inbound ports` row, toggled there, and left with
-    /// `Esc` back to the same row (`ADR-0247`).
-    #[test]
-    fn the_ports_row_opens_the_port_list_and_esc_returns_to_it() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        let profile = router("office");
-        let profile_id = profile.id;
-        state.profiles = vec![profile];
-        state.modal = Some(ModalState::ProfileEdit {
-            profile_id: Some(profile_id),
-            name: "office".into(),
-            candidates: vec![2080, 2081],
-            served: vec![2080],
-            ports_index: 0,
-            rules: Vec::new(),
-            rules_index: 0,
-            section: 0,
-            field: 1,
-            scroll: 0,
-            error: None,
-        });
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Enter))
-            .expect("a local key");
-        let Some(ModalState::ProfileEdit { section, field, .. }) = state.modal.as_ref() else {
-            panic!("the settings screen stays open");
-        };
-        assert_eq!(*section, 1, "Enter on the row enters the list");
-        assert_eq!(*field, 1, "the form remembers the row it left");
-
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
-            .expect("a local key");
-        handle_modal_key(
-            &client,
-            &rt,
-            &mut state,
-            &mut pending,
-            key(KeyCode::Char(' ')),
-        )
-        .expect("a local key");
-        let Some(ModalState::ProfileEdit {
-            served,
-            ports_index,
-            ..
-        }) = state.modal.as_ref()
-        else {
-            panic!("the settings screen stays open");
-        };
-        assert_eq!(*ports_index, 1);
-        assert_eq!(*served, vec![2080, 2081], "Space toggles the row under it");
-
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
-            .expect("a local key");
-        let Some(ModalState::ProfileEdit {
-            section,
-            field,
-            served,
-            ..
-        }) = state.modal.as_ref()
-        else {
-            panic!("Esc leaves the list, not the screen");
-        };
-        assert_eq!(*section, 0);
-        assert_eq!(*field, 1);
-        assert_eq!(*served, vec![2080, 2081]);
-    }
-
-    /// The dialog's three choices are local: `has`/`not`, the target channel and enabled. Nothing
-    /// here calls the backend, so the gestures are cheap to verify.
-    #[test]
-    fn the_rule_dialog_toggles_the_condition_and_cycles_the_target() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        let profile = router("office");
-        let profile_id = profile.id;
-        state.profiles = vec![profile];
-        state.modal = Some(ModalState::SplitRuleEdit {
-            profile_id,
-            rule_id: None,
-            value: "yandex.ru".into(),
-            negate: false,
-            target_port: 2081,
-            enabled: true,
-            allowed: vec![2081, 2082],
-            field: 0,
-        });
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Right))
-            .expect("a local key");
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
-            .expect("a local key");
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
-            .expect("a local key");
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Left))
-            .expect("a local key");
-        let Some(ModalState::SplitRuleEdit {
-            negate,
-            target_port,
-            ..
-        }) = state.modal.as_ref()
-        else {
-            panic!("the dialog stays open");
-        };
-        assert!(*negate, "Left/Right on the condition flips has/not");
-        assert_eq!(*target_port, 2082, "the target wraps to the last channel");
-    }
-
-    /// The cursor wraps at both ends, the way the `G` window's does (`ADR-0247`).
-    #[test]
-    fn the_router_list_cursor_wraps_at_both_ends() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let rt = runtime.handle().clone();
-        let client = client();
-        let mut state = test_state();
-        state.profiles = vec![router("one"), router("two"), router("three")];
-        state.modal = Some(ModalState::ProfileManager {
-            index: 0,
-            scroll: 0,
-            error: None,
-        });
-        let mut pending = PendingWork::default();
-        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Up))
-            .expect("a local key");
-        let Some(ModalState::ProfileManager { index, .. }) = state.modal.as_ref() else {
-            panic!("the window stays open");
-        };
-        assert_eq!(*index, 3, "up from the first row is the last row");
-
-        for expected in [0, 1, 2, 3] {
-            handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Down))
-                .expect("a local key");
-            let Some(ModalState::ProfileManager { index, .. }) = state.modal.as_ref() else {
-                panic!("the window stays open");
-            };
-            assert_eq!(*index, expected, "down from the last row is the first");
-        }
-    }
-}
+mod router_gesture_tests;

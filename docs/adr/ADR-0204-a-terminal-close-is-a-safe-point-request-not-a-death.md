@@ -17,7 +17,7 @@ processes. The daemon had been up since 13 November.
 **What the uniform log and launchd still show.** At **06:55:03.868** launchd logged
 
 ```
-booting out service: caller = launchctl <- nekotui[57162] <- just[57140] <- zsh <- nexus-terminal
+booting out service: caller = launchctl <- nekotui[57162] <- just[57140] <- zsh <- terminal
 ```
 
 and removed the daemon (pid 18765). The plist was re-registered at 06:55:14 and a new daemon was

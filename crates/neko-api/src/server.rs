@@ -17,7 +17,6 @@ use crate::{
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg` (`ADR-0084`).
-#[cfg(feature = "warp")]
 use crate::wire::{
     WARP_ACCEPT_ENDPOINT_PATH, WARP_ACQUIRE_PATH, WARP_DEVICE_DELETE_PATH, WARP_DEVICES_PATH,
     WARP_ENDPOINTS_PATH, WARP_FORGET_PATH, WARP_SCAN_CANCEL_PATH, WARP_SCAN_PATH, WARP_SETUP_PATH,
@@ -190,16 +189,14 @@ impl ApiServer {
             .route(ZAPRET_TEST_PATH, post(zapret_test))
             .route("/v1/events", get(events))
             .layer(DefaultBodyLimit::max(1024 * 1024));
-        // WARP (`ADR-0117`). Appended as one `cfg`-gated statement rather than several `cfg`-gated
-        // chain links, because an attribute on a method-call expression is not something rustc
-        // accepts — the `cfg` has to sit on a statement (`ADR-0084`). Route order carries no meaning
-        // in axum, so appending here is the same router as registering them in place.
+        // WARP (`ADR-0117`). Appended after the rest because it is the newest subsystem and appending
+        // keeps the diff to one statement; route order carries no meaning in axum, so this is the
+        // same router as registering them in place.
         //
         // Three routes and no more. A WARP node is an ordinary server row, so reading it, connecting
         // it, testing it and deleting it are `/v1/servers` and `/v1/runtime` operations that already
         // exist; what is left here is the part that is genuinely WARP's — what the machine can
         // acquire, registering a device, and adding or importing one node.
-        #[cfg(feature = "warp")]
         let normal = normal
             .route(WARP_STATUS_PATH, get(warp_status))
             .route(WARP_SETUP_PATH, post(warp_setup))
@@ -693,12 +690,10 @@ async fn dns_doctor(State(s): State<ApiState>) -> Json<neko_control::DnsDoctor> 
 // names they read are gated, and a handler left behind would be a `dead_code` warning in the very
 // configuration the feature exists to produce.
 
-#[cfg(feature = "warp")]
 async fn warp_status(State(s): State<ApiState>) -> Result<Json<neko_control::WarpStatus>, ApiErr> {
     Ok(Json(s.app.warp_status().await?))
 }
 
-#[cfg(feature = "warp")]
 async fn warp_setup(
     State(s): State<ApiState>,
     Json(v): Json<WarpSetupRequest>,
@@ -723,7 +718,6 @@ async fn warp_setup(
 /// client go through. A second copy of the rule at this layer would be a second thing to keep in
 /// step, and the one that drifted would be the one that let a request out; so the flag is carried,
 /// not re-judged. The import arm needs no consent at all: it registers nothing with Cloudflare.
-#[cfg(feature = "warp")]
 async fn warp_acquire(
     State(s): State<ApiState>,
     Json(v): Json<WarpProfileAddRequest>,
@@ -751,19 +745,16 @@ async fn warp_acquire(
 /// The one destructive WARP operation, and it is deliberately all-or-nothing: the group **is** the
 /// WARP surface (`ADR-0117`), so forgetting the material means forgetting the group. Removing one
 /// node is the ordinary `DELETE /v1/servers/{id}`.
-#[cfg(feature = "warp")]
 async fn warp_forget(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
     Ok(Json(s.app.warp_forget().await?))
 }
 
-#[cfg(feature = "warp")]
 async fn warp_devices(
     State(s): State<ApiState>,
 ) -> Result<Json<Vec<neko_domain::WarpDeviceSummary>>, ApiErr> {
     Ok(Json(s.app.warp_devices().await?))
 }
 
-#[cfg(feature = "warp")]
 async fn warp_device_add(
     State(s): State<ApiState>,
     Json(v): Json<WarpDeviceAddRequest>,
@@ -786,7 +777,6 @@ async fn warp_device_add(
     }
 }
 
-#[cfg(feature = "warp")]
 async fn warp_device_delete(
     State(s): State<ApiState>,
     Json(v): Json<WarpDeviceIdRequest>,
@@ -795,7 +785,6 @@ async fn warp_device_delete(
     Ok(Json(()))
 }
 
-#[cfg(feature = "warp")]
 async fn warp_endpoints(
     State(s): State<ApiState>,
     Query(v): Query<WarpEndpointsQuery>,
@@ -803,7 +792,6 @@ async fn warp_endpoints(
     Ok(Json(s.app.warp_endpoints(&v.device_id).await?))
 }
 
-#[cfg(feature = "warp")]
 async fn warp_scan(
     State(s): State<ApiState>,
     Json(v): Json<WarpScanRequest>,
@@ -819,13 +807,11 @@ async fn warp_scan(
     ))
 }
 
-#[cfg(feature = "warp")]
 async fn warp_scan_cancel(State(s): State<ApiState>) -> Json<()> {
     s.app.warp_scan_cancel();
     Json(())
 }
 
-#[cfg(feature = "warp")]
 async fn warp_accept_endpoint(
     State(s): State<ApiState>,
     Json(v): Json<WarpAcceptRequest>,

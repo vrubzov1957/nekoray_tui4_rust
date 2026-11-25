@@ -127,7 +127,7 @@ so the cross-check was the server's acceptance of our bytes, not a second implem
 
 The maintainer asked to stop and remove the working zapret container, then rebuild the ecosystem
 through the `just` recipe and verify the updated tree works — and, separately, to check the plugin
-Cargo trees in the InkVault repository.
+Cargo trees in the Notepad repository.
 
 ### 9.1 State found
 

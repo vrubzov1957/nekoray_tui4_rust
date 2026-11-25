@@ -21,7 +21,6 @@ use neko_platform::{
 // The WARP engine's resolver, imported separately from the group below because an attribute on a
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
-#[cfg(feature = "warp")]
 #[allow(deprecated)]
 use neko_runtime::{
     RuntimeManager, SidecarResolver, SingBoxResolver, XrayResolver, ZapretEngineResolver,
@@ -188,7 +187,6 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
-            #[cfg(feature = "warp")]
             warp_xray_resolver: XrayResolver {
                 install_root: install_root(),
                 release_mode: false,

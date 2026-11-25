@@ -18,12 +18,6 @@
 //! installed" is the answer under test rather than an accident of the machine. The `wg-quick`
 //! fixtures are placeholder keys — the parser checks a key's *presence*, not its curve — so no real
 //! secret is committed.
-//!
-//! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_control::warp` behind the
-//! `warp` feature, which `ADR-0105` turned **on** by default — so an ordinary `cargo test` compiles
-//! this file, and flipping the eight defaults back to `[]` `cfg`s it out again.
-
-#![cfg(feature = "warp")]
 
 use neko_control::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle};
 use neko_domain::{ErrorCode, GroupId, MasqueAccount};

@@ -142,25 +142,20 @@ pub enum ErrorCode {
     /// There is no WARP account file, so there is nothing to bring the emergency channel up with
     /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
     /// explicit `--via` proxy.
-    #[cfg(feature = "warp")]
     WarpNotRegistered,
     /// Cloudflare's terms have not been accepted, and accepting them is an explicit act. Checked
     /// *before* the registration request is made, so a refused setup never creates a device.
-    #[cfg(feature = "warp")]
     WarpTosRequired,
     /// The WARP engine (`xray`) is not where the resolver looked, or it could not be started.
     /// Reported with the places that were searched, so the fix is a path rather than a guess.
-    #[cfg(feature = "warp")]
     WarpEngineUnavailable,
     /// No transport variant produced `warp=on|plus`. The detail carries the per-variant probe table,
     /// because "it did not work" and "it worked on the third variant" are different facts.
-    #[cfg(feature = "warp")]
     WarpUnreachable,
     /// A WARP profile was named that the catalogue does not hold (supplement v2 `ADR-0100`). Its own
     /// code rather than `NotFound`, because the remedy is a list — the user has to see which profiles
     /// exist — and because a stale id from a TUI that has not refreshed must read as "that one is
     /// gone" rather than "this machine has no WARP".
-    #[cfg(feature = "warp")]
     WarpProfileNotFound,
     /// A file the user offered as a WARP profile is a valid `WireGuard` configuration for something
     /// else, or is malformed in a way the import cannot repair (supplement v2 `ADR-0100`).
@@ -168,13 +163,11 @@ pub enum ErrorCode {
     /// Distinct from [`ErrorCode::ParseFailed`], which means "this is not a configuration file at
     /// all". The two have different next steps: one is "you picked the wrong file", the other is
     /// "this file is for a server this product cannot run" — and the message says which.
-    #[cfg(feature = "warp")]
     WarpProfileImportRejected,
     /// The requested device × endpoint pair already exists as a WARP node (`ADR-0217`).
     ///
     /// The remedy is another endpoint or another device — the panel says which pair collided — so it
     /// is not `Conflict` (a revision race) and not `InvalidArgument` (a malformed request).
-    #[cfg(feature = "warp")]
     WarpEndpointDuplicate,
 }
 

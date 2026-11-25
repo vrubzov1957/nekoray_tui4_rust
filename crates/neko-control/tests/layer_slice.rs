@@ -115,7 +115,6 @@ impl TempRoot {
                 instance_id: InstanceId::new(),
                 paths: self.paths.clone(),
                 app_config: cfg,
-                #[cfg(feature = "warp")]
                 warp_xray_resolver: neko_runtime::XrayResolver {
                     install_root: self.root.join("install"),
                     release_mode: false,
@@ -1106,7 +1105,6 @@ async fn restore_is_idempotent_on_second_run() {
 /// sidecar could not reach Cloudflare, and the restore — which used to skip the Primary and force
 /// `chain = off` — started the AUX **outside** the chain. A chain is a topology, so the honest state
 /// is the empty one; the snapshot is kept and a daemon start retries.
-#[cfg(feature = "warp")]
 #[tokio::test]
 async fn a_chain_restore_whose_carrier_is_down_applies_nothing() {
     let root = TempRoot::new("restore-carrier-down");

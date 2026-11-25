@@ -8,23 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-# The WARP subsystem, **on by default** (`ADR-0105`, which discharges `ADR-0084`'s removal criterion 1:
-# the WireGuard-through-Xray transport now passes on the measured network, so the channel has a job
-# again — `docs/architecture/warp-w0-findings.md` §12).
-#
-# **To turn it off**, replace this line with `default = []` — in this crate *and* in the other seven
-# that carry the feature (`crates/neko-{domain,store,runtime,control,api,tui}`, `bins/nekotui`,
-# `bins/nekotuid`). `scripts/verify-static.py` asserts the eight together, so a partial flip fails a
-# check instead of shipping half a subsystem; nothing else needs editing, because the feature already
-# `#[cfg]`-gates every module, route, key and row it adds.
-default = ["warp"]
-# The WARP subsystem's runtime half. `neko-control/warp` forwards to this. The `dep:` form is
-# deliberate — it is what keeps `p256` and `x25519-dalek` out of a build with the feature off *and*
-# what stops cargo from inventing an implicit `p256` feature that could switch the dependency on
-# without the subsystem.
-warp = ["neko-domain/warp", "dep:p256", "dep:x25519-dalek"]
-
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 neko-platform = { path = "../neko-platform" }
@@ -44,16 +27,13 @@ reqwest.workspace = true
 # sing-box or TUN path touches it.
 bcrypt.workspace = true
 rand.workspace = true
-# The WARP account's MASQUE key pair. See the workspace manifest for why this feature set is what it
-# is and why `x25519-dalek` is not a dependency at all (`ADR-0078` decisions 2 and 3).
+# The WARP account's MASQUE key pair. WARP is part of the product rather than a cargo feature
+# (`ADR-0254`), so this is an ordinary dependency now.
 #
-# Optional, and the only dependency here that is: `warp::register` is its sole user in the workspace,
-# so the `warp` feature is the one switch that can take this crate and the ~20 crates under it
-# (`elliptic-curve`, `primeorder`, `crypto-bigint`, `rfc6979`, …) out of a default build.
-p256 = { workspace = true, optional = true }
-# The WARP account's WireGuard key pair (`ADR-0101`). Optional and gated with the rest of the
-# subsystem for the same reason `p256` is: only `warp::register` uses it.
-x25519-dalek = { workspace = true, optional = true }
+# `x25519-dalek` is not a dependency at all (`ADR-0078` decisions 2 and 3).
+p256 = { workspace = true }
+# The WARP account's WireGuard key pair (`ADR-0101`); only `warp::register` uses it.
+x25519-dalek = { workspace = true }
 # Base64 for the two DER encodings the account and the API exchange. Already in the workspace graph
 # (`bcrypt` pulls it), so naming it here adds no crate to `Cargo.lock`.
 #
@@ -76,7 +56,5 @@ neko-import = { path = "../neko-import" }
 # whole two-step protocol — failover, refusals, malformed bodies, redaction — be exercised without a
 # network and without creating a device on somebody else's service (`ADR-0078`).
 #
-# A dev-dependency cannot be optional, so this stays declared in every configuration; `tests/warp_live.rs`
-# carries `#![cfg(feature = "warp")]`, which is what keeps the file out of a default `cargo test`.
-# Nothing is lost: `neko-api` needs `axum` as an ordinary dependency, so the crate is built either way.
+# `tests/warp_live.rs` is `#[ignore]`d; `just warp-live` is what opts in.
 axum.workspace = true

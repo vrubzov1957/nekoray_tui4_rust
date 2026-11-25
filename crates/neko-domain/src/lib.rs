@@ -21,7 +21,6 @@ pub mod restore_on_start;
 pub mod runtime;
 pub mod server;
 pub mod sidecar;
-#[cfg(feature = "warp")]
 pub mod warp;
 pub mod warp_node;
 // The `wg-quick`/AmneziaWG grammar. **Not** behind `warp`: an imported `.conf` is an ordinary
@@ -49,7 +48,6 @@ pub use restore_on_start::*;
 pub use runtime::*;
 pub use server::*;
 pub use sidecar::*;
-#[cfg(feature = "warp")]
 pub use warp::*;
 pub use warp_node::*;
 pub use zapret::*;

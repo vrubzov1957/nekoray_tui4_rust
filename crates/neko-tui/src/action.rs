@@ -121,7 +121,6 @@ pub enum Action {
     /// handle is worse than an absent one: the footer, the help screen and the modal hint line all
     /// read the registry, so a variant left in would advertise `w` in a build where pressing it does
     /// nothing.
-    #[cfg(feature = "warp")]
     WarpGroup,
     Service,
     Engine,
@@ -637,7 +636,6 @@ pub const BINDINGS: &[Binding] = &[
 /// is not something rustc accepts — the one key disappears with the subsystem at the item boundary.
 /// The empty arm is not a stub: "this build has no `w`" is exactly what an empty registry means, and
 /// [`bindings`] makes it indistinguishable from the array simply never having had that row.
-#[cfg(feature = "warp")]
 const WARP_BINDINGS: &[Binding] = &[
     // The key reveals the ordinary node group; the `W` catalogue window is deliberately gone
     // (`ADR-0116`). Tunnel acquisition is the `a` modal inside this group.
@@ -649,8 +647,6 @@ const WARP_BINDINGS: &[Binding] = &[
         true
     ),
 ];
-#[cfg(not(feature = "warp"))]
-const WARP_BINDINGS: &[Binding] = &[];
 
 /// Every binding this build has, in registry order.
 ///

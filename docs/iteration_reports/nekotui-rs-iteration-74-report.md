@@ -22,7 +22,7 @@ keeps every other value. The remaining limitations are scheduled removal work, n
    nothing, and an ordinary quit never changes the service. A failed embedded handoff now reinstalls
    and starts the background service before returning the error. The incident itself was confirmed
    from the unified log: at 06:55:03 launchd logged `launchctl bootout` with the caller chain
-   `launchctl <- nekotui <- just <- zsh <- nexus-terminal`, and the daemon was removed. Evidence:
+   `launchctl <- nekotui <- just <- zsh <- terminal`, and the daemon was removed. Evidence:
    `ADR-0204`, `termination_tests`, `bins/nekotui/src/main.rs`, working doc §4.
 2. **MASQUE on Xray per the migration guide** — **done**. `xray_masque::render` produces a
    `masqueSettings.warp` outbound with `tlsSettings.serverName`, exactly one ALPN value, no

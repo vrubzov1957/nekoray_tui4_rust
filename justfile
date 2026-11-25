@@ -555,13 +555,8 @@ test-zapret:
 # touches the network or creates a device on Cloudflare's service, so this is a unit recipe rather
 # than one of the opt-in family.
 #
-# `--features warp` is kept here on purpose (`ADR-0105` turned the feature on by default, so in the
-# default build the flag is a no-op): if the default is ever flipped back, a name filter with no
-# feature behind it matches nothing and this recipe would report success after running zero tests.
-# The filter stays as well, because the feature enables a whole crate's worth of tests and this
-# recipe is about the subsystem's own.
 warp-check:
-    cargo test --workspace --locked --features warp warp
+    cargo test --workspace --locked warp
 
 # The **live** WARP measurement (handbook §18.3): registers a real device on Cloudflare with this
 # product's own `warp::register` and probes each transport through a real sidecar. Opt-in and never
@@ -569,11 +564,8 @@ warp-check:
 # two things an ordinary `cargo test` must not do. It reuses a device if one is already in the temp
 # directory, so re-running it does not pile up registrations; delete that directory to register
 # afresh. `NEKOTUI_XRAY` names the sidecar; without it the release bundle's `bin/xray` is used.
-#
-# `--features warp` for the same reason as `warp-check`: the file itself is `#![cfg(feature = "warp")]`,
-# so a build without the feature compiles it to an empty binary and `--ignored` finds no tests.
 warp-live:
-    cargo test -p neko-runtime --locked --features warp --test warp_live -- --ignored --nocapture
+    cargo test -p neko-runtime --locked --test warp_live -- --ignored --nocapture
 
 # The live **three-node mega-chain** run (`ADR-0243`): four real `sing-box` processes — three
 # `shadowsocks` servers on loopback and the product's own Primary/AUX/third-level — and a real HTTP
@@ -589,13 +581,8 @@ mega-live:
 # measured against another build is not evidence. The test itself refuses to run quietly without a
 # pinned binary: it panics naming every path it tried and the variable that overrides them, which is
 # the handbook's own rule that a missing pin fails the recipe instead of skipping the gate.
-#
-# `--features warp` for the same reason `warp-check` carries it: S3 renders a real WireGuard sidecar
-# through `neko_runtime::warp`, which `ADR-0084` puts behind the feature. `ADR-0105` turned it on by
-# default, so today the flag is a no-op — but if the default is ever flipped back, a run without it
-# would compile S3 to nothing and this recipe would report a pass for a gate it never ran.
 chain-spikes: upstreams
-    cargo test -p neko-runtime --locked --features warp --test chain_live -- --ignored --test-threads=1
+    cargo test -p neko-runtime --locked --test chain_live -- --ignored --test-threads=1
 
 # `chain-spikes` plus the three suites the handbook requires before a pin is upgraded (§14.3): the TUI,
 # the API and the control slice. Run over the **whole** of each package rather than through a `chain`
@@ -653,6 +640,20 @@ deny:
 
 static-check:
     python3 scripts/verify-static.py
+    python3 scripts/check_structure.py --root .
+
+# Structural guard-rails (`scripts/check_structure.py`). `structure` warns about files, impls and
+# functions over the agreed thresholds; `structure-strict` fails on a warning too, which is the mode
+# to use when touching a file on the allowlist.
+structure:
+    python3 scripts/check_structure.py --root .
+
+structure-strict:
+    python3 scripts/check_structure.py --root . --strict
+
+# Size and test-share table per crate and the largest files. Writes nothing, builds nothing.
+structure-metrics:
+    python3 scripts/rs_metrics.py --root .
 
 check:
     cargo check --workspace --all-targets --locked
@@ -661,11 +662,6 @@ verify-fast:
     cargo fmt --all -- --check
     cargo check --workspace --all-targets --locked
     cargo test --workspace --locked
-    # `ADR-0105` turned the WARP subsystem on by default, so the run above compiles it and this
-    # second run is a no-op in the default build. It stays in the fast gate anyway: it is what keeps
-    # working if the eight defaults are flipped back, and a flag whose "on" configuration is never
-    # built is a flag that rots between releases.
-    cargo test --workspace --locked --features warp
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 verify:

@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased — iteration 100
+
+### The code is split where it already is, and WARP stops being a flag
+
+A structural iteration, no behaviour change. It follows the analysis in
+`docs/analysis/nekotui-rs-structure-and-refactoring-ru-it98.md`: the crate boundaries were right,
+the files inside them were not.
+
+- **WARP is part of the product, not a cargo feature.** 301 gated lines across 33 source files
+  (278 `#[cfg(feature = "warp")]` attributes, 10 `#[cfg(all(test, …))]`, 9 paired
+  `#[cfg(not(...))]` fallbacks, 4 crate-level guards), the eight `[features]` entries and the
+  `--features warp` recipes are gone; `p256` and `x25519-dalek` are ordinary dependencies. The flag was on by default
+  and its off-build was a no-op second run in `verify-fast`, so every build and every reader paid for
+  a configuration nobody compiled. `verify-static.py` now asserts the inverse — no manifest and no
+  source file may reintroduce it. `ADR-0254`.
+- **Inline tests moved out of production files.** `scripts/extract_test_modules.py` moved 84
+  `#[cfg(test)] mod` bodies (46 498 lines) into `foo/tests.rs` / `foo/<name>_tests.rs`. The bodies are
+  unchanged, `use super::*` still names the same parent, and the workspace test count is identical
+  (1 495). `tui/state.rs` went from 47 % test lines in one file to a production file plus six test
+  modules; `modal/mod.rs` lost 3 088 test lines from the same file.
+- **`modal::render` is a geometry table plus a family dispatcher.** The 1 574-line match became
+  `modal/render/{help,servers,groups,profiles,connections,warp,zapret,import,layer,confirm}.rs`; each
+  family owns its arms, and `share` keeps its existing module. `modal/mod.rs` is 1 962 lines instead
+  of 5 559.
+- **`impl AppService`'s four standalone blocks moved beside their services.** DNS (`dns.rs`), WARP
+  (`warp/app.rs`), the Primary/AUX close operations (`connect.rs`) and zapret (`zapret.rs`) left
+  `control/app.rs`; `Inner::catalog` and the helpers the moved blocks call became `pub(crate)`. The
+  public facade is unchanged: 101 public methods, still one type. `control/app.rs` is 8 222
+  production lines instead of 9 878.
+- **The refactor has a gate now.** `scripts/check_structure.py` fails on a new file over 3 000
+  production lines and warns on the other thresholds; it runs from `just static-check`, with an
+  allowlist that may only shrink. `scripts/rs_metrics.py` produces the before/after tables, and
+  `CONTRIBUTING.md` states the rule. `ADR-0255`.
+- **`scripts/verify-static.py` reads modules, not paths.** The split would otherwise turn a move into
+  a red gate: positive checks concatenate `foo.rs` with `foo/` (`read`), and absence checks use one
+  file (`read_file`). The test-module scanner is shared with the metrics script.
+
+Not done in this iteration, and recommended next: the main `impl AppService` (6 415 lines, stage 2b),
+`handle_modal_key` / `perform_action` (2 947 lines, stage 2c), `store/actor.rs` (stage 2e), the
+`UiState` composition (stage 3, high borrow-checker risk) and the `neko-api` split (stage 4a). The
+iteration report records why each was deferred.
+
 ## Unreleased — iteration 99
 
 ### A config reaches the engine that can run it, and a dead node is not an `error`

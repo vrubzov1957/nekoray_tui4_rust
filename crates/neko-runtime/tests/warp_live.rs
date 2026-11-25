@@ -22,12 +22,7 @@
 //! `NEKOTUI_WARP_MASQUE_SNI` when set and the documented default otherwise, and the registration goes
 //! through `DEFAULT_API_HOSTS` in the order the findings measured.
 //!
-//! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_runtime::warp` behind the
-//! `warp` feature, which `ADR-0105` turned **on** by default — so an ordinary `cargo test` now
-//! *builds* this file, though it still runs nothing here: the test below is `#[ignore]`d and
-//! `just warp-live` is what opts in.
-
-#![cfg(feature = "warp")]
+//! `#[ignore]`d like every live gate: `just warp-live` is what opts in.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

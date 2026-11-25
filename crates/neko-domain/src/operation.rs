@@ -26,13 +26,10 @@ pub enum OperationKind {
     /// (handbook §6.3). Its own kind rather than a flag on a generic one, because it is the only
     /// operation in the product that writes a secret and the only one whose result cannot be undone by
     /// `down`.
-    #[cfg(feature = "warp")]
     WarpSetup,
     /// Bringing the WARP sidecar up or down, and the `w` toggle that moves the Primary role.
-    #[cfg(feature = "warp")]
     WarpApply,
     /// Probing WARP transport variants.
-    #[cfg(feature = "warp")]
     WarpTest,
 }
 

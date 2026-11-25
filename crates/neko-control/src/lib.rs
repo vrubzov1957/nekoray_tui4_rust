@@ -9,6 +9,8 @@ pub mod catalog;
 // Chain mode's control-side pre-flight (handbook §5.1). Behind no feature: the policy table it reads
 // is unconditional, and the connect paths it guards exist in every build.
 pub mod chain;
+// The Primary/AUX disconnect operations moved out of `app.rs` (iteration 100, analysis stage 2a).
+mod connect;
 pub mod diagnostics;
 pub mod dns;
 pub mod event_hub;
@@ -36,10 +38,7 @@ pub use groups::user_groups;
 // are not re-exported, because they exist for `AppService`'s `impl` and for tests, and a caller that
 // needs them is a caller that has bypassed the service.
 //
-// Behind the `warp` feature (`ADR-0084`), and so is the `pub mod` below — a module that is compiled
-// out cannot be reached by path either, which is the point: an interface that still has a
-// `neko_control::warp` to import would be an interface that still offers WARP.
-#[cfg(feature = "warp")]
+// Unconditional since `ADR-0254`: WARP is a product feature and the off-build was never exercised.
 pub use warp::{
     WarpAcquire, WarpEngineHandle, WarpProfileAdded, WarpSetup, WarpStatus, secrets_from_spec,
 };
@@ -51,7 +50,6 @@ pub use warp::{
 pub use neko_runtime::singbox::{BypassMechanism, is_in_force, mechanism};
 
 pub mod runtime_recovery;
-#[cfg(feature = "warp")]
 pub mod warp;
 pub mod zapret;
 

@@ -24,3 +24,7 @@ target-head/
 
 # Project memory (local agent notes; see the project-memory skill)
 /.agent-memory/
+
+# Python bytecode from the repository's helper scripts
+__pycache__/
+*.pyc

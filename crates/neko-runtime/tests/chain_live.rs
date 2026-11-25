@@ -320,7 +320,6 @@ fn s1_the_aux_config_validates_without_a_domain_resolver() {
 /// unknown fields, so a pass rules out a parse error and nothing more. What it *does* prove is that
 /// the merge in `ensure_dialer_proxy` leaves a config Xray still accepts — which is the one way a
 /// careless merge could break the `WireGuard` sidecar.
-#[cfg(feature = "warp")]
 #[test]
 #[ignore = "gate: needs the pinned Xray; run `just chain-spikes`"]
 fn s3_xray_accepts_the_finalmask_beside_the_dialer_proxy() {

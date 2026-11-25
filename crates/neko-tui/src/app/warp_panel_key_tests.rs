@@ -1,0 +1,223 @@
+// Tests extracted from `crates/neko-tui/src/app.rs` (lines 11452-11674) without changes.
+// `use super::...` in this file still names the same parent module as before.
+
+use super::{PendingWork, handle_modal_key};
+use crate::state::{ModalState, test_state};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+fn endpoint(address: &str, colo: &str, latency: u32) -> neko_domain::WarpEndpointSummary {
+    neko_domain::WarpEndpointSummary {
+        address: address.to_owned(),
+        port: 2408,
+        colo: Some(colo.to_owned()),
+        latency_ms: Some(latency),
+        measured_at_ms: 0,
+    }
+}
+
+/// A stored device with two measured rows, the cursor on `Scan` and the star on the first row.
+fn panel() -> ModalState {
+    ModalState::WarpAdd {
+        transport: neko_domain::WarpTunnelKind::WireGuard,
+        via: None,
+        field: 0,
+        error: None,
+        section: 1,
+        devices: vec![neko_domain::WarpDeviceSummary {
+            id: "row-1".to_owned(),
+            name: "2de4 (WireGuard)".to_owned(),
+            kind: neko_domain::WarpTunnelKind::WireGuard,
+            device_id: "dev-2de4".to_owned(),
+            created_at_ms: 0,
+            last_used_at_ms: None,
+        }],
+        device_index: 0,
+        devices_loaded: true,
+        endpoints: vec![
+            endpoint("188.114.96.96", "ARN", 41),
+            endpoint("8.6.112.1", "WAW", 20),
+        ],
+        endpoints_for: Some("row-1".to_owned()),
+        endpoint_index: 0,
+        bottom_row: 0,
+        picking: false,
+        busy: crate::state::WarpBusy::Idle,
+        seed: 1,
+        round: 0,
+    }
+}
+
+fn press(
+    client: &neko_api::Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut crate::state::UiState,
+    pending: &mut PendingWork,
+    code: KeyCode,
+) {
+    handle_modal_key(
+        client,
+        rt,
+        state,
+        pending,
+        KeyEvent::new(code, KeyModifiers::NONE),
+    )
+    .expect("the panel takes the key");
+}
+
+fn fields(state: &crate::state::UiState) -> (u8, usize, usize, bool) {
+    let Some(ModalState::WarpAdd {
+        section,
+        bottom_row,
+        endpoint_index,
+        picking,
+        ..
+    }) = state.modal.as_ref()
+    else {
+        panic!("the panel stays open");
+    };
+    (*section, *bottom_row, *endpoint_index, *picking)
+}
+
+/// The client is pointed at a closed port: these keys read and write the panel only, and a test
+/// that reached the network would be testing something else.
+fn client() -> neko_api::Client {
+    neko_api::Client::Remote(
+        neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+            .expect("a client is buildable"),
+    )
+}
+
+/// Without the selection mode the measured rows are not on the ring: `↓` walks
+/// `Scan → Select node → Create` and then leaves the half, so no arrow can star a row.
+#[tokio::test]
+async fn arrows_walk_the_three_buttons_and_never_the_list() {
+    let rt = tokio::runtime::Handle::current();
+    let client = client();
+    let mut state = test_state();
+    state.modal = Some(panel());
+    let mut pending = PendingWork::default();
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+    assert_eq!(fields(&state), (1, 1, 0, false), "Scan → Select node");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+    assert_eq!(fields(&state), (1, 2, 0, false), "Select node → Create");
+    assert_eq!(
+        fields(&state).2,
+        0,
+        "passing the list did not star its second row"
+    );
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+    assert_eq!(fields(&state).0, 0, "Create → the device half");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+    assert_eq!(fields(&state).1, 2, "Up from the first device row → Create");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+    assert_eq!(fields(&state), (1, 0, 0, false), "Select node → Scan");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+    assert_eq!(fields(&state).0, 0, "Scan → the device action row");
+}
+
+/// Inside the list only `Enter` stars a row; walking, `y` and `Esc` leave the star alone, and
+/// `Esc` leaves the mode instead of closing the panel.
+#[tokio::test]
+async fn the_star_moves_only_when_enter_lands_on_a_row() {
+    let rt = tokio::runtime::Handle::current();
+    let client = client();
+    let mut state = test_state();
+    state.modal = Some(panel());
+    let mut pending = PendingWork::default();
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
+    assert_eq!(
+        fields(&state),
+        (1, 0, 0, true),
+        "Select node opens the list on the starred row"
+    );
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+    assert_eq!(fields(&state), (1, 1, 0, true), "the cursor moved");
+    assert_eq!(fields(&state).2, 0, "but the star did not");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Char('y'));
+    assert_eq!(
+        fields(&state),
+        (1, 1, 0, true),
+        "the mode refuses every key but navigation and Enter"
+    );
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
+    assert_eq!(
+        fields(&state),
+        (1, 1, 1, false),
+        "Enter stars the row it is on and leaves the list"
+    );
+
+    // Re-enter, walk to the other row and leave with `Esc`: no star change, panel still open.
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Enter);
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Up);
+    assert_eq!(fields(&state), (1, 0, 1, true));
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Esc);
+    assert_eq!(
+        fields(&state),
+        (1, 1, 1, false),
+        "Esc leaves the list, keeps the star and keeps the panel"
+    );
+}
+
+/// `s` is the button's own hotkey: it opens the list from either half, like `n` and `y` work
+/// without walking the ring first.
+#[tokio::test]
+async fn the_select_hotkey_opens_the_list_from_the_device_half() {
+    let rt = tokio::runtime::Handle::current();
+    let client = client();
+    let mut state = test_state();
+    state.modal = Some(panel());
+    if let Some(ModalState::WarpAdd {
+        section,
+        endpoint_index,
+        ..
+    }) = state.modal.as_mut()
+    {
+        *section = 0;
+        *endpoint_index = 1;
+    }
+    let mut pending = PendingWork::default();
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Char('s'));
+    assert_eq!(
+        fields(&state),
+        (1, 1, 1, true),
+        "the list opens on the starred row, from the top half"
+    );
+}
+
+/// The device selector answers to `[`/`]` as well as `←`/`→`, because that is the gesture the
+/// group bar uses.
+#[tokio::test]
+async fn the_device_selector_also_walks_with_brackets() {
+    let rt = tokio::runtime::Handle::current();
+    let client = client();
+    let mut state = test_state();
+    state.modal = Some(panel());
+    let mut pending = PendingWork::default();
+
+    let index = |state: &crate::state::UiState| {
+        let Some(ModalState::WarpAdd { device_index, .. }) = state.modal.as_ref() else {
+            panic!("the panel stays open");
+        };
+        *device_index
+    };
+    if let Some(ModalState::WarpAdd { section, field, .. }) = state.modal.as_mut() {
+        *section = 0;
+        *field = 0;
+    }
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Char(']'));
+    assert_eq!(index(&state), 1, "] walks forward to `New`");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Char(']'));
+    assert_eq!(index(&state), 0, "and wraps");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Char('['));
+    assert_eq!(index(&state), 1, "[ walks back");
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Right);
+    assert_eq!(index(&state), 0, "the arrows still do the same");
+}

@@ -158,7 +158,7 @@ exercise as a UI.
 ## 10. Round 3 — the container exit, rebuilt from a clean image
 
 Asked after §8: stop and remove the zapret container, rebuild the ecosystem through the `just` recipe,
-and check that the updated strategies all work; and check the plugin Cargo trees in the InkVault tree.
+and check that the updated strategies all work; and check the plugin Cargo trees in the Notepad tree.
 
 ### 10.1 What was found
 
@@ -197,11 +197,3 @@ weeks earlier. It was deleted, which is the clean slate this task is about. The 
 - No traffic was routed through an exit (that is the rate-limited `zapret test` live probe, a deliberate
   run rather than a build verification).
 - The `h3`/`h2` MASQUE transport remains unreachable on this network (unchanged from §8).
-
-### 10.5 The InkVault plugin trees
-
-The second half of the question belongs to the other repository and is recorded there
-(`docs/iteration_reports/inkvault-iteration-107-report.md` §Round 2, `ADR-0233`): four different
-compiler literals, a `wasm32-wasip2` target installed on the wrong toolchain, four workflows still
-installing `1.98.0`, a failing `source-audit.sh` guard, and `wit-bindgen` two releases behind —
-all repaired and verified (tests, builds, `wasm-tools validate`, host instantiation, `cargo audit` 0).

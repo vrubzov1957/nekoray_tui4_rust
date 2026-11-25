@@ -93,7 +93,6 @@ impl TempRoot {
                 instance_id: InstanceId::new(),
                 paths: self.paths.clone(),
                 app_config: cfg,
-                #[cfg(feature = "warp")]
                 warp_xray_resolver: neko_runtime::XrayResolver {
                     install_root: self.root.join("install"),
                     release_mode: false,

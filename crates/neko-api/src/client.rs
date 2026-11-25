@@ -20,7 +20,6 @@ use neko_domain::{
 // The WARP half of the client, imported separately from the two groups above because an attribute on
 // a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
-#[cfg(feature = "warp")]
 use neko_control::{WarpProfileAdded, WarpSetup, WarpStatus};
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -1067,15 +1066,13 @@ impl Client {
     // `start_latency_*` and `delete_server` already do all three, and a second spelling of each was
     // the subsystem the pivot removed.
     //
-    // Every method carries its own `cfg` (`ADR-0084`). The embedded arm is what forces it: with the
-    // feature off, `AppService` has no `warp_status` to call, so there is no arm to write and no
-    // remote arm worth keeping.
+    // Every method is unconditional (`ADR-0254`): WARP is part of the product, so there is no
+    // feature-off client that would need a different arm.
 
     /// What this machine can acquire, and what it already has (`ADR-0117`).
     ///
     /// Four facts and no subsystem state: there is no phase, no variant and no port, because a WARP
     /// node's phase is the plan's and its port is chosen per start (`ADR-0118`).
-    #[cfg(feature = "warp")]
     pub async fn warp_status(&self) -> Result<WarpStatus, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_status().await,
@@ -1092,7 +1089,6 @@ impl Client {
     /// **is** the caller's confirmation. The CLI checks its own `--accept-tos` before calling, the
     /// add modal asks for it explicitly, and the server refuses a body that does not carry it — so a
     /// caller that has not asked the user cannot reach this without lying about it.
-    #[cfg(feature = "warp")]
     pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_setup(via).await,
@@ -1114,7 +1110,6 @@ impl Client {
     /// sent `true` would be accepting Cloudflare's terms on their behalf (handbook §11.4). The gate
     /// itself is [`neko_control::AppService::warp_profile_add_generated`], which both arms below
     /// reach, so a caller that passes `false` gets a named refusal rather than a silent registration.
-    #[cfg(feature = "warp")]
     pub async fn warp_profile_add_generated(
         &self,
         transport: neko_domain::WarpTunnelKind,
@@ -1150,7 +1145,6 @@ impl Client {
     ///
     /// No `accept_tos`: importing registers nothing with Cloudflare, so there are no terms to accept —
     /// the same reason the CLI's `warp import` has no flag.
-    #[cfg(feature = "warp")]
     pub async fn warp_profile_add_import(
         &self,
         path: &str,
@@ -1175,7 +1169,6 @@ impl Client {
     ///
     /// Answers how many nodes went with it. All-or-nothing by design — the group **is** the WARP
     /// surface (`ADR-0117`), so removing one node is the ordinary `delete_server`.
-    #[cfg(feature = "warp")]
     pub async fn warp_forget(&self) -> Result<usize, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_forget().await,
@@ -1187,7 +1180,6 @@ impl Client {
     }
 
     /// The stored WARP devices the acquire panel lists (`ADR-0217`).
-    #[cfg(feature = "warp")]
     pub async fn warp_devices(&self) -> Result<Vec<neko_domain::WarpDeviceSummary>, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_devices().await,
@@ -1199,7 +1191,6 @@ impl Client {
     }
 
     /// Register a device and store it without writing a node (`ADR-0217`).
-    #[cfg(feature = "warp")]
     pub async fn warp_device_create(
         &self,
         transport: neko_domain::WarpTunnelKind,
@@ -1225,7 +1216,6 @@ impl Client {
     }
 
     /// Store a device from a `.conf` on the service's host, without writing a node (`ADR-0217`).
-    #[cfg(feature = "warp")]
     pub async fn warp_device_import(
         &self,
         path: &str,
@@ -1244,7 +1234,6 @@ impl Client {
     }
 
     /// Delete a device row and its measurements; nodes are snapshots and stay.
-    #[cfg(feature = "warp")]
     pub async fn warp_device_delete(&self, id: &str) -> Result<(), PublicError> {
         match self {
             Self::Embedded(a) => a.warp_device_delete(id).await,
@@ -1260,7 +1249,6 @@ impl Client {
     }
 
     /// The measured endpoints of one device.
-    #[cfg(feature = "warp")]
     pub async fn warp_endpoints(
         &self,
         device_id: &str,
@@ -1283,7 +1271,6 @@ impl Client {
     }
 
     /// Measure one batch of endpoint candidates and answer the device's whole list.
-    #[cfg(feature = "warp")]
     pub async fn warp_scan(
         &self,
         device_id: &str,
@@ -1315,7 +1302,6 @@ impl Client {
     }
 
     /// Cancel an in-flight scan. Returns at once; the backend stops its sidecars on its own.
-    #[cfg(feature = "warp")]
     pub async fn warp_scan_cancel(&self) -> Result<(), PublicError> {
         match self {
             Self::Embedded(a) => {
@@ -1330,7 +1316,6 @@ impl Client {
     }
 
     /// Write a node from a device and one measured endpoint.
-    #[cfg(feature = "warp")]
     pub async fn warp_accept_endpoint(
         &self,
         device_id: &str,

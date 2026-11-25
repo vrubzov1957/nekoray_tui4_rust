@@ -205,7 +205,6 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             // rows are the profiles' sidecars, so a pasted URI has nowhere to go that `Enter` would
             // ever dial. Routed here rather than in `perform_action` because neither arm touches a
             // backend — both open a modal (`ADR-0104`, `ADR-0112` decision 1).
-            #[cfg(feature = "warp")]
             if state.in_warp_group() {
                 open_warp_add(state);
                 return;
@@ -299,7 +298,6 @@ fn mega_arm_warning(title: &str, body: &str) -> ModalState {
 /// at all: the acceptance is the *action* — pressing create is what agrees to Cloudflare's rules, and
 /// the modal says so in one line under the rows rather than asking for a tick that the user would
 /// have to be told to give (handbook §11.4 is about *defaults*, and an explicit create is not one).
-#[cfg(feature = "warp")]
 pub(crate) fn open_warp_add(state: &mut UiState) {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -578,7 +576,7 @@ mod zapret_view_cursor_tests {
 /// three properties are the ordinary ones and are asserted by the `Zapret` tests above plus
 /// `server_table`'s own. What is left to assert is the **routing** — which of the remaining
 /// differences a key reaches — because that is the part no other test would catch.
-#[cfg(all(test, feature = "warp"))]
+#[cfg(test)]
 mod warp_group_key_tests {
     use super::*;
     use crate::state::test_state;

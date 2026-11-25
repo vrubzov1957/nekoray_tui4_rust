@@ -8,7 +8,6 @@ mod layer;
 mod migrations;
 mod profiles;
 mod runtime_journal;
-#[cfg(feature = "warp")]
 mod warp;
 mod zapret;
 
@@ -39,5 +38,4 @@ pub use runtime_journal::{
 // iteration-39 fold consumes it. The control layer drives the fold (it is the only layer that can
 // read the old secrets files), so the shape has to cross the crate boundary — and it is public only
 // for as long as the table it reads still exists.
-#[cfg(feature = "warp")]
 pub use warp::{WarpDeviceRecord, WarpLegacyProfile};
