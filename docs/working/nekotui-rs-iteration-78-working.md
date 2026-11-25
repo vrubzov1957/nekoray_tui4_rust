@@ -71,7 +71,7 @@ SOCKS-facing interface. No commit unless asked.
 | H3 | Real XHTTP rows fail in chain because Xray cannot chain | Tried a live `xhttp` row from the DB | failed, but the Primary log shows `NXDOMAIN` for the node's own host | **Not evidence.** The row was dead; the local server proves the mechanism. |
 | H4 | `sing-box-lx` can render the given AWG 3.1 `.conf` and carry traffic | Generated an lx config from the real params, ran it, curled through its SOCKS | http=200 | **True.** |
 | H5 | AWG can chain through the product's `chain-in` (UDP over SOCKS) | lx endpoint with `detour` to a stock sing-box SOCKS listener | http=200; base log shows a packet connection | **True.** |
-| H6 | Stock sing-box 1.14.4 now speaks XHTTP | `grep xhttp` in `/Users/user/Dev/sing-box` | none | **False.** XHTTP stays on Xray (or moves to lx, which supports it). |
+| H6 | Stock sing-box 1.14.4 now speaks XHTTP | `grep xhttp` in `sing-box` | none | **False.** XHTTP stays on Xray (or moves to lx, which supports it). |
 | H7 | Xray's `chacha20-poly1305` is the same cipher sing-box calls `chacha20-ietf-poly1305` | `xray-core/infra/conf/shadowsocks.go` aliases both to `AEAD_CHACHA20_POLY1305`; `sing-box` supports the latter | aliases agree | **True.** 10 live rows can return to stock sing-box. |
 | H8 | `unsafe` uTLS and `xtls-rprx-vision-udp443` are still Xray-only | `sing-box` uTLS fingerprint list and VLESS flow validation | neither is supported | **True.** 121 rows remain Xray. |
 

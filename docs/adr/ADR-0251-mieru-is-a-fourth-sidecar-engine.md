@@ -7,7 +7,7 @@
 ## Context
 
 **The request.** Add the `mieru` protocol. The design brief is `tmp/mieru-integration-design-ru.md`;
-the pinned upstream source is `/Users/user/Dev/mieru` at `v3.40.0` (`9812207`), where `mieru` is the
+the pinned upstream source is `mieru` at `v3.40.0` (`9812207`), where `mieru` is the
 client and `mita` is the server.
 
 **What the existing graph can carry.** `sing-box` (stock and `sing-box-lx`) and Xray have no `mieru`

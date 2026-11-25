@@ -5,7 +5,7 @@ Status: **DONE** (2026-11-21)
 ## Intake
 
 Two asks, from the maintainer, based on
-`/Users/user/Dev/zapret-yt-lab-202611/docs/warp-device-endpoint-colo-research-2026-11-21.md`.
+`zapret-yt-lab-202611/docs/warp-device-endpoint-colo-research-2026-11-21.md`.
 
 1. **The acquire modal becomes a two-part panel: device on top, endpoint at the bottom.**
    * The device (the Cloudflare account: keys, `reserved`, decoy, transport) and the endpoint

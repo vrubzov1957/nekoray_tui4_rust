@@ -5,7 +5,7 @@ Status: **DONE** (2026-11-21)
 ## Intake
 
 From the maintainer, after the laboratory report
-`/Users/user/Dev/zapret-yt-lab-202611/docs/warp-dme-youtube-reblock-2026-11-21.md`:
+`/zapret-yt-lab-202611/docs/warp-dme-youtube-reblock-2026-11-21.md`:
 
 > Now correct NekoTUI so there is no confusion with `colo` — update it from the supervisor, or make
 > the tester measure what is actually returned, or however it is better to implement it, so that
@@ -156,4 +156,3 @@ Implemented as designed; `ADR-0219` records it.
 No live 0.1.82 instance was started: the running application and its database stay read-only, and the
 laboratory's 0.1.81 observation (saved `162.159.192.10:2408`/ARN, sidecar
 `162.159.195.200:5956`/DME) is the before-state this change makes visible.
-

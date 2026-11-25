@@ -11,7 +11,7 @@
 The maintainer asked for two things in this iteration:
 
 1. **Implement the `mieru` protocol.** The design brief is
-   `tmp/mieru-integration-design-ru.md`; the upstream sources are in `/Users/user/Dev/mieru`
+   `tmp/mieru-integration-design-ru.md`; the upstream sources are in `mieru`
    (`v3.40.0`, commit `9812207`). The brief's verdict: add `mieru` as a **fourth sidecar engine**
    (loopback SOCKS5 + a process this product owns), not as a native Rust protocol.
 2. **Make `w`/`z` stop ending a live group silently.** When the `WARP` group is active (or the

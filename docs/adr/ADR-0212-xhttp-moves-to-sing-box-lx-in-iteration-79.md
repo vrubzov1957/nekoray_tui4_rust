@@ -23,7 +23,7 @@ catalogues. Across the live database copy: **1 026 XHTTP rows** — 447 with TLS
 **284 without TLS** (281 of them currently carry a red `error`). The refusal is the engine's, not the
 transport's: stock sing-box and `sing-box-lx` both allow VLESS without TLS.
 
-`sing-box-lx` was evaluated against its source tree (`/Users/user/Dev/sing-box-lx`, pin
+`sing-box-lx` was evaluated against its source tree (`sing-box-lx`, pin
 `1.14.4-lx.35`) and against its own `check`:
 
 - XHTTP in all four modes (`auto`, `packet-up`, `stream-up`, `stream-one`), over TLS, REALITY or h2c;

@@ -62,7 +62,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | H1 | The `P` crash was `?` inside the modal key handler | Read `run` → `handle_modal_key` | every backend error returned from `run` and ended the UI | confirmed |
 | H2 | The old profile model cannot express "shuffle to a port" | `ProfileMode`/`RuleAction`/`RuleKind` on `Profile`/`SplitRule` | actions were direct/proxy/block; no required port | confirmed |
 | H3 | A self-target must move the other inbounds, not be dropped | the target is a destination, independent of the inbound set | each rule is emitted per inbound; the hop uses the target's private entry, so re-entry cannot loop | confirmed by the live chain ring: flat `invert` leaked the rule, and `to-2081` re-entered the public listener |
-| H4 | sing-box supports a negated match | `/Users/user/Dev/sing-box/option/rule.go` has `invert`; `route/rule/rule_default.go` applies it | `invert: true` usable | confirmed |
+| H4 | sing-box supports a negated match | `sing-box/option/rule.go` has `invert`; `route/rule/rule_default.go` applies it | `invert: true` usable | confirmed |
 | H5 | A bare `ru` suffix would match `peru` | suffix is a string suffix | normalise bare labels to `.ru`, so only `*.ru` names match | confirmed by design |
 | H6 | Old backups carry rules with no target | `SplitRule` had no required `target_port` before iteration 95 | they cannot be expressed; drop them and keep the profiles | confirmed |
 

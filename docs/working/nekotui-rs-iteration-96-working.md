@@ -23,8 +23,8 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 
 - Branch `main`, commit `0af948e` (iteration 95 committed; working tree clean at the start).
 - One old stash exists (`1a98ca2`, iteration ~66); it is someone else's WIP and is **not** touched.
-- The backend engine sources are available beside the repo: `/Users/user/Dev/sing-box`,
-  `/Users/user/Dev/sing-box-lx`, `/Users/user/Dev/Xray-core`.
+- The backend engine sources are available beside the repo: `sing-box`,
+  `sing-box-lx`, `Xray-core`.
 
 ## 3. Code map
 

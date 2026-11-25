@@ -8,7 +8,7 @@
 **SUCCESS**
 
 Both asks landed, on the evidence of
-`/Users/user/Dev/zapret-yt-lab-202611/docs/warp-device-endpoint-colo-research-2026-11-21.md`.
+`zapret-yt-lab-202611/docs/warp-device-endpoint-colo-research-2026-11-21.md`.
 
 The `a` panel is now two sections. The top obtains a Cloudflare **device** (transport and `Get Via`)
 or selects a stored one; the bottom lists the **endpoints** measured for that device with `#`, a `*`
