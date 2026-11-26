@@ -8,6 +8,10 @@ pub struct RestoreSubscription {
     pub source_type: String,
     pub enabled: bool,
     pub user_agent: Option<String>,
+    /// The surviving count the export recorded, or `None` for a document written before the field
+    /// existed. It is the source's last offered number, so it may exceed the restored rows when the
+    /// user pruned the group by hand — and it is restored verbatim for that reason.
+    pub valid_count: Option<u32>,
 }
 
 #[derive(Debug, Clone)]

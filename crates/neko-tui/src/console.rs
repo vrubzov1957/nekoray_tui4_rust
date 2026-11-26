@@ -124,14 +124,41 @@ impl ConsoleInput {
             )),
         }
     }
+
+    /// Whether the console behind this reader has hung up (a closed terminal, a vanished pty).
+    ///
+    /// The reader itself cannot answer once that happens: crossterm 0.29 spins inside its own
+    /// `event::poll` on tty EOF and never returns, so the render loop asks the kernel directly.
+    /// [`neko_platform::terminal::stdin_hung_up`] explains why this is the only place still able to
+    /// notice, and why a false positive is harmless.
+    #[must_use]
+    pub fn hung_up(&self) -> bool {
+        neko_platform::terminal::stdin_hung_up()
+    }
 }
 
 impl Drop for ConsoleInput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            // Bounded: the thread wakes from `poll` within [`POLL_SLICE`] and then sees the flag.
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        // Bounded, because the thread is not always able to see the flag: on a hung-up tty
+        // crossterm's reader is stuck in its own retry loop (`read` returns `Ok(0)` forever), so an
+        // unconditional join would trade one closed terminal for a process pinned at one core —
+        // the reported leftover. A live console wakes from `poll` within [`POLL_SLICE`] and joins in
+        // milliseconds; anything slower is a console that is already gone, and detaching the thread
+        // is enough because the process is on its way out.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if thread.is_finished() {
             let _ = thread.join();
+        } else {
+            tracing::warn!(
+                "the console reader did not stop; leaving it detached as the process exits"
+            );
         }
     }
 }

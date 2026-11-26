@@ -439,6 +439,9 @@ impl LegacyGroup {
             source_type,
             enabled: external.and_then(|entry| entry.enabled).unwrap_or(true),
             user_agent: external.and_then(|entry| entry.user_agent.clone()),
+            // A legacy export carries no surviving count, and inventing one from its server list
+            // would claim a refresh nobody made: the next `U` records the real number.
+            valid_count: None,
         })
     }
 }

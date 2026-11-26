@@ -719,7 +719,20 @@ fn run_blocking(
     // user quits Docker, without them having to reopen the view.
     let mut last_router_check = Instant::now();
     loop {
-        if terminated.load(Ordering::SeqCst) {
+        // A closed terminal: the signal path catches `SIGHUP`, but a pty can also simply reach EOF
+        // (a detached multiplexer, a window whose signal the shell consumed). Crossterm 0.29's
+        // reader spins inside its own `poll` from then on, so the kernel is the only thing that can
+        // still answer — without this check the process stayed alive at one core after the window
+        // closed. A false positive is harmless: leaving at a safe point is what a gone console asks
+        // for anyway.
+        let console_gone = console.hung_up();
+        if terminated.load(Ordering::SeqCst) || console_gone {
+            if console_gone {
+                tracing::info!(
+                    target: neko_domain::CHAIN_LOG_TARGET,
+                    "the console hung up; the interface leaves at a safe point"
+                );
+            }
             // A safe point: no keystroke is being processed and no transaction is half-applied by
             // this thread. An embedded owner stops its planes before leaving, so its engines and
             // their ports go with it; a daemon owner is **not told anything** — it outlives this

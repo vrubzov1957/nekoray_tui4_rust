@@ -43,6 +43,11 @@ pub(crate) struct BackupSubscription {
     pub source_type: String,
     pub enabled: bool,
     pub user_agent: Option<String>,
+    /// The count the last refresh (or the add that created the group) produced after the importer's
+    /// deduplication and rejection. `None` for a group never refreshed and for exports written
+    /// before the field existed, so an old document still loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +83,7 @@ impl ConfigBackupV1 {
                     source_type: subscription.source_type,
                     enabled: subscription.enabled,
                     user_agent: subscription.user_agent,
+                    valid_count: subscription.valid_count,
                 });
                 let servers = group
                     .servers
@@ -203,6 +209,37 @@ mod tests {
             error.message,
             "configuration backup is not valid NekoTUI JSON v1"
         );
+    }
+
+    #[test]
+    fn a_subscription_count_survives_export_and_an_old_document_still_loads() {
+        let modern = BackupSubscription {
+            id: SubscriptionId::new(),
+            url: "https://example.com/nodes.txt".into(),
+            source_type: "http".into(),
+            enabled: true,
+            user_agent: None,
+            valid_count: Some(70_000),
+        };
+        let text = serde_json::to_string(&modern).expect("the subscription serializes");
+        assert!(
+            text.contains("\"valid_count\":70000"),
+            "the surviving count is part of the export: {text}"
+        );
+        let back: BackupSubscription = serde_json::from_str(&text).expect("the export reads back");
+        assert_eq!(back.valid_count, Some(70_000));
+
+        // A document written before the field existed has no `valid_count`; `serde(default)` is what
+        // keeps it restorable instead of turning the whole backup into a parse failure.
+        let old: BackupSubscription = serde_json::from_value(serde_json::json!({
+            "id": SubscriptionId::new(),
+            "url": "https://example.com/nodes.txt",
+            "source_type": "http",
+            "enabled": true,
+            "user_agent": null,
+        }))
+        .expect("an old subscription loads");
+        assert_eq!(old.valid_count, None);
     }
 
     #[test]

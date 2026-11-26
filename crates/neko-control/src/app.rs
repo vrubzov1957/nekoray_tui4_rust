@@ -4864,6 +4864,7 @@ impl AppService {
                     source_type: subscription.source_type.clone(),
                     enabled: subscription.enabled,
                     user_agent: subscription.user_agent.clone(),
+                    valid_count: group.subscription_valid,
                 });
             let (_, rows) = self.inner.db.list_summaries(group.id).await?;
             let mut servers = Vec::with_capacity(rows.len());
@@ -5368,6 +5369,9 @@ impl AppService {
         // Filled below when a sidecar bridge exists; empty for a plan of ordinary servers.
         let mut sidecar_nodes: Vec<ServerId> = Vec::new();
         let mut name_forwarding_sidecars: Vec<ServerId> = Vec::new();
+        // The keys whose live sidecar may carry a `WireGuard` transport. Only asked while a TUN is
+        // on: an ordinary plan has nothing to keep out of a route.
+        let mut live_sidecar_keys: Vec<String> = Vec::new();
         // `CD-04`/`CD-09`: the hop a **sidecar** carries. Only an AUX sidecar carries one — the
         // Primary's own sidecar dials its node directly, because chaining it through its own
         // `chain-in` would be a loop — and only while a chain is applied (`I2`).
@@ -5410,6 +5414,7 @@ impl AppService {
             {
                 Some(port) => {
                     sidecar_nodes.push(connection.server_id);
+                    live_sidecar_keys.push(connection.server_id.to_string());
                     if matches!(stored.spec, neko_domain::ServerSpec::Mieru(_)) {
                         name_forwarding_sidecars.push(connection.server_id);
                     }
@@ -5418,6 +5423,29 @@ impl AppService {
                 None => stored.spec,
             };
             specs.insert(connection.server_id, spec);
+        }
+        // `ADR-0256`: a `WireGuard` WARP sidecar picks an **anycast** endpoint from a sweep, and the
+        // winning one is not necessarily the stored `WgWarpSpec.tunnel` that `ADR-0120` excludes.
+        // The stored tunnel stays in the list (it is the sweep's own first attempt), and the live
+        // attempt is added here because it is the address whose UDP the sidecar is dialling now.
+        // Without it the TUN captures that transport, the tunnel dies, the health probe restarts the
+        // sidecar, and the machine loses every flow that exits through it.
+        if desired.tun_enabled && !live_sidecar_keys.is_empty() {
+            match self.inner.warp.live_ports(live_sidecar_keys).await {
+                Ok(live) => {
+                    // One helper decides which records contribute: a MASQUE sidecar's dial is the
+                    // account's deterministic endpoint and is already in `tun_bypass_endpoints`.
+                    tun_route_exclude_endpoints.extend(crate::warp::wireguard_endpoints(&live));
+                }
+                // The apply must not fail because the sidecar actor was busy: the stored tunnel is
+                // still excluded, and the next apply asks again. A TUN that refuses to start is
+                // worse than one that has to fall back to the pre-`ADR-0256` list for one apply.
+                Err(error) => tracing::warn!(
+                    message = %error.message,
+                    detail = ?error.detail,
+                    "the live WARP endpoints could not be read for the TUN's route exclusion"
+                ),
+            }
         }
         // Every sidecar outside this plan is released (`ADR-0118`). This is where a node's process
         // stops being needed: the user connected something else, dropped a connection, or ran a test

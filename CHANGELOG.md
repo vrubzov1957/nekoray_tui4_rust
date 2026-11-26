@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — iteration 101
+
+### The TUN excludes the transport it was capturing, and a closed terminal no longer leaves a core busy
+
+The two reported defects were both "the product is working, and the machine is not": enabling the TUN
+took the whole machine off the network for about a minute, and closing the terminal left `nekotui`
+alive at 100 % CPU. Both are reproduced from the live installation and fixed where the cause is.
+
+- **The TUN now excludes the WARP endpoint the sidecar actually dials.** `ADR-0120` excluded the
+  stored `WgWarpSpec.tunnel`, but the sweep's winner is an anycast address from the generator's pool:
+  a live primary TUN excluded `162.159.192.3/32` while the sidecar was dialling `8.34.146.44:1074`.
+  `LiveSidecar::wireguard_endpoint()` reads the actor's live `via` (`wg:<ip>:<port>`), and
+  `load_runtime_specs` appends it to the same route-exclusion list while a TUN is on. The stored
+  tunnel stays: it is the sweep's first attempt. A busy actor logs a warning rather than failing the
+  apply. `ADR-0256`.
+- **A hung-up console stops the process instead of pinning a core.** Crossterm 0.29's Unix reader
+  loops forever once the tty reaches EOF (`read` returns `Ok(0)` and its inner loop retries), and
+  `ConsoleInput::drop` joined it unconditionally, so `Ctrl`-closing the terminal left the reader
+  spinning. The render loop now asks the kernel with a safe zero-timeout `poll` on stdin
+  (`neko_platform::terminal::stdin_hung_up`, `rustix`) and takes the ordinary safe-point shutdown; the
+  reader's join is bounded so a stuck thread is detached at exit. Daemon mode is unchanged: its
+  backend outlives the console.
+- **A subscription records its surviving count when it is added.** `valid_count` was written only by
+  `replace_subscription`, so a freshly added multi-node source showed no number until the first `U`.
+  `apply_source_import` now records the offered count (after the importer's dedup/rejection) for both
+  a new group and a re-import into an existing one. The count is part of `ConfigBackupV1`
+  (`valid_count`, `serde(default)` so older exports still restore) and is written back by
+  `restore_config` verbatim — it may exceed the restored rows when the user pruned the group by hand.
+- **README states the measured scale.** A new section records the machine, the ~70 000-node group,
+  the ~100 000-node database, 3–4 s import, 1–2 s group switch and stable isolated test batches, and
+  calls 100 000+/group with a few hundred thousand total a conservative projection that was **not
+  measured above**.
+- **The workspace version is `0.1.101`.** It had stayed at `0.1.98` since iteration 98 while the
+  project moved three iterations on; `0.1.<iteration>` is the rule the manifest itself states.
+
 ## Unreleased — iteration 100
 
 ### The code is split where it already is, and WARP stops being a flag

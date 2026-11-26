@@ -51,8 +51,9 @@ use crate::app::{
     TestInFlight, jitter, member_hop, pin_candidate, require_warp_tos, sidecar_keep_set,
 };
 use neko_domain::{
-    CatalogReason, ChainHop, ChainRoute, DesiredRuntime, ErrorCode, Event, GroupId, PublicError,
-    RuntimeConnection, RuntimeSnapshot, ServerId, ServerSpec, WarpDecoy, WarpTunnelKind,
+    CatalogReason, ChainHop, ChainRoute, DesiredRuntime, Endpoint, ErrorCode, Event, GroupId,
+    PublicError, RuntimeConnection, RuntimeSnapshot, ServerId, ServerSpec, WarpDecoy,
+    WarpTunnelKind,
 };
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
@@ -167,6 +168,45 @@ pub struct LiveSidecar {
 }
 
 pub type LiveSidecarPorts = Vec<LiveSidecar>;
+
+/// Every `WireGuard` endpoint the given live sidecars are dialling — what a TUN must not capture.
+///
+/// The one place that turns the actor's records into route exclusions, so a caller cannot forget to
+/// skip the MASQUE entries: those return `None` from [`LiveSidecar::wireguard_endpoint`], and adding
+/// them would exclude an address the account does not own as a `WireGuard` far side.
+#[must_use]
+pub fn wireguard_endpoints(sidecars: &[LiveSidecar]) -> Vec<Endpoint> {
+    sidecars
+        .iter()
+        .filter_map(LiveSidecar::wireguard_endpoint)
+        .collect()
+}
+
+impl LiveSidecar {
+    /// The `WireGuard` endpoint this live sidecar **actually dials**, when it is a WARP one.
+    ///
+    /// The record's `via` is the attempt that admitted the sidecar (`wg:<address>:<port>`, `h2` or
+    /// `h3`). For a `WireGuard` attempt it is therefore the one address whose UDP transport the TUN
+    /// must keep out of its route: the stored `WgWarpSpec.tunnel` is the deterministic address a
+    /// sweep *tries first*, not necessarily the anycast endpoint the winning attempt drew
+    /// (`ADR-0108`). `ADR-0120` measured that one capture kills the tunnel, so the exclusion has to
+    /// name the live attempt and not only the stored one.
+    ///
+    /// `None` for MASQUE (`h2`/`h3`, whose dial is the account's deterministic endpoint and is
+    /// already covered by [`ServerSpec::tun_bypass_endpoints`]) and for anything that is not a WARP
+    /// sidecar at all.
+    #[must_use]
+    pub fn wireguard_endpoint(&self) -> Option<Endpoint> {
+        let rest = self.via.strip_prefix("wg:")?;
+        let (host, port) = rest.rsplit_once(':')?;
+        let port = port.parse::<u16>().ok()?;
+        host.parse::<std::net::IpAddr>().ok()?;
+        Some(Endpoint {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
 
 /// Every command **names a node** (`key` is its id), because the actor owns one sidecar per node
 /// rather than one per installation. The port does **not** travel with the command: since `ADR-0118`
@@ -2528,6 +2568,54 @@ const WARP_LEGACY_PROFILE_NAME: &str = neko_domain::WARP_LEGACY_PROFILE_NAME;
 mod tests {
     use super::*;
     use neko_platform::owner_lock::OwnerKind;
+
+    /// The live record names the attempt that admitted the sidecar, and only a `wg:` one is a
+    /// `WireGuard` endpoint the TUN has to exclude. The anycast address is what the sidecar really
+    /// dials; the stored `tunnel` is only the sweep's first try (`ADR-0108`, `ADR-0256`).
+    #[test]
+    fn only_a_wireguard_attempt_answers_a_live_endpoint() {
+        let live = |via: &str| LiveSidecar {
+            key: "node".into(),
+            port: 1234,
+            requires_warp_probe: false,
+            observe_colo: false,
+            via: via.to_owned(),
+            colo: None,
+        };
+
+        let endpoint = live("wg:8.34.146.44:1074")
+            .wireguard_endpoint()
+            .expect("a WireGuard attempt names an endpoint");
+        assert_eq!(endpoint.host, "8.34.146.44");
+        assert_eq!(endpoint.port, 1074);
+
+        assert!(live("h2").wireguard_endpoint().is_none());
+        assert!(live("h3").wireguard_endpoint().is_none());
+        assert!(
+            live("wg:not-an-address:1074")
+                .wireguard_endpoint()
+                .is_none()
+        );
+        assert!(
+            live("wg:8.34.146.44:not-a-port")
+                .wireguard_endpoint()
+                .is_none()
+        );
+        assert!(live("wg:8.34.146.44").wireguard_endpoint().is_none());
+        assert!(live("external").wireguard_endpoint().is_none());
+
+        // The list a TUN consumes keeps only the WireGuard records: a MASQUE sidecar's dial is the
+        // account's deterministic endpoint and is already covered by `tun_bypass_endpoints`.
+        let listed = wireguard_endpoints(&[
+            live("wg:8.34.146.44:1074"),
+            live("h2"),
+            live("external"),
+            live("wg:162.159.195.7:2408"),
+        ]);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].host, "8.34.146.44");
+        assert_eq!(listed[1].port, 2408);
+    }
 
     /// A scratch installation whose runtime directory exists, so `owner_file()` has somewhere to go.
     fn scratch_paths(label: &str) -> (AppPaths, std::path::PathBuf) {

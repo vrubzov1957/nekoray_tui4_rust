@@ -143,9 +143,83 @@ mod platform {
 
 pub use platform::InputModeGuard;
 
+/// Whether standard input has hung up or reached end-of-file.
+///
+/// # Why the render loop has to ask
+///
+/// Crossterm 0.29's Unix event source spins forever when the tty it reads disappears: its inner
+/// `read` loop treats `Ok(0)` as "no more data right now", never breaks, and never returns to its
+/// caller, so `event::poll` burns a core while the process is trying to leave. The reader thread
+/// cannot report that state, and it cannot check a stop flag, because it is stuck inside that call.
+/// The render loop still wakes on its own receive timeout, so it is the place that can notice.
+///
+/// A zero-timeout `poll(2)` on standard input answers without consuming a byte: a terminal whose
+/// peer is gone reports `POLLHUP` (and often `POLLIN`, because the pending read would return 0).
+/// The workspace forbids `unsafe`, so the call goes through the safe `rustix` wrapper that is
+/// already in the graph through crossterm.
+///
+/// The answer is a hint, not a state machine: a false positive only makes the interface leave at a
+/// safe point, which is exactly what a closed terminal should cause anyway.
+#[must_use]
+pub fn stdin_hung_up() -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::IsTerminal as _;
+
+        // Only a terminal is what crossterm reads from standard input: when it is redirected,
+        // crossterm opens `/dev/tty` instead, and this check would be asking about the wrong
+        // descriptor (`/dev/null` is "readable" forever). The signal path and the bounded join
+        // still cover that configuration.
+        let stdin = std::io::stdin();
+        if !stdin.is_terminal() {
+            return false;
+        }
+        hung_up(&stdin)
+    }
+    #[cfg(not(unix))]
+    {
+        // A Windows console reports a close as `CTRL_CLOSE_EVENT`; crossterm's reader returns an
+        // error there instead of spinning, so the render loop already sees a dead reader.
+        false
+    }
+}
+
+/// `poll(2)` with no timeout: has `fd` hung up, failed, or become invalid?
+#[cfg(unix)]
+fn hung_up(fd: &impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match poll(&mut fds, Some(&now)) {
+        // Nothing ready: the console is still open and quiet.
+        Ok(0) => false,
+        Ok(_) => fds[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL),
+        // A descriptor the kernel will not poll is not a console this loop can wait on; leaving is
+        // the only useful answer.
+        Err(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::key_event_mode;
+
+    /// A pipe stands in for the console: the read end is what the loop polls, and dropping the
+    /// write end is exactly the "the other side is gone" the ttys reports as `POLLHUP`.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_reads_as_hung_up_only_after_its_writer_is_dropped() {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        assert!(!super::hung_up(&reader));
+        drop(writer);
+        assert!(super::hung_up(&reader));
+    }
 
     #[test]
     fn key_event_mode_clears_virtual_terminal_input_and_nothing_else() {

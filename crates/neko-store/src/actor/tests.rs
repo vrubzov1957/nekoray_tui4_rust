@@ -290,8 +290,113 @@ async fn a_refresh_records_the_count_it_offered_and_the_group_row_returns_it() {
     let _ = std::fs::remove_file(path);
 }
 
-/// `0032`: opening a group records when, coarsely. A second opening inside the debounce window
-/// does not rewrite the row, which is what keeps `[`/`]` from turning into a write per press.
+/// `0032`: an **add** records the count it offered, not only a refresh — and a restore keeps it.
+///
+/// Before this, `apply_source_import` inserted the subscription without `valid_count`, so a freshly
+/// added multi-node source showed no surviving count until the first `U`. The number is the offered
+/// one (what the importer accepted), which is why a two-node add followed by a one-node re-import
+/// reads `1` while the group still holds two rows.
+#[tokio::test]
+async fn an_add_records_the_count_it_offered_and_a_restore_keeps_it() {
+    let path = std::env::temp_dir().join(format!(
+        "nekotui-store-add-valid-{}.sqlite3",
+        uuid::Uuid::now_v7()
+    ));
+    let db = DbHandle::open(path.clone()).expect("open db");
+    let default_group = db.list_groups().await.expect("groups").remove(0);
+    let added = db
+        .apply_source_import(
+            "sub.txt".into(),
+            "https://example.com/sub.txt".into(),
+            "http".into(),
+            vec![
+                test_stored_server(default_group.id, 1080),
+                test_stored_server(default_group.id, 1081),
+            ],
+        )
+        .await
+        .expect("the add");
+
+    let listed = db
+        .list_groups()
+        .await
+        .expect("groups")
+        .into_iter()
+        .find(|candidate| candidate.id == added.group_id)
+        .expect("the added group is listed");
+    assert_eq!(listed.subscription_valid, Some(2));
+    assert_eq!(listed.server_count, 2);
+
+    db.apply_source_import(
+        "sub.txt".into(),
+        "https://example.com/sub.txt".into(),
+        "http".into(),
+        vec![test_stored_server(default_group.id, 1082)],
+    )
+    .await
+    .expect("the re-import");
+    let listed = db
+        .list_groups()
+        .await
+        .expect("groups")
+        .into_iter()
+        .find(|candidate| candidate.id == added.group_id)
+        .expect("the group is listed");
+    assert_eq!(
+        listed.subscription_valid,
+        Some(1),
+        "the offered count follows the import, not the rows it now holds"
+    );
+
+    // A full restore writes the exported number verbatim, including one larger than the rows when
+    // the user pruned the group by hand.
+    let group_id = GroupId::new();
+    let profile_id = ProfileId::new();
+    let profile = Profile {
+        id: profile_id,
+        name: "Restored".into(),
+        selected_group_id: Some(group_id),
+        selected_server_id: None,
+        ports: vec![2080],
+        active: true,
+    };
+    db.restore_config(ConfigRestorePlan {
+        current_group_id: group_id,
+        groups: vec![crate::RestoreGroup {
+            id: group_id,
+            name: "Restored".into(),
+            kind: GroupKind::Subscription,
+            subscription: Some(crate::RestoreSubscription {
+                id: SubscriptionId::new(),
+                url: "https://example.com/restored.txt".into(),
+                source_type: "http".into(),
+                enabled: true,
+                user_agent: None,
+                valid_count: Some(700),
+            }),
+            servers: vec![test_stored_server(group_id, 1090)],
+        }],
+        profiles: vec![crate::RestoreProfile {
+            profile,
+            rules: Vec::new(),
+        }],
+    })
+    .await
+    .expect("restore config");
+    let listed = db
+        .list_groups()
+        .await
+        .expect("groups")
+        .into_iter()
+        .find(|candidate| candidate.id == group_id)
+        .expect("the restored group is listed");
+    assert_eq!(listed.subscription_valid, Some(700));
+    assert_eq!(listed.server_count, 1);
+
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
 #[tokio::test]
 async fn opening_a_group_records_the_time_once_per_window() {
     let path = std::env::temp_dir().join(format!(

@@ -2991,7 +2991,7 @@ fn restore_config(
         .map_err(db_error)?;
         if let Some(subscription) = &group.subscription {
             tx.execute(
-                "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,user_agent,source_rev,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?7)",
+                "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,user_agent,valid_count,source_rev,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?8)",
                 params![
                     subscription.id.to_string(),
                     group.id.to_string(),
@@ -2999,6 +2999,7 @@ fn restore_config(
                     subscription.source_type.trim(),
                     i64::from(subscription.enabled),
                     subscription.user_agent.as_deref(),
+                    subscription.valid_count.map(i64::from),
                     now
                 ],
             )
@@ -3086,6 +3087,11 @@ fn apply_source_import(
         "http" => "http",
         _ => "auto",
     };
+    // `0032`: the count this import **offered**, after its own deduplication and rejection, is what
+    // the group row prints beside the surviving count. Recorded on an add exactly as a refresh
+    // records it — before this only `replace_subscription` wrote it, so a freshly added subscription
+    // showed no number until the first `U`.
+    let valid_count = i64::try_from(servers.len()).unwrap_or(i64::MAX);
     let tx = conn.transaction().map_err(db_error)?;
     let existing: Option<(String, i64)> = tx
         .query_row(
@@ -3104,8 +3110,8 @@ fn apply_source_import(
             )
         })?;
         tx.execute(
-            "UPDATE subscriptions SET source_type=?1,enabled=1,updated_at=?2 WHERE group_id=?3",
-            params![source_type, now, group_id.to_string()],
+            "UPDATE subscriptions SET source_type=?1,enabled=1,valid_count=?2,updated_at=?3 WHERE group_id=?4",
+            params![source_type, valid_count, now, group_id.to_string()],
         )
         .map_err(db_error)?;
         (group_id, u64::try_from(revision).unwrap_or_default(), false)
@@ -3124,8 +3130,8 @@ fn apply_source_import(
         )
         .map_err(db_error)?;
         tx.execute(
-            "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,source_rev,created_at,updated_at) VALUES(?1,?2,?3,?4,1,1,?5,?5)",
-            params![SubscriptionId::new().to_string(), group_id.to_string(), url, source_type, now],
+            "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,source_rev,valid_count,created_at,updated_at) VALUES(?1,?2,?3,?4,1,1,?5,?6,?6)",
+            params![SubscriptionId::new().to_string(), group_id.to_string(), url, source_type, valid_count, now],
         )
         .map_err(db_error)?;
         (group_id, 1, true)
