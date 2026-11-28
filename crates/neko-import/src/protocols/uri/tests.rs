@@ -1083,3 +1083,37 @@ fn a_vmess_security_the_engine_refuses_is_mapped_to_auto() {
             .any(|warning| warning.code == "repair_vmess_security")
     );
 }
+
+/// The vpnctl exporter's AnyTLS-over-Reality shape (`ADR-0257`): the Reality public key and short
+/// id ride the de-facto `pbk`/`sid` extension, the fingerprint is a browser name, and the client
+/// session tuning is part of the same link. Canonicalisation must keep all of it.
+#[test]
+fn anytls_reality_link_keeps_the_extension_and_session_tuning() {
+    let parsed = parse_uri_with_warnings(
+        "anytls://c2VjcmV0LXBhc3N3b3Jk@203.0.113.10:10443?security=reality&sni=cdn.example&fp=firefox&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&min_idle_session=2&idle_session_check_interval=30s&idle_session_timeout=45s#atls1",
+        source(),
+    )
+    .expect("parse anytls reality link");
+    let ServerSpec::AnyTls(spec) = &parsed.draft.spec else {
+        panic!("expected AnyTLS");
+    };
+    assert_eq!(spec.tls.mode, TlsMode::Reality);
+    assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+    assert_eq!(spec.tls.utls_fingerprint.as_deref(), Some("firefox"));
+    let reality = spec.tls.reality.as_ref().expect("reality block");
+    assert_eq!(
+        reality.public_key,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
+    assert_eq!(reality.short_id.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(spec.min_idle_session, Some(2));
+    assert_eq!(spec.idle_session_check_interval.as_deref(), Some("30s"));
+    assert_eq!(spec.idle_session_timeout.as_deref(), Some("45s"));
+    let canonical = parsed.draft.canonical_uri.expect("canonical uri");
+    assert!(canonical.contains("security=reality"));
+    assert!(canonical.contains("sid=0123456789abcdef"));
+    assert!(canonical.contains("fp=firefox"));
+    assert!(canonical.contains("min_idle_session=2"));
+    assert!(canonical.contains("idle_session_check_interval=30s"));
+    assert!(canonical.contains("idle_session_timeout=45s"));
+}

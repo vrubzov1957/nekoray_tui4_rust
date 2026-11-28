@@ -947,6 +947,18 @@ pub struct AnyTlsSpec {
     pub endpoint: Endpoint,
     pub password: SecretString,
     pub tls: TlsOptions,
+    /// sing-box `idle_session_check_interval`, as the duration string the link stated (`30s`).
+    ///
+    /// These three fields are the AnyTLS client tuning, not the server identity, so two nodes that
+    /// differ only in them are still the same node. `None` means "the source did not state it" and
+    /// the pinned runtime's own default applies (`30s`, `30s`, `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_session_check_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_session_timeout: Option<String>,
+    /// sing-box `min_idle_session`: the cleanup floor, not a warm-up (`ADR-0258`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_idle_session: Option<u32>,
     pub source: SourceMeta,
 }
 impl fmt::Debug for AnyTlsSpec {
@@ -955,6 +967,12 @@ impl fmt::Debug for AnyTlsSpec {
             .field("endpoint", &self.endpoint)
             .field("password", &self.password)
             .field("tls", &self.tls)
+            .field(
+                "idle_session_check_interval",
+                &self.idle_session_check_interval,
+            )
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .field("min_idle_session", &self.min_idle_session)
             .field("source", &self.source)
             .finish()
     }

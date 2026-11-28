@@ -3,9 +3,9 @@
 
 use super::*;
 use neko_domain::{
-    EchConfig, Endpoint, GroupId, HttpProxySpec, Hysteria2Spec, HysteriaSpec, ImportFormat,
-    NaiveSpec, ProfileId, RealityOptions, RuleId, SecretString, ShadowsocksSpec, SourceKind,
-    SourceMeta, TlsOptions, VlessSpec, XhttpMode,
+    AnyTlsSpec, EchConfig, Endpoint, GroupId, HttpProxySpec, Hysteria2Spec, HysteriaSpec,
+    ImportFormat, NaiveSpec, ProfileId, RealityOptions, RuleId, SecretString, ShadowsocksSpec,
+    SourceKind, SourceMeta, TlsOptions, VlessSpec, XhttpMode,
 };
 
 /// No exclusions of either kind.
@@ -1279,6 +1279,87 @@ fn naive_spec(tls: TlsOptions, quic: bool) -> ServerSpec {
         tls,
         source: source(),
     })
+}
+
+const ANYTLS_PUBLIC_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn anytls_spec() -> AnyTlsSpec {
+    AnyTlsSpec {
+        endpoint: Endpoint {
+            host: "anytls.example".into(),
+            port: 10443,
+        },
+        password: SecretString::new("secret"),
+        tls: TlsOptions {
+            mode: TlsMode::Reality,
+            server_name: Some("cdn.example".into()),
+            utls_fingerprint: Some("firefox".into()),
+            reality: Some(RealityOptions {
+                public_key: ANYTLS_PUBLIC_KEY.into(),
+                short_id: Some("0123456789abcdef".into()),
+            }),
+            ..TlsOptions::default()
+        },
+        idle_session_check_interval: Some("30s".into()),
+        idle_session_timeout: Some("45s".into()),
+        min_idle_session: Some(2),
+        source: source(),
+    }
+}
+
+/// The judged AnyTLS link's session tuning is part of the outbound, and a node that states none
+/// renders exactly the pre-`ADR-0257` shape (the runtime's own defaults apply).
+#[test]
+fn anytls_outbound_carries_the_session_tuning() {
+    let mapped = outbound(&ServerSpec::AnyTls(anytls_spec())).expect("map anytls outbound");
+    assert_eq!(mapped["type"], "anytls");
+    assert_eq!(mapped["idle_session_check_interval"], "30s");
+    assert_eq!(mapped["idle_session_timeout"], "45s");
+    assert_eq!(mapped["min_idle_session"], 2);
+    assert_eq!(mapped["tls"]["reality"]["public_key"], ANYTLS_PUBLIC_KEY);
+
+    let bare = ServerSpec::AnyTls(AnyTlsSpec {
+        idle_session_check_interval: None,
+        idle_session_timeout: None,
+        min_idle_session: None,
+        ..anytls_spec()
+    });
+    let mapped = outbound(&bare).expect("map bare anytls outbound");
+    assert!(mapped.get("idle_session_check_interval").is_none());
+    assert!(mapped.get("idle_session_timeout").is_none());
+    assert!(mapped.get("min_idle_session").is_none());
+}
+
+/// The whole reported path in one test: the vpnctl link is accepted by the importer, its Reality
+/// block and session tuning survive normalization, and the compiler emits them where sing-box reads
+/// them. On the base commit the import preview rejects the link as "no supported proxy entries".
+#[test]
+fn a_vpnctl_anytls_reality_link_compiles_to_an_outbound() {
+    let link = "anytls://c2VjcmV0LXBhc3N3b3Jk@203.0.113.10:10443?security=reality&sni=cdn.example&fp=firefox&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&min_idle_session=2&idle_session_check_interval=30s&idle_session_timeout=30s#atls1";
+    let preview =
+        neko_import::preview_text(link, source(), neko_import::source::SourceLimits::default())
+            .expect("preview");
+    assert!(
+        preview.invalid.is_empty(),
+        "the link was rejected: {:?}",
+        preview.invalid
+    );
+    let mapped = outbound(&preview.servers[0].spec).expect("compile imported node");
+    assert_eq!(mapped["type"], "anytls");
+    assert_eq!(mapped["server"], "203.0.113.10");
+    assert_eq!(mapped["server_port"], 10443);
+    assert_eq!(mapped["password"], "c2VjcmV0LXBhc3N3b3Jk");
+    assert_eq!(mapped["min_idle_session"], 2);
+    assert_eq!(mapped["idle_session_check_interval"], "30s");
+    assert_eq!(mapped["idle_session_timeout"], "30s");
+    assert_eq!(mapped["tls"]["enabled"], true);
+    assert_eq!(mapped["tls"]["server_name"], "cdn.example");
+    assert_eq!(mapped["tls"]["utls"]["fingerprint"], "firefox");
+    assert_eq!(
+        mapped["tls"]["reality"]["public_key"],
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
+    assert_eq!(mapped["tls"]["reality"]["short_id"], "0123456789abcdef");
 }
 
 /// The exact outbound shape sing-box's `protocol/naive` expects, and **only** the TLS fields it

@@ -2,6 +2,30 @@
 // `use super::...` in this file still names the same parent module as before.
 
 use super::*;
+
+/// An AnyTLS duration the engine cannot parse is dropped with a warning; a valid one is trimmed.
+/// Keeping the bad value would stop the whole sing-box config from loading (`ADR-0258`).
+#[test]
+fn anytls_durations_are_kept_only_when_the_runtime_can_read_them() {
+    let mut warnings = Vec::new();
+    let mut good = Some(" 30s ".to_owned());
+    normalize_duration_field(&mut good, "idle_session_timeout", &mut warnings);
+    assert_eq!(good.as_deref(), Some("30s"));
+    assert!(warnings.is_empty());
+
+    let mut compound = Some("1m30s".to_owned());
+    normalize_duration_field(&mut compound, "idle_session_timeout", &mut warnings);
+    assert_eq!(compound, None);
+    assert_eq!(
+        warnings.last().map(|w| w.code.as_str()),
+        Some("warn_anytls_duration")
+    );
+
+    let mut negative = Some("-5s".to_owned());
+    normalize_duration_field(&mut negative, "idle_session_timeout", &mut warnings);
+    assert_eq!(negative, None);
+}
+
 #[test]
 fn strips_terminal_and_bidi_controls() {
     assert_eq!(terminal_safe_single_line("a\u{1b}[31m b\u{202e}c"), "a bc");

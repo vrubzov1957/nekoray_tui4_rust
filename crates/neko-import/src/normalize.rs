@@ -4,6 +4,9 @@ use neko_domain::{
 };
 use std::collections::HashSet;
 
+mod duration;
+use duration::normalize_duration_field;
+
 #[derive(Debug, Clone)]
 pub struct MappingOutcome {
     pub name: String,
@@ -437,6 +440,19 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
             if has_invalid_printable_text(v.password.expose()) {
                 return Err("AnyTLS password contains invalid characters".into());
             }
+            // The session tuning reaches sing-box as-is, so a value the runtime cannot parse would
+            // fail the whole config. Drop it with a warning instead; every unset field keeps the
+            // runtime default, which is what a client that does not know the field gets anyway.
+            normalize_duration_field(
+                &mut v.idle_session_check_interval,
+                "idle_session_check_interval",
+                &mut warnings,
+            );
+            normalize_duration_field(
+                &mut v.idle_session_timeout,
+                "idle_session_timeout",
+                &mut warnings,
+            );
         }
         ServerSpec::Naive(v) => {
             // NaiveProxy is TLS-only. A link that omitted `security` is still a TLS link, and the

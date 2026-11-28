@@ -650,3 +650,54 @@ fn supported_shadowsocks_plugin_is_runtime_compatible() {
     assert_eq!(spec.plugin.as_deref(), Some("v2ray-plugin"));
     assert_eq!(spec.plugin_opts.as_deref(), Some("mode=websocket"));
 }
+
+/// The drift that broke the AnyTLS import cannot come back silently: every scheme the detector
+/// classifies as a URI must also be a candidate the scanner hands to the parser (`ADR-0257`).
+#[test]
+fn every_scheme_the_detector_knows_is_a_candidate() {
+    for scheme in crate::detector::URI_SCHEMES {
+        let line = format!("{scheme}example.invalid");
+        assert!(
+            super::has_known_scheme(&line),
+            "the detector knows {scheme} but the candidate scanner does not"
+        );
+    }
+}
+
+/// A pasted vpnctl AnyTLS-over-Reality link reaches the URI parser through the candidate scanner.
+/// On the base commit the scanner's private scheme list lacked `anytls://`, so the detector named
+/// the paste `Uri` and the pipeline then reported "no supported proxy entries found" (`ADR-0257`).
+#[test]
+fn a_vpnctl_anytls_reality_link_survives_the_candidate_stage() {
+    let link = "anytls://c2VjcmV0LXBhc3N3b3Jk@203.0.113.10:10443?security=reality&sni=cdn.example&fp=firefox&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&min_idle_session=2&idle_session_check_interval=30s&idle_session_timeout=30s#atls1";
+    let preview = preview_text(link, source(), SourceLimits::default()).expect("preview");
+    assert!(
+        preview.invalid.is_empty(),
+        "the link was rejected: {:?}",
+        preview.invalid
+    );
+    assert_eq!(preview.servers.len(), 1);
+    let neko_domain::ServerSpec::AnyTls(spec) = &preview.servers[0].spec else {
+        panic!("expected AnyTLS");
+    };
+    assert_eq!(spec.tls.mode, neko_domain::TlsMode::Reality);
+    assert_eq!(spec.min_idle_session, Some(2));
+}
+
+/// The same single-list defect hid the `naive` family: the detector knew `naive+https://`, the
+/// candidate scanner did not.
+#[test]
+fn a_naive_link_survives_the_candidate_stage() {
+    let preview = preview_text(
+        "naive+https://alice:secret@naive.example:443#n",
+        source(),
+        SourceLimits::default(),
+    )
+    .expect("preview");
+    assert!(
+        preview.invalid.is_empty(),
+        "the link was rejected: {:?}",
+        preview.invalid
+    );
+    assert_eq!(preview.servers.len(), 1);
+}

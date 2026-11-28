@@ -1350,11 +1350,19 @@ fn outbound_with(spec: &ServerSpec, allow_xhttp: bool) -> Result<Value, String> 
             }
             let mut x = json!({
                 "type":"anytls",
-                "type":"anytls",
                 "server":v.endpoint.host,
                 "server_port":v.endpoint.port,
                 "password":v.password.expose()
             });
+            if let Some(value) = &v.idle_session_check_interval {
+                x["idle_session_check_interval"] = json!(value);
+            }
+            if let Some(value) = &v.idle_session_timeout {
+                x["idle_session_timeout"] = json!(value);
+            }
+            if let Some(value) = v.min_idle_session {
+                x["min_idle_session"] = json!(value);
+            }
             add_tls(&mut x, &v.tls);
             x
         }

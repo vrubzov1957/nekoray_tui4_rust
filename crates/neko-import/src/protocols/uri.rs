@@ -985,6 +985,15 @@ fn parse_anytls(url: &Url, source: SourceMeta) -> Result<AnyTlsSpec, String> {
         endpoint: endpoint_with_default(url, 443)?,
         password: SecretString::new(password),
         tls,
+        // The AnyTLS session tuning is part of the de-facto link extension the server side emits
+        // (`ADR-0258`); unknown values are dropped rather than failing the node, exactly as the
+        // reference client's own link reader does. `min_idle_session` is an unsigned count.
+        idle_session_check_interval: nonempty_str(
+            lookup(&q, &["idle_session_check_interval"]).as_deref(),
+        ),
+        idle_session_timeout: nonempty_str(lookup(&q, &["idle_session_timeout"]).as_deref()),
+        min_idle_session: lookup(&q, &["min_idle_session"])
+            .and_then(|value| value.trim().parse::<u32>().ok()),
         source,
     })
 }

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — iteration 102
+
+### A pasted AnyTLS + Reality link imports, and its client tuning survives the round trip
+
+A vpnctl node exported as `anytls://…?security=reality&pbk=…&sid=…&fp=firefox&min_idle_session=2`
+was rejected by the importer with "no supported proxy entries found", although the URI parser
+understood the link. The detector and the candidate scanner each kept their own scheme list, and the
+scanner's copy had never learned `anytls://` (nor the `naive` family). One list now feeds both stages,
+so a scheme the detector recognises is a scheme the scanner can hand to the parser; refused schemes
+reach the parser and are refused by name instead of vanishing. `ADR-0257`.
+
+- **AnyTLS session tuning is part of the node.** `idle_session_check_interval`, `idle_session_timeout`
+  and `min_idle_session` are read from the link and from sing-box JSON, validated (a duration the
+  runtime cannot parse is dropped with a warning, not carried into a config that would not start),
+  emitted by the compiler, and written back by the canonical link export. They default to absent, so
+  stored nodes and older links load unchanged. `ADR-0258`.
+- **The duplicate `"type": "anytls"` key in the outbound literal is gone.** It was harmless to the
+  JSON macro and misleading to the reader.
+- **The workspace version is `0.1.102`.**
+
+Verified end to end against a live vpnctl node with the pinned stock sing-box 1.14.4: the pasted
+link previews as one valid node, the compiler's outbound passes `sing-box check`, and three
+requests through the local SOCKS listener answered HTTP 200 over one established session.
+
 ## Unreleased — iteration 101
 
 ### The TUN excludes the transport it was capturing, and a closed terminal no longer leaves a core busy

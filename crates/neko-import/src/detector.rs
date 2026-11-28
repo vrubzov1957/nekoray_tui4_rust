@@ -1,6 +1,14 @@
 use neko_domain::ImportFormat;
 
-const URI_SCHEMES: &[&str] = &[
+/// Every scheme the URI stage must see, in one list.
+///
+/// `detect_format` classifies a paste by it, and `extract_candidates` finds the links inside a
+/// mixed paste by the same list. They used to be two lists; the extractor's copy lacked `anytls://`
+/// and the `naive` family, so a perfectly valid AnyTLS link was classified `Uri` and then dropped
+/// as "no supported proxy entries found" (`ADR-0257`). Refused schemes are in the list on purpose:
+/// they reach the parser, which refuses them **by name** instead of the paste silently losing the
+/// line.
+pub(crate) const URI_SCHEMES: &[&str] = &[
     "vless://",
     "vmess://",
     "ss://",

@@ -412,31 +412,10 @@ fn parse_neko_server_items(
     Ok(())
 }
 
-const PROXY_SCHEMES: &[&str] = &[
-    "vless://",
-    "vmess://",
-    "ss://",
-    "trojan://",
-    "socks://",
-    "socks5://",
-    "socks4://",
-    "socks4a://",
-    "tuic://",
-    "hy2://",
-    "hysteria2://",
-    "hysteria://",
-    "http://",
-    "https://",
-    // WireGuard is intentionally detected and surfaced as unsupported instead of being silently
-    // dropped. It is not an MVP ServerSpec/runtime protocol (handbook §14.3).
-    "wireguard://",
-    // Mieru's two share forms. `mieru://` is decoded by a dedicated branch before candidate
-    // extraction, but `mierus://` is a normal hierarchical URL and reaches the URI parser through
-    // the candidate list. Without these entries a line that the detector correctly names `Uri`
-    // is dropped as "no supported proxy entries found".
-    "mieru://",
-    "mierus://",
-];
+/// The candidate scanner shares the detector's scheme list. A second copy drifted once — it was
+/// missing `anytls://` and the `naive` family, so a valid AnyTLS link was classified `Uri` and then
+/// dropped as "no supported proxy entries found" (`ADR-0257`). One list, one place to add a scheme.
+const PROXY_SCHEMES: &[&str] = crate::detector::URI_SCHEMES;
 
 fn extract_candidates(input: &str) -> Vec<String> {
     let mut out = Vec::new();

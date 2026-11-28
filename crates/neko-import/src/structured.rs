@@ -283,6 +283,15 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
                 str_field(item, &["password", "pass"]).ok_or("AnyTLS password is missing")?,
             ),
             tls: ensure_tls(tls),
+            idle_session_check_interval: str_field(
+                item,
+                &["idle_session_check_interval", "idle-session-check-interval"],
+            ),
+            idle_session_timeout: str_field(
+                item,
+                &["idle_session_timeout", "idle-session-timeout"],
+            ),
+            min_idle_session: u32_field(item, &["min_idle_session", "min-idle-session"]),
             source: source.clone(),
         }),
         other => return Err(format!("unsupported legacy NekoTUI server type: {other}")),
@@ -603,6 +612,9 @@ fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, Str
                 str_field(item, &["password"]).ok_or("AnyTLS password is missing")?,
             ),
             tls: ensure_tls(tls_from_singbox(item)),
+            idle_session_check_interval: str_field(item, &["idle_session_check_interval"]),
+            idle_session_timeout: str_field(item, &["idle_session_timeout"]),
+            min_idle_session: u32_field(item, &["min_idle_session"]),
             source,
         }),
         _ => return Err(format!("unsupported sing-box outbound type: {kind}")),
@@ -737,6 +749,12 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
                 str_field(v, &["password"]).ok_or("AnyTLS password is missing")?,
             ),
             tls: ensure_tls(tls),
+            idle_session_check_interval: str_field(
+                v,
+                &["idle-session-check-interval", "idle_session_check_interval"],
+            ),
+            idle_session_timeout: str_field(v, &["idle-session-timeout", "idle_session_timeout"]),
+            min_idle_session: u32_field(v, &["min-idle-session", "min_idle_session"]),
             source,
         }),
         "wireguard" => {

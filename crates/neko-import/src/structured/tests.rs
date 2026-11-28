@@ -177,6 +177,9 @@ fn maps_singbox_anytls_outbound_and_forces_tls() {
             "server":"anytls.example",
             "server_port":8443,
             "password":"secret",
+            "idle_session_check_interval":"30s",
+            "idle_session_timeout":"45s",
+            "min_idle_session":2,
             "tls":{"enabled":true,"server_name":"cdn.example"}
         }]
     });
@@ -190,6 +193,10 @@ fn maps_singbox_anytls_outbound_and_forces_tls() {
     assert_eq!(spec.password.expose(), "secret");
     assert_eq!(spec.tls.mode, TlsMode::Tls);
     assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+    // The authoritative `sing-box.json` artifact carries the same tuning as the link (`ADR-0257`).
+    assert_eq!(spec.idle_session_check_interval.as_deref(), Some("30s"));
+    assert_eq!(spec.idle_session_timeout.as_deref(), Some("45s"));
+    assert_eq!(spec.min_idle_session, Some(2));
 }
 
 #[test]

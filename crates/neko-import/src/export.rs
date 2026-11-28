@@ -240,6 +240,17 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         ServerSpec::AnyTls(v) => {
             let mut q = Vec::new();
             push_tls(&mut q, &v.tls);
+            // The session tuning is part of the same de-facto extension as `pbk`/`sid` (`ADR-0258`).
+            // It is written back so an exported link and an imported one describe the same client.
+            if let Some(value) = &v.idle_session_check_interval {
+                q.push(("idle_session_check_interval", value.clone()));
+            }
+            if let Some(value) = &v.idle_session_timeout {
+                q.push(("idle_session_timeout", value.clone()));
+            }
+            if let Some(value) = v.min_idle_session {
+                q.push(("min_idle_session", value.to_string()));
+            }
             Some(format!(
                 "anytls://{}@{}:{}{}#{}",
                 utf8_percent_encode(v.password.expose(), NON_ALPHANUMERIC),

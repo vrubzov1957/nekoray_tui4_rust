@@ -303,6 +303,9 @@ fn only_a_node_with_no_encryption_is_marked() {
                 endpoint,
                 password,
                 tls,
+                idle_session_check_interval: None,
+                idle_session_timeout: None,
+                min_idle_session: None,
                 source: source(),
             }),
         ]
