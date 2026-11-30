@@ -150,9 +150,15 @@ matrix parse-checks it.
   with the exit's public address through its SOCKS listener (the address is not reproduced here).
 - The first `release.yml` run on the temporary commit failed `verify-static.py` because of the
   automatic trigger ("all workflows manual-only"), which was the expected gate. After removing it,
-  the next run failed a **pre-existing** Linux test in `neko-platform`: it pinned the whole nft argv
-  and did not allow the `sudo`/`pkexec` fallback. The test now asserts the fixed `-f -` tail, which is
-  the property it exists for. The release was re-run on the corrected commit.
+  the next run reached the Rust preflight and exposed four **environment-shaped** tests that had never
+  run on a 4-core Linux runner: the nft argv test did not allow the `sudo`/`pkexec` fallback; the
+  tester's parallelism floor (8) was below the nine-target set; the "unparseable banner" fixture
+  contained the word `version`; and the sidecar death test raced another parallel test through
+  `free_port`. Each was corrected to test the property it exists for, without weakening the runtime.
+- `native.yml` was then dispatched on the branch: **the first real Linux build** (amd64 and arm64)
+  and the first full Windows build, alongside both macOS runners. Run `46500880266` is green on all
+  five jobs: build, workspace tests, chain tests and the PowerShell parse check. Linux amd64/arm64
+  each finished in about three minutes; Windows in seven.
 - The local macOS host no longer cross-compiles Linux or Windows; those platforms are built and
   tested by the GitHub Actions matrix, as requested.
 
@@ -190,5 +196,6 @@ matrix parse-checks it.
 - Replace the temporary branch trigger with a `workflow_dispatch` run once `containers.yml` reaches
   the default branch.
 - The Orb x86 VM needs its `tar`/x32 personality fixed before it can test archives.
-- The four `neko-runtime` `lan_relay` tests fail on the macOS host because `127.0.0.2` is not assigned
-  to `lo0`; this predates the iteration and is unrelated to the engine-cache change.
+- The four `neko-runtime` `lan_relay` tests that used to require `127.0.0.2` now bind the machine's
+  own interface address, so they pass on macOS and Linux alike; the Windows resolver fixture no longer
+  carries POSIX quotes. Both fixes were found by the first real platform matrix run.

@@ -106,7 +106,8 @@ the exact commands needed to close them.
 | `sh scripts/test-release-packaging.sh` | `release bundle verified: 5 archives, 8 metadata assets`; PASS |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu`, arm64) | `install.sh smoke: PASS` |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu-x86`) | blocked by the VM's `tar` defect (§Limitations) |
-| `cargo test -p neko-runtime --lib` | 556 passed, 4 failed — all four `lan_relay` tests need `127.0.0.2` on `lo0`, which this host does not have; pre-existing and unrelated |
+| `cargo test -p neko-runtime --lib` | 560 passed, 0 failed (the four `lan_relay` tests now bind this machine's interface address instead of the macOS-unavailable `127.0.0.2`) |
+| `cargo test -p neko-runtime --lib zapret::lan_relay` | 9 passed |
 
 ### macOS, live
 
@@ -141,14 +142,32 @@ the exact commands needed to close them.
   fetcher and pins; running the fetcher filled a host cache with the three pinned engines, and a real
   exit started from the pulled image answered through its SOCKS listener. The address is not
   reproduced in this report.
-- **Release build: success after one pre-existing test fix.** The first run failed the static verifier
-  on the temporary automatic trigger ("all workflows manual-only"), as expected. The next run failed a
-  Linux test in `neko-platform` that pinned the entire `nft` argv and did not allow the `sudo`/`pkexec`
-  fallback the runner actually uses; it now asserts the fixed `-f -` tail, which is the property the
-  test exists for. The release was re-run on the corrected commit and assembled the five archives plus
-  the subsystem bundle.
-- The macOS host builds only macOS. Linux and Windows builds/tests are left to the GitHub Actions
+- **Linux is being built for the first time in CI.** The release preflight on Ubuntu 24.04 exposed
+  four environment-shaped tests that had never run on a 4-core Linux runner:
+  - `neko-platform`: the nft capture test pinned the whole argv and did not allow the `sudo`/`pkexec`
+    fallback; it now asserts the fixed `-f -` tail.
+  - `neko-runtime` tester: the parallelism floor was 8 while the MVP target set is 9, so a 4-core
+    machine left one target queued; the floor now includes the target-set size, still capped at 16.
+  - `neko-runtime` capabilities: the "unparseable banner" fixture literally contained the word
+    `version`, which is exactly what the parser looks for; the fixture no longer does.
+  - `neko-runtime` sidecar: the death test raced another parallel test through `free_port`, so the
+    fake engine could be dead before the test terminated it; it now retries a fresh port until the
+    engine is alive, then performs the real termination/sweep assertion.
+  - `neko-runtime` LAN relay: four tests bound `127.0.0.2`, which Linux routes to `lo` and macOS does
+    not. They now bind the machine's own interface address (discovered with a UDP routing probe), so
+    the same tests pass on macOS and Linux and still prove forwarding to the exit's loopback port.
+  - `neko-runtime` Windows resolver: the fake engine used POSIX single quotes, so Windows `echo`
+    included them in the version banner; the fixture is unquoted now.
+  The macOS host builds only macOS. Linux and Windows builds/tests are left to the GitHub Actions
   matrix, per the maintainers' instruction.
+- **The platform matrix is green.** `native.yml` run `46500880266` passed all five jobs: macOS
+  arm64 and Intel, Linux amd64 and arm64, Windows amd64. This was the first real Linux build and the
+  first full Windows build of the workspace; the Windows job also parse-checked `install.ps1` and the
+  PowerShell packaging scripts. Linux finished in ~3 minutes per arch, Windows in ~7.
+- **Release build: re-run after those fixes.** The first run failed the static verifier on the
+  temporary automatic trigger ("all workflows manual-only"), as expected. The second reached the Rust
+  preflight and failed the environment-shaped tests above; with them corrected, the release is
+  re-run on the same commit as the green matrix.
 
 ## Limitations and what remains
 
@@ -170,11 +189,6 @@ Windows has an implementation but no native execution. Close it on a clean Windo
 `strace` says `Process PID=… runs in x32 mode`. A hand-made `echo hi > d/f; tar -czf; tar -xzf` fails
 identically, while Python's `tarfile` extracts the same archive. The arm64 VM passes the full smoke.
 Fix the VM's tar/x32 personality, or run the installer on another x86 Linux host, to cover that path.
-
-### Host test noise
-
-Four `neko-runtime::zapret::lan_relay` tests fail on this macOS host because `127.0.0.2` is not
-assigned to `lo0`; they predate the iteration and do not touch the engine-cache change.
 
 ## What was deliberately not done
 
