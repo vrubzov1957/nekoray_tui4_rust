@@ -58,7 +58,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | `scripts/package-subsystems.sh` | bundle builder | `nekotui-subsystems.tar.gz` with scripts, libs, container files, fixtures, packs, manifests |
 | `.github/workflows/containers.yml` | image publish | multi-arch GHCR, tags `v<version>`, `latest`, `sha-<short>`, pin check, best-effort public visibility |
 | `scripts/prepare-release-metadata.sh` | release metadata | builds and checksums the five archives + subsystem bundle; no installer/version assets |
-| `scripts/verify-release-bundle.py` | bundle contract | one top-level dir, required subsystem members, fixture presence, checksum coverage of the six release assets |
+| `scripts/verify-release-bundle.py` | bundle contract | one top-level dir, required subsystem members, fixture presence, checksum coverage of the seven release assets |
 | `scripts/test-install-sh.sh` | installer smoke | versioned install, upgrade, rollback, list, uninstall-preserves-config |
 | `scripts/test-release-packaging.sh` | packaging smoke | bundled subsystems asset, baked installer, local install |
 | `scripts/archive-release.py` | archive staging | requires `bin/mieru` as well |
@@ -172,7 +172,10 @@ now removes the Roaming config as well as the LocalAppData tree.
   x86_64 3m47s, Linux arm64 4m11s, Windows x86_64 11m08s.
 - The installer/PATH and repo-hosted-script changes were dispatched as run `46526892616`: Windows,
   macOS arm64/Intel and Linux x86_64 passed; Linux arm64 failed only the timing-shaped
-  `concurrent_capture_is_busy` test. The test was corrected (see above) and the matrix re-run.
+  `concurrent_capture_is_busy` test. The test was corrected (see above), run `46528864679` went green,
+  and the final small PATH fix was confirmed by run `46530834693`: macOS arm64 6m08s, macOS Intel
+  11m27s, Linux x86_64 5m08s, Linux arm64 4m05s, Windows x86_64 7m44s. All five jobs green,
+  including the PowerShell parse check of the final `install.ps1`.
 - `release.yml` run `46506759842` then built all five archives and the subsystem bundle. Runners:
   `ubuntu-24.04` / `ubuntu-24.04-arm` inside `ubuntu:20.04`, `macos-15-intel`, `macos-15` (the arm64
   macOS image), and `windows-2025`. The assemble job produced `release-bundle-v0.1.103`, and run

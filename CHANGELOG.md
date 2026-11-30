@@ -58,7 +58,7 @@ through the stable launcher and restarted only when it was already running.
   the Roaming config as well. Not executed on Windows hardware yet — the exact sequence is in the
   iteration report.
 - **A release is published, with a compact `vX.Y.Z` tag and title.** The manual workflow defaults to
-  `publish=release` (draft/none remain), publishes the six assets and marks the release latest. The
+  `publish=release` (draft/none remain), publishes the seven assets and marks the release latest. The
   installers resolve the latest tag without a metadata asset: Unix follows the
   `/releases/latest` redirect, PowerShell reads `tag_name` from the GitHub API. `--version vX.Y.Z`
   pins a release. Verified end to end on macOS and Linux arm64 by piping the repository installer.

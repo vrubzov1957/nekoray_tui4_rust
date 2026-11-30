@@ -69,7 +69,7 @@ needed to close them.
    `ghcr.io/<repository>/zapret-exit` image with `v<workspace version>`, `latest` and `sha-<short>`
    tags. The installer tries the exact release tag first and falls back to `latest`.
 8. **The release is actually published — done.** The manual workflow's `publish` input defaults to
-   `release`; the job uploads the six assets, gives the release the compact `vX.Y.Z` tag/title and
+   `release`; the job uploads the seven assets, gives the release the compact `vX.Y.Z` tag/title and
    marks it latest. `draft` and `none` remain for review/artifact-only runs. `v0.1.103` was
    published from the verified run's bundle; after the packaging cleanup it carries only the five
    platform archives, `nekotui-subsystems.tar.gz` and `checksums.txt`. The repository-hosted
@@ -97,7 +97,7 @@ needed to close them.
 | `scripts/package-subsystems.sh` | new | builds `nekotui-subsystems.tar.gz` |
 | `.github/workflows/containers.yml` | new | manual multi-arch GHCR publish with pin gate |
 | `scripts/prepare-release-metadata.sh` | modified | builds and checksums the five archives + subsystem bundle; installers are no longer release assets |
-| `scripts/verify-release-bundle.py` | modified | checks the six release assets; no `version.txt`/installer contract |
+| `scripts/verify-release-bundle.py` | modified | checks the seven release assets; no `version.txt`/installer contract |
 | `scripts/verify-release-bundle.py` | modified | subsystem bundle contract and checksum coverage |
 | `scripts/test-install-sh.sh` | modified | upgrade/rollback/list/uninstall-preserves-config coverage |
 | `scripts/test-release-packaging.sh` | modified | subsystem asset in the packaged release |
@@ -206,7 +206,7 @@ needed to close them.
   `macos-15`, Windows amd64 on `windows-2025`, then the assemble job produces
   `release-bundle-v0.1.103`.
 - **The release was published and then cleaned up.** `v0.1.103` was created from the verified bundle;
-  after the packaging redesign it contains exactly six uploaded assets — the five platform archives,
+  after the packaging redesign it contains exactly seven uploaded assets — the five platform archives,
   `nekotui-subsystems.tar.gz` and `checksums.txt` — plus GitHub's two automatic source archives. The
   previous `install`, `install.sh`, `install.ps1`, `install-zapret*` and `version.txt` assets were
   removed; installers are now repository files. The release tag/title is the compact `v0.1.103`.
@@ -221,10 +221,12 @@ needed to close them.
   queueing (the workflow itself annotates macOS arm64 capacity), not a cross-build.
 - **The platform matrix is green.** `native.yml` run `46500880266` was the first real Linux build and
   the first full Windows build of the workspace, and passed all five jobs. After the OpenSSL and
-  Windows-task changes it was dispatched again as run `46519408248`, which is green on the final
-  tree: macOS arm64 (8m03s), macOS Intel (5m40s), Linux x86_64 (3m47s), Linux arm64 (4m11s) and
-  Windows x86_64 (11m08s). Each job builds, runs the workspace and chain tests, and the Windows job
-  also parse-checks `install.ps1` and the PowerShell packaging scripts.
+  Windows-task changes it was dispatched again as run `46519408248`. The final tree (repository-hosted
+  installers, PATH setup and the capture-test correction) is run `46530834693`: macOS arm64 (6m08s),
+  macOS Intel (11m27s), Linux x86_64 (5m08s), Linux arm64 (4m05s) and Windows x86_64 (7m44s). Each
+  job builds, runs the workspace and chain tests, and the Windows job also parse-checks `install.ps1`
+  and the PowerShell packaging scripts. Run `46528864679` was the same matrix before the last small
+  PATH fix; it exposed and then confirmed the capture-gate test correction.
 
 ## Pre-existing release gates (not this iteration)
 
