@@ -71,9 +71,7 @@ jobs:
           cargo check --workspace --all-targets --locked
           cargo test --workspace --locked
           cargo test --workspace --all-features --locked
-          # TEMPORARY (iteration 103): the tree carries pre-existing pedantic clippy findings
-          # unrelated to the installer; the real gate is restored after this verification run.
-          cargo clippy --workspace --all-targets --all-features --locked
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Install pinned cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Dependency policy
