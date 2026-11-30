@@ -45,7 +45,7 @@ stage_target() {
 printf '$name fake %s sing=%s xray=%s lx=%s daemon=%s\n' "v$version" "\${NEKOTUI_SING_BOX:-}" "\${NEKOTUI_XRAY:-}" "\${NEKOTUI_SING_BOX_LX:-}" "\${NEKOTUI_DAEMON_EXE:-}"
 EOF_BIN
     done
-    for name in sing-box xray sing-box-lx; do
+    for name in sing-box xray sing-box-lx mieru; do
         cat > "$stage/bin/$name$suffix" <<EOF_BIN
 #!/bin/sh
 printf '$name fake %s\n' "v$version"
@@ -81,7 +81,7 @@ EOF_LAUNCH
         done
     fi
     chmod 0755 "$stage/nekotui$suffix" "$stage/nekotuid$suffix" \
-        "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/sing-box-lx$suffix"
+        "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/sing-box-lx$suffix" "$stage/bin/mieru$suffix"
 
     # `install.sh` requires the packaged defaults beside the binaries (`ADR-0203`): a bundle without
     # them installs an app whose first run has no seed. `xtask package` copies the real file, so the
@@ -105,7 +105,7 @@ stage_target aarch64-apple-darwin darwin-arm64
 stage_target x86_64-pc-windows-msvc windows-amd64
 
 sh scripts/prepare-release-metadata.sh example/nekotui "v$version" "$work" >/dev/null
-for name in install install.sh install.ps1 version.txt checksums.txt; do
+for name in install install.sh install.ps1 nekotui-subsystems.tar.gz version.txt checksums.txt; do
     [ -s "$work/$name" ] || { echo "metadata smoke failed: $work/$name" >&2; exit 1; }
 done
 ! grep -q '@REPOSITORY@' "$work/install" "$work/install.sh" "$work/install.ps1"

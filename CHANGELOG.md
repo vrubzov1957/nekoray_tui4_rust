@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased — iteration 103
+
+### The installer upgrades, rolls back and can prepare the raw tier, and the published image carries no engine bytes
+
+`install.sh` / `install.ps1` now own a versioned installation instead of overwriting one directory.
+Each release lands in `versions/<vX.Y.Z>/`; `current` and `previous` are pointers, so `--rollback`
+(or `--rollback-to`) switches back without a download and `--list` shows what is installed. Stable
+launchers in `~/.local/bin` (Windows: `%LOCALAPPDATA%\NekoTUI\bin`) read `current` on every start and
+export every engine path, including `NEKOTUI_MIERU`; an existing background service is re-registered
+through the stable launcher and restarted only when it was already running.
+
+- **The database is never inside the replaceable tree, and an upgrade backs it up.** Before a switch
+  the installer takes a consistent SQLite backup into `<data>/installer-backups/` and keeps the three
+  newest. `--uninstall` keeps configuration and backups; `--purge-config` removes them. `ADR-0259`.
+- **`--subsystems` is opt-in and prepares, it does not activate.** Without the flag only NekoTUI is
+  installed. With it, the installer downloads the new `nekotui-subsystems.tar.gz` release asset,
+  verifies it against `checksums.txt`, installs Colima + Docker through Homebrew on macOS (never
+  Docker Desktop), installs and starts `docker.io`/`docker`/`podman` on Linux, pulls the published
+  exit image, imports the Flowseal catalog, installs the zapret2 and bobr packs and seeds AdGuard
+  Home — but starts no exit and enables no resolver. `--check` reports what would happen and changes
+  nothing; `--yes` answers the package-manager prompts.
+- **No owner/repository is hardcoded.** The release build substitutes `@REPOSITORY@` with
+  `${{ github.repository }}`, a checkout derives it from `origin`, and `--repo` /
+  `NEKOTUI_REPOSITORY` override it. An unbaked placeholder fails with an instruction instead of
+  guessing.
+- **The published exit image fetches its pinned engines at first start.** `containers.yml` publishes
+  `ghcr.io/<repository>/zapret-exit` multi-arch, tagged `v<workspace version>`, `latest` and
+  `sha-<short>`. The image carries `engine-pins.sh` (generated from `upstream/*.toml`) and
+  `fetch-engines.sh`; no bol-van bytes are redistributed (`ADR-0031`). The product mounts
+  `<data>/zapret-ctr/engines` at `/var/cache/nekotui-zapret`, so every exit after the first reuses the
+  verified cache. A locally built image still bakes the engines in and never fetches.
+- **Pins cannot drift silently.** `scripts/render-container-engine-pins.py --check` fails when
+  `engine-pins.sh` disagrees with the manifests, and `xtask` fails when the generated table stops
+  pinning exactly the Linux engine, Lua and sing-box digests. The subsystem bundle also carries the
+  manifests it was built with.
+- **The workspace version is `0.1.103`.**
+
+Verified on macOS: install from a release mirror, `nekotui paths`, upgrade `v0.1.103 → v0.1.104`
+with a database backup, rollback to `v0.1.103`, uninstall preserving config, `--subsystems` with
+Colima importing 50 strategies and preparing AdGuard Home, and a real published-image exit whose
+SOCKS listener answered with the exit's address. Linux arm64 passes the installer smoke; the x86 VM
+used for testing has a broken `tar` (`Function not implemented`, x32 mode), unrelated to the
+installer. Windows is implemented and parse-checked but has not been executed on real Windows
+hardware; the follow-up steps are in the iteration report.
+
 ## Unreleased — iteration 102
 
 ### A pasted AnyTLS + Reality link imports, and its client tuning survives the round trip

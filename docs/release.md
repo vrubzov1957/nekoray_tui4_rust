@@ -244,7 +244,7 @@ powershell -NoProfile -File scripts\run-package.ps1
 
 ## Manual GitHub Actions gates
 
-The repository contains four manual-only workflows:
+The repository contains five manual-only workflows:
 
 - **CI verification (manual)**: static architecture checks, rustfmt, workspace check/tests,
   parser/store/API-control/TUI test lanes, Clippy, rustdoc, pinned `cargo-deny 0.20.2`, installer
@@ -256,8 +256,11 @@ The repository contains four manual-only workflows:
   the 100k-row TUI performance fixture, installer/package smokes, and the `chain-live` job that
   fetches the pinned sing-box and Xray and runs `just chain-check` against them;
 - **Release build (manual)**: full preflight, five native release packages, verified sing-box +
-  Xray staging into `dist/<platform>/`, stable archives, checksums/installers, assembled-bundle
-  verification and one aggregate release bundle.
+  Xray staging into `dist/<platform>/`, stable archives, checksums/installers/subsystem bundle,
+  assembled-bundle verification and one aggregate release bundle;
+- **Container images (manual)**: the multi-arch `zapret-exit` image pushed to GHCR with the
+  workspace version, `latest` and `sha-<short>` tags, with the engine-pin drift check in front of
+  it. `push=false` builds an OCI archive artifact instead and touches no registry.
 
 All external GitHub Actions used by these workflows are pinned to full commit SHAs. Normal jobs
 have `contents: read`; only the explicitly requested draft-publication job receives
@@ -286,12 +289,26 @@ The default (`publish_draft=false`) only produces workflow artifacts. It perform
 4. Linux release builds inside Ubuntu 20.04 containers to retain the handbook glibc 2.31 baseline;
 5. verified sing-box + Xray staging through `xtask package` into `dist/<platform>/`;
 6. stable archive naming (`nekotui-linux-amd64.tar.gz`, etc.) from the staged platform directory;
-7. assembly of `version.txt`, `checksums.txt`, Unix `install`/`install.sh` and Windows
-   `install.ps1`;
+7. assembly of `version.txt`, `checksums.txt`, Unix `install`/`install.sh`, Windows
+   `install.ps1` and the `nekotui-subsystems.tar.gz` bundle;
 8. validation of the assembled bundle with `scripts/verify-release-bundle.py` — one top-level
-   `nekotui-<platform>` directory per archive, the required members inside it, and a `checksums.txt`
-   that covers exactly the published assets with matching digests;
+   `nekotui-<platform>` directory per archive, one top-level `nekotui-subsystems` directory in the
+   subsystem bundle, the required members inside both, and a `checksums.txt` that covers exactly the
+   published assets with matching digests;
 9. upload of a single `release-bundle-vX.Y.Z` workflow artifact.
+
+The `zapret-exit` image is a separate manual run (**Actions -> Container images (manual)**) because
+it is not tied to the five native archives and because a release may legitimately reuse an image
+whose pins did not change. Run it on the release commit before announcing a release:
+
+```sh
+gh workflow run containers.yml -f version=v0.1.103 -f push=true
+```
+
+The installer requests `ghcr.io/<repository>/zapret-exit:vX.Y.Z` and falls back to `latest` when the
+exact tag is absent, so a release does not become unusable if the image run happens afterwards. The
+workflow makes the package public on a best-effort basis; if the token cannot change visibility, set
+**Package settings -> Visibility -> Public** once after the first push.
 
 Release binaries are compiled with `NEKOTUI_GIT_COMMIT`, `NEKOTUI_DISTRIBUTION` and a per-job
 `NEKOTUI_BUILD_DATE_UTC`, which `crates/neko-domain/src/build_meta.rs` bakes in at compile time, so a
@@ -311,9 +328,7 @@ target hashes. Those gates are not bypassed by the manual pre-stable workflow.
 ## User install scripts
 
 Once the generated installer assets are attached to a release, Unix installation can use the baked
-repository script:
-
-Either pipe the baked installer directly or save it first:
+repository script. Either pipe it directly or save it first:
 
 ```sh
 curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install | sh
@@ -324,26 +339,96 @@ curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install -o /tm
 sh /tmp/nekotui-install
 ```
 
-A specific release can be selected with `--version vX.Y.Z`. The script verifies the platform archive
-against `checksums.txt`, requires `nekotui`, `nekotuid`, sing-box and Xray inside the bundle, installs under the user
-account (`~/.local/lib/nekotui` on Linux; Application Support on macOS), and creates launchers in
-`~/.local/bin` unless overridden by environment variables. The Unix `nekotui` launcher exports a stable daemon
-entrypoint (`NEKOTUI_DAEMON_EXE`) that resolves through the `nekotuid` launcher/current pointer instead of pinning
-a service definition to one version directory. If a service definition already exists during reinstall/upgrade, the
-installer refreshes it through the new launcher; if it was running, it is restarted after the version switch so the
-active daemon cannot silently remain on the previous release. End-user installation never builds Rust sources.
+The script verifies the platform archive against `checksums.txt`, requires `nekotui`, `nekotuid`,
+`bin/sing-box`, `bin/xray`, `bin/sing-box-lx` and `bin/mieru` inside the bundle, and installs under
+the user account. End-user installation never builds Rust sources; the archives come from
+`release.yml`.
 
-Windows users download `install.ps1` and run it with PowerShell. It uses `%LOCALAPPDATA%`, verifies the
-archive with `Get-FileHash`, and creates stable `.cmd` launchers. Normal installation is unprivileged;
-TUN authorization remains a runtime concern.
+### Install tree and upgrades
 
-Uninstall preserves user configuration by default:
+```
+<install_root>/
+├── versions/<vX.Y.Z>/        # one complete, immutable release per version
+├── current                   # what the stable launchers execute
+├── previous                  # what --rollback returns to
+└── subsystems/<vX.Y.Z>/      # only when --subsystems ran
+```
+
+`<install_root>` is `~/Library/Application Support/NekoTUI/App` on macOS and `~/.local/lib/nekotui`
+on Linux; `NEKOTUI_INSTALL_ROOT` overrides it. Launchers go to `~/.local/bin` unless
+`NEKOTUI_BIN_DIR` says otherwise, and read `current` on every start, so an upgrade does not rewrite
+them and a service definition follows the pointer. The `nekotui` launcher exports the version's
+`NEKOTUI_SING_BOX`, `NEKOTUI_XRAY`, `NEKOTUI_SING_BOX_LX` and `NEKOTUI_MIERU`, plus
+`NEKOTUI_DAEMON_EXE` for the matching `nekotuid` launcher.
+
+A reinstall or upgrade without `--force` asks `version.txt` whether the active version is already the
+latest and stops before downloading an archive. `--force` reinstalls it.
+
+`--list` prints installed versions and marks `(current)`/`(previous)`. `--rollback` switches to
+`previous`; `--rollback-to vX.Y.Z` switches to any installed version. A switch writes `current` and
+`previous` atomically, re-registers an existing background service through the stable launcher and
+restarts it only if it was running, warning that active connections may drop.
+
+### The database and backups
+
+The catalog is outside the install tree on every platform. Before switching versions the installer
+takes a consistent SQLite backup (`sqlite3 .backup`, falling back to a file copy) into
+`<data>/installer-backups/catalog-v1-<from>-<UTC>.sqlite3` and keeps the three newest. Linux uses
+`${XDG_DATA_HOME:-~/.local/share}/nekotui`, macOS
+`~/Library/Application Support/NekoTUI`, Windows `%LOCALAPPDATA%\NekoTUI`, and `NEKOTUI_HOME`
+overrides the data root when set.
+
+A rollback does **not** restore a database: it keeps the current one and prints the backup directory,
+because a newer release may already have migrated it. If the older release refuses the schema, restore
+the matching backup or reinstall the newer release.
+
+Uninstall preserves user configuration and installer backups by default:
 
 ```sh
 sh /tmp/nekotui-install --uninstall
 ```
 
-Use `--purge-config` only when the user explicitly wants application data/config/state removed.
+Use `--purge-config` only when the user explicitly wants application data/config/state and backups
+removed.
+
+### `--subsystems`
+
+Without the flag only NekoTUI is installed; the ecosystem is a second release asset,
+`nekotui-subsystems.tar.gz`, and is not downloaded.
+
+```sh
+curl -fsSL .../install | sh -s -- --subsystems   # prepare everything
+curl -fsSL .../install | sh -s -- --check        # report only; changes nothing
+```
+
+`--subsystems` downloads and checksum-verifies the bundle into `subsystems/<version>/`, then runs its
+`scripts/zapret-ctr.sh` with `NEKOTUI_CTR_BIN` pointing at the installed release. It prepares:
+
+- a container runtime: Colima + Docker through Homebrew on macOS (Docker Desktop is refused because
+  it cannot forward at L3); `docker.io`/`docker`/`podman` through the system package manager on Linux,
+  with the daemon started and the `docker` group explained; WSL2 + native dockerd on Windows;
+- the published `zapret-exit` image, tagged exactly as the release (`vX.Y.Z`) or `latest`;
+- the Flowseal strategy catalog, the zapret2 pack and the bobr pack;
+- the AdGuard Home image and seed configuration.
+
+It starts no exit and enables no resolver. Preparation and activation are different acts; the TUI
+starts them (`ADR-0041`, `ADR-0044`). `--yes` answers Homebrew/package-manager prompts when the script
+is piped and has no terminal.
+
+The subsystem scripts receive `NEKOTUI_CTR_HOME`, which defaults to the product's `package` home
+(`NEKOTUI_HOME` when set) so the catalog lands where the installed TUI reads it.
+
+### Windows
+
+Windows users run `install.ps1` with PowerShell. It uses `%LOCALAPPDATA%\NekoTUI\App` for versions
+and `%LOCALAPPDATA%\NekoTUI\bin` for `.cmd` launchers, verifies the archive with `Get-FileHash`, and
+supports `-Check`, `-List`, `-Rollback`, `-RollbackTo`, `-Uninstall`, `-PurgeConfig`, `-Subsystems`
+and `-Yes`. Normal installation is unprivileged; TUN authorization remains a runtime concern.
+`-Subsystems` installs a native dockerd **inside WSL2** and does not use Docker Desktop.
+
+The Windows path is implemented and syntax-checked by the native workflow, but the install/upgrade/
+rollback/subsystem sequence has not been executed on real Windows hardware. The remaining verification
+steps are listed in `docs/iteration_reports/nekotui-rs-iteration-103-report.md`.
 
 ## Installer/release smoke
 

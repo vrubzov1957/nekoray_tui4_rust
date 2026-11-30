@@ -36,7 +36,7 @@ mkdir -p "$release_dir" "$bundle/bin" "$tmp/home" "$tmp/bin"
 
 cat > "$bundle/nekotui" <<'EOF_UI'
 #!/bin/sh
-printf 'nekotui fake v0.1.2 daemon=%s sing=%s xray=%s lx=%s\n' "${NEKOTUI_DAEMON_EXE:-}" "${NEKOTUI_SING_BOX:-}" "${NEKOTUI_XRAY:-}" "${NEKOTUI_SING_BOX_LX:-}"
+printf 'nekotui fake v0.1.2 daemon=%s sing=%s xray=%s lx=%s mieru=%s\n' "${NEKOTUI_DAEMON_EXE:-}" "${NEKOTUI_SING_BOX:-}" "${NEKOTUI_XRAY:-}" "${NEKOTUI_SING_BOX_LX:-}" "${NEKOTUI_MIERU:-}"
 EOF_UI
 
 cat > "$bundle/nekotuid" <<'EOF_DAEMON'
@@ -57,7 +57,7 @@ fi
 printf 'nekotuid fake v0.1.2 daemon=%s\n' "${NEKOTUI_DAEMON_EXE:-}"
 EOF_DAEMON
 
-for file in bin/sing-box bin/xray bin/sing-box-lx; do
+for file in bin/sing-box bin/xray bin/sing-box-lx bin/mieru; do
     cat > "$bundle/$file" <<EOF_RUNTIME
 #!/bin/sh
 printf '%s\n' '$file fake v0.1.2'
@@ -66,7 +66,7 @@ done
 # `install.sh` requires the packaged defaults (`ADR-0203`), so the fake bundle carries one. The
 # content is irrelevant to this smoke; only the member's presence is contractual.
 printf 'format = 1\n' > "$bundle/nekotui-defaults.toml"
-chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/bin/xray" "$bundle/bin/sing-box-lx"
+chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/bin/xray" "$bundle/bin/sing-box-lx" "$bundle/bin/mieru"
 
 (
     cd "$tmp"
@@ -79,6 +79,12 @@ else
     hash="$(shasum -a 256 "$release_dir/nekotui-$platform.tar.gz" | awk '{print $1}')"
 fi
 printf '%s  %s\n' "$hash" "nekotui-$platform.tar.gz" > "$release_dir/checksums.txt"
+
+# A second release so upgrade, `previous` and `--rollback` are exercised, not just described.
+mkdir -p "$tmp/releases/download/v0.1.3"
+cp "$release_dir/nekotui-$platform.tar.gz" "$tmp/releases/download/v0.1.3/"
+cp "$release_dir/checksums.txt" "$tmp/releases/download/v0.1.3/"
+printf '%s\n' 'v0.1.3' > "$tmp/releases/download/v0.1.3/version.txt"
 
 # Exercise the actual documented pipeline form rather than only executing a checked-out script.
 sed 's|@REPOSITORY@|example/nekotui|g' "$root/scripts/install.sh" > "$tmp/install"
@@ -99,6 +105,28 @@ printf '%s\n' "$output" | grep -Fq "daemon=$tmp/bin/nekotuid"
 printf '%s\n' "$output" | grep -Fq "sing=$tmp/app/versions/v0.1.2/bin/sing-box"
 printf '%s\n' "$output" | grep -Fq "xray=$tmp/app/versions/v0.1.2/bin/xray"
 printf '%s\n' "$output" | grep -Fq "lx=$tmp/app/versions/v0.1.2/bin/sing-box-lx"
+printf '%s\n' "$output" | grep -Fq "mieru=$tmp/app/versions/v0.1.2/bin/mieru"
+
+# `--check` is read-only, and `--list` reports what the pointer says.
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    sh "$tmp/install" --check > "$tmp/check.txt"
+grep -Fq "active version  v0.1.2" "$tmp/check.txt"
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    sh "$tmp/install" --list > "$tmp/list.txt"
+grep -Fq "v0.1.2 (current)" "$tmp/list.txt"
+
+# Upgrade keeps the old version directory and records it as `previous`; rollback switches back.
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
+    sh "$tmp/install" --version v0.1.3 >/dev/null
+[ -x "$tmp/app/versions/v0.1.2/nekotui" ]
+[ -x "$tmp/app/versions/v0.1.3/nekotui" ]
+[ "$(cat "$tmp/app/previous")" = "v0.1.2" ]
+[ "$(cat "$tmp/app/current")" = "v0.1.3" ]
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    sh "$tmp/install" --rollback >/dev/null
+[ "$(cat "$tmp/app/current")" = "v0.1.2" ]
+[ "$(cat "$tmp/app/previous")" = "v0.1.3" ]
 
 # Simulate an older installed service definition. Reinstall must refresh it through the stable
 # launcher, so future version switches do not pin the service to an obsolete version directory.

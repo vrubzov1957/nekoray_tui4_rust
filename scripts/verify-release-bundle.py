@@ -44,6 +44,7 @@ METADATA_FILES = (
     "install-zapret",
     "install-zapret.sh",
     "install-zapret.ps1",
+    "nekotui-subsystems.tar.gz",
     "version.txt",
 )
 
@@ -113,6 +114,46 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
         raise RuntimeError(f"{archive.name}: missing {', '.join(missing)}")
 
 
+def verify_subsystems(dist: Path) -> None:
+    """The bundle `install.sh --subsystems` downloads must carry the ecosystem script and its inputs.
+
+    The tar is produced on the assembly runner, but a missing `fixtures/` directory or the wrong
+    `zapret-ctr.sh` path would only fail on a user's machine, after the application had installed.
+    """
+    archive = dist / "nekotui-subsystems.tar.gz"
+    if not archive.is_file():
+        raise RuntimeError("release bundle is missing nekotui-subsystems.tar.gz")
+    with tarfile.open(archive) as handle:
+        names = handle.getnames()
+    roots = {name.split("/")[0] for name in names if name}
+    if roots != {"nekotui-subsystems"}:
+        raise RuntimeError(
+            "nekotui-subsystems.tar.gz: expected one top-level directory "
+            f"nekotui-subsystems, found {sorted(roots)}"
+        )
+    required = [
+        "scripts/zapret-ctr.sh",
+        "packaging/zapret-ctr/Dockerfile.published",
+        "packaging/zapret-ctr/fetch-engines.sh",
+        "packaging/zapret-ctr/engine-pins.sh",
+        "packaging/zapret-pack/bobr/bobr-v1.jsonl.deflate",
+        "upstream/zapret.toml",
+        "upstream/zapret2.toml",
+        "VERSION",
+    ]
+    missing = [
+        member for member in required if f"nekotui-subsystems/{member}" not in names
+    ]
+    if not any(
+        name.startswith("nekotui-subsystems/fixtures/zapret/bat/") for name in names
+    ):
+        missing.append("fixtures/zapret/bat/")
+    if missing:
+        raise RuntimeError(
+            "nekotui-subsystems.tar.gz is incomplete: missing " + ", ".join(missing)
+        )
+
+
 def verify_metadata(dist: Path, version: str) -> None:
     version_file = dist / "version.txt"
     if not version_file.is_file():
@@ -163,6 +204,7 @@ def main() -> int:
     try:
         for platform, extension in ARCHIVE_PLATFORMS.items():
             verify_archive(dist, platform, extension)
+        verify_subsystems(dist)
         verify_metadata(dist, workspace_version())
     except RuntimeError as error:
         print(str(error), file=sys.stderr)

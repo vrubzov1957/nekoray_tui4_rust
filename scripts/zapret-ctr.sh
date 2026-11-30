@@ -55,6 +55,7 @@
 #
 #   doctor              what this machine can do, and what to install if it cannot
 #   repair              fix the daemon's own proxy and resolver, and verify it can fetch the base image
+#   pull [image]        fetch the published exit image from GHCR and tag it for the product
 #   build               fetch the carrier's Linux engines and build the image (cached by digest)
 #   import [source]     convert the Flowseal corpus into the home `NEKOTUI_CTR_HOME` names
 #   pack-install        install Flowseal's vendored zapret2 pack into the home
@@ -127,6 +128,10 @@ product_bin=${NEKOTUI_CTR_BIN:-}
 
 runtime=${NEKOTUI_CTR_RUNTIME:-}
 image=${NEKOTUI_CTR_IMAGE:-nekotui-zapret-exit:latest}
+# The published image (`containers.yml`, ADR-0259). There is no owner/repository written here: the
+# installer passes the exact reference in `NEKOTUI_CTR_PUBLISHED_IMAGE`, and a checkout derives it
+# from `origin`. `pull` refuses rather than guessing when neither is available.
+published_image=${NEKOTUI_CTR_PUBLISHED_IMAGE:-}
 # `NEKOTUI_CTR_HOME` names a **home** (see "Where the catalog goes" in the header). Two of the three
 # names are
 # directories this script can compute; `package` is not a path at all, and that asymmetry is the whole
@@ -1179,11 +1184,63 @@ verify_engine_banner() {
     return 0
 }
 
+# The GHCR reference a checkout publishes to, derived from `origin` rather than written here.
+#
+# A published subsystem bundle has no `.git`; its caller (`install.sh --subsystems`) always passes
+# `NEKOTUI_CTR_PUBLISHED_IMAGE`, so this fallback exists for a developer running the script from a
+# checkout. Guessing an owner would be worse than refusing: a wrong name is a pull failure with a
+# misleading cause.
+default_published_image() {
+    command -v git >/dev/null 2>&1 || return 1
+    origin=$(git config --get remote.origin.url 2>/dev/null) || return 1
+    case "$origin" in
+        https://github.com/*/*|http://github.com/*/*) repo=${origin#*github.com/} ;;
+        git@github.com:*/*) repo=${origin#*github.com:} ;;
+        ssh://git@github.com/*/*) repo=${origin#*github.com/} ;;
+        *) return 1 ;;
+    esac
+    repo=${repo%.git}
+    printf 'ghcr.io/%s/zapret-exit:latest\n' "$repo"
+}
+
+# Fetch the image the repository publishes instead of building one here.
+#
+# The published image is the same container contract as a local build, minus the engine bytes: it
+# carries the pins and fetches the engines into the product's host-mounted cache on first start
+# (ADR-0031, ADR-0259). This command is what `install.sh --subsystems` runs; `build` remains for a
+# developer who changed the Dockerfile or wants the engines baked into the image.
+#
+# The reference is tagged as `$image` so the product keeps starting one name everywhere. A release tag
+# is preferred, with `latest` as the caller's fallback — this function does not guess.
+cmd_pull() {
+    find_runtime
+    ensure_daemon || die "the $runtime daemon is not answering; start it (on macOS: 'colima start')"
+    ref=${1:-$published_image}
+    if [ -z "$ref" ]; then
+        ref=$(default_published_image) || die "the published image reference is unknown; set NEKOTUI_CTR_PUBLISHED_IMAGE or pass an image"
+    fi
+    say "pulling $ref"
+    if "$runtime" image inspect "$ref" >/dev/null 2>&1; then
+        say "using the local image $ref (no registry request)"
+    else
+        "$runtime" pull "$ref" || die "could not pull $ref; check that the container workflow published this tag"
+    fi
+    if [ "$ref" != "$image" ]; then
+        "$runtime" tag "$ref" "$image"
+    fi
+    say "tagged  $ref -> $image"
+    if "$runtime" image inspect "$image" >/dev/null 2>&1; then
+        version=$("$runtime" image inspect "$image" \
+            --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || true)
+        [ -n "$version" ] && say "version $version"
+        say "the first exit fetches the pinned engines into the product's cache; later exits reuse them"
+    fi
+}
+
 cmd_build() {
     require_state_dir
     find_runtime
     ensure_daemon || die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'"
-
     target=$(carrier_target)
     fetch_engines "$target"
 
@@ -1460,7 +1517,7 @@ cmd_status() {
         "$runtime" image inspect "$image" \
             --format '         sing-box {{index .Config.Labels "nekotui.zapret.sing-box"}}' 2>/dev/null || true
     else
-        say "image    $image — not built; run 'zapret-ctr.sh build'"
+        say "image    $image — not present; run 'zapret-ctr.sh pull' (published) or 'zapret-ctr.sh build' (local)"
     fi
 
     say ""
@@ -1586,6 +1643,9 @@ case "$command" in
     doctor) cmd_doctor "$@" ;;
     repair) cmd_repair "$@" ;;
     build) cmd_build "$@" ;;
+    # The published image, fetched rather than built. `install.sh --subsystems` uses this on every
+    # platform; `build` stays for a developer who changed the Dockerfile.
+    pull) cmd_pull "$@" ;;
     import) cmd_import "$@" ;;
     # The z2 half of the catalog: the vendored pack the binary carries. Separate from `import`
     # because the two have separate sources of truth, and composed by the recipes so that a

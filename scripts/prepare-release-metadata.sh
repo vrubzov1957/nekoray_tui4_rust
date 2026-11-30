@@ -30,7 +30,7 @@ if ! printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-
 fi
 
 mkdir -p "$out"
-for name in install install.sh install.ps1 install-zapret install-zapret.sh install-zapret.ps1 version.txt checksums.txt; do
+for name in install install.sh install.ps1 install-zapret install-zapret.sh install-zapret.ps1 version.txt checksums.txt nekotui-subsystems.tar.gz; do
     rm -f "$out/$name"
 done
 
@@ -38,6 +38,11 @@ sed "s|@REPOSITORY@|$repository|g" "$root/scripts/install.sh" > "$out/install.sh
 cp "$out/install.sh" "$out/install"
 sed "s|@REPOSITORY@|$repository|g" "$root/scripts/install.ps1" > "$out/install.ps1"
 chmod 0755 "$out/install" "$out/install.sh"
+
+# The subsystem bundle is what `--subsystems` fetches. It is built from this checkout (the corpus,
+# the ecosystem script and the container files) and named without a version in the file name: the
+# release itself carries the version, and the installer stores it under `subsystems/<version>/`.
+sh "$root/scripts/package-subsystems.sh" "$version" "$out" >/dev/null
 
 # The zapret installer carries no `@REPOSITORY@`: it fetches the engine from the copyright holder's
 # release rather than from ours, so there is no repository to bake in. It is published as an asset
@@ -87,7 +92,7 @@ for asset in $required_assets; do
 done
 for path in "$out/install" "$out/install.sh" "$out/install.ps1" \
     "$out/install-zapret" "$out/install-zapret.sh" "$out/install-zapret.ps1" \
-    "$out/version.txt"; do
+    "$out/nekotui-subsystems.tar.gz" "$out/version.txt"; do
     hash_file "$path"
 done
 

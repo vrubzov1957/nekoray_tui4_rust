@@ -111,7 +111,7 @@ flowchart LR
 
 ### 1. Установка одной строчкой
 
-Установщик скачивает бинарники `nekotui`, демона `nekotuid` и оптимизированные ядра `sing-box`, `sing-box-lx` и `Xray` прямо в `~/.local/bin`. Рут-права не нужны.
+Установщик раскладывает релиз в версионированный каталог (`~/Library/Application Support/NekoTUI/App/versions/…` на macOS, `~/.local/lib/nekotui/versions/…` на Linux) и создаёт стабильные запускатели `nekotui` / `nekotuid` в `~/.local/bin`. Рут-права не нужны. База каталога лежит отдельно от приложения, поэтому обновление её не заменяет; перед переключением версии установщик дополнительно снимает резервную копию.
 
 **Linux / macOS:**
 ```bash
@@ -124,6 +124,31 @@ nekotui
 irm https://github.com/OWNER/THIS_REPO/releases/latest/download/install.ps1 | iex
 nekotui
 ```
+
+Тот же установщик — это и менеджер версий:
+
+```bash
+# обновиться до последнего релиза (или переустановить текущий: --force)
+curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh
+
+# что установлено и какая версия активна
+curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --list
+
+# вернуться на предыдущую версию; база остаётся на месте, копии — в installer-backups
+curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --rollback
+```
+
+### Подсистемы Zapret / AdGuard (необязательно)
+
+Флаг `--subsystems` подготавливает контейнерный мир сырого режима: Colima + Docker на macOS (Docker Desktop для L3 не подходит), нативный `docker`/`podman` на Linux, WSL2 + dockerd на Windows. Установщик сам скачивает образ выхода, импортирует каталог Flowseal и засеивает AdGuard Home, но **ничего не запускает** — выход и резолвер включаются уже в интерфейсе.
+
+```bash
+curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --subsystems
+# только посмотреть, что будет сделано, ничего не меняя:
+curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --check
+```
+
+Без `--subsystems` устанавливается только NekoTUI. Подробности — `docs/release.md` и `ADR-0259`.
 
 ### 2. Сценарий: от сырого дампа до работающих каналов
 

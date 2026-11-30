@@ -3175,6 +3175,17 @@ impl ZapretService {
 
         let dir = self.paths.zapret_ctr_exit_dir(host_port);
         exit::reset(&dir)?;
+        // The published image's engine cache (ADR-0259). `create_dir_all` is deliberate: a bind mount
+        // the daemon cannot resolve is an *empty directory* rather than an error, and an engine cache
+        // that turns into a fresh empty directory on every start is a download on every start.
+        let engine_cache = self.paths.zapret_ctr_dir().join("engines");
+        std::fs::create_dir_all(&engine_cache).map_err(|error| {
+            PublicError::new(
+                ErrorCode::IoError,
+                "the zapret engine cache could not be created".to_owned(),
+            )
+            .detail(format!("{}: {error}", engine_cache.display()))
+        })?;
         let exported = self
             .export_exit_network(&strategy.id.to_string(), &dir, &config.network)
             .await?;
@@ -3190,6 +3201,7 @@ impl ZapretService {
                 queue: exported.queue,
                 bundle_dir: &exported.bundle.dir,
                 assets_dir: &exported.bundle.assets_dir,
+                engine_cache_dir: &engine_cache,
                 resolver: &config.network.resolver,
                 share_lan,
                 role,
