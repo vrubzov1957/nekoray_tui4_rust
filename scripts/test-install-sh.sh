@@ -107,6 +107,18 @@ printf '%s\n' "$output" | grep -Fq "xray=$tmp/app/versions/v0.1.2/bin/xray"
 printf '%s\n' "$output" | grep -Fq "lx=$tmp/app/versions/v0.1.2/bin/sing-box-lx"
 printf '%s\n' "$output" | grep -Fq "mieru=$tmp/app/versions/v0.1.2/bin/mieru"
 
+# PATH setup is idempotent: one marker block, not one per install, and uninstall removes it.
+profile=""
+for candidate in "$tmp/home/.zshrc" "$tmp/home/.bashrc" "$tmp/home/.bash_profile" "$tmp/home/.profile" "$tmp/home/.config/fish/config.fish"; do
+    if [ -f "$candidate" ] && grep -Fq '# >>> NekoTUI launchers >>>' "$candidate"; then
+        profile="$candidate"
+    fi
+done
+[ -n "$profile" ] || { echo "install.sh did not add the launcher directory to a shell profile" >&2; exit 1; }
+[ "$(grep -Fc '# >>> NekoTUI launchers >>>' "$profile")" -eq 1 ] || {
+    echo "install.sh duplicated the PATH block" >&2; exit 1;
+}
+
 # `--check` is read-only, and `--list` reports what the pointer says.
 HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
     sh "$root/scripts/install.sh" --check > "$tmp/check.txt"
@@ -141,6 +153,9 @@ NEKOTUI_RELEASE_VERSION="v0.1.2" \
 NEKOTUI_TEST_LOG="$tmp/service-calls.log" \
 sh "$root/scripts/install.sh" --force >/dev/null
 grep -Fxq 'service install' "$tmp/service-calls.log"
+[ "$(grep -Fc '# >>> NekoTUI launchers >>>' "$profile")" -eq 1 ] || {
+    echo "reinstall duplicated the PATH block" >&2; exit 1;
+}
 
 mkdir -p "$tmp/home/.config/nekotui"
 printf 'keep\n' > "$tmp/home/.config/nekotui/user-data"
@@ -154,5 +169,6 @@ sh "$root/scripts/install.sh" --uninstall >/dev/null
 [ ! -e "$unit" ]
 [ -f "$tmp/home/.config/nekotui/user-data" ]
 grep -Fxq 'service uninstall' "$tmp/service-calls.log"
+! grep -Fq '# >>> NekoTUI launchers >>>' "$profile"
 
 echo "install.sh smoke: PASS"

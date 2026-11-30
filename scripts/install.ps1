@@ -41,6 +41,7 @@ $installRoot = if ($env:NEKOTUI_INSTALL_ROOT) { $env:NEKOTUI_INSTALL_ROOT } else
 $binDir = if ($env:NEKOTUI_BIN_DIR) { $env:NEKOTUI_BIN_DIR } else { Join-Path $env:LOCALAPPDATA "NekoTUI\bin" }
 $dataDir = Join-Path $env:LOCALAPPDATA "NekoTUI"
 $backupDir = Join-Path $dataDir "installer-backups"
+$pathMarker = Join-Path $dataDir "installer-path-added"
 $currentFile = Join-Path $installRoot "current"
 $previousFile = Join-Path $installRoot "previous"
 $currentVersion = if (Test-Path $currentFile) { (Get-Content $currentFile -Raw).Trim() } else { "" }
@@ -49,6 +50,43 @@ $previousVersion = if (Test-Path $previousFile) { (Get-Content $previousFile -Ra
 function Say([string]$Text) { Write-Host $Text }
 function Warn([string]$Text) { Write-Host "warning: $Text" -ForegroundColor Yellow }
 function Die([string]$Text) { throw $Text }
+
+function Add-BinDirToUserPath {
+    $current = [Environment]::GetEnvironmentVariable("Path", "User")
+    $parts = @($current -split ';' | Where-Object { $_ })
+    $already = $false
+    foreach ($part in $parts) {
+        if ($part.TrimEnd('\') -ieq $binDir.TrimEnd('\')) { $already = $true }
+    }
+    if (-not $already) {
+        try {
+            $new = (@($parts) + $binDir) -join ';'
+            [Environment]::SetEnvironmentVariable("Path", $new, "User")
+            New-Item -ItemType Directory -Force $dataDir | Out-Null
+            Set-Content -Path $pathMarker -Value $binDir -Encoding ASCII
+            Say "Added $binDir to the user PATH."
+            Say "Restart the terminal (or open a new PowerShell window) so 'nekotui' is found."
+        } catch {
+            Warn "Could not update the user PATH; add $binDir to Path manually."
+        }
+    }
+    if (($env:Path -split ';') -notcontains $binDir) { $env:Path = "$binDir;$env:Path" }
+}
+
+function Remove-BinDirFromUserPath {
+    if (-not (Test-Path $pathMarker)) { return }
+    $added = (Get-Content $pathMarker -Raw).Trim()
+    Remove-Item -Force -ErrorAction SilentlyContinue $pathMarker
+    if (-not $added) { return }
+    $current = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $current) { return }
+    $kept = @($current -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $added.TrimEnd('\')) })
+    try {
+        [Environment]::SetEnvironmentVariable("Path", ($kept -join ';'), "User")
+    } catch {
+        Warn "Could not remove $added from the user PATH; edit the Path variable manually."
+    }
+}
 
 function Confirm-Action([string]$Question) {
     if ($Yes) { return $true }
@@ -233,6 +271,7 @@ if ($Uninstall) {
         }
     }
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $binDir "nekotui.cmd"), (Join-Path $binDir "nekotuid.cmd")
+    Remove-BinDirFromUserPath
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $installRoot
     if ($PurgeConfig) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dataDir
@@ -424,6 +463,7 @@ set "NEKOTUI_MIERU=$installRoot\versions\%NEKOTUI_VERSION%\bin\mieru.exe"
     Say "Application files: $releaseDir"
     Say "Launchers: $binDir"
     Say "Database: $(Get-DatabasePath)"
+    Add-BinDirToUserPath
     Say "Run: nekotui doctor"
     Update-ServiceAfterSwitch
 

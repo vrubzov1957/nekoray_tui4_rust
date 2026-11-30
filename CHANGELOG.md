@@ -11,6 +11,13 @@ launchers in `~/.local/bin` (Windows: `%LOCALAPPDATA%\NekoTUI\bin`) read `curren
 export every engine path, including `NEKOTUI_MIERU`; an existing background service is re-registered
 through the stable launcher and restarted only when it was already running.
 
+- **The launchers are put on `PATH` once.** If `~/.local/bin` (or `NEKOTUI_BIN_DIR`) is missing from
+  the shell profile, the Unix installer adds a marked block to the detected profile and asks for a
+  terminal restart; a reinstall does not duplicate it and `--uninstall` removes it. Windows appends
+  the launcher directory to the user `Path` (and the current process). If the directory is already on
+  `PATH`, nothing is changed and no restart is requested. The release archive stays directly runnable
+  (`./nekotui`), and `start_nekotui_sticky` remains the launch for service mode with last-connection
+  restore.
 - **The database is never inside the replaceable tree, and an upgrade backs it up.** Before a switch
   the installer takes a consistent SQLite backup into `<data>/installer-backups/` and keeps the three
   newest. `--uninstall` keeps configuration and backups; `--purge-config` removes them. `ADR-0259`.

@@ -140,6 +140,82 @@ else
 fi
 backup_dir="$data_dir/installer-backups"
 
+path_block_start="# >>> NekoTUI launchers >>>"
+path_block_end="# <<< NekoTUI launchers <<<"
+
+shell_profile() {
+    shell_name="${SHELL:-}"
+    shell_name="${shell_name##*/}"
+    case "$shell_name" in
+        zsh) printf '%s\n' "$HOME/.zshrc" ;;
+        bash)
+            if [ "$os" = "darwin" ] && [ -f "$HOME/.bash_profile" ]; then
+                printf '%s\n' "$HOME/.bash_profile"
+            else
+                printf '%s\n' "$HOME/.bashrc"
+            fi
+            ;;
+        fish) printf '%s\n' "$HOME/.config/fish/config.fish" ;;
+        sh|dash|ksh) printf '%s\n' "$HOME/.profile" ;;
+        *) printf '%s\n' "" ;;
+    esac
+}
+
+path_instruction() {
+    say "Add to PATH for this terminal: export PATH=\"$bin_dir:\$PATH\""
+}
+
+remove_path_block() {
+    profile="$(shell_profile)"
+    [ -n "$profile" ] && [ -f "$profile" ] || return 0
+    grep -Fqx "$path_block_start" "$profile" || return 0
+    tmp_profile="$profile.tmp.$$"
+    awk -v start="$path_block_start" -v end="$path_block_end" '
+        $0 == start { skip = 1; next }
+        $0 == end { skip = 0; next }
+        !skip { print }
+    ' "$profile" > "$tmp_profile" && mv "$tmp_profile" "$profile"
+}
+
+ensure_bin_dir_on_path() {
+    case ":$PATH:" in
+        *":$bin_dir:"*) return 0 ;;
+    esac
+    profile="$(shell_profile)"
+    if [ -z "$profile" ]; then
+        path_instruction
+        return 0
+    fi
+    case "$profile" in
+        */config.fish)
+            line="set -gx PATH \"$bin_dir\" \$PATH"
+            ;;
+        *)
+            line="export PATH=\"$bin_dir:\$PATH\""
+            ;;
+    esac
+    if [ -f "$profile" ] && grep -Fqx "$line" "$profile"; then
+        # The shell profile already carries exactly this entry; a new terminal will find the
+        # launcher, so there is nothing to change and no reason to ask for a restart.
+        return 0
+    fi
+    if [ -f "$profile" ] && grep -Fqx "$path_block_start" "$profile"; then
+        # Refresh an older block so a moved NEKOTUI_BIN_DIR takes effect, without duplicating it.
+        remove_path_block
+        say "Updated the PATH entry in $profile; restart the terminal to apply it."
+    else
+        say "Adding $bin_dir to PATH in $profile."
+    fi
+    mkdir -p "$(dirname "$profile")"
+    {
+        printf '\n%s\n%s\n%s\n' "$path_block_start" "$line" "$path_block_end"
+    } >> "$profile" || {
+        path_instruction
+        return 0
+    }
+    say "Restart the terminal (or open a new tab) so 'nekotui' is found."
+}
+
 if [ "$repository_from_flag" -eq 0 ] && [ -n "${NEKOTUI_REPOSITORY:-}" ]; then
     repository="$NEKOTUI_REPOSITORY"
 fi
@@ -424,6 +500,7 @@ if [ "$uninstall" -eq 1 ]; then
         fi
     fi
     rm -f "$bin_dir/nekotui" "$bin_dir/nekotuid"
+    remove_path_block
     rm -rf "$install_root"
     if [ "$purge_config" -eq 1 ]; then
         rm -rf "$data_dir" "$backup_dir"
@@ -758,10 +835,7 @@ say "Installed NekoTUI: ${previous_version:-none} -> $release_version"
 say "Application files: $release_dir"
 say "Launchers: $bin_dir"
 say "Database: $(resolve_db)"
-case ":$PATH:" in
-    *":$bin_dir:"*) ;;
-    *) say "Add to PATH: export PATH=\"$bin_dir:\$PATH\"" ;;
-esac
+ensure_bin_dir_on_path
 say "Run: nekotui doctor"
 
 if [ "$subsystems" -eq 1 ]; then

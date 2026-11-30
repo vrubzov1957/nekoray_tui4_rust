@@ -46,7 +46,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 
 | File / module | Responsibility | What changed |
 |---|---|---|
-| `scripts/install.sh` | Unix installer/updater | versioned tree, `current`/`previous`, atomic switch, DB backup/pruning, `--list`, `--rollback`, `--rollback-to`, `--check`, `--subsystems`, `--yes`, stable launchers incl. `NEKOTUI_MIERU`, preflight, Colima/Homebrew/Docker/Linux package install, subsystem bundle fetch + checksum + catalog import + DNS seed |
+| `scripts/install.sh` | Unix installer/updater | versioned tree, `current`/`previous`, atomic switch, DB backup/pruning, `--list`, `--rollback`, `--rollback-to`, `--check`, `--subsystems`, `--yes`, stable launchers incl. `NEKOTUI_MIERU`, one-shot PATH block in the shell profile, preflight, Colima/Homebrew/Docker/Linux package install, subsystem bundle fetch + checksum + catalog import + DNS seed |
 | `scripts/install.ps1` | Windows mirror | same parameters and versioned layout, `Get-FileHash`, SQLite backup, rollback/list/check, WSL2 + dockerd preparation, `.cmd` launchers |
 | `scripts/zapret-ctr.sh` | raw-tier ecosystem | `pull` command, published-image default, local image short-circuit, engine pins derivation, `build` remains the local path |
 | `scripts/zapret-ctr.ps1` | Windows ecosystem | matching `pull` and published-image handling |
@@ -182,7 +182,8 @@ now removes the Roaming config as well as the LocalAppData tree.
 
 ## 9. Orb Linux verification
 
-- `orb -m ubuntu sh -lc 'cd … && sh scripts/test-install-sh.sh'` → `install.sh smoke: PASS`.
+- `orb -m ubuntu sh -lc 'cd … && sh scripts/test-install-sh.sh'` → `install.sh smoke: PASS`
+  (includes the one-shot PATH block, upgrade, rollback and uninstall cleanup).
 - **Repository-hosted one-liner, published release:** in the arm64 Orb VM,
   `curl -fsSL https://raw.githubusercontent.com/<repository>/<branch>/scripts/install.sh | sh`
   installed `v0.1.103`, printed its paths, listed `v0.1.103 (current)` and left `ldd` without

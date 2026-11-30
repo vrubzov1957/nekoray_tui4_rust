@@ -95,7 +95,9 @@ self-contained defaults (one per platform) are the smallest correct number.
 - Stable launchers live in `bin/` (`~/.local/bin` by default, `%LOCALAPPDATA%\NekoTUI\bin` on
   Windows). They read `current` on every start and export the engine paths of that version, including
   `NEKOTUI_MIERU`; a service definition therefore follows upgrades without being rewritten with a
-  versioned path.
+  versioned path. When `bin/` is not on `PATH`, the installer adds a marked, non-duplicated entry to
+  the detected shell profile (or the user `Path` on Windows) and asks for a terminal restart; if it
+  is already present, it changes nothing and prints no restart request.
 - An existing background service is re-registered through the stable launcher. It is restarted only
   when it was already running, and the installer says that active connections may be interrupted.
 

@@ -34,7 +34,9 @@ needed to close them.
    shows them, and an upgrade keeps the previous directory instead of overwriting it. Stable launchers
    read `current` on every start and export every engine path, including `NEKOTUI_MIERU`; an existing
    background service is re-registered through the launcher and restarted only when it was already
-   running. `ADR-0259`.
+   running. When the launcher directory is not on `PATH`, the installer adds a marked block to the
+   detected shell profile (or the user `Path` on Windows) exactly once and asks for a terminal
+   restart; if it is already present, it changes nothing and does not ask. `ADR-0259`.
 2. **The database cannot be replaced by an upgrade — done.** It lives at the platform's data
    location, outside `versions/`; before a switch the installer takes a consistent SQLite backup into
    `<data>/installer-backups/` and keeps the three newest. `--uninstall` preserves configuration and
@@ -121,7 +123,7 @@ needed to close them.
 | `cargo check -p neko-runtime -p neko-control` | passed |
 | `cargo build -p nekotui -p nekotuid` | passed |
 | `python3 scripts/verify-static.py` | 308 passed, 0 failed, 1 warning (the existing "no generated build caches" warning) |
-| `sh scripts/test-install-sh.sh` (macOS) | PASS |
+| `sh scripts/test-install-sh.sh` (macOS) | PASS (upgrade, rollback, uninstall-preserves-config, PATH block added once and removed) |
 | `sh scripts/test-release-packaging.sh` | `release bundle verified: 5 archives, subsystem bundle and checksums.txt`; PASS |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu`, arm64) | `install.sh smoke: PASS` |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu-x86`) | blocked by the VM's `tar` defect (§Limitations) |
@@ -141,6 +143,9 @@ needed to close them.
 - `--subsystems` from the repository script prepared Colima 0.10.x, Docker 29.5.2 in the Colima VM,
   pulled and tagged the published GHCR image, imported 50 strategies (`26 nfqws` + `24 nfqws2`), and
   prepared AdGuard Home. `zapret status` reported `carrier`, `image`, `engines` and no exits.
+  After the release assets were replaced, the first `--subsystems` attempt caught GitHub's CDN still
+  serving the previous `checksums.txt` for a few minutes; the retry passed, and the release's
+  downloaded assets verify cleanly now.
 - Install from the GitHub-built `release-bundle-v0.1.103` artifact through a local mirror also
   produced `Installed NekoTUI: none -> v0.1.103`, tree under the install root's `versions/v0.1.103`,
   launchers in the bin dir; the binary is `Mach-O 64-bit executable arm64`.
@@ -290,7 +295,8 @@ the release binary links OpenSSL statically and does not depend on the host's `l
 `perl` is installed in the Ubuntu 20.04 build container because `openssl-src` needs it. macOS keeps
 the system Security framework and Windows keeps schannel; neither gets a vendored library. The
 rebuilt Linux arm64 archive installs, runs (`nekotui 0.1.103`), reports paths, lists and uninstalls
-on Ubuntu 24.04, and `ldd` no longer names `libssl`/`libcrypto`.
+on Ubuntu 24.04, and `ldd` no longer names `libssl`/`libcrypto`. The repository-hosted one-liner was
+re-run after the release cleanup and also installed `v0.1.103` without OpenSSL 1.1 dependencies.
 
 ### Linux x86 Orb VM (blocked, not an installer defect)
 

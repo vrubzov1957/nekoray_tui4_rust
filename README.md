@@ -111,19 +111,55 @@ flowchart LR
 
 ### 1. Установка одной строчкой
 
-Установщик раскладывает релиз в версионированный каталог (`~/Library/Application Support/NekoTUI/App/versions/…` на macOS, `~/.local/lib/nekotui/versions/…` на Linux) и создаёт стабильные запускатели `nekotui` / `nekotuid` в `~/.local/bin`. Рут-права не нужны. База каталога лежит отдельно от приложения, поэтому обновление её не заменяет; перед переключением версии установщик дополнительно снимает резервную копию.
+Установщик скачивает релизный архив, раскладывает его в версионированный каталог
+(`~/Library/Application Support/NekoTUI/App/versions/…` на macOS, `~/.local/lib/nekotui/versions/…`
+на Linux) и создаёт стабильные запускатели `nekotui` / `nekotuid` в `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\NekoTUI\bin`). Рут-права не нужны. База каталога лежит отдельно от приложения,
+поэтому обновление её не заменяет; перед переключением версии установщик дополнительно снимает
+резервную копию. Установщик добавляет каталог запускателей в `PATH` вашего shell-профиля (на Windows —
+в пользовательский `Path`); если этот каталог уже в `PATH`, он ничего не меняет.
 
 **Linux / macOS:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh
+# перезапустите терминал (или откройте новую вкладку), чтобы PATH применился
 nekotui
 ```
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 | iex
+# перезапустите терминал, чтобы PATH применился
 nekotui
 ```
+
+Если установщик написал, что `PATH` уже настроен, перезапуск не обязателен. Если терминал всё ещё
+не видит команду, выполните `export PATH="$HOME/.local/bin:$PATH"` (macOS/Linux) или откройте новое
+окно PowerShell.
+
+#### Вариант 2: архив со страницы релиза
+
+Если не хочется менять `PATH`, скачайте со страницы **Releases** архив для своей платформы
+(`nekotui-<platform>.tar.gz`, на Windows — `.zip`), распакуйте и запустите бинарник прямо из папки:
+
+```bash
+tar -xzf nekotui-linux-amd64.tar.gz   # или darwin-arm64/darwin-amd64
+cd nekotui-linux-amd64
+./nekotui
+```
+
+На Windows распакуйте zip и запустите `nekotui.exe` из полученной папки.
+
+#### Запуск через start_nekotui
+
+В архиве (и в каталоге установленной версии) лежат два запускающих скрипта:
+
+- `start_nekotui` — обычный запуск;
+- `start_nekotui_sticky` — запуск с `NEKOTUI_RESTORE=full`: используйте его, если собираетесь
+  включить режим фоновой службы и автовосстановление последнего соединения после перезагрузки.
+
+На macOS/Linux: `./start_nekotui` или `./start_nekotui_sticky`; на Windows:
+`start_nekotui.cmd` / `start_nekotui_sticky.cmd`.
 
 Для параметров (`-Subsystems`, `-Check`, `-Rollback`) сохраните скрипт и запустите его с ключом —
 `iex` не передаёт аргументы:

@@ -30,10 +30,11 @@ Optional, and deliberately absent from every bundle:
   `upstream/zapret-for-mac.toml`.
 
 Neither is redistributed: the licence position (bol-van's repository ships no LICENSE file) is
-recorded in `THIRD_PARTY_NOTICES` and ADR-0031, and the user-facing fetch is
-`scripts/install-zapret.sh` / `install-zapret.ps1`, published as a release asset. `xtask package`
-stages neither engine, so a bundle cannot carry one by accident. The Flowseal strategy corpus is
-committed test data under `fixtures/zapret/` and is not part of any bundle either.
+recorded in `THIRD_PARTY_NOTICES` and ADR-0031, and the historical user-facing fetch is
+`scripts/install-zapret.sh` / `install-zapret.ps1`. Those scripts remain in the repository but are
+deprecated and are **not** release assets; the raw tier is the container exit. `xtask package` stages
+neither engine, so a bundle cannot carry one by accident. The Flowseal strategy corpus is committed
+test data under `fixtures/zapret/` and is not part of any bundle either.
 
 Developer recipes:
 
@@ -418,6 +419,18 @@ on Linux; `NEKOTUI_INSTALL_ROOT` overrides it. Launchers go to `~/.local/bin` un
 them and a service definition follows the pointer. The `nekotui` launcher exports the version's
 `NEKOTUI_SING_BOX`, `NEKOTUI_XRAY`, `NEKOTUI_SING_BOX_LX` and `NEKOTUI_MIERU`, plus
 `NEKOTUI_DAEMON_EXE` for the matching `nekotuid` launcher.
+
+When the launcher directory is not already on `PATH`, the Unix installer adds a marked block to the
+shell profile it detects (`~/.zshrc`, `~/.bashrc`/`~/.bash_profile`, `~/.profile` or the fish config)
+and asks for a terminal restart; a second install does not duplicate it, and `--uninstall` removes it.
+The Windows installer appends the launcher directory to the user `Path` variable and updates the
+current process. If the directory is already on `PATH`, no change and no restart instruction are
+printed.
+
+The release archive is also usable directly: unpack it and run `./nekotui` (Windows `nekotui.exe`)
+from the resulting directory, without installing launchers. The archive carries `start_nekotui` and
+`start_nekotui_sticky`; run the sticky variant when the background-service mode and restoring the
+last connection after a reboot are wanted (`NEKOTUI_RESTORE=full`).
 
 A reinstall or upgrade without `--force` resolves the latest tag and compares it with `current` before
 downloading an archive; `--force` reinstalls the same version.
