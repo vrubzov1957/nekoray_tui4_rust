@@ -149,7 +149,7 @@ shell_profile() {
     case "$shell_name" in
         zsh) printf '%s\n' "$HOME/.zshrc" ;;
         bash)
-            if [ "$os" = "darwin" ] && [ -f "$HOME/.bash_profile" ]; then
+            if [ "$os" = "darwin" ]; then
                 printf '%s\n' "$HOME/.bash_profile"
             else
                 printf '%s\n' "$HOME/.bashrc"

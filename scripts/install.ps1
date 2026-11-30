@@ -59,6 +59,11 @@ function Add-BinDirToUserPath {
         if ($part.TrimEnd('\') -ieq $binDir.TrimEnd('\')) { $already = $true }
     }
     if (-not $already) {
+        foreach ($part in ($env:Path -split ';')) {
+            if ($part -and ($part.TrimEnd('\') -ieq $binDir.TrimEnd('\'))) { $already = $true }
+        }
+    }
+    if (-not $already) {
         try {
             $new = (@($parts) + $binDir) -join ';'
             [Environment]::SetEnvironmentVariable("Path", $new, "User")
