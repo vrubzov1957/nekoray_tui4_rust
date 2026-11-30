@@ -186,8 +186,9 @@ partial.
 - A published release now needs two workflows to have run: `release.yml` for the application assets
   and `containers.yml` for the image. The installer degrades to `latest` if the exact tag is missing,
   and says so.
-- Repository owner/name is still visible in generated release assets (that is the point of the
-  substitution); what is forbidden is a second handwritten copy.
+- The repository owner/name is visible only in the two installer defaults (and in the release page's
+  own URL); the release assets carry no baked owner. A second handwritten copy is what the rule
+  forbids.
 - The Linux archive is built against glibc 2.31 in `ubuntu:20.04`, which originally linked that
   image's OpenSSL 1.1 and made the binary fail on distributions that only ship OpenSSL 3. `openssl`
   is therefore vendored **for Linux only**; macOS keeps the system Security framework and Windows

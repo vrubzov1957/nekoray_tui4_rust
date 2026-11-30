@@ -192,6 +192,9 @@ needed to close them.
     the same tests pass on macOS and Linux and still prove forwarding to the exit's loopback port.
   - `neko-runtime` Windows resolver: the fake engine used POSIX single quotes, so Windows `echo`
     included them in the version banner; the fixture is unquoted now.
+  - `neko-control` `layer_slice`: `tokio::join!` may poll the first capture to completion before the
+    second starts, so on arm64 both could legitimately succeed; the assertion now checks the gate's
+    contract (any refusal is `RuntimeBusy`, at least one capture runs) instead of assuming overlap.
   The macOS host builds only macOS. Linux and Windows builds/tests are left to the GitHub Actions
   matrix, per the maintainers' instruction.
 - **Release build: success, then rebuilt for a real Linux defect.** Run `46506759842` built all five

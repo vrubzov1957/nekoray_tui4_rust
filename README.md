@@ -133,9 +133,9 @@ irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 |
 nekotui
 ```
 
-Если установщик написал, что `PATH` уже настроен, перезапуск не обязателен. Если терминал всё ещё
-не видит команду, выполните `export PATH="$HOME/.local/bin:$PATH"` (macOS/Linux) или откройте новое
-окно PowerShell.
+Если каталог запускателей уже был в `PATH`, установщик ничего не меняет и перезапуск не обязателен.
+Если терминал всё ещё не видит команду, выполните `export PATH="$HOME/.local/bin:$PATH"` (macOS/Linux)
+или откройте новое окно PowerShell.
 
 #### Вариант 2: архив со страницы релиза
 

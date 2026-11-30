@@ -161,6 +161,8 @@ now removes the Roaming config as well as the LocalAppData tree.
   tester's parallelism floor (8) was below the nine-target set; the "unparseable banner" fixture
   contained the word `version`; and the sidecar death test raced another parallel test through
   `free_port`. Each was corrected to test the property it exists for, without weakening the runtime.
+  A later arm64 run also exposed that the capture-busy test assumed `tokio::join!` overlaps the two
+  calls; it now asserts the gate's contract (`RuntimeBusy` or success, at least one runs).
 - `native.yml` was then dispatched on the branch: **the first real Linux build** (amd64 and arm64)
   and the first full Windows build, alongside both macOS runners. Run `46500880266` is green on all
   five jobs: build, workspace tests, chain tests and the PowerShell parse check. Linux amd64/arm64
@@ -168,6 +170,9 @@ now removes the Roaming config as well as the LocalAppData tree.
 - After the vendored-OpenSSL and Windows-task changes, `native.yml` was dispatched again as run
   `46519408248`, which is **green on the final tree**: macOS arm64 8m03s, macOS Intel 5m40s, Linux
   x86_64 3m47s, Linux arm64 4m11s, Windows x86_64 11m08s.
+- The installer/PATH and repo-hosted-script changes were dispatched as run `46526892616`: Windows,
+  macOS arm64/Intel and Linux x86_64 passed; Linux arm64 failed only the timing-shaped
+  `concurrent_capture_is_busy` test. The test was corrected (see above) and the matrix re-run.
 - `release.yml` run `46506759842` then built all five archives and the subsystem bundle. Runners:
   `ubuntu-24.04` / `ubuntu-24.04-arm` inside `ubuntu:20.04`, `macos-15-intel`, `macos-15` (the arm64
   macOS image), and `windows-2025`. The assemble job produced `release-bundle-v0.1.103`, and run
