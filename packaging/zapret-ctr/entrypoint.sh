@@ -43,6 +43,22 @@ if [ ! -s "$mount_dir/argv.txt" ]; then
     exit 2
 fi
 
+# The published image carries no bol-van bytes (ADR-0031); it fetches them into the host-mounted
+# cache on first use. A locally built image has them already and sets no `NEKOTUI_ZAPRET_FETCH`.
+if [ "${NEKOTUI_ZAPRET_FETCH:-0}" = "1" ]; then
+    fetch_script=${NEKOTUI_ZAPRET_FETCH_SCRIPT:-/usr/local/bin/fetch-engines.sh}
+    if [ ! -x "$bin_dir/nfqws" ] || [ ! -x "$zapret2_bin_dir/nfqws2" ]; then
+        if [ ! -x "$fetch_script" ]; then
+            echo "zapret-exit: this image has no engines and no $fetch_script" >&2
+            exit 2
+        fi
+        "$fetch_script" || {
+            echo "zapret-exit: the pinned engines could not be fetched; the exit cannot start" >&2
+            exit 2
+        }
+    fi
+fi
+
 # **Which engine runs** is the one thing this script cannot infer. `nfqws` and `nfqws2` take the same
 # shape of argv and differ in almost every flag, so the name of the binary is chosen from the bundle's
 # `engine` file, not guessed from the argv. `nfqws` is the default when the file is absent, which is

@@ -1,0 +1,154 @@
+name: Container images (manual)
+
+# Repository handling: `IMAGE_NAME` derives from `${{ github.repository }}`, and the installer builds
+# `ghcr.io/<repository>/zapret-exit` from its single repository default. When moving the project,
+# edit only `scripts/install.sh` and `scripts/install.ps1` and republish this workflow under the new
+# owner; no image name is hardcoded here.
+#
+# Publishes the zapret exit image the installer pulls (`scripts/install.sh --subsystems`).
+#
+# Why this image carries no engine bytes: ADR-0031 keeps bol-van's zapret binaries between the user and
+# the copyright holder, so a public image containing them would be redistribution. The published image
+# instead carries `engine-pins.sh` (generated from `upstream/*.toml`) and fetches the pinned releases
+# into the product's host-mounted cache on first start. A locally built image (`scripts/zapret-ctr.sh
+# build`) still bakes the engines in; that path never leaves the user's machine.
+#
+# Tags: `v<workspace version>`, `latest`, and `sha-<short commit>`. The installer prefers the exact
+# release tag and falls back to `latest`, so a release that predates a container rebuild still installs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Image version tag (for example v0.1.103); empty uses the workspace version
+        required: false
+        type: string
+      push:
+        description: Push to GHCR (false builds and uploads an OCI archive artifact only)
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: containers-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/zapret-exit
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the image version
+        id: version
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          workspace="$(python3 - <<'PY'
+          import tomllib
+          with open('Cargo.toml','rb') as f:
+              print(tomllib.load(f)['workspace']['package']['version'])
+          PY
+          )"
+          version="${REQUESTED:-v$workspace}"
+          case "$version" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "version must look like vX.Y.Z (got '$version')" >&2; exit 2 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: The engine pins are current
+        run: python3 scripts/render-container-engine-pins.py --check
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Log in to GHCR
+        if: ${{ inputs.push }}
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: packaging/zapret-ctr
+          file: packaging/zapret-ctr/Dockerfile.published
+          platforms: linux/amd64,linux/arm64
+          push: ${{ inputs.push }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.version.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.title=NekoTUI zapret exit
+            org.opencontainers.image.description=The container exit the NekoTUI raw tier starts; carries pins, not engine bytes.
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build a local OCI archive when not pushing
+        if: ${{ !inputs.push }}
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: packaging/zapret-ctr
+          file: packaging/zapret-ctr/Dockerfile.published
+          platforms: linux/amd64
+          outputs: type=oci,dest=dist/zapret-exit-${{ steps.version.outputs.version }}.tar
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+
+      - name: Upload the OCI archive
+        if: ${{ !inputs.push }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zapret-exit-${{ steps.version.outputs.version }}
+          path: dist/zapret-exit-${{ steps.version.outputs.version }}.tar
+          if-no-files-found: error
+          retention-days: 14
+
+      # A public repository does not automatically make its packages anonymously pullable, and the
+      # documented `curl | sh` path has no GitHub token. Best effort: a token without package-admin
+      # cannot flip this, and the run should still publish the image.
+      - name: Make the package public when the token allows it
+        if: ${{ inputs.push }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: ${{ github.event.repository.name }}/zapret-exit
+        run: |
+          encoded="${PACKAGE//\//%2F}"
+          gh api --method PATCH "/user/packages/container/$encoded" \
+            -f visibility=public >/dev/null \
+            && echo "package is public" \
+            || echo "note: set the GHCR package visibility to public once in the repository settings"
+
+      - name: Summary
+        run: |
+          echo "### Container image" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- pushed: \`${{ inputs.push }}\`" >> "$GITHUB_STEP_SUMMARY"

@@ -241,7 +241,13 @@ pub const ATTEMPTS_PER_TARGET: u32 = 2;
 #[must_use]
 pub fn default_max_parallel() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cores.saturating_mul(2).clamp(8, 16)
+    // The reference floor is 8, but the MVP set is nine endpoints: on a four-core machine the
+    // reference formula returns 8 and leaves one target queued behind another, which is exactly what
+    // the floor exists to prevent. The target set is the real lower bound; the upper bound stays 16.
+    cores
+        .saturating_mul(2)
+        .clamp(8, 16)
+        .max(MVP_TARGETS.len().min(16))
 }
 
 /// Everything §9.4's tester is configured with.

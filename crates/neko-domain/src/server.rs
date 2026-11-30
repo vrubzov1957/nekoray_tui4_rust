@@ -949,7 +949,7 @@ pub struct AnyTlsSpec {
     pub tls: TlsOptions,
     /// sing-box `idle_session_check_interval`, as the duration string the link stated (`30s`).
     ///
-    /// These three fields are the AnyTLS client tuning, not the server identity, so two nodes that
+    /// These three fields are the `AnyTLS` client tuning, not the server identity, so two nodes that
     /// differ only in them are still the same node. `None` means "the source did not state it" and
     /// the pinned runtime's own default applies (`30s`, `30s`, `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

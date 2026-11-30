@@ -44,7 +44,7 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: carrier, doctor, repair, build, import, pack-install, pack-install-bobr,
+    One of: carrier, doctor, repair, pull, build, import, pack-install, pack-install-bobr,
     import-suppliers, dns-setup, status, shell, nekotui, help. Defaults to `doctor`. `carrier`
     starts the native WSL2 `dockerd` the zapret commands then talk to.
 
@@ -74,6 +74,9 @@ $RuntimeName = if ($env:NEKOTUI_CTR_RUNTIME) { $env:NEKOTUI_CTR_RUNTIME } else {
 # workspace just to import the committed corpus is pure waste. Empty means "cargo run".
 $ProductBin = if ($env:NEKOTUI_CTR_BIN) { $env:NEKOTUI_CTR_BIN } else { '' }
 $Image = if ($env:NEKOTUI_CTR_IMAGE) { $env:NEKOTUI_CTR_IMAGE } else { 'nekotui-zapret-exit:latest' }
+# The image the repository publishes to GHCR (`containers.yml`, ADR-0259). There is no owner written
+# here: the installer passes `NEKOTUI_CTR_PUBLISHED_IMAGE`; a checkout derives it from `origin`.
+$PublishedImage = if ($env:NEKOTUI_CTR_PUBLISHED_IMAGE) { $env:NEKOTUI_CTR_PUBLISHED_IMAGE } else { '' }
 $Tools = if ($env:NEKOTUI_CTR_TOOLS) { $env:NEKOTUI_CTR_TOOLS } else { 'target/nekotui-ctr' }
 $ProbeImage = if ($env:NEKOTUI_CTR_PROBE_IMAGE) { $env:NEKOTUI_CTR_PROBE_IMAGE } else { 'alpine:3.20' }
 $ProbePeer = if ($env:NEKOTUI_CTR_PROBE_PEER) { $env:NEKOTUI_CTR_PROBE_PEER } else { '1.1.1.1:80' }
@@ -1218,6 +1221,47 @@ function Test-EngineBanner {
     return $false
 }
 
+function Get-DefaultPublishedImage {
+    try {
+        $origin = (& git config --get remote.origin.url 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $origin) { return $null }
+        if ($origin -match 'github\.com[:/](?<repo>[^/]+/[^/]+?)(?:\.git)?$') {
+            return "ghcr.io/$($Matches['repo'])/zapret-exit:latest"
+        }
+    } catch { return $null }
+    return $null
+}
+
+function Invoke-Pull {
+    $runtime = Resolve-Carrier
+    if (-not (Test-Daemon)) {
+        Die "the $runtime daemon is not answering; start it (on Windows, 'zapret-ctr.ps1 carrier')"
+    }
+    $reference = if ($Rest.Count -gt 0) { $Rest[0] } else { $PublishedImage }
+    if (-not $reference) {
+        $reference = Get-DefaultPublishedImage
+        if (-not $reference) {
+            Die 'the published image reference is unknown; set NEKOTUI_CTR_PUBLISHED_IMAGE or pass an image'
+        }
+    }
+    Say "pulling $reference"
+    Invoke-RuntimeOut -Arguments @('image', 'inspect', $reference) *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Say "using the local image $reference (no registry request)"
+    } else {
+        Invoke-Runtime -Arguments @('pull', $reference)
+        if ($LASTEXITCODE -ne 0) {
+            Die "could not pull $reference; check that the container workflow published this tag"
+        }
+    }
+    if ($reference -ne $Image) {
+        Invoke-Runtime -Arguments @('tag', $reference, $Image)
+        if ($LASTEXITCODE -ne 0) { Die "could not tag $reference as $Image" }
+    }
+    Ok "tagged $reference -> $Image"
+    Say 'the first exit fetches the pinned engines into the product''s cache; later exits reuse them'
+}
+
 function Invoke-Build {
     Assert-StateDir
     $runtime = Resolve-Carrier
@@ -1546,6 +1590,7 @@ switch ($Command.ToLowerInvariant()) {
     'carrier' { $exit = Invoke-Carrier }
     'doctor' { $exit = Invoke-Doctor }
     'repair' { $exit = Invoke-Repair }
+    'pull' { Invoke-Pull; $exit = 0 }
     'build' { $exit = Invoke-Build }
     'import' { Invoke-Import; $exit = $LASTEXITCODE }
     # The z2 half of the catalog: the vendored pack the binary carries, composed by the recipes with
@@ -1565,6 +1610,6 @@ switch ($Command.ToLowerInvariant()) {
     { $_ -in @('export', 'up', 'down') } {
         Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, pack-install, import-suppliers, pack-install-bobr, dns-setup, status, shell, nekotui)" }
+    default { Die "unknown command '$Command' (try: carrier, doctor, repair, pull, build, import, pack-install, import-suppliers, pack-install-bobr, dns-setup, status, shell, nekotui)" }
 }
 exit $exit

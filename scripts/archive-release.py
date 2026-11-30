@@ -36,6 +36,8 @@ REQUIRED_MEMBERS = (
     "bin/sing-box",
     "bin/xray",
     "bin/sing-box-lx",
+    # The `mieru` client (`ADR-0251`): a bundle without it refuses a mieru node at connect time.
+    "bin/mieru",
 )
 # The launch pair every bundle carries (iteration 64): `start_nekotui` runs the bundle beside itself and
 # `start_nekotui_sticky` runs `start_nekotui` with `NEKOTUI_RESTORE=full` (`ADR-0166`). They are named per platform

@@ -46,6 +46,12 @@ base64.workspace = true
 # Not optional for the same reason as `base64`: `neko-platform` requires it unconditionally.
 url.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Feature-unification hook: `reqwest`'s native-tls already pulls `openssl`, and this enables its
+# `vendored` build for Linux so the release binary does not need `libssl.so.1.1` at runtime. The
+# dependency is not referenced directly; the feature is the point.
+openssl.workspace = true
+
 [dev-dependencies]
 # Only the golden test needs the input half: it converts the committed `.bat` fixtures to IR and
 # then compiles that IR, which is the only way to check the `IR -> TOML` step against the published

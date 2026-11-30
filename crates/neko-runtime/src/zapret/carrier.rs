@@ -654,6 +654,13 @@ pub struct ExitRun<'a> {
     /// `--hostlist-auto` cache is a file in its working directory. [`Self::run`] carries the
     /// measurement and the reason it is still safe.
     pub assets_dir: &'a Path,
+    /// Where the published image caches the engines it fetched, mounted writable.
+    ///
+    /// A locally built image already carries the engines and never looks here. The published image
+    /// (ADR-0259) carries none — ADR-0031 keeps those bytes out of anything we redistribute — and
+    /// fetches them from the copyright holder's release on first start. This mount is what makes that
+    /// a one-time cost per machine instead of one download per container.
+    pub engine_cache_dir: &'a Path,
     /// The resolver the container's own `/etc/resolv.conf` gets.
     ///
     /// A fallback rather than the exit's resolver — `sing-box` resolves through the DoT server in its
@@ -1455,6 +1462,15 @@ impl Carrier {
             // parent directory, so there is nowhere else for it to write either.
             "-v".to_owned(),
             format!("{}:{}", self.mount_path(spec.assets_dir), exit::ENGINE_CWD),
+            // The published image's engine cache. Writable, and outside both the bundle and the
+            // engine's working directory so a strategy cannot see or alter what is reused. A locally
+            // built image ignores it; the published one fills it once (ADR-0259).
+            "-v".to_owned(),
+            format!(
+                "{}:{}",
+                self.mount_path(spec.engine_cache_dir),
+                exit::ENGINE_CACHE
+            ),
         ];
         for label in spec.labels() {
             args.push("--label".to_owned());
@@ -2469,6 +2485,7 @@ zapret-exit: a child exited; stopping the other
             queue: 200,
             bundle_dir: Path::new("/state/exits/2081"),
             assets_dir: Path::new("/state/exits/2081/assets"),
+            engine_cache_dir: Path::new("/state/engines"),
             resolver: "1.1.1.1",
             share_lan: false,
             role: exit::ZapretExitRole::Transport,
@@ -2498,6 +2515,11 @@ zapret-exit: a child exited; stopping the other
             )),
             "a read-only working directory is what the engine answers with `cannot create \
              autohostlist.txt`: {line}"
+        );
+        // The published image's cache, writable and outside the bundle/working directory (`ADR-0259`).
+        assert!(
+            line.contains(&format!("-v /state/engines:{}", exit::ENGINE_CACHE)),
+            "the published image needs its engine cache mounted: {line}"
         );
         // Loopback by default, and the two capabilities `nft -f` and a raw socket need — nothing more.
         assert!(line.contains("-p 127.0.0.1:2081:1080"), "{line}");
@@ -2558,6 +2580,7 @@ zapret-exit: a child exited; stopping the other
             queue: exit::QUEUE,
             bundle_dir: Path::new("/tmp/bundle"),
             assets_dir: Path::new("/tmp/bundle/assets"),
+            engine_cache_dir: Path::new("/tmp/engines"),
             resolver: "1.1.1.1",
             share_lan: false,
             role: exit::ZapretExitRole::Transport,
@@ -2594,6 +2617,7 @@ zapret-exit: a child exited; stopping the other
             queue: exit::QUEUE,
             bundle_dir: Path::new("/tmp/bundle"),
             assets_dir: Path::new("/tmp/bundle/assets"),
+            engine_cache_dir: Path::new("/tmp/engines"),
             resolver: "1.1.1.1",
             share_lan: true,
             role: exit::ZapretExitRole::Transport,
@@ -2619,6 +2643,7 @@ zapret-exit: a child exited; stopping the other
             queue: exit::QUEUE,
             bundle_dir: Path::new("/tmp/bundle"),
             assets_dir: Path::new("/tmp/bundle/assets"),
+            engine_cache_dir: Path::new("/tmp/engines"),
             resolver: "1.1.1.1",
             share_lan: false,
             role: exit::ZapretExitRole::Transport,

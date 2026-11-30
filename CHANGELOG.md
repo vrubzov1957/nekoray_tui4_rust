@@ -1,5 +1,80 @@
 # Changelog
 
+## Unreleased — iteration 103
+
+### The installer upgrades, rolls back and can prepare the raw tier, and the published image carries no engine bytes
+
+`install.sh` / `install.ps1` now own a versioned installation instead of overwriting one directory.
+Each release lands in `versions/<vX.Y.Z>/`; `current` and `previous` are pointers, so `--rollback`
+(or `--rollback-to`) switches back without a download and `--list` shows what is installed. Stable
+launchers in `~/.local/bin` (Windows: `%LOCALAPPDATA%\NekoTUI\bin`) read `current` on every start and
+export every engine path, including `NEKOTUI_MIERU`; an existing background service is re-registered
+through the stable launcher and restarted only when it was already running.
+
+- **The launchers are put on `PATH` once.** If `~/.local/bin` (or `NEKOTUI_BIN_DIR`) is missing from
+  the shell profile, the Unix installer adds a marked block to the detected profile and asks for a
+  terminal restart; a reinstall does not duplicate it and `--uninstall` removes it. Windows appends
+  the launcher directory to the user `Path` (and the current process). If the directory is already on
+  `PATH`, nothing is changed and no restart is requested. The release archive stays directly runnable
+  (`./nekotui`), and `start_nekotui_sticky` remains the launch for service mode with last-connection
+  restore.
+- **The database is never inside the replaceable tree, and an upgrade backs it up.** Before a switch
+  the installer takes a consistent SQLite backup into `<data>/installer-backups/` and keeps the three
+  newest. `--uninstall` keeps configuration and backups; `--purge-config` removes them. `ADR-0259`.
+- **`--subsystems` is opt-in and prepares, it does not activate.** Without the flag only NekoTUI is
+  installed. With it, the installer downloads the new `nekotui-subsystems.tar.gz` release asset,
+  verifies it against `checksums.txt`, installs Colima + Docker through Homebrew on macOS (never
+  Docker Desktop), installs and starts `docker.io`/`docker`/`podman` on Linux, pulls the published
+  exit image, imports the Flowseal catalog, installs the zapret2 and bobr packs and seeds AdGuard
+  Home — but starts no exit and enables no resolver. `--check` reports what would happen and changes
+  nothing; `--yes` answers the package-manager prompts.
+- **The installers live in the repository, and the release stays clean.** `scripts/install.sh` is
+  piped from `raw.githubusercontent.com` (the MiMo-Code pattern); the release carries only the five
+  platform archives, `nekotui-subsystems.tar.gz` and `checksums.txt`. The old `install`, `install.sh`,
+  `install.ps1`, `install-zapret*` and `version.txt` assets are gone. A plain run installs the base
+  product; the same script with `--subsystems` prepares the container ecosystem.
+- **No owner/repository is scattered.** It appears in exactly two lines, the self-contained defaults
+  of `install.sh` and `install.ps1`; `--repo` / `-Repository` and `NEKOTUI_REPOSITORY` override them.
+  Workflows, release notes and the GHCR image follow `${{ github.repository }}` / the event, so moving
+  to another repository means editing those two lines and republishing the image.
+- **The published exit image fetches its pinned engines at first start.** `containers.yml` publishes
+  `ghcr.io/<repository>/zapret-exit` multi-arch, tagged `v<workspace version>`, `latest` and
+  `sha-<short>`. The image carries `engine-pins.sh` (generated from `upstream/*.toml`) and
+  `fetch-engines.sh`; no bol-van bytes are redistributed (`ADR-0031`). The product mounts
+  `<data>/zapret-ctr/engines` at `/var/cache/nekotui-zapret`, so every exit after the first reuses the
+  verified cache. A locally built image still bakes the engines in and never fetches.
+- **Pins cannot drift silently.** `scripts/render-container-engine-pins.py --check` fails when
+  `engine-pins.sh` disagrees with the manifests, and `xtask` fails when the generated table stops
+  pinning exactly the Linux engine, Lua and sing-box digests. The subsystem bundle also carries the
+  manifests it was built with.
+- **The Linux release no longer depends on `libssl.so.1.1`.** The first install from a real
+  GitHub-built archive exposed that the Ubuntu 20.04 build linked OpenSSL 1.1, so the binary did not
+  start on a modern distribution. `openssl` is now vendored for Linux only (macOS keeps the system
+  Security framework, Windows keeps schannel); `perl` was added to the build container. This is the
+  same class of portability defect the real-artifact test was added to catch.
+- **The Windows mirror refreshes the background task on upgrade.** `install.ps1` reads
+  `NekoTUI\nekotuid` with `schtasks`, asks the product whether it was running, and re-registers and
+  restarts it through the stable launcher after install/upgrade/rollback; `-PurgeConfig` now removes
+  the Roaming config as well. Not executed on Windows hardware yet — the exact sequence is in the
+  iteration report.
+- **A release is published, with a compact `vX.Y.Z` tag and title.** The manual workflow defaults to
+  `publish=release` (draft/none remain), publishes the seven assets and marks the release latest. The
+  installers resolve the latest tag without a metadata asset: Unix follows the
+  `/releases/latest` redirect, PowerShell reads `tag_name` from the GitHub API. `--version vX.Y.Z`
+  pins a release. Verified end to end on macOS and Linux arm64 by piping the repository installer.
+- **The Windows installer no longer depends on `$PSScriptRoot` when piped.** `Ensure-WindowsRuntime`
+  receives the extracted subsystem script explicitly, so `irm ... | iex` works for a plain install
+  and `-Subsystems` works when the saved script is run.
+- **The workspace version is `0.1.103`.**
+
+Verified on macOS from the repository-hosted installer against the published `v0.1.103` release: the
+documented `curl .../scripts/install.sh | sh` one-liner installed `v0.1.103`, a rerun reported
+"already up to date", `--subsystems` imported 50 strategies and prepared AdGuard Home, and a real
+published-image exit answered through SOCKS. The same one-liner installed and listed `v0.1.103` on
+Linux arm64 (Ubuntu 24.04) with no OpenSSL 1.1 dependency. The native matrix is green on macOS
+arm64/Intel, Linux amd64/arm64 and Windows amd64. Windows is implemented, reviewed and parse-checked
+but has not been executed on real Windows hardware; the follow-up steps are in the iteration report.
+
 ## Unreleased — iteration 102
 
 ### A pasted AnyTLS + Reality link imports, and its client tuning survives the round trip

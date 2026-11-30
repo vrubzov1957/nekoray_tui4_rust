@@ -1,5 +1,13 @@
 name: Release build (manual)
 
+# Repository handling: this workflow never hardcodes the owner/name. `${{ github.repository }}` and
+# `$GITHUB_REPOSITORY` follow the repository in which the workflow runs, and the generated release
+# notes use the event repository plus its default branch. When moving the project to another GitHub
+# repository, the only manual edits are the two installer defaults:
+#   * scripts/install.sh   -> repository="OWNER/REPO"
+#   * scripts/install.ps1  -> [string]$Repository = "OWNER/REPO"
+# No file under .github/workflows/ needs editing, and the installers are not release assets.
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,11 +15,15 @@ on:
         description: Exact release version, for example v0.1.2
         required: true
         type: string
-      publish_draft:
-        description: Create or update a GitHub draft release after every package succeeds
+      publish:
+        description: Publish a GitHub Release after every package succeeds
         required: true
-        default: false
-        type: boolean
+        default: release
+        type: choice
+        options:
+          - release
+          - draft
+          - none
 
 permissions:
   contents: read
@@ -103,7 +115,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git build-essential pkg-config libssl-dev python3 tar gzip unzip
+            ca-certificates curl git build-essential pkg-config libssl-dev python3 tar gzip unzip perl
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,9 +214,11 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
-      - name: Prepare checksums and installers
+      - name: Prepare checksums and subsystem bundle
         shell: bash
-        run: sh scripts/prepare-release-metadata.sh "$GITHUB_REPOSITORY" "${{ inputs.version }}" dist
+        # The installers live in the repository, so this step only hashes the release assets. It
+        # takes no repository argument; the release publication below uses the event repository.
+        run: sh scripts/prepare-release-metadata.sh "${{ inputs.version }}" dist
       - name: Verify the assembled bundle
         shell: bash
         run: python3 scripts/verify-release-bundle.py dist
@@ -216,8 +230,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  publish-draft:
-    if: ${{ inputs.publish_draft }}
+  publish:
+    if: ${{ inputs.publish != 'none' }}
     needs: assemble
     runs-on: ubuntu-24.04
     permissions:
@@ -229,15 +243,54 @@ jobs:
         with:
           name: release-bundle-${{ inputs.version }}
           path: dist
-      - name: Create or update draft release
+      - name: Create or update the GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
+          PUBLISH_MODE: ${{ inputs.publish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${DEFAULT_BRANCH}/scripts"
+          notes="$(printf '%s\n' \
+            '## Install' \
+            '' \
+            'macOS / Linux:' \
+            '```sh' \
+            "curl -fsSL ${base}/install.sh | sh" \
+            '```' \
+            '' \
+            'Windows (PowerShell):' \
+            '```powershell' \
+            "irm ${base}/install.ps1 | iex" \
+            '```' \
+            '' \
+            "Pin a version with \`--version vX.Y.Z\` (PowerShell: \`-Version vX.Y.Z\`). The install" \
+            'scripts live in the repository; the release carries the platform archives, the' \
+            'subsystem bundle and `checksums.txt`.')"
+          if [ "$PUBLISH_MODE" = "draft" ]; then
+            draft_args=(--draft)
+          else
+            draft_args=(--latest)
+          fi
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             gh release upload "$RELEASE_VERSION" dist/* --clobber
-            gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION"
+            if [ "$PUBLISH_MODE" = "draft" ]; then
+              gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION" --notes "$notes"
+            else
+              gh release edit "$RELEASE_VERSION" --draft=false --latest --title "$RELEASE_VERSION" --notes "$notes"
+            fi
           else
-            gh release create "$RELEASE_VERSION" dist/* --draft --title "$RELEASE_VERSION" --generate-notes
+            gh release create "$RELEASE_VERSION" dist/* "${draft_args[@]}" \
+              --target "$GITHUB_SHA" --title "$RELEASE_VERSION" --notes "$notes"
           fi
+          gh release view "$RELEASE_VERSION" --json url,isDraft,tagName \
+            -q '"release \(.tagName) draft=\(.isDraft) \(.url)"'
+          {
+            echo "### Release $RELEASE_VERSION"
+            echo ""
+            echo "- mode: \`$PUBLISH_MODE\`"
+            echo "- url: $(gh release view "$RELEASE_VERSION" --json url -q .url)"
+            echo "- install: \`curl -fsSL ${base}/install.sh | sh\`"
+          } >> "$GITHUB_STEP_SUMMARY"

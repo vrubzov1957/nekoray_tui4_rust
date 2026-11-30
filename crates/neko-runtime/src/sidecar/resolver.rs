@@ -306,7 +306,7 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let binary = fake_engine(&root, "echo 'sing-box version 1.14.4-lx.35'");
+        let binary = fake_engine(&root, "echo sing-box version 1.14.4-lx.35");
         let resolver = SidecarResolver {
             install_root: root.join("install"),
             release_mode: true,

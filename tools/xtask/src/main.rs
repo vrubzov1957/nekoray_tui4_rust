@@ -1761,6 +1761,40 @@ mod tests {
             "scripts/install-zapret.sh must name the pinned zapret-for-mac version {}",
             mac.version
         );
+
+        // The published container image cannot carry the engine bytes (ADR-0031), so it carries the
+        // pins instead. They are generated from these same manifests by
+        // `scripts/render-container-engine-pins.py`, and this assertion is what keeps a hand edit or a
+        // forgotten regeneration from producing an image that fetches yesterday's engine.
+        let pins = include_str!("../../../packaging/zapret-ctr/engine-pins.sh");
+        let zapret2: Manifest = toml::from_str(include_str!("../../../upstream/zapret2.toml"))
+            .expect("zapret2 manifest must deserialize");
+        let sing_box: Manifest = toml::from_str(include_str!("../../../upstream/sing-box.toml"))
+            .expect("sing-box manifest must deserialize");
+        let linux = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
+        let mut expected_pins = pinned_digests(&zapret, &linux);
+        expected_pins.extend(pinned_digests(&zapret2, &linux));
+        expected_pins.extend(pinned_digests(&sing_box, &linux));
+        // `pinned_digests` covers the engine member; the Lua half is pinned in the same manifest and
+        // fetched with it, so the generated table must carry those digests too.
+        for target in linux {
+            for lua in &zapret2.target[target].lua_members {
+                expected_pins.insert(lua.sha256.to_ascii_lowercase());
+            }
+        }
+        assert_eq!(
+            hex_digests(pins),
+            expected_pins,
+            "packaging/zapret-ctr/engine-pins.sh must pin exactly the Linux engine digests"
+        );
+        for (path, text) in [("packaging/zapret-ctr/engine-pins.sh", pins)] {
+            assert!(
+                text.contains(&zapret.version)
+                    && text.contains(&zapret2.version)
+                    && text.contains(&sing_box.version),
+                "{path} must name the pinned zapret, zapret2 and sing-box versions"
+            );
+        }
     }
 
     #[test]

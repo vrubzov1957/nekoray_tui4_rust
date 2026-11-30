@@ -136,6 +136,12 @@ pub const MOUNT_DIR: &str = "/etc/zapret";
 /// Where the container mounts [`ASSETS_DIR`]: the working directory the engine is launched in.
 pub const ENGINE_CWD: &str = "/zapret";
 
+/// Where the published image fetches and keeps its pinned engines (`ADR-0259`).
+///
+/// Mounted writable from `<data>/zapret-ctr/engines`, so the download is a per-machine one-time cost
+/// rather than a per-container one. A locally built image carries the engines and never reads it.
+pub const ENGINE_CACHE: &str = "/var/cache/nekotui-zapret";
+
 /// The queue number an exit uses unless a caller chooses another.
 ///
 /// The same default a host engine uses, and deliberately the same constant: an exit and a host

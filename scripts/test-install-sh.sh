@@ -30,13 +30,13 @@ case "$os" in
     *) unit="$tmp/home/.config/systemd/user/nekotuid.service" ;;
 esac
 
-release_dir="$tmp/releases/latest/download"
+release_dir="$tmp/releases/download/v0.1.2"
 bundle="$tmp/nekotui-$platform"
 mkdir -p "$release_dir" "$bundle/bin" "$tmp/home" "$tmp/bin"
 
 cat > "$bundle/nekotui" <<'EOF_UI'
 #!/bin/sh
-printf 'nekotui fake v0.1.2 daemon=%s sing=%s xray=%s lx=%s\n' "${NEKOTUI_DAEMON_EXE:-}" "${NEKOTUI_SING_BOX:-}" "${NEKOTUI_XRAY:-}" "${NEKOTUI_SING_BOX_LX:-}"
+printf 'nekotui fake v0.1.2 daemon=%s sing=%s xray=%s lx=%s mieru=%s\n' "${NEKOTUI_DAEMON_EXE:-}" "${NEKOTUI_SING_BOX:-}" "${NEKOTUI_XRAY:-}" "${NEKOTUI_SING_BOX_LX:-}" "${NEKOTUI_MIERU:-}"
 EOF_UI
 
 cat > "$bundle/nekotuid" <<'EOF_DAEMON'
@@ -57,7 +57,7 @@ fi
 printf 'nekotuid fake v0.1.2 daemon=%s\n' "${NEKOTUI_DAEMON_EXE:-}"
 EOF_DAEMON
 
-for file in bin/sing-box bin/xray bin/sing-box-lx; do
+for file in bin/sing-box bin/xray bin/sing-box-lx bin/mieru; do
     cat > "$bundle/$file" <<EOF_RUNTIME
 #!/bin/sh
 printf '%s\n' '$file fake v0.1.2'
@@ -66,13 +66,12 @@ done
 # `install.sh` requires the packaged defaults (`ADR-0203`), so the fake bundle carries one. The
 # content is irrelevant to this smoke; only the member's presence is contractual.
 printf 'format = 1\n' > "$bundle/nekotui-defaults.toml"
-chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/bin/xray" "$bundle/bin/sing-box-lx"
+chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/bin/xray" "$bundle/bin/sing-box-lx" "$bundle/bin/mieru"
 
 (
     cd "$tmp"
     tar -czf "$release_dir/nekotui-$platform.tar.gz" "nekotui-$platform"
 )
-printf '%s\n' 'v0.1.2' > "$release_dir/version.txt"
 if command -v sha256sum >/dev/null 2>&1; then
     hash="$(sha256sum "$release_dir/nekotui-$platform.tar.gz" | awk '{print $1}')"
 else
@@ -80,13 +79,20 @@ else
 fi
 printf '%s  %s\n' "$hash" "nekotui-$platform.tar.gz" > "$release_dir/checksums.txt"
 
+# A second release so upgrade, `previous` and `--rollback` are exercised, not just described.
+mkdir -p "$tmp/releases/download/v0.1.3"
+cp "$release_dir/nekotui-$platform.tar.gz" "$tmp/releases/download/v0.1.3/"
+cp "$release_dir/checksums.txt" "$tmp/releases/download/v0.1.3/"
+
 # Exercise the actual documented pipeline form rather than only executing a checked-out script.
-sed 's|@REPOSITORY@|example/nekotui|g' "$root/scripts/install.sh" > "$tmp/install"
+# The mirror has no GitHub `/releases/latest` redirect, so `NEKOTUI_RELEASE_VERSION` supplies the
+# version that `latest` would resolve to.
 HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
 NEKOTUI_BIN_DIR="$tmp/bin" \
 NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
-sh -c 'curl -fsSL "file://$1" | bash -s -- --force' sh "$tmp/install" >/dev/null
+NEKOTUI_RELEASE_VERSION="v0.1.2" \
+sh -c 'curl -fsSL "file://$1" | bash -s -- --repo example/nekotui --force' sh "$root/scripts/install.sh" >/dev/null
 
 [ -x "$tmp/bin/nekotui" ]
 [ -x "$tmp/bin/nekotuid" ]
@@ -99,6 +105,40 @@ printf '%s\n' "$output" | grep -Fq "daemon=$tmp/bin/nekotuid"
 printf '%s\n' "$output" | grep -Fq "sing=$tmp/app/versions/v0.1.2/bin/sing-box"
 printf '%s\n' "$output" | grep -Fq "xray=$tmp/app/versions/v0.1.2/bin/xray"
 printf '%s\n' "$output" | grep -Fq "lx=$tmp/app/versions/v0.1.2/bin/sing-box-lx"
+printf '%s\n' "$output" | grep -Fq "mieru=$tmp/app/versions/v0.1.2/bin/mieru"
+
+# PATH setup is idempotent: one marker block, not one per install, and uninstall removes it.
+profile=""
+for candidate in "$tmp/home/.zshrc" "$tmp/home/.bashrc" "$tmp/home/.bash_profile" "$tmp/home/.profile" "$tmp/home/.config/fish/config.fish"; do
+    if [ -f "$candidate" ] && grep -Fq '# >>> NekoTUI launchers >>>' "$candidate"; then
+        profile="$candidate"
+    fi
+done
+[ -n "$profile" ] || { echo "install.sh did not add the launcher directory to a shell profile" >&2; exit 1; }
+[ "$(grep -Fc '# >>> NekoTUI launchers >>>' "$profile")" -eq 1 ] || {
+    echo "install.sh duplicated the PATH block" >&2; exit 1;
+}
+
+# `--check` is read-only, and `--list` reports what the pointer says.
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    sh "$root/scripts/install.sh" --check > "$tmp/check.txt"
+grep -Fq "active version  v0.1.2" "$tmp/check.txt"
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    sh "$root/scripts/install.sh" --list > "$tmp/list.txt"
+grep -Fq "v0.1.2 (current)" "$tmp/list.txt"
+
+# Upgrade keeps the old version directory and records it as `previous`; rollback switches back.
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
+    sh "$root/scripts/install.sh" --version v0.1.3 >/dev/null
+[ -x "$tmp/app/versions/v0.1.2/nekotui" ]
+[ -x "$tmp/app/versions/v0.1.3/nekotui" ]
+[ "$(cat "$tmp/app/previous")" = "v0.1.2" ]
+[ "$(cat "$tmp/app/current")" = "v0.1.3" ]
+HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
+    sh "$root/scripts/install.sh" --rollback >/dev/null
+[ "$(cat "$tmp/app/current")" = "v0.1.2" ]
+[ "$(cat "$tmp/app/previous")" = "v0.1.3" ]
 
 # Simulate an older installed service definition. Reinstall must refresh it through the stable
 # launcher, so future version switches do not pin the service to an obsolete version directory.
@@ -109,9 +149,13 @@ HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
 NEKOTUI_BIN_DIR="$tmp/bin" \
 NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
+NEKOTUI_RELEASE_VERSION="v0.1.2" \
 NEKOTUI_TEST_LOG="$tmp/service-calls.log" \
-sh "$tmp/install" --force >/dev/null
+sh "$root/scripts/install.sh" --force >/dev/null
 grep -Fxq 'service install' "$tmp/service-calls.log"
+[ "$(grep -Fc '# >>> NekoTUI launchers >>>' "$profile")" -eq 1 ] || {
+    echo "reinstall duplicated the PATH block" >&2; exit 1;
+}
 
 mkdir -p "$tmp/home/.config/nekotui"
 printf 'keep\n' > "$tmp/home/.config/nekotui/user-data"
@@ -119,11 +163,12 @@ HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
 NEKOTUI_BIN_DIR="$tmp/bin" \
 NEKOTUI_TEST_LOG="$tmp/service-calls.log" \
-sh "$tmp/install" --uninstall >/dev/null
+sh "$root/scripts/install.sh" --uninstall >/dev/null
 [ ! -e "$tmp/app" ]
 [ ! -e "$tmp/bin/nekotui" ]
 [ ! -e "$unit" ]
 [ -f "$tmp/home/.config/nekotui/user-data" ]
 grep -Fxq 'service uninstall' "$tmp/service-calls.log"
+! grep -Fq '# >>> NekoTUI launchers >>>' "$profile"
 
 echo "install.sh smoke: PASS"

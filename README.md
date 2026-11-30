@@ -111,19 +111,93 @@ flowchart LR
 
 ### 1. Установка одной строчкой
 
-Установщик скачивает бинарники `nekotui`, демона `nekotuid` и оптимизированные ядра `sing-box`, `sing-box-lx` и `Xray` прямо в `~/.local/bin`. Рут-права не нужны.
+Установщик скачивает релизный архив, раскладывает его в версионированный каталог
+(`~/Library/Application Support/NekoTUI/App/versions/…` на macOS, `~/.local/lib/nekotui/versions/…`
+на Linux) и создаёт стабильные запускатели `nekotui` / `nekotuid` в `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\NekoTUI\bin`). Рут-права не нужны. База каталога лежит отдельно от приложения,
+поэтому обновление её не заменяет; перед переключением версии установщик дополнительно снимает
+резервную копию. Установщик добавляет каталог запускателей в `PATH` вашего shell-профиля (на Windows —
+в пользовательский `Path`); если этот каталог уже в `PATH`, он ничего не меняет.
 
 **Linux / macOS:**
 ```bash
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh
+# перезапустите терминал (или откройте новую вкладку), чтобы PATH применился
 nekotui
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://github.com/OWNER/THIS_REPO/releases/latest/download/install.ps1 | iex
+irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 | iex
+# перезапустите терминал, чтобы PATH применился
 nekotui
 ```
+
+Если каталог запускателей уже был в `PATH`, установщик ничего не меняет и перезапуск не обязателен.
+Если терминал всё ещё не видит команду, выполните `export PATH="$HOME/.local/bin:$PATH"` (macOS/Linux)
+или откройте новое окно PowerShell.
+
+#### Вариант 2: архив со страницы релиза
+
+Если не хочется менять `PATH`, скачайте со страницы **Releases** архив для своей платформы
+(`nekotui-<platform>.tar.gz`, на Windows — `.zip`), распакуйте и запустите бинарник прямо из папки:
+
+```bash
+tar -xzf nekotui-linux-amd64.tar.gz   # или darwin-arm64/darwin-amd64
+cd nekotui-linux-amd64
+./nekotui
+```
+
+На Windows распакуйте zip и запустите `nekotui.exe` из полученной папки.
+
+#### Запуск через start_nekotui
+
+В архиве (и в каталоге установленной версии) лежат два запускающих скрипта:
+
+- `start_nekotui` — обычный запуск;
+- `start_nekotui_sticky` — запуск с `NEKOTUI_RESTORE=full`: используйте его, если собираетесь
+  включить режим фоновой службы и автовосстановление последнего соединения после перезагрузки.
+
+На macOS/Linux: `./start_nekotui` или `./start_nekotui_sticky`; на Windows:
+`start_nekotui.cmd` / `start_nekotui_sticky.cmd`.
+
+Для параметров (`-Subsystems`, `-Check`, `-Rollback`) сохраните скрипт и запустите его с ключом —
+`iex` не передаёт аргументы:
+```powershell
+irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 -OutFile install.ps1
+.\install.ps1 -Subsystems -Yes
+```
+
+Тот же установщик — это и менеджер версий. Он сам определяет последний релиз по GitHub
+(`/releases/latest`; закрепить версию можно через `--version vX.Y.Z`). Скрипт установки живёт в
+репозитории, а релиз содержит только платформенные архивы, bundle подсистем и `checksums.txt`:
+
+```bash
+# обновиться до последнего релиза (или переустановить текущий: --force)
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh
+
+# что установлено и какая версия активна
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --list
+
+# вернуться на предыдущую версию; база остаётся на месте, копии — в installer-backups
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --rollback
+```
+
+### Подсистемы Zapret / AdGuard (необязательно)
+
+Флаг `--subsystems` подготавливает контейнерный мир сырого режима: Colima + Docker на macOS (Docker Desktop для L3 не подходит), нативный `docker`/`podman` на Linux, WSL2 + dockerd на Windows. Установщик сам скачивает образ выхода, импортирует каталог Flowseal и засеивает AdGuard Home, но **ничего не запускает** — выход и резолвер включаются уже в интерфейсе.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --subsystems
+# только посмотреть, что будет сделано, ничего не меняя:
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --check
+```
+
+Без `--subsystems` устанавливается только базовая версия NekoTUI — ничего контейнерного не
+скачивается и не запускается. Кто хочет контейнерную подсистему, вызывает **тот же скрипт** с
+`--subsystems`: он подготавливает Colima + Docker (macOS), нативный Docker/Podman (Linux) или WSL2
+(Windows), качает опубликованный образ выхода, импортирует стратегии и засеивает AdGuard Home.
+Подробности — `docs/release.md` и `ADR-0259`.
 
 ### 2. Сценарий: от сырого дампа до работающих каналов
 

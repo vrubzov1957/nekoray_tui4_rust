@@ -1,0 +1,35 @@
+# The **published** zapret exit image (GHCR).
+#
+# This is deliberately not `packaging/zapret-ctr/Dockerfile`. That one is the local build: it copies
+# verified engine bytes into the image. This one carries **no** bol-van bytes at all, because ADR-0031
+# keeps the licence between the user and the copyright holder and a public image is redistribution.
+#
+# What it does carry is `engine-pins.sh` — the exact URLs and SHA-256 digests from `upstream/*.toml` —
+# and `fetch-engines.sh`, which fetches the pinned releases into the host-mounted cache the product
+# passes at `/var/cache/nekotui-zapret`. The first exit on a machine downloads them; every later exit
+# reuses the cache. A locally built image never reaches the fetch path at all.
+#
+# `curl` is the one dependency the local Dockerfile does not need: it exists only so the image can
+# fetch its own pinned engines. `ca-certificates` is required for the same HTTPS fetch (and for the
+# exit's DNS-over-TLS resolver). `nftables` is the capture rule.
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install --no-install-recommends --yes ca-certificates curl nftables \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY fetch-engines.sh /usr/local/bin/fetch-engines.sh
+COPY engine-pins.sh /usr/local/bin/engine-pins.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/fetch-engines.sh
+
+# The cache is mounted from the host by the product (`<data>/zapret-ctr/engines`). Creating it here
+# is only so the image works when it is run by hand, without that mount.
+RUN mkdir -p /var/cache/nekotui-zapret /opt/zapret2/lua
+
+ENV NEKOTUI_ZAPRET_FETCH=1 \
+    NEKOTUI_ZAPRET_CACHE_DIR=/var/cache/nekotui-zapret
+
+WORKDIR /zapret
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

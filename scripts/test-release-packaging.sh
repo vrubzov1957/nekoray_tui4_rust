@@ -45,7 +45,7 @@ stage_target() {
 printf '$name fake %s sing=%s xray=%s lx=%s daemon=%s\n' "v$version" "\${NEKOTUI_SING_BOX:-}" "\${NEKOTUI_XRAY:-}" "\${NEKOTUI_SING_BOX_LX:-}" "\${NEKOTUI_DAEMON_EXE:-}"
 EOF_BIN
     done
-    for name in sing-box xray sing-box-lx; do
+    for name in sing-box xray sing-box-lx mieru; do
         cat > "$stage/bin/$name$suffix" <<EOF_BIN
 #!/bin/sh
 printf '$name fake %s\n' "v$version"
@@ -81,7 +81,7 @@ EOF_LAUNCH
         done
     fi
     chmod 0755 "$stage/nekotui$suffix" "$stage/nekotuid$suffix" \
-        "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/sing-box-lx$suffix"
+        "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/sing-box-lx$suffix" "$stage/bin/mieru$suffix"
 
     # `install.sh` requires the packaged defaults beside the binaries (`ADR-0203`): a bundle without
     # them installs an app whose first run has no seed. `xtask package` copies the real file, so the
@@ -104,39 +104,31 @@ stage_target x86_64-apple-darwin darwin-amd64
 stage_target aarch64-apple-darwin darwin-arm64
 stage_target x86_64-pc-windows-msvc windows-amd64
 
-sh scripts/prepare-release-metadata.sh example/nekotui "v$version" "$work" >/dev/null
-for name in install install.sh install.ps1 version.txt checksums.txt; do
+sh scripts/prepare-release-metadata.sh "v$version" "$work" >/dev/null
+for name in nekotui-subsystems.tar.gz checksums.txt; do
     [ -s "$work/$name" ] || { echo "metadata smoke failed: $work/$name" >&2; exit 1; }
 done
-! grep -q '@REPOSITORY@' "$work/install" "$work/install.sh" "$work/install.ps1"
 
 # The same content contract the release workflow's assembly job enforces: one top-level
 # `nekotui-<platform>` directory per archive, the required members inside it, and a checksums.txt
 # that covers exactly the published assets with matching digests.
 python3 scripts/verify-release-bundle.py "$work"
 
-# The baked repository must be accepted by the generated Unix installer. This catches accidental
-# replacement of both the placeholder default and the placeholder-validation sentinel.
+# End-to-end: install the real generated bundle through the repository installer. This is the only
+# check that ties the archive name, the archive's inner directory and `install.sh`'s asset
+# resolution together, so a rename anywhere in the packaging path cannot silently break users.
 smoke_home="$tmp/home"
 mkdir -p "$smoke_home"
-HOME="$smoke_home" \
-NEKOTUI_INSTALL_ROOT="$smoke_home/app" \
-NEKOTUI_BIN_DIR="$smoke_home/bin" \
-sh "$work/install" --uninstall >/dev/null
-
-# End-to-end: install the real generated bundle through the real generated installer. This is the
-# only check that ties the archive name, the archive's inner directory and `install.sh`'s asset
-# resolution together, so a rename anywhere in the packaging path cannot silently break users.
 mirror_root="$tmp/releases"
-mirror="$mirror_root/latest/download"
+mirror="$mirror_root/download/v$version"
 mkdir -p "$mirror"
-cp "$work/version.txt" "$work/checksums.txt" "$mirror/"
+cp "$work/checksums.txt" "$mirror/"
 cp "$work"/nekotui-*.tar.gz "$work"/nekotui-*.zip "$mirror/"
 HOME="$smoke_home" \
 NEKOTUI_INSTALL_ROOT="$smoke_home/app" \
 NEKOTUI_BIN_DIR="$smoke_home/bin" \
 NEKOTUI_DOWNLOAD_BASE="file://$mirror_root" \
-sh "$work/install" --force >/dev/null
+sh "$root/scripts/install.sh" --repo example/nekotui --version "v$version" --force >/dev/null
 
 installed="$smoke_home/app/versions/v$version"
 for file in nekotui nekotuid bin/sing-box bin/xray bin/sing-box-lx; do

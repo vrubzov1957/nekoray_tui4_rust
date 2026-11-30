@@ -537,6 +537,13 @@ pub struct RestoreCapabilities {
 
 /// The result of planning a restore (§8.5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The answer to "may this layer be restored".
+///
+/// `Ready` is larger than `Refused` because it carries a plan. The verdict is created once per
+/// restore attempt and held in one preview DTO, never stored in bulk, so boxing the plan would add
+/// an allocation to every successful restore to save bytes that are not being multiplied. The lint
+/// is advisory here.
+#[allow(clippy::large_enum_variant)]
 pub enum RestoreVerdict {
     Refused(RestoreRefusal),
     Ready(RestorePlan),
