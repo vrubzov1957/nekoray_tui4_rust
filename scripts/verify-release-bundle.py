@@ -2,7 +2,7 @@
 """Fail closed on an assembled release bundle before it is uploaded or published.
 
 `prepare-release-metadata.sh` only proves that the five archives and the metadata files exist.
-This script adds the content contract the generated installers depend on:
+This script adds the content contract the repository installers depend on:
 
 * every archive holds exactly one top-level ``nekotui-<platform>`` directory — that is the
   directory ``install.sh`` / ``install.ps1`` unpack into, so a rename here would break ``curl | sh``
