@@ -7,11 +7,15 @@ on:
         description: Exact release version, for example v0.1.2
         required: true
         type: string
-      publish_draft:
-        description: Create or update a GitHub draft release after every package succeeds
+      publish:
+        description: Publish a GitHub Release after every package succeeds
         required: true
-        default: false
-        type: boolean
+        default: release
+        type: choice
+        options:
+          - release
+          - draft
+          - none
 
 permissions:
   contents: read
@@ -216,8 +220,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  publish-draft:
-    if: ${{ inputs.publish_draft }}
+  publish:
+    if: ${{ inputs.publish != 'none' }}
     needs: assemble
     runs-on: ubuntu-24.04
     permissions:
@@ -229,15 +233,36 @@ jobs:
         with:
           name: release-bundle-${{ inputs.version }}
           path: dist
-      - name: Create or update draft release
+      - name: Create or update the GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
+          PUBLISH_MODE: ${{ inputs.publish }}
         run: |
+          set -euo pipefail
+          if [ "$PUBLISH_MODE" = "draft" ]; then
+            draft_args=(--draft)
+          else
+            draft_args=(--latest)
+          fi
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             gh release upload "$RELEASE_VERSION" dist/* --clobber
-            gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION"
+            if [ "$PUBLISH_MODE" = "draft" ]; then
+              gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION"
+            else
+              gh release edit "$RELEASE_VERSION" --draft=false --latest --title "$RELEASE_VERSION"
+            fi
           else
-            gh release create "$RELEASE_VERSION" dist/* --draft --title "$RELEASE_VERSION" --generate-notes
+            gh release create "$RELEASE_VERSION" dist/* "${draft_args[@]}" \
+              --title "$RELEASE_VERSION" --generate-notes
           fi
+          gh release view "$RELEASE_VERSION" --json url,isDraft,isLatest,tagName \
+            -q '"release \(.tagName) draft=\(.isDraft) latest=\(.isLatest) \(.url)"'
+          {
+            echo "### Release $RELEASE_VERSION"
+            echo ""
+            echo "- mode: \`$PUBLISH_MODE\`"
+            echo "- url: $(gh release view "$RELEASE_VERSION" --json url -q .url)"
+            echo "- install: \`curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | sh\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -40,17 +40,33 @@ and the published image carries pins rather than engine bytes.**
 
 ### 1. GitHub builds the artifacts; the installer only downloads and verifies
 
-`release.yml` builds the five native archives and `containers.yml` builds the multi-arch image.
+`release.yml` builds the five native archives and `containers.yml` builds the multi-arch image. Its
+publication job creates a real GitHub Release by default (`publish=release`); `publish=draft` and
+`publish=none` exist for review and artifact-only runs. A published release is marked latest, which
+is what makes the documented `/releases/latest/download/install.sh` one-liner work.
+
+The installers do not call the GitHub API. They read `version.txt` from
+`releases/latest/download/` (or `download/vX.Y.Z/` for a pinned version) and download
+`checksums.txt`, the platform archive and the optional subsystem bundle from the same base URL. A
+draft release is therefore invisible to `latest`, exactly as GitHub defines it.
+
 `install.sh` / `install.ps1` never invoke `cargo`. A local `just package` remains a developer
 fallback and is not part of the user path.
 
 ### 2. One source for the repository
 
-There is no owner/repository written into the installer. The release build substitutes
-`@REPOSITORY@` with `${{ github.repository }}`; a checkout derives it from `origin`; `--repo` /
-`-Repository` and `NEKOTUI_REPOSITORY` override it. The placeholder is never a valid fallback, so a
-template accidentally shipped unbaked fails immediately with an instruction instead of downloading
-from a guessed repository.
+The download owner/name appears in exactly two source lines, because the two installers must be
+self-contained for `curl | sh` and `irm | iex`:
+
+- `scripts/install.sh`: `repository="@REPOSITORY@"`
+- `scripts/install.ps1`: `[string]$Repository = "@REPOSITORY@"`
+
+The release build substitutes both with `${{ github.repository }}`; a checkout derives it from
+`origin`; `--repo` / `-Repository` and `NEKOTUI_REPOSITORY` override it. No workflow, packaging
+script, TUI source or document carries a second handwritten copy. The placeholder is never a valid
+fallback, so a template accidentally shipped unbaked fails immediately with an instruction instead
+of downloading from a guessed repository. Moving to another GitHub repository means changing the
+remote (or those two placeholders in a fork) and rerunning the release.
 
 ### 3. A versioned install tree
 

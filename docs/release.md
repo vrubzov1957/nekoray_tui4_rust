@@ -263,7 +263,7 @@ The repository contains five manual-only workflows:
   it. `push=false` builds an OCI archive artifact instead and touches no registry.
 
 All external GitHub Actions used by these workflows are pinned to full commit SHAs. Normal jobs
-have `contents: read`; only the explicitly requested draft-publication job receives
+have `contents: read`; only the explicitly requested publication job receives
 `contents: write`.
 
 **A release does not run unless `chain-live` was green on the same commit.** The chain gates are
@@ -278,10 +278,13 @@ To build a release bundle, open **Actions -> Release build (manual) -> Run workf
 exact workspace version, for example `v0.1.2`. Equivalent GitHub CLI invocation:
 
 ```sh
-gh workflow run release.yml -f version=v0.1.2 -f publish_draft=false
+gh workflow run release.yml -f version=v0.1.2 -f publish=release
 ```
 
-The default (`publish_draft=false`) only produces workflow artifacts. It performs:
+`publish=release` (the default) publishes a real GitHub Release after every package succeeds, so
+`releases/latest/download/install.sh` becomes usable immediately. `publish=draft` creates or updates
+a draft instead, and `publish=none` only produces workflow artifacts. The release tag is the
+workflow commit; the version must match the workspace version. The workflow performs:
 
 1. requested/workspace version validation;
 2. static verifier + full Rust preflight + pinned `cargo-deny` + release-packaging smoke;
@@ -295,7 +298,9 @@ The default (`publish_draft=false`) only produces workflow artifacts. It perform
    `nekotui-<platform>` directory per archive, one top-level `nekotui-subsystems` directory in the
    subsystem bundle, the required members inside both, and a `checksums.txt` that covers exactly the
    published assets with matching digests;
-9. upload of a single `release-bundle-vX.Y.Z` workflow artifact.
+9. upload of a single `release-bundle-vX.Y.Z` workflow artifact;
+10. publication of that bundle as a GitHub Release (unless `publish=none`), marked latest so
+    `/releases/latest/download/` points at it.
 
 The `zapret-exit` image is a separate manual run (**Actions -> Container images (manual)**) because
 it is not tied to the five native archives and because a release may legitimately reuse an image
@@ -314,9 +319,28 @@ Release binaries are compiled with `NEKOTUI_GIT_COMMIT`, `NEKOTUI_DISTRIBUTION` 
 `NEKOTUI_BUILD_DATE_UTC`, which `crates/neko-domain/src/build_meta.rs` bakes in at compile time, so a
 downloaded artifact can report its real provenance instead of `unknown`/`dev`.
 
-Setting the manual input `publish_draft=true` adds one final, explicitly privileged job that creates
-or updates a **draft** GitHub Release and uploads the complete bundle. There is still no automatic
-tag-triggered publication and no workflow publishes a non-draft release.
+The publication job is the only job with `contents: write`. It uploads the complete bundle from the
+`release-bundle-vX.Y.Z` artifact and either creates the release or updates the existing assets in
+place. That is deliberate: a rerun of the same version uploads new bytes with `--clobber` without
+moving the tag, so the tag continues to name the source commit while the assets are replaceable
+during iteration.
+
+The installers do not call the GitHub API. They read `version.txt` from
+`releases/latest/download/` (or from `download/vX.Y.Z/` when a version is pinned) and then download
+`checksums.txt` and the platform archive from the same base URL. Therefore `latest` is exactly the
+release GitHub marks latest; a draft is invisible to it.
+
+### One source for the download repository
+
+The owner/name is written in exactly two source lines, one per installer:
+
+- `scripts/install.sh`: `repository="@REPOSITORY@"`
+- `scripts/install.ps1`: `[string]$Repository = "@REPOSITORY@"`
+
+`prepare-release-metadata.sh` substitutes both with `$GITHUB_REPOSITORY`; a checkout derives it from
+`origin`; `--repo` / `-Repository` and `NEKOTUI_REPOSITORY` override it. No workflow, packaging
+script or document carries a second handwritten copy. Moving to another GitHub repository therefore
+means changing the remote (or the two placeholders in a fork) and rerunning the release.
 
 ## Stable-publication gates
 
@@ -327,22 +351,38 @@ target hashes. Those gates are not bypassed by the manual pre-stable workflow.
 
 ## User install scripts
 
-Once the generated installer assets are attached to a release, Unix installation can use the baked
-repository script. Either pipe it directly or save it first:
+A published `latest` GitHub Release is what the one-liners read. Unix installation can pipe the
+baked repository script directly or save it first:
 
 ```sh
-curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install | sh
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | sh
 # bash is also supported:
-curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install | bash
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | bash
 # or save it first:
-curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install -o /tmp/nekotui-install
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh -o /tmp/nekotui-install
 sh /tmp/nekotui-install
 ```
 
-The script verifies the platform archive against `checksums.txt`, requires `nekotui`, `nekotuid`,
-`bin/sing-box`, `bin/xray`, `bin/sing-box-lx` and `bin/mieru` inside the bundle, and installs under
-the user account. End-user installation never builds Rust sources; the archives come from
-`release.yml`.
+The script reads `version.txt` from the same release to resolve `latest`, then verifies the platform
+archive against `checksums.txt`. Pass `--version vX.Y.Z` to pin a release; an upgrade without
+`--force` stops before downloading when the active version is already that latest value. It requires
+`nekotui`, `nekotuid`, `bin/sing-box`, `bin/xray`, `bin/sing-box-lx` and `bin/mieru` inside the
+bundle, and installs under the user account. End-user installation never builds Rust sources; the
+archives come from `release.yml`.
+
+Windows uses the PowerShell twin:
+
+```powershell
+irm https://github.com/OWNER/REPO/releases/latest/download/install.ps1 | iex
+```
+
+`install.ps1` has the same repository default and the same latest-resolution rule. Because `iex`
+cannot pass switches, save the script first when using `-Subsystems`, `-Check` or `-Rollback`:
+
+```powershell
+irm https://github.com/OWNER/REPO/releases/latest/download/install.ps1 -OutFile install.ps1
+.\install.ps1 -Subsystems -Yes
+```
 
 ### Install tree and upgrades
 
@@ -424,7 +464,9 @@ Windows users run `install.ps1` with PowerShell. It uses `%LOCALAPPDATA%\NekoTUI
 and `%LOCALAPPDATA%\NekoTUI\bin` for `.cmd` launchers, verifies the archive with `Get-FileHash`, and
 supports `-Check`, `-List`, `-Rollback`, `-RollbackTo`, `-Uninstall`, `-PurgeConfig`, `-Subsystems`
 and `-Yes`. Normal installation is unprivileged; TUN authorization remains a runtime concern.
-`-Subsystems` installs a native dockerd **inside WSL2** and does not use Docker Desktop.
+`-Subsystems` installs a native dockerd **inside WSL2** and does not use Docker Desktop. The
+subsystem path is passed explicitly to the WSL setup, so the `irm ... | iex` form does not depend on
+`$PSScriptRoot` being set.
 
 The Windows path is implemented and syntax-checked by the native workflow, but the install/upgrade/
 rollback/subsystem sequence has not been executed on real Windows hardware. The remaining verification

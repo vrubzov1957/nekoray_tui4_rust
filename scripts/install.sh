@@ -23,9 +23,11 @@ set -eu
 # ---------------------------------------------------------------------------------------------
 # Release source
 # ---------------------------------------------------------------------------------------------
-# There is deliberately no owner/repository written here. The release build substitutes
+# The download repository is named **once**, on the next line. The release build substitutes
 # `@REPOSITORY@` with `${{ github.repository }}`; a checkout derives it from `origin`; an explicit
-# `--repo` or `NEKOTUI_REPOSITORY` wins. One source, no second copy to forget (ADR-0259).
+# `--repo` or `NEKOTUI_REPOSITORY` wins. A fork edits this one line (the PowerShell twin has the
+# same single default), and no other source file carries the owner/name. The placeholder is not a
+# valid fallback: an unbaked template fails immediately instead of downloading from a guessed repo.
 repository="@REPOSITORY@"
 repository_placeholder="@""REPOSITORY@"
 

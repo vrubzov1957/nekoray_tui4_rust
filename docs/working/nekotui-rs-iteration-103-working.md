@@ -146,7 +146,7 @@ now removes the Roaming config as well as the LocalAppData tree.
   `workflow_dispatch` for a workflow that already exists on the default branch, the branch carried a
   **temporary** `push` trigger for the run; it was removed before the final commit. The permanent
   entry point is the dispatch input. Run `46495648665` succeeded and pushed
-  `ghcr.io/vrubzov1957/nekoray_tui4_rust/zapret-exit` with `v0.1.103`, `latest` and `sha-<short>`.
+  `ghcr.io/<repository>/zapret-exit` with `v0.1.103`, `latest` and `sha-<short>`.
 - The package is public: an **anonymous** token and manifest request returned 200, and an anonymous
   `docker pull` (no credential helper) succeeded. The local `gh` token lacks packages scopes, so the
   workflow's best-effort visibility step printed its note; the package was nevertheless public.

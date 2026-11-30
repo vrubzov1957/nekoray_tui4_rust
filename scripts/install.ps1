@@ -13,8 +13,10 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-# There is deliberately no owner/repository written here. The release build substitutes
-# @REPOSITORY@ with the publishing repository; a checkout derives it from `origin`; -Repository wins.
+# The download repository is named **once**, in the parameter default above. The release build
+# substitutes @REPOSITORY@ with the publishing repository; a checkout derives it from `origin`;
+# -Repository or NEKOTUI_REPOSITORY wins. This is the PowerShell twin of the single line in
+# install.sh, and no other source file carries the owner/name (ADR-0259).
 $RepositoryPlaceholder = "@" + "REPOSITORY@"
 if ($Repository -eq $RepositoryPlaceholder -or -not $Repository) { $Repository = $env:NEKOTUI_REPOSITORY }
 if (-not $Repository) {
@@ -242,7 +244,9 @@ function Get-WslDistro {
     return ($names | Select-Object -First 1)
 }
 
-function Ensure-WindowsRuntime {
+function Ensure-WindowsRuntime([string]$Carrier) {
+    if (-not $Carrier) { $Carrier = Join-Path $PSScriptRoot "zapret-ctr.ps1" }
+    if (-not (Test-Path $Carrier)) { Die "subsystem bundle is incomplete: $Carrier is missing" }
     if (-not (Test-WslReady)) {
         if (-not (Confirm-Action "WSL2 is required. Run 'wsl --install' now? Windows may require a restart.")) {
             Die "WSL2 is required. Run 'wsl --install', restart Windows, then re-run -Subsystems"
@@ -267,9 +271,7 @@ function Ensure-WindowsRuntime {
             Die "docker.io could not be installed inside $distro. Run 'wsl -d $distro -u root -- apt-get install docker.io' and re-run."
         }
     }
-    $carrier = Join-Path $PSScriptRoot "zapret-ctr.ps1"
-    if (-not (Test-Path $carrier)) { Die "subsystem bundle is incomplete: $carrier is missing" }
-    & $carrier carrier
+    & $Carrier carrier
     if ($LASTEXITCODE -ne 0) {
         Die "the WSL2 dockerd could not be started. Docker Desktop is not a substitute; read the output above."
     }
@@ -297,7 +299,7 @@ function Install-Subsystems([string]$ReleaseVersion, [string]$BaseUrl, [string]$
         Move-Item (Join-Path $staged "nekotui-subsystems") $destination
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $staged
     }
-    Ensure-WindowsRuntime
+    Ensure-WindowsRuntime $script
     $product = Join-Path (Join-Path (Join-Path $installRoot "versions") $ReleaseVersion) "nekotui.exe"
     $env:NEKOTUI_CTR_BIN = $product
     $env:NEKOTUI_CTR_HOME = "package"
