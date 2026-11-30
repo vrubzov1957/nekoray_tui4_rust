@@ -283,7 +283,7 @@ jobs:
             fi
           else
             gh release create "$RELEASE_VERSION" dist/* "${draft_args[@]}" \
-              --title "$RELEASE_VERSION" --notes "$notes"
+              --target "$GITHUB_SHA" --title "$RELEASE_VERSION" --notes "$notes"
           fi
           gh release view "$RELEASE_VERSION" --json url,isDraft,tagName \
             -q '"release \(.tagName) draft=\(.isDraft) \(.url)"'
