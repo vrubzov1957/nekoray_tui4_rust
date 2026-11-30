@@ -35,11 +35,11 @@ async fn a_loopback_refusal_points_at_colima_discovery() {
         .detail("failed to bind host port 127.0.0.1:53/tcp: address already in use");
     let refused = publish_failure(endpoint, raw).await;
     assert_eq!(refused.code, ErrorCode::PortBusy);
-    let detail = refused.detail.unwrap_or_default();
+    let _detail = refused.detail.unwrap_or_default();
     #[cfg(target_os = "macos")]
     assert!(
-        detail.contains("did not discover Colima") && detail.contains("docker context show"),
-        "{detail}"
+        _detail.contains("did not discover Colima") && _detail.contains("docker context show"),
+        "{_detail}"
     );
 }
 
