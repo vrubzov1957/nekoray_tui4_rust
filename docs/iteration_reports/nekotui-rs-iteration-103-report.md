@@ -15,10 +15,13 @@ engine bytes**: the first exit fetches the pinned zapret, zapret2 and sing-box r
 host-mounted cache and every later exit reuses it. All artifacts are built by GitHub Actions; the
 installer never compiles Rust.
 
-macOS and Linux arm64 were executed end to end. Windows is implemented and syntax-checked but has not
-run on real Windows hardware; the Linux x86 Orb VM used for testing has a broken `tar` (x32 syscall
-personality), so only arm64 exercised the Linux installer. Both limitations are recorded below with
-the exact commands needed to close them.
+macOS arm64 and Linux arm64 were executed end to end from the GitHub-built
+`release-bundle-v0.1.103`. On macOS that includes `--subsystems` (Colima, published GHCR image,
+50-strategy catalog, AdGuard Home seed); on Linux it is the NekoTUI install only, as agreed, and the
+first real artifact exposed the OpenSSL 1.1 portability defect described below. Windows is implemented,
+statically reviewed and syntax-checked, but has not run on real Windows hardware. The Linux x86 Orb VM
+used for testing has a broken `tar` (x32 syscall personality), so only arm64 exercised the Linux
+installer. Both limitations are recorded below with the exact commands needed to close them.
 
 ## What was done
 
@@ -60,7 +63,10 @@ the exact commands needed to close them.
    tags. The installer tries the exact release tag first and falls back to `latest`.
 8. **Windows is an honest mirror — partial.** `install.ps1` has the same parameter surface, versioned
    tree, backups, rollback/list/check and `.cmd` launchers, and prepares the subsystem half through
-   WSL2. It is parse-checked by `native.yml`; it has not run on Windows hardware.
+   WSL2. Code review during the iteration also made an upgrade refresh the `NekoTUI\nekotuid`
+   scheduled task through the stable launcher (and restart it only when it was running), and made
+   `-PurgeConfig` remove the Roaming config as well as the LocalAppData tree. It is parse-checked by
+   `native.yml`; it has not run on Windows hardware.
 
 ## Changed and new files
 
@@ -86,7 +92,8 @@ the exact commands needed to close them.
 | `crates/neko-runtime/src/zapret/carrier.rs` | modified | mount the host engine cache; record it in the bundle |
 | `crates/neko-control/src/zapret.rs` | modified | create the cache directory before the exit starts |
 | `tools/xtask/src/main.rs` | modified | pin table must match zapret + zapret2 + Lua + sing-box digests |
-| `Cargo.toml`, `Cargo.lock` | modified | `0.1.103` |
+| `Cargo.toml`, `Cargo.lock`, `crates/neko-runtime/Cargo.toml` | modified | `0.1.103`; Linux-only vendored OpenSSL so the Ubuntu 20.04 build does not require `libssl.so.1.1` |
+| `.github/workflows/release.yml` | modified | `perl` in the build container for `openssl-src`; the temporary gate relaxations were reverted |
 | `CHANGELOG.md`, `README.md`, `docs/release.md` | modified | iteration entry, install/update/subsystem documentation |
 | `docs/adr/ADR-0259-installer-owns-the-install-tree.md` | new | the delivery decisions and the Windows follow-up |
 | `docs/working/nekotui-rs-iteration-103-working.md` | new | this iteration's memory |
@@ -111,15 +118,17 @@ the exact commands needed to close them.
 
 ### macOS, live
 
-- Install from a local release mirror: `Installed NekoTUI: none -> v0.1.103`, tree under
-  `~/Library/Application Support/NekoTUI/App/versions/v0.1.103`, launchers in `~/.local/bin`.
+- Install from the GitHub-built `release-bundle-v0.1.103` artifact through a local mirror:
+  `Installed NekoTUI: none -> v0.1.103`, tree under the install root's `versions/v0.1.103`,
+  launchers in the bin dir; the binary is `Mach-O 64-bit executable arm64`.
+- An earlier mirror install exercised the whole lifecycle: upgrade `v0.1.103 → v0.1.104` (previous
+  version kept, `previous` written), SQLite backup created and `pragma quick_check` returned `ok`,
+  `--rollback` returned the active version to `v0.1.103` without a download, and `--uninstall`
+  removed launchers and `App/` while keeping configuration and `installer-backups/`.
 - `nekotui paths` reports the platform directories and DB; the launcher resolves the versioned engines.
-- Upgrade `v0.1.103 → v0.1.104`: previous version kept, `previous` written, SQLite backup created and
-  `pragma quick_check` returned `ok`, imported catalog present in the backup.
-- `--rollback`: active version returned to `v0.1.103` without a download.
-- `--uninstall`: launchers and `App/` removed, configuration and `installer-backups/` kept.
-- `--subsystems` with Colima: published image pulled and tagged, 50 strategies imported, zapret2 and
-  bobr packs installed, AdGuard Home prepared, `status` OK. Nothing started.
+- `--subsystems` on the final artifact: Colima 0.10.x, Docker 29.5.2 in the Colima VM, the published
+  GHCR image pulled and tagged, 50 strategies imported (`26 nfqws` + `24 nfqws2`), AdGuard Home
+  prepared, `zapret status` reports `carrier`, `image`, `engines` and no exits. Nothing started.
 - Published image: first exit fetched zapret `72.13`, zapret2 `1.0.6` and sing-box `1.14.4` into the
   host cache; the exit came up (`general [flowseal]`, `socks on :1080 · nfqws pid …`) and
   `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned the exit's public address
@@ -160,17 +169,25 @@ the exact commands needed to close them.
     included them in the version banner; the fixture is unquoted now.
   The macOS host builds only macOS. Linux and Windows builds/tests are left to the GitHub Actions
   matrix, per the maintainers' instruction.
-- **Release build: success with the real gates verified separately.** After the two temporary gate
-  relaxations described below, run `46506759842` built all five archives and the subsystem bundle:
-  Linux amd64/arm64 in `ubuntu:20.04` containers on `ubuntu-24.04` / `ubuntu-24.04-arm`, macOS Intel
-  on `macos-15-intel`, macOS Apple Silicon on `macos-15`, Windows amd64 on `windows-2025`, then the
-  assemble job produced `release-bundle-v0.1.103` (5 archives, 8 metadata assets). The macOS Apple
-  Silicon job is a real `macos-15` arm64 runner (the queue annotation names macOS arm64; the built
-  binary's architecture is checked after download), not an Intel host cross-compiling.
-- **The platform matrix is green.** `native.yml` run `46500880266` passed all five jobs: macOS
-  arm64 and Intel, Linux amd64 and arm64, Windows amd64. This was the first real Linux build and the
-  first full Windows build of the workspace; the Windows job also parse-checked `install.ps1` and the
-  PowerShell packaging scripts. Linux finished in ~3 minutes per arch, Windows in ~7.
+- **Release build: success, then rebuilt for a real Linux defect.** Run `46506759842` built all five
+  archives and the subsystem bundle. Installing that Linux arm64 archive on Ubuntu 24.04 then failed
+  at startup with `libssl.so.1.1: cannot open shared object file`; the Ubuntu 20.04 build had linked
+  the container's OpenSSL 1.1. The Linux-only vendored OpenSSL change fixed it, and run
+  `46515377096` rebuilt the bundle. Linux amd64/arm64 run in `ubuntu:20.04` containers on
+  `ubuntu-24.04` / `ubuntu-24.04-arm`, macOS Intel on `macos-15-intel`, macOS Apple Silicon on
+  `macos-15`, Windows amd64 on `windows-2025`, then the assemble job produces
+  `release-bundle-v0.1.103` (5 archives, 8 metadata assets).
+- **The macOS ARM worker is verified, not assumed.** The job label is `macos-15` (the arm64 GitHub
+  image; Intel is `macos-15-intel`), and the downloaded `nekotui-darwin-arm64` binary is
+  `Mach-O 64-bit executable arm64`. The Linux artifact is ELF aarch64 and the Windows artifact is
+  PE32+ x86-64. The macOS arm64 job took 9–12 minutes; the longer wall time in one run was runner
+  queueing (the workflow itself annotates macOS arm64 capacity), not a cross-build.
+- **The platform matrix is green.** `native.yml` run `46500880266` was the first real Linux build and
+  the first full Windows build of the workspace, and passed all five jobs. After the OpenSSL and
+  Windows-task changes it was dispatched again as run `46519408248`, which is green on the final
+  tree: macOS arm64 (8m03s), macOS Intel (5m40s), Linux x86_64 (3m47s), Linux arm64 (4m11s) and
+  Windows x86_64 (11m08s). Each job builds, runs the workspace and chain tests, and the Windows job
+  also parse-checks `install.ps1` and the PowerShell packaging scripts.
 
 ## Pre-existing release gates (not this iteration)
 
@@ -228,6 +245,21 @@ the WSL2 `dockerd` start, and PowerShell execution policy. Close it on a clean W
 6. Start one real exit from the TUI and confirm its SOCKS port answers. This is the step that proves
    the WSL2 carrier; until it runs, Windows stays `partial`.
 
+### Linux arm64 Orb VM (real CI artifact)
+
+The **first install from a GitHub-built Linux archive** exposed a release-packaging defect that no
+unit test could: the archive installed correctly, but the binary refused to start on Ubuntu 24.04
+with `libssl.so.1.1: cannot open shared object file`. The release is built in `ubuntu:20.04` for the
+glibc 2.31 baseline, and `native-tls` linked that container's OpenSSL 1.1; modern distributions ship
+OpenSSL 3 only.
+
+The fix is Linux-only: `openssl` is now a target-specific dependency with the `vendored` feature, so
+the release binary links OpenSSL statically and does not depend on the host's `libssl.so.1.1`.
+`perl` is installed in the Ubuntu 20.04 build container because `openssl-src` needs it. macOS keeps
+the system Security framework and Windows keeps schannel; neither gets a vendored library. The
+rebuilt Linux arm64 archive installs, runs (`nekotui 0.1.103`), reports paths, lists and uninstalls
+on Ubuntu 24.04, and `ldd` no longer names `libssl`/`libcrypto`.
+
 ### Linux x86 Orb VM (blocked, not an installer defect)
 
 `ubuntu-x86` cannot extract any tar archive: `tar: d/f: Cannot open: Function not implemented`, and
@@ -241,6 +273,24 @@ Fix the VM's tar/x32 personality, or run the installer on another x86 Linux host
 - No automatic release publication: both workflows remain manual, as the pre-stable project requires.
 - No engine bytes in any published artifact: local builds may bake them, public ones may not.
 - No change to the running packaged application or its database.
+
+## Follow-up: the release preflight gates
+
+The verification runs needed two temporary relaxations in `release.yml` (clippy non-denying,
+`cargo deny` non-blocking). **Both are reverted on the final branch**; `cargo clippy ... -- -D
+warnings` and `cargo deny check` are back. Closing them is the next maintenance change:
+
+1. **Dependency refresh.** `cargo update -p url` (2.5.8 → 2.5.9) for `RUSTSEC-2026-0592`; evaluate the
+   `libsqlite3-sys` CVE and the curve-arithmetic AVX-512 advisory by updating the owning crates;
+   replace or formally allow unmaintained `chrono`; add the MPL-2.0 crate to the license policy or
+   replace it; and make `deny.toml`'s `wildcard` policy aware of the workspace path dependencies.
+2. **Clippy debt.** The pinned 1.99.1 `all` + `pedantic` set has pre-existing findings
+   (`match_same_arms`, `await_holding_lock`, `doc_markdown`, `ref_option`, `items_after_statements`,
+   `cast_precision_loss`, `struct_excessive_bools`, and more). Use `cargo clippy --fix` for the
+   mechanical half, then decide the few API-shaped ones (`Option<&T>`, `MutexGuard` across await)
+   individually. A whole-tree `clippy --fix` was tried and reverted from this branch to keep iteration
+   103 reviewable; it is a separate change.
+3. Re-run `release.yml` with the real gates and confirm it is green before the next public release.
 
 ## ADRs
 

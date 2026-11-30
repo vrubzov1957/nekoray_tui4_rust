@@ -165,15 +165,28 @@ now removes the Roaming config as well as the LocalAppData tree.
   and the first full Windows build, alongside both macOS runners. Run `46500880266` is green on all
   five jobs: build, workspace tests, chain tests and the PowerShell parse check. Linux amd64/arm64
   each finished in about three minutes; Windows in seven.
+- After the vendored-OpenSSL and Windows-task changes, `native.yml` was dispatched again as run
+  `46519408248`, which is **green on the final tree**: macOS arm64 8m03s, macOS Intel 5m40s, Linux
+  x86_64 3m47s, Linux arm64 4m11s, Windows x86_64 11m08s.
 - `release.yml` run `46506759842` then built all five archives and the subsystem bundle. Runners:
   `ubuntu-24.04` / `ubuntu-24.04-arm` inside `ubuntu:20.04`, `macos-15-intel`, `macos-15` (the arm64
-  macOS image), and `windows-2025`. The assemble job produced `release-bundle-v0.1.103`.
+  macOS image), and `windows-2025`. The assemble job produced `release-bundle-v0.1.103`, and run
+  `46515377096` rebuilt it after the Linux OpenSSL fix; every checksum and every artifact
+  architecture was verified from the downloaded bundle.
 - The local macOS host no longer cross-compiles Linux or Windows; those platforms are built and
   tested by the GitHub Actions matrix, as requested.
 
 ## 9. Orb Linux verification
 
 - `orb -m ubuntu sh -lc 'cd … && sh scripts/test-install-sh.sh'` → `install.sh smoke: PASS`.
+- **Real CI artifact, first run:** the Linux arm64 archive from `release-bundle-v0.1.103` installed
+  correctly through the baked `install.sh`, but `nekotui --version` failed with
+  `libssl.so.1.1: cannot open shared object file` on Ubuntu 24.04. The release is built in
+  `ubuntu:20.04` for glibc 2.31 and had linked that container's OpenSSL 1.1; Ubuntu 24.04 ships
+  OpenSSL 3. Fixed by enabling `openssl`'s `vendored` feature for Linux only and adding `perl` to the
+  build container.
+- **Real CI artifact, rebuilt:** the new arm64 archive installs, runs (`nekotui 0.1.103`), prints its
+  paths, lists and uninstalls cleanly in the arm64 Orb VM; `ldd` shows no `libssl`/`libcrypto`.
 - The x86 VM (`ubuntu-x86`) cannot extract **any** tar archive:
   `tar: d/f: Cannot open: Function not implemented`, and `strace` reports
   `Process PID=… runs in x32 mode`. A hand-made `echo hi > d/f` then `tar -czf` / `tar -xzf` fails the
@@ -205,6 +218,9 @@ now removes the Roaming config as well as the LocalAppData tree.
 - Replace the temporary branch trigger with a `workflow_dispatch` run once `containers.yml` reaches
   the default branch.
 - The Orb x86 VM needs its `tar`/x32 personality fixed before it can test archives.
+- Clear the pre-existing release-preflight debt: `cargo deny` advisories/licenses/wildcards and the
+  pinned-1.99.1 clippy findings. The final branch restored both gates; the verification runs used
+  temporary relaxations that are reverted (report §"Follow-up").
 - The four `neko-runtime` `lan_relay` tests that used to require `127.0.0.2` now bind the machine's
   own interface address, so they pass on macOS and Linux alike; the Windows resolver fixture no longer
   carries POSIX quotes. Both fixes were found by the first real platform matrix run.

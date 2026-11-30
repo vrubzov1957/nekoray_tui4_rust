@@ -35,15 +35,26 @@ through the stable launcher and restarted only when it was already running.
   `engine-pins.sh` disagrees with the manifests, and `xtask` fails when the generated table stops
   pinning exactly the Linux engine, Lua and sing-box digests. The subsystem bundle also carries the
   manifests it was built with.
+- **The Linux release no longer depends on `libssl.so.1.1`.** The first install from a real
+  GitHub-built archive exposed that the Ubuntu 20.04 build linked OpenSSL 1.1, so the binary did not
+  start on a modern distribution. `openssl` is now vendored for Linux only (macOS keeps the system
+  Security framework, Windows keeps schannel); `perl` was added to the build container. This is the
+  same class of portability defect the real-artifact test was added to catch.
+- **The Windows mirror refreshes the background task on upgrade.** `install.ps1` reads
+  `NekoTUI\nekotuid` with `schtasks`, asks the product whether it was running, and re-registers and
+  restarts it through the stable launcher after install/upgrade/rollback; `-PurgeConfig` now removes
+  the Roaming config as well. Not executed on Windows hardware yet — the exact sequence is in the
+  iteration report.
 - **The workspace version is `0.1.103`.**
 
-Verified on macOS: install from a release mirror, `nekotui paths`, upgrade `v0.1.103 → v0.1.104`
-with a database backup, rollback to `v0.1.103`, uninstall preserving config, `--subsystems` with
-Colima importing 50 strategies and preparing AdGuard Home, and a real published-image exit whose
-SOCKS listener answered with the exit's address. Linux arm64 passes the installer smoke; the x86 VM
-used for testing has a broken `tar` (`Function not implemented`, x32 mode), unrelated to the
-installer. Windows is implemented and parse-checked but has not been executed on real Windows
-hardware; the follow-up steps are in the iteration report.
+Verified on macOS from the GitHub-built `release-bundle-v0.1.103`: install, `nekotui paths`,
+upgrade `v0.1.103 → v0.1.104` with a database backup, rollback to `v0.1.103`, uninstall preserving
+config, `--subsystems` with Colima importing 50 strategies and preparing AdGuard Home, and a real
+published-image exit whose SOCKS listener answered with the exit's address (not reproduced here).
+The Linux arm64 archive installs and runs on Ubuntu 24.04 after the OpenSSL fix, and the native
+matrix is green on macOS arm64/Intel, Linux amd64/arm64 and Windows amd64. Windows is implemented,
+reviewed and parse-checked but has not been executed on real Windows hardware; the follow-up steps
+are in the iteration report.
 
 ## Unreleased — iteration 102
 

@@ -160,6 +160,10 @@ partial.
   and says so.
 - Repository owner/name is still visible in generated release assets (that is the point of the
   substitution); what is forbidden is a second handwritten copy.
+- The Linux archive is built against glibc 2.31 in `ubuntu:20.04`, which originally linked that
+  image's OpenSSL 1.1 and made the binary fail on distributions that only ship OpenSSL 3. `openssl`
+  is therefore vendored **for Linux only**; macOS keeps the system Security framework and Windows
+  keeps schannel. `perl` is part of the Linux build container because `openssl-src` needs it.
 
 ## Windows follow-up
 
@@ -167,8 +171,11 @@ partial.
    --check` on macOS/Linux.
 2. Install, upgrade from the previous release, `-Rollback`, `-List`, `-Uninstall`, then
    `-PurgeConfig`; confirm the database survives the first four and disappears only with the last.
-3. Run `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install` is attempted, the
+3. Register the background daemon (`nekotuid service install`), then upgrade and roll back; confirm
+   `schtasks /Query /TN "NekoTUI\nekotuid" /XML` points at the active version's
+   `nekotuid-background.exe` and that the task is restarted only when it was already running.
+4. Run `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install` is attempted, the
    published image is pulled inside WSL2, and the strategy catalog lands in the Windows data
    directory.
-4. Start one real exit from the TUI and confirm the SOCKS port answers; this is the only step that
+5. Start one real exit from the TUI and confirm the SOCKS port answers; this is the only step that
    proves the WSL2 carrier, and it is why this document calls Windows partial rather than verified.
