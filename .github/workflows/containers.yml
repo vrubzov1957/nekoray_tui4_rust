@@ -12,6 +12,11 @@ name: Container images (manual)
 # release tag and falls back to `latest`, so a release that predates a container rebuild still installs.
 
 on:
+  # TEMPORARY for iteration 103 verification: this branch needs a real GHCR push, and GitHub only
+  # offers `workflow_dispatch` for a file that already exists on the default branch. Remove this
+  # `push` block before merging; the dispatch form below is the permanent entry point.
+  push:
+    branches: [iter/103-installer]
   workflow_dispatch:
     inputs:
       version:
@@ -78,7 +83,7 @@ jobs:
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
       - name: Log in to GHCR
-        if: ${{ inputs.push }}
+        if: ${{ github.event_name == 'push' || inputs.push }}
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -92,7 +97,7 @@ jobs:
           context: packaging/zapret-ctr
           file: packaging/zapret-ctr/Dockerfile.published
           platforms: linux/amd64,linux/arm64
-          push: ${{ inputs.push }}
+          push: ${{ github.event_name == 'push' || inputs.push }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
@@ -106,7 +111,7 @@ jobs:
             org.opencontainers.image.licenses=MIT
 
       - name: Build a local OCI archive when not pushing
-        if: ${{ !inputs.push }}
+        if: ${{ github.event_name != 'push' && !inputs.push }}
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: packaging/zapret-ctr
@@ -116,7 +121,7 @@ jobs:
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
 
       - name: Upload the OCI archive
-        if: ${{ !inputs.push }}
+        if: ${{ github.event_name != 'push' && !inputs.push }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: zapret-exit-${{ steps.version.outputs.version }}
@@ -128,7 +133,7 @@ jobs:
       # documented `curl | sh` path has no GitHub token. Best effort: a token without package-admin
       # cannot flip this, and the run should still publish the image.
       - name: Make the package public when the token allows it
-        if: ${{ inputs.push }}
+        if: ${{ github.event_name == 'push' || inputs.push }}
         continue-on-error: true
         shell: bash
         env:
@@ -146,4 +151,4 @@ jobs:
         run: |
           echo "### Container image" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- pushed: \`${{ inputs.push }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- pushed: \`${{ github.event_name == 'push' || inputs.push }}\`" >> "$GITHUB_STEP_SUMMARY"
