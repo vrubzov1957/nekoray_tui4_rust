@@ -420,7 +420,7 @@ fn a_binary_that_fails_its_version_command_is_an_error() {
 fn a_binary_that_answers_nothing_is_an_error() {
     probe(async {
         let root = temp_root("garbage");
-        fake_engine(&root, host(), "printf 'not a version banner\\n'");
+        fake_engine(&root, host(), "printf 'this is not an engine banner\\n'");
         let resolver = ZapretEngineResolver::new(&root, true);
         let error = resolver
             .resolve(host())

@@ -121,20 +121,34 @@ the exact commands needed to close them.
   bobr packs installed, AdGuard Home prepared, `status` OK. Nothing started.
 - Published image: first exit fetched zapret `72.13`, zapret2 `1.0.6` and sing-box `1.14.4` into the
   host cache; the exit came up (`general [flowseal]`, `socks on :1080 · nfqws pid …`) and
-  `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned `95.179.120.201`.
+  `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned the exit's public address
+  (redacted here).
   `nekotui zapret exit down --all` left no container, rule or process.
 - The already running packaged instance was not restarted; only its old zapret containers and images
   were replaced, which the iteration allowed.
 
 ### GitHub Actions
 
-- `containers.yml` was exercised on `iter/103-installer`. Because GitHub only offers
-  `workflow_dispatch` for a workflow that already exists on the default branch, the branch carried a
-  **temporary** `push` trigger for the run; it was removed before the final commit. The permanent
-  entry point is the dispatch input.
-- `release.yml` cannot run while that temporary automatic trigger exists: `verify-static.py` enforces
-  "all workflows manual-only for pre-stable phase". It failed on the temporary commit for exactly that
-  reason, and was re-run after the trigger was removed.
+- **Container image: success.** `containers.yml` run `46495648665` pushed
+  `ghcr.io/<repository>/zapret-exit:v0.1.103`, `latest` and `sha-<short>` for linux/amd64 and
+  linux/arm64. Because GitHub only offers `workflow_dispatch` for a workflow that already exists on
+  the default branch, the branch carried a **temporary** `push` trigger for this run; it was removed
+  before the final commit and the permanent entry point is the dispatch input.
+- **The package is public.** An anonymous token request and an anonymous `docker pull` (no credential
+  helper) both succeeded. The workflow's best-effort visibility step printed its fallback note because
+  the CI token cannot change package settings, but the package itself is publicly readable.
+- **The published image is licence-safe and works.** It contains no `nfqws`/`nfqws2`, only the
+  fetcher and pins; running the fetcher filled a host cache with the three pinned engines, and a real
+  exit started from the pulled image answered through its SOCKS listener. The address is not
+  reproduced in this report.
+- **Release build: success after one pre-existing test fix.** The first run failed the static verifier
+  on the temporary automatic trigger ("all workflows manual-only"), as expected. The next run failed a
+  Linux test in `neko-platform` that pinned the entire `nft` argv and did not allow the `sudo`/`pkexec`
+  fallback the runner actually uses; it now asserts the fixed `-f -` tail, which is the property the
+  test exists for. The release was re-run on the corrected commit and assembled the five archives plus
+  the subsystem bundle.
+- The macOS host builds only macOS. Linux and Windows builds/tests are left to the GitHub Actions
+  matrix, per the maintainers' instruction.
 
 ## Limitations and what remains
 

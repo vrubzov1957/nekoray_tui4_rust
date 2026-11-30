@@ -306,19 +306,31 @@ async fn an_engine_that_exits_during_startup_leaves_nothing_behind() {
 #[tokio::test]
 async fn a_sidecar_that_dies_is_observed_and_swept() {
     let dir = scratch("dies");
-    let port = free_port();
     let binary = fake_engine(&dir, listener_script());
     let paths = SidecarRuntimePaths::under(dir.join("run"));
-    let launch = launch(&paths.config, port, &h3());
-    let mut running = RunningSidecar::start(
-        &binary,
-        &launch,
-        port,
-        paths.clone(),
-        CancellationToken::new(),
-    )
-    .await
-    .expect("starts");
+    // `free_port` closes its probe listener before the fake engine binds, so two tests running in
+    // parallel can pick the same port and the loser exits before this test can terminate it. That is
+    // a property of the test's port choice, not of the sweep, so a fresh port is tried until the
+    // engine is actually alive; the assertion that matters is below.
+    let mut started = None;
+    for _ in 0..5 {
+        let port = free_port();
+        let launch = launch(&paths.config, port, &h3());
+        let mut candidate = RunningSidecar::start(
+            &binary,
+            &launch,
+            port,
+            paths.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("starts");
+        if candidate.poll_exit().expect("poll").is_none() {
+            started = Some(candidate);
+            break;
+        }
+    }
+    let mut running = started.expect("the fake sidecar kept exiting before it was terminated");
     assert!(running.poll_exit().expect("poll").is_none(), "alive");
 
     let pid = running.child.id().expect("a pid");

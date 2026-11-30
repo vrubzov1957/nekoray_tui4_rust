@@ -115,7 +115,8 @@ All paths below are redacted to `~`; the actual runs used the repository's `tmp/
 7. **Published image exit.** Built `Dockerfile.published`, ran `fetch-engines.sh` into a host cache,
    started an exit from the TUI: the log showed the zapret and zapret2 fetches, then
    `installed zapret 72.13 and zapret2 1.0.6`, the capture rule, `socks on :1080 · nfqws pid …`, and
-   `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned `95.179.120.201`.
+   `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned the exit's public address
+   (redacted here).
    `nekotui zapret exit down --all` removed the container and left no rule or process.
 
 The running packaged instance (PID `7862`) was never restarted; only its old zapret containers and
@@ -135,14 +136,25 @@ matrix parse-checks it.
 
 ## 8. GitHub Actions
 
-- `release.yml` builds the five archives, the subsystem bundle, checksums and installers, and verifies
-  the assembled bundle. It was dispatched on `iter/103-installer` at `v0.1.103`.
-- `containers.yml` is new. `workflow_dispatch` is only offered for a workflow present on the default
-  branch, so the iteration branch carried a **temporary** `push` trigger plus `event_name == 'push'`
-  conditions to exercise a real GHCR push; both were removed before the final commit. The permanent
-  entry point is the dispatch input.
-- The image is `ghcr.io/<repository>/zapret-exit` with `v0.1.103`, `latest` and `sha-<short>` tags.
-  The installer tries `v0.1.103` first and falls back to `latest`.
+- `containers.yml` was exercised on `iter/103-installer`. Because GitHub only offers
+  `workflow_dispatch` for a workflow that already exists on the default branch, the branch carried a
+  **temporary** `push` trigger for the run; it was removed before the final commit. The permanent
+  entry point is the dispatch input. Run `46495648665` succeeded and pushed
+  `ghcr.io/vrubzov1957/nekoray_tui4_rust/zapret-exit` with `v0.1.103`, `latest` and `sha-<short>`.
+- The package is public: an **anonymous** token and manifest request returned 200, and an anonymous
+  `docker pull` (no credential helper) succeeded. The local `gh` token lacks packages scopes, so the
+  workflow's best-effort visibility step printed its note; the package was nevertheless public.
+- The pulled image was inspected: `/usr/local/bin/nfqws` and `/opt/zapret2/nfqws2` are absent, while
+  `fetch-engines.sh` and `engine-pins.sh` are present. Running its fetcher filled a host cache with
+  zapret `72.13`, zapret2 `1.0.6` and sing-box `1.14.4`; a real exit started from that image answered
+  with the exit's public address through its SOCKS listener (the address is not reproduced here).
+- The first `release.yml` run on the temporary commit failed `verify-static.py` because of the
+  automatic trigger ("all workflows manual-only"), which was the expected gate. After removing it,
+  the next run failed a **pre-existing** Linux test in `neko-platform`: it pinned the whole nft argv
+  and did not allow the `sudo`/`pkexec` fallback. The test now asserts the fixed `-f -` tail, which is
+  the property it exists for. The release was re-run on the corrected commit.
+- The local macOS host no longer cross-compiles Linux or Windows; those platforms are built and
+  tested by the GitHub Actions matrix, as requested.
 
 ## 9. Orb Linux verification
 
