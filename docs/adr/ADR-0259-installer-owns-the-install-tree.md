@@ -38,35 +38,45 @@ that does not exist — a failure found only after publication.
 **The installer is the only thing that owns the installation, releases are built by GitHub Actions,
 and the published image carries pins rather than engine bytes.**
 
-### 1. GitHub builds the artifacts; the installer only downloads and verifies
+### 1. GitHub builds the artifacts; the installer lives in the repository
 
 `release.yml` builds the five native archives and `containers.yml` builds the multi-arch image. Its
 publication job creates a real GitHub Release by default (`publish=release`); `publish=draft` and
-`publish=none` exist for review and artifact-only runs. A published release is marked latest, which
-is what makes the documented `/releases/latest/download/install.sh` one-liner work.
+`publish=none` exist for review and artifact-only runs. A published release is marked latest and its
+title/tag is the compact `vX.Y.Z`.
 
-The installers do not call the GitHub API. They read `version.txt` from
-`releases/latest/download/` (or `download/vX.Y.Z/` for a pinned version) and download
-`checksums.txt`, the platform archive and the optional subsystem bundle from the same base URL. A
-draft release is therefore invisible to `latest`, exactly as GitHub defines it.
+The release carries only the five platform archives, `nekotui-subsystems.tar.gz` and
+`checksums.txt`. The installers are **not** release assets: `scripts/install.sh` and
+`scripts/install.ps1` live in the repository and are fetched from `raw.githubusercontent.com`, as in
+the MiMo-Code one-liner pattern. A plain run installs the base product; `--subsystems` on the same
+script prepares the container ecosystem.
+
+The Unix installer resolves `latest` from GitHub's `/releases/latest` redirect, then downloads
+`checksums.txt`, the platform archive and the optional subsystem bundle from
+`releases/download/<tag>/`. The PowerShell installer resolves `tag_name` through the GitHub API.
+A pinned `--version`/`-Version` bypasses the lookup. A draft release is invisible to `latest`,
+exactly as GitHub defines it, and no `version.txt` asset is needed.
 
 `install.sh` / `install.ps1` never invoke `cargo`. A local `just package` remains a developer
 fallback and is not part of the user path.
 
 ### 2. One source for the repository
 
-The download owner/name appears in exactly two source lines, because the two installers must be
-self-contained for `curl | sh` and `irm | iex`:
+The download owner/name appears in exactly two source lines, because each installer must be
+self-contained when piped from `raw.githubusercontent.com`:
 
-- `scripts/install.sh`: `repository="@REPOSITORY@"`
-- `scripts/install.ps1`: `[string]$Repository = "@REPOSITORY@"`
+- `scripts/install.sh`: `repository="vrubzov1957/nekoray_tui4_rust"`
+- `scripts/install.ps1`: `[string]$Repository = "vrubzov1957/nekoray_tui4_rust"`
 
-The release build substitutes both with `${{ github.repository }}`; a checkout derives it from
-`origin`; `--repo` / `-Repository` and `NEKOTUI_REPOSITORY` override it. No workflow, packaging
-script, TUI source or document carries a second handwritten copy. The placeholder is never a valid
-fallback, so a template accidentally shipped unbaked fails immediately with an instruction instead
-of downloading from a guessed repository. Moving to another GitHub repository means changing the
-remote (or those two placeholders in a fork) and rerunning the release.
+Everything else follows the GitHub event: the workflows use `${{ github.repository }}` /
+`GITHUB_REPOSITORY`, the release notes use the event repository and default branch, and the GHCR
+image is derived from the same value. The docs use the `OWNER/THIS_REPO` placeholder. `--repo` /
+`-Repository` and `NEKOTUI_REPOSITORY` override the defaults.
+
+When moving the project to another GitHub repository, edit those two lines and republish the
+container image under the new owner. No workflow file needs editing. This is deliberately the
+minimum: a shared repository file cannot be read reliably by a `curl | sh` script, so two
+self-contained defaults (one per platform) are the smallest correct number.
 
 ### 3. A versioned install tree
 

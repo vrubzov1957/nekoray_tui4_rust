@@ -1,5 +1,5 @@
 param(
-    [string]$Repository = "@REPOSITORY@",
+    [string]$Repository = "vrubzov1957/nekoray_tui4_rust",
     [string]$Version = "latest",
     [switch]$Force,
     [switch]$Uninstall,
@@ -12,23 +12,26 @@ param(
     [switch]$Yes
 )
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 defaults to older TLS on some builds; both the API lookup and the asset
+# downloads are HTTPS and GitHub requires TLS 1.2+.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
 
-# The download repository is named **once**, in the parameter default above. The release build
-# substitutes @REPOSITORY@ with the publishing repository; a checkout derives it from `origin`;
-# -Repository or NEKOTUI_REPOSITORY wins. This is the PowerShell twin of the single line in
-# install.sh, and no other source file carries the owner/name (ADR-0259).
-$RepositoryPlaceholder = "@" + "REPOSITORY@"
-if ($Repository -eq $RepositoryPlaceholder -or -not $Repository) { $Repository = $env:NEKOTUI_REPOSITORY }
-if (-not $Repository) {
-    try {
-        $origin = (& git config --get remote.origin.url 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $origin -match 'github\.com[:/](?<repo>[^/]+/[^/]+?)(?:\.git)?$') {
-            $Repository = $Matches['repo']
-        }
-    } catch { }
+# Install NekoTUI on Windows. The documented one-liner is:
+#
+#   irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 | iex
+#
+# The script lives in the repository, not in the release; the release carries only the platform
+# archives, the subsystem bundle and `checksums.txt`.
+# The download repository is named **once**, in the parameter default above. This is the PowerShell
+# twin of the single line in install.sh; when the project moves, edit these two lines. -Repository
+# and NEKOTUI_REPOSITORY override the default without editing the file.
+if (-not $PSBoundParameters -or -not $PSBoundParameters.ContainsKey("Repository")) {
+    if ($env:NEKOTUI_REPOSITORY) { $Repository = $env:NEKOTUI_REPOSITORY }
 }
-if (-not $Repository -or $Repository -eq $RepositoryPlaceholder) {
-    throw "The release repository is unknown; pass -Repository owner/name"
+if (-not $Repository) {
+    throw "The download repository is empty; set the default in install.ps1 or pass -Repository owner/name"
 }
 if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Repository.Contains("..")) {
     throw "Invalid GitHub repository '$Repository'; pass -Repository owner/name"
@@ -136,10 +139,33 @@ function Backup-Database([string]$From) {
     foreach ($file in $old) { Remove-Item $file.FullName -Force -ErrorAction SilentlyContinue }
 }
 
-function Get-ReleaseBase([string]$VersionValue) {
-    if ($VersionValue -eq "" -or $VersionValue -eq "latest") { return "latest/download" }
-    if (-not $VersionValue.StartsWith("v")) { $VersionValue = "v$VersionValue" }
-    return "download/$VersionValue"
+function Resolve-LatestVersion {
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" `
+            -Headers @{ "User-Agent" = "NekoTUI-installer" }
+    } catch {
+        Die "Could not discover the latest release for $Repository; pass -Version vX.Y.Z"
+    }
+    $tag = [string]$release.tag_name
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+        Die "The latest release of $Repository returned an invalid tag: $tag"
+    }
+    return $tag
+}
+
+function Resolve-ReleaseVersion([string]$VersionValue) {
+    if ($VersionValue -eq "" -or $VersionValue -eq "latest") {
+        if ($env:NEKOTUI_RELEASE_VERSION) { $tag = $env:NEKOTUI_RELEASE_VERSION }
+        else { $tag = Resolve-LatestVersion }
+    } elseif ($VersionValue.StartsWith("v")) {
+        $tag = $VersionValue
+    } else {
+        $tag = "v$VersionValue"
+    }
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+        Die "Invalid release version: $VersionValue"
+    }
+    return $tag
 }
 
 function Switch-Version([string]$Target) {
@@ -335,7 +361,8 @@ switch ($arch) {
     default { Die "Unsupported Windows architecture: $arch" }
 }
 $asset = "nekotui-$platform.zip"
-$releaseRef = Get-ReleaseBase $Version
+$releaseVersion = Resolve-ReleaseVersion $Version
+$releaseRef = "download/$releaseVersion"
 if ($env:NEKOTUI_DOWNLOAD_BASE) {
     $baseUrl = $env:NEKOTUI_DOWNLOAD_BASE.TrimEnd('/') + "/" + $releaseRef
 } else {
@@ -345,10 +372,6 @@ if ($env:NEKOTUI_DOWNLOAD_BASE) {
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("nekotui-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force $temp | Out-Null
 try {
-    Invoke-WebRequest "$baseUrl/version.txt" -OutFile (Join-Path $temp "version.txt")
-    $releaseVersion = (Get-Content (Join-Path $temp "version.txt") -Raw).Trim()
-    if ($releaseVersion -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') { Die "Release returned invalid version: $releaseVersion" }
-    if ($Version -ne "latest" -and $Version -ne "" -and $Version -ne $releaseVersion) { Die "Requested $Version but release metadata reports $releaseVersion" }
     if (-not $Force -and $currentVersion -eq $releaseVersion) {
         Say "NekoTUI is already up to date: $releaseVersion"
         if ($Subsystems) { Install-Subsystems $currentVersion $baseUrl $temp }

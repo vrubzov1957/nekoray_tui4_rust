@@ -115,27 +115,36 @@ flowchart LR
 
 **Linux / macOS:**
 ```bash
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh
 nekotui
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://github.com/OWNER/THIS_REPO/releases/latest/download/install.ps1 | iex
+irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 | iex
 nekotui
 ```
 
-Тот же установщик — это и менеджер версий:
+Для параметров (`-Subsystems`, `-Check`, `-Rollback`) сохраните скрипт и запустите его с ключом —
+`iex` не передаёт аргументы:
+```powershell
+irm https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.ps1 -OutFile install.ps1
+.\install.ps1 -Subsystems -Yes
+```
+
+Тот же установщик — это и менеджер версий. Он сам определяет последний релиз по GitHub
+(`/releases/latest`; закрепить версию можно через `--version vX.Y.Z`). Скрипт установки живёт в
+репозитории, а релиз содержит только платформенные архивы, bundle подсистем и `checksums.txt`:
 
 ```bash
 # обновиться до последнего релиза (или переустановить текущий: --force)
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh
 
 # что установлено и какая версия активна
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --list
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --list
 
 # вернуться на предыдущую версию; база остаётся на месте, копии — в installer-backups
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --rollback
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --rollback
 ```
 
 ### Подсистемы Zapret / AdGuard (необязательно)
@@ -143,12 +152,16 @@ curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.s
 Флаг `--subsystems` подготавливает контейнерный мир сырого режима: Colima + Docker на macOS (Docker Desktop для L3 не подходит), нативный `docker`/`podman` на Linux, WSL2 + dockerd на Windows. Установщик сам скачивает образ выхода, импортирует каталог Flowseal и засеивает AdGuard Home, но **ничего не запускает** — выход и резолвер включаются уже в интерфейсе.
 
 ```bash
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --subsystems
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --subsystems
 # только посмотреть, что будет сделано, ничего не меняя:
-curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --check
+curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --check
 ```
 
-Без `--subsystems` устанавливается только NekoTUI. Подробности — `docs/release.md` и `ADR-0259`.
+Без `--subsystems` устанавливается только базовая версия NekoTUI — ничего контейнерного не
+скачивается и не запускается. Кто хочет контейнерную подсистему, вызывает **тот же скрипт** с
+`--subsystems`: он подготавливает Colima + Docker (macOS), нативный Docker/Podman (Linux) или WSL2
+(Windows), качает опубликованный образ выхода, импортирует стратегии и засеивает AdGuard Home.
+Подробности — `docs/release.md` и `ADR-0259`.
 
 ### 2. Сценарий: от сырого дампа до работающих каналов
 

@@ -15,13 +15,16 @@ engine bytes**: the first exit fetches the pinned zapret, zapret2 and sing-box r
 host-mounted cache and every later exit reuses it. All artifacts are built by GitHub Actions; the
 installer never compiles Rust.
 
-macOS arm64 and Linux arm64 were executed end to end from the GitHub-built
-`release-bundle-v0.1.103`. On macOS that includes `--subsystems` (Colima, published GHCR image,
-50-strategy catalog, AdGuard Home seed); on Linux it is the NekoTUI install only, as agreed, and the
-first real artifact exposed the OpenSSL 1.1 portability defect described below. Windows is implemented,
-statically reviewed and syntax-checked, but has not run on real Windows hardware. The Linux x86 Orb VM
-used for testing has a broken `tar` (x32 syscall personality), so only arm64 exercised the Linux
-installer. Both limitations are recorded below with the exact commands needed to close them.
+macOS arm64 and Linux arm64 were executed end to end from the **published GitHub Release**
+`v0.1.103`, using the repository-hosted
+`curl -fsSL https://raw.githubusercontent.com/<repository>/main/scripts/install.sh | sh` one-liner. On
+macOS that includes `--subsystems` (Colima, published GHCR image, 50-strategy catalog, AdGuard Home
+seed); on Linux it is the NekoTUI install only, as agreed. The first real Linux artifact exposed the
+OpenSSL 1.1 portability defect described below; after the fix the published release installs and
+runs. Windows is implemented, statically reviewed and syntax-checked, but has not run on real Windows
+hardware. The Linux x86 Orb VM used for testing has a broken `tar` (x32 syscall personality), so only
+arm64 exercised the Linux installer. Both limitations are recorded below with the exact commands
+needed to close them.
 
 ## What was done
 
@@ -44,10 +47,12 @@ installer. Both limitations are recorded below with the exact commands needed to
    image, imports the Flowseal catalog, installs the zapret2 and bobr packs, and seeds AdGuard Home.
    It starts no exit and enables no resolver. `--check` reports without changing anything; `--yes`
    answers prompts under `curl | sh`.
-4. **One repository source — done.** `@REPOSITORY@` is substituted by the release build from
-   `${{ github.repository }}`; a checkout derives it from `origin`; `--repo`/`-Repository` and
-   `NEKOTUI_REPOSITORY` override it. An unbaked placeholder is never accepted as a repository, and
-   the packaging smoke checks the baked sentinel.
+4. **One repository source — done.** The owner/name appears in exactly two source lines, the
+   self-contained defaults of `scripts/install.sh` and `scripts/install.ps1`. `--repo`/`-Repository`
+   and `NEKOTUI_REPOSITORY` override them. Workflows, release notes and the GHCR image derive from
+   `${{ github.repository }}` / `GITHUB_REPOSITORY`, so moving the project means editing those two
+   lines and republishing the image. The installers are repository files, not release assets; the
+   release carries only the five archives, `nekotui-subsystems.tar.gz` and `checksums.txt`.
 5. **The public image no longer redistributes engines — done.** `Dockerfile.published` carries
    `entrypoint.sh`, `fetch-engines.sh` and the generated `engine-pins.sh`; `fetch-engines.sh` verifies
    archive and member digests and fills `/var/cache/nekotui-zapret`. The product gained
@@ -61,7 +66,13 @@ installer. Both limitations are recorded below with the exact commands needed to
    subsystem bundle; `.github/workflows/containers.yml` produces the multi-arch
    `ghcr.io/<repository>/zapret-exit` image with `v<workspace version>`, `latest` and `sha-<short>`
    tags. The installer tries the exact release tag first and falls back to `latest`.
-8. **Windows is an honest mirror — partial.** `install.ps1` has the same parameter surface, versioned
+8. **The release is actually published — done.** The manual workflow's `publish` input defaults to
+   `release`; the job uploads the six assets, gives the release the compact `vX.Y.Z` tag/title and
+   marks it latest. `draft` and `none` remain for review/artifact-only runs. `v0.1.103` was
+   published from the verified run's bundle; after the packaging cleanup it carries only the five
+   platform archives, `nekotui-subsystems.tar.gz` and `checksums.txt`. The repository-hosted
+   `scripts/install.sh` then resolved that release and installed it on macOS and Linux.
+9. **Windows is an honest mirror — partial.** `install.ps1` has the same parameter surface, versioned
    tree, backups, rollback/list/check and `.cmd` launchers, and prepares the subsystem half through
    WSL2. Code review during the iteration also made an upgrade refresh the `NekoTUI\nekotuid`
    scheduled task through the stable launcher (and restart it only when it was running), and made
@@ -83,7 +94,8 @@ installer. Both limitations are recorded below with the exact commands needed to
 | `scripts/render-container-engine-pins.py` | new | generator and `--check` drift gate |
 | `scripts/package-subsystems.sh` | new | builds `nekotui-subsystems.tar.gz` |
 | `.github/workflows/containers.yml` | new | manual multi-arch GHCR publish with pin gate |
-| `scripts/prepare-release-metadata.sh` | modified | builds and checksums the subsystem bundle |
+| `scripts/prepare-release-metadata.sh` | modified | builds and checksums the five archives + subsystem bundle; installers are no longer release assets |
+| `scripts/verify-release-bundle.py` | modified | checks the six release assets; no `version.txt`/installer contract |
 | `scripts/verify-release-bundle.py` | modified | subsystem bundle contract and checksum coverage |
 | `scripts/test-install-sh.sh` | modified | upgrade/rollback/list/uninstall-preserves-config coverage |
 | `scripts/test-release-packaging.sh` | modified | subsystem asset in the packaged release |
@@ -93,7 +105,7 @@ installer. Both limitations are recorded below with the exact commands needed to
 | `crates/neko-control/src/zapret.rs` | modified | create the cache directory before the exit starts |
 | `tools/xtask/src/main.rs` | modified | pin table must match zapret + zapret2 + Lua + sing-box digests |
 | `Cargo.toml`, `Cargo.lock`, `crates/neko-runtime/Cargo.toml` | modified | `0.1.103`; Linux-only vendored OpenSSL so the Ubuntu 20.04 build does not require `libssl.so.1.1` |
-| `.github/workflows/release.yml` | modified | `perl` in the build container for `openssl-src`; the temporary gate relaxations were reverted |
+| `.github/workflows/release.yml` | modified | `perl` in the build container for `openssl-src`; `publish=release/draft/none`; compact `vX.Y.Z` title/tag; repository follows `${{ github.repository }}` |
 | `CHANGELOG.md`, `README.md`, `docs/release.md` | modified | iteration entry, install/update/subsystem documentation |
 | `docs/adr/ADR-0259-installer-owns-the-install-tree.md` | new | the delivery decisions and the Windows follow-up |
 | `docs/working/nekotui-rs-iteration-103-working.md` | new | this iteration's memory |
@@ -110,7 +122,7 @@ installer. Both limitations are recorded below with the exact commands needed to
 | `cargo build -p nekotui -p nekotuid` | passed |
 | `python3 scripts/verify-static.py` | 308 passed, 0 failed, 1 warning (the existing "no generated build caches" warning) |
 | `sh scripts/test-install-sh.sh` (macOS) | PASS |
-| `sh scripts/test-release-packaging.sh` | `release bundle verified: 5 archives, 8 metadata assets`; PASS |
+| `sh scripts/test-release-packaging.sh` | `release bundle verified: 5 archives, subsystem bundle and checksums.txt`; PASS |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu`, arm64) | `install.sh smoke: PASS` |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu-x86`) | blocked by the VM's `tar` defect (§Limitations) |
 | `cargo test -p neko-runtime --lib` | 560 passed, 0 failed (the four `lan_relay` tests now bind this machine's interface address instead of the macOS-unavailable `127.0.0.2`) |
@@ -118,17 +130,25 @@ installer. Both limitations are recorded below with the exact commands needed to
 
 ### macOS, live
 
-- Install from the GitHub-built `release-bundle-v0.1.103` artifact through a local mirror:
-  `Installed NekoTUI: none -> v0.1.103`, tree under the install root's `versions/v0.1.103`,
+- **Repository-hosted one-liner against the published release.** With isolated
+  `NEKOTUI_HOME`/`NEKOTUI_INSTALL_ROOT`/`NEKOTUI_BIN_DIR`,
+  `curl -fsSL https://raw.githubusercontent.com/<repository>/<branch>/scripts/install.sh | sh`
+  printed `Installed NekoTUI: none -> v0.1.103`, the binary reported `nekotui 0.1.103`, and a second
+  run printed `NekoTUI is already up to date: v0.1.103` (the `/releases/latest` redirect resolved
+  without a `version.txt` asset).
+- `--list` reported `v0.1.103 (current)`; `--check` reported the platform paths and subsystem
+  preflight without changing anything.
+- `--subsystems` from the repository script prepared Colima 0.10.x, Docker 29.5.2 in the Colima VM,
+  pulled and tagged the published GHCR image, imported 50 strategies (`26 nfqws` + `24 nfqws2`), and
+  prepared AdGuard Home. `zapret status` reported `carrier`, `image`, `engines` and no exits.
+- Install from the GitHub-built `release-bundle-v0.1.103` artifact through a local mirror also
+  produced `Installed NekoTUI: none -> v0.1.103`, tree under the install root's `versions/v0.1.103`,
   launchers in the bin dir; the binary is `Mach-O 64-bit executable arm64`.
 - An earlier mirror install exercised the whole lifecycle: upgrade `v0.1.103 → v0.1.104` (previous
   version kept, `previous` written), SQLite backup created and `pragma quick_check` returned `ok`,
   `--rollback` returned the active version to `v0.1.103` without a download, and `--uninstall`
   removed launchers and `App/` while keeping configuration and `installer-backups/`.
 - `nekotui paths` reports the platform directories and DB; the launcher resolves the versioned engines.
-- `--subsystems` on the final artifact: Colima 0.10.x, Docker 29.5.2 in the Colima VM, the published
-  GHCR image pulled and tagged, 50 strategies imported (`26 nfqws` + `24 nfqws2`), AdGuard Home
-  prepared, `zapret status` reports `carrier`, `image`, `engines` and no exits. Nothing started.
 - Published image: first exit fetched zapret `72.13`, zapret2 `1.0.6` and sing-box `1.14.4` into the
   host cache; the exit came up (`general [flowseal]`, `socks on :1080 · nfqws pid …`) and
   `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned the exit's public address
@@ -176,7 +196,16 @@ installer. Both limitations are recorded below with the exact commands needed to
   `46515377096` rebuilt the bundle. Linux amd64/arm64 run in `ubuntu:20.04` containers on
   `ubuntu-24.04` / `ubuntu-24.04-arm`, macOS Intel on `macos-15-intel`, macOS Apple Silicon on
   `macos-15`, Windows amd64 on `windows-2025`, then the assemble job produces
-  `release-bundle-v0.1.103` (5 archives, 8 metadata assets).
+  `release-bundle-v0.1.103`.
+- **The release was published and then cleaned up.** `v0.1.103` was created from the verified bundle;
+  after the packaging redesign it contains exactly six uploaded assets — the five platform archives,
+  `nekotui-subsystems.tar.gz` and `checksums.txt` — plus GitHub's two automatic source archives. The
+  previous `install`, `install.sh`, `install.ps1`, `install-zapret*` and `version.txt` assets were
+  removed; installers are now repository files. The release tag/title is the compact `v0.1.103`.
+- **Latest resolution was exercised, not assumed.** The Unix installer followed
+  `/releases/latest` to `/releases/tag/v0.1.103` and downloaded `checksums.txt` and the archive from
+  `releases/download/v0.1.103/`; the PowerShell path uses the GitHub API `tag_name`. A second Unix
+  run detected the same version before downloading the archive.
 - **The macOS ARM worker is verified, not assumed.** The job label is `macos-15` (the arm64 GitHub
   image; Intel is `macos-15-intel`), and the downloaded `nekotui-darwin-arm64` binary is
   `Mach-O 64-bit executable arm64`. The Linux artifact is ELF aarch64 and the Windows artifact is
@@ -234,14 +263,17 @@ What cannot be called verified without the hardware: `schtasks` task creation an
 the WSL2 `dockerd` start, and PowerShell execution policy. Close it on a clean Windows 11 machine:
 
 1. `install.ps1 -Check`; compare with `install.sh --check` on macOS/Linux.
-2. Install, then upgrade from the previous release; run `-List`, `-Rollback`, `-RollbackTo`.
+2. Run the documented `irm https://raw.githubusercontent.com/<owner>/<repo>/<branch>/scripts/install.ps1 | iex`
+   on a clean machine; confirm it resolves the latest tag through the GitHub API and installs the
+   base product. Then install, upgrade from the previous release; run `-List`, `-Rollback`,
+   `-RollbackTo`.
 3. Confirm the database survives install/upgrade/rollback and disappears only with `-PurgeConfig`;
    confirm `%APPDATA%\NekoTUI` is removed by purge and kept by plain uninstall.
 4. Register the background daemon (`nekotuid service install`), then upgrade and rollback; confirm
    `schtasks /Query /TN "NekoTUI\nekotuid" /XML` points at the active version's
    `nekotuid-background.exe` and the task restarts only when it was running.
-5. `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install`, the image pull inside WSL2,
-   and the catalog landing in `%LOCALAPPDATA%\NekoTUI`.
+5. Save the script and run `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install`, the
+   image pull inside WSL2, and the catalog landing in `%LOCALAPPDATA%\NekoTUI`.
 6. Start one real exit from the TUI and confirm its SOCKS port answers. This is the step that proves
    the WSL2 carrier; until it runs, Windows stays `partial`.
 
@@ -270,7 +302,8 @@ Fix the VM's tar/x32 personality, or run the installer on another x86 Linux host
 ## What was deliberately not done
 
 - No pruning of old installed versions. They are the rollback targets; `--uninstall` removes them.
-- No automatic release publication: both workflows remain manual, as the pre-stable project requires.
+- No tag-triggered release: the release workflow remains manual and publishes a real GitHub Release
+  by default (`publish=release`), while draft/artifact-only modes stay available.
 - No engine bytes in any published artifact: local builds may bake them, public ones may not.
 - No change to the running packaged application or its database.
 
@@ -290,11 +323,14 @@ warnings` and `cargo deny check` are back. Closing them is the next maintenance 
    mechanical half, then decide the few API-shaped ones (`Option<&T>`, `MutexGuard` across await)
    individually. A whole-tree `clippy --fix` was tried and reverted from this branch to keep iteration
    103 reviewable; it is a separate change.
-3. Re-run `release.yml` with the real gates and confirm it is green before the next public release.
+3. Re-run `release.yml` with the real gates and `publish=release`; confirm the published asset set is
+   exactly the five archives, `nekotui-subsystems.tar.gz` and `checksums.txt`, and that the compact
+   `vX.Y.Z` release is marked latest.
 
 ## ADRs
 
 - **`ADR-0259 — The installer owns the install tree, and the published image fetches its engines`**:
   `docs/adr/ADR-0259-installer-owns-the-install-tree.md`. It records the versioned tree, the database
   and backup rule, the separate subsystem asset, the Colima/Linux/WSL2 runtime choices, the
-  pins-not-bytes image, the one repository source, and the Windows follow-up.
+  pins-not-bytes image, the repository-hosted installers and the two-line move rule, and the Windows
+  follow-up.

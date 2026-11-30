@@ -21,10 +21,15 @@ through the stable launcher and restarted only when it was already running.
   exit image, imports the Flowseal catalog, installs the zapret2 and bobr packs and seeds AdGuard
   Home — but starts no exit and enables no resolver. `--check` reports what would happen and changes
   nothing; `--yes` answers the package-manager prompts.
-- **No owner/repository is hardcoded.** The release build substitutes `@REPOSITORY@` with
-  `${{ github.repository }}`, a checkout derives it from `origin`, and `--repo` /
-  `NEKOTUI_REPOSITORY` override it. An unbaked placeholder fails with an instruction instead of
-  guessing.
+- **The installers live in the repository, and the release stays clean.** `scripts/install.sh` is
+  piped from `raw.githubusercontent.com` (the MiMo-Code pattern); the release carries only the five
+  platform archives, `nekotui-subsystems.tar.gz` and `checksums.txt`. The old `install`, `install.sh`,
+  `install.ps1`, `install-zapret*` and `version.txt` assets are gone. A plain run installs the base
+  product; the same script with `--subsystems` prepares the container ecosystem.
+- **No owner/repository is scattered.** It appears in exactly two lines, the self-contained defaults
+  of `install.sh` and `install.ps1`; `--repo` / `-Repository` and `NEKOTUI_REPOSITORY` override them.
+  Workflows, release notes and the GHCR image follow `${{ github.repository }}` / the event, so moving
+  to another repository means editing those two lines and republishing the image.
 - **The published exit image fetches its pinned engines at first start.** `containers.yml` publishes
   `ghcr.io/<repository>/zapret-exit` multi-arch, tagged `v<workspace version>`, `latest` and
   `sha-<short>`. The image carries `engine-pins.sh` (generated from `upstream/*.toml`) and
@@ -45,16 +50,23 @@ through the stable launcher and restarted only when it was already running.
   restarts it through the stable launcher after install/upgrade/rollback; `-PurgeConfig` now removes
   the Roaming config as well. Not executed on Windows hardware yet — the exact sequence is in the
   iteration report.
+- **A release is published, with a compact `vX.Y.Z` tag and title.** The manual workflow defaults to
+  `publish=release` (draft/none remain), publishes the six assets and marks the release latest. The
+  installers resolve the latest tag without a metadata asset: Unix follows the
+  `/releases/latest` redirect, PowerShell reads `tag_name` from the GitHub API. `--version vX.Y.Z`
+  pins a release. Verified end to end on macOS and Linux arm64 by piping the repository installer.
+- **The Windows installer no longer depends on `$PSScriptRoot` when piped.** `Ensure-WindowsRuntime`
+  receives the extracted subsystem script explicitly, so `irm ... | iex` works for a plain install
+  and `-Subsystems` works when the saved script is run.
 - **The workspace version is `0.1.103`.**
 
-Verified on macOS from the GitHub-built `release-bundle-v0.1.103`: install, `nekotui paths`,
-upgrade `v0.1.103 → v0.1.104` with a database backup, rollback to `v0.1.103`, uninstall preserving
-config, `--subsystems` with Colima importing 50 strategies and preparing AdGuard Home, and a real
-published-image exit whose SOCKS listener answered with the exit's address (not reproduced here).
-The Linux arm64 archive installs and runs on Ubuntu 24.04 after the OpenSSL fix, and the native
-matrix is green on macOS arm64/Intel, Linux amd64/arm64 and Windows amd64. Windows is implemented,
-reviewed and parse-checked but has not been executed on real Windows hardware; the follow-up steps
-are in the iteration report.
+Verified on macOS from the repository-hosted installer against the published `v0.1.103` release: the
+documented `curl .../scripts/install.sh | sh` one-liner installed `v0.1.103`, a rerun reported
+"already up to date", `--subsystems` imported 50 strategies and prepared AdGuard Home, and a real
+published-image exit answered through SOCKS. The same one-liner installed and listed `v0.1.103` on
+Linux arm64 (Ubuntu 24.04) with no OpenSSL 1.1 dependency. The native matrix is green on macOS
+arm64/Intel, Linux amd64/arm64 and Windows amd64. Windows is implemented, reviewed and parse-checked
+but has not been executed on real Windows hardware; the follow-up steps are in the iteration report.
 
 ## Unreleased — iteration 102
 

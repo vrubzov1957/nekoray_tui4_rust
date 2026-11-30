@@ -1,5 +1,10 @@
 name: Container images (manual)
 
+# Repository handling: `IMAGE_NAME` derives from `${{ github.repository }}`, and the installer builds
+# `ghcr.io/<repository>/zapret-exit` from its single repository default. When moving the project,
+# edit only `scripts/install.sh` and `scripts/install.ps1` and republish this workflow under the new
+# owner; no image name is hardcoded here.
+#
 # Publishes the zapret exit image the installer pulls (`scripts/install.sh --subsystems`).
 #
 # Why this image carries no engine bytes: ADR-0031 keeps bol-van's zapret binaries between the user and

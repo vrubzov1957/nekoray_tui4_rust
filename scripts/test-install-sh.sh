@@ -30,7 +30,7 @@ case "$os" in
     *) unit="$tmp/home/.config/systemd/user/nekotuid.service" ;;
 esac
 
-release_dir="$tmp/releases/latest/download"
+release_dir="$tmp/releases/download/v0.1.2"
 bundle="$tmp/nekotui-$platform"
 mkdir -p "$release_dir" "$bundle/bin" "$tmp/home" "$tmp/bin"
 
@@ -72,7 +72,6 @@ chmod 0755 "$bundle/nekotui" "$bundle/nekotuid" "$bundle/bin/sing-box" "$bundle/
     cd "$tmp"
     tar -czf "$release_dir/nekotui-$platform.tar.gz" "nekotui-$platform"
 )
-printf '%s\n' 'v0.1.2' > "$release_dir/version.txt"
 if command -v sha256sum >/dev/null 2>&1; then
     hash="$(sha256sum "$release_dir/nekotui-$platform.tar.gz" | awk '{print $1}')"
 else
@@ -84,15 +83,16 @@ printf '%s  %s\n' "$hash" "nekotui-$platform.tar.gz" > "$release_dir/checksums.t
 mkdir -p "$tmp/releases/download/v0.1.3"
 cp "$release_dir/nekotui-$platform.tar.gz" "$tmp/releases/download/v0.1.3/"
 cp "$release_dir/checksums.txt" "$tmp/releases/download/v0.1.3/"
-printf '%s\n' 'v0.1.3' > "$tmp/releases/download/v0.1.3/version.txt"
 
 # Exercise the actual documented pipeline form rather than only executing a checked-out script.
-sed 's|@REPOSITORY@|example/nekotui|g' "$root/scripts/install.sh" > "$tmp/install"
+# The mirror has no GitHub `/releases/latest` redirect, so `NEKOTUI_RELEASE_VERSION` supplies the
+# version that `latest` would resolve to.
 HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
 NEKOTUI_BIN_DIR="$tmp/bin" \
 NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
-sh -c 'curl -fsSL "file://$1" | bash -s -- --force' sh "$tmp/install" >/dev/null
+NEKOTUI_RELEASE_VERSION="v0.1.2" \
+sh -c 'curl -fsSL "file://$1" | bash -s -- --repo example/nekotui --force' sh "$root/scripts/install.sh" >/dev/null
 
 [ -x "$tmp/bin/nekotui" ]
 [ -x "$tmp/bin/nekotuid" ]
@@ -109,22 +109,22 @@ printf '%s\n' "$output" | grep -Fq "mieru=$tmp/app/versions/v0.1.2/bin/mieru"
 
 # `--check` is read-only, and `--list` reports what the pointer says.
 HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
-    sh "$tmp/install" --check > "$tmp/check.txt"
+    sh "$root/scripts/install.sh" --check > "$tmp/check.txt"
 grep -Fq "active version  v0.1.2" "$tmp/check.txt"
 HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
-    sh "$tmp/install" --list > "$tmp/list.txt"
+    sh "$root/scripts/install.sh" --list > "$tmp/list.txt"
 grep -Fq "v0.1.2 (current)" "$tmp/list.txt"
 
 # Upgrade keeps the old version directory and records it as `previous`; rollback switches back.
 HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
     NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
-    sh "$tmp/install" --version v0.1.3 >/dev/null
+    sh "$root/scripts/install.sh" --version v0.1.3 >/dev/null
 [ -x "$tmp/app/versions/v0.1.2/nekotui" ]
 [ -x "$tmp/app/versions/v0.1.3/nekotui" ]
 [ "$(cat "$tmp/app/previous")" = "v0.1.2" ]
 [ "$(cat "$tmp/app/current")" = "v0.1.3" ]
 HOME="$tmp/home" NEKOTUI_INSTALL_ROOT="$tmp/app" NEKOTUI_BIN_DIR="$tmp/bin" \
-    sh "$tmp/install" --rollback >/dev/null
+    sh "$root/scripts/install.sh" --rollback >/dev/null
 [ "$(cat "$tmp/app/current")" = "v0.1.2" ]
 [ "$(cat "$tmp/app/previous")" = "v0.1.3" ]
 
@@ -137,8 +137,9 @@ HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
 NEKOTUI_BIN_DIR="$tmp/bin" \
 NEKOTUI_DOWNLOAD_BASE="file://$tmp/releases" \
+NEKOTUI_RELEASE_VERSION="v0.1.2" \
 NEKOTUI_TEST_LOG="$tmp/service-calls.log" \
-sh "$tmp/install" --force >/dev/null
+sh "$root/scripts/install.sh" --force >/dev/null
 grep -Fxq 'service install' "$tmp/service-calls.log"
 
 mkdir -p "$tmp/home/.config/nekotui"
@@ -147,7 +148,7 @@ HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
 NEKOTUI_BIN_DIR="$tmp/bin" \
 NEKOTUI_TEST_LOG="$tmp/service-calls.log" \
-sh "$tmp/install" --uninstall >/dev/null
+sh "$root/scripts/install.sh" --uninstall >/dev/null
 [ ! -e "$tmp/app" ]
 [ ! -e "$tmp/bin/nekotui" ]
 [ ! -e "$unit" ]

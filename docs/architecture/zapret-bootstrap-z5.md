@@ -56,16 +56,14 @@ carry correction notes.
 
 ### 2.2 The engine can be delivered to a user (ADR-0031)
 
-* `scripts/install-zapret.sh` (Linux, macOS) and `scripts/install-zapret.ps1` (Windows) — fetch the
-  pinned engine from the copyright holder's release, verify the archive digest **and** each member's
-  digest, and install into the active release's `bin/`, next to `sing-box` and `xray`. Idempotent, with
-  `--force`, `--uninstall` and `--dry-run`.
-* `scripts/install.sh` is **untouched**: a default install cannot acquire zapret, which is the property
-  the separation exists for.
-* `scripts/prepare-release-metadata.sh` publishes both scripts as release assets (`install-zapret`,
-  `install-zapret.sh`, `install-zapret.ps1`) and includes them in `checksums.txt`, so the documented
-  one-liner is `curl -fsSL <release>/install-zapret | sh`. They carry no `@REPOSITORY@` placeholder,
-  because the fetch is not from our repository.
+* `scripts/install-zapret.sh` (Linux, macOS) and `scripts/install-zapret.ps1` (Windows) — deprecated
+  legacy host-engine helpers. They remain in the repository for the historical ADR-0031 workflow but
+  are **not** release assets and are not referenced by `scripts/install.sh`; the raw tier is the
+  container exit prepared by `--subsystems`.
+* `scripts/install.sh` is **untouched** by that legacy path: a default install cannot acquire zapret,
+  which is the property the separation exists for.
+* `scripts/prepare-release-metadata.sh` publishes only the platform archives, the subsystem bundle and
+  `checksums.txt`. The deprecated zapret scripts are not hashed or uploaded.
 * `nekotui zapret status` — a read-only, unprivileged report of all three engines and, on macOS, the
   daemon's state. It reuses `ZapretEngineResolver::probe_all` and `zapret_daemon::status`, so the
   installer, the developer recipes and the product cannot disagree about where the engine is.
@@ -150,8 +148,8 @@ Verified by hand rather than by unit test, because these are the paths that need
   assumed.
 * Idempotency (a second run reports "already installed and unchanged"), `--uninstall`, `--dry-run`, and
   the refusal when the application is not installed.
-* `scripts/prepare-release-metadata.sh` publishes the zapret scripts byte-identically, executable, and
-  present in `checksums.txt`.
+* The deprecated zapret scripts stay in the repository and carry their DEPRECATED header; they are
+  no longer published as release assets.
 
 The Windows script has **not** been executed — this host is macOS and no PowerShell is installed, so its
 syntax was reviewed by hand only. That is recorded rather than implied.

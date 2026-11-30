@@ -16,7 +16,7 @@ the Linux Orb VMs.
 | # | Task item | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|
 | 1 | `install.sh` and `install.ps1` perform the same actions | Same flags, same versioned tree, same backup/rollback/list semantics; platform differences limited to paths, service manager and the container runtime | done | §3, §7; `scripts/test-install-sh.sh`; PowerShell parse job in `native.yml` |
-| 2 | Repository owner/name is not hardcoded | `@REPOSITORY@` substitution, `origin`, `--repo`, `NEKOTUI_REPOSITORY`; unbaked placeholder fails; smoke validates the baked sentinel | done | `prepare-release-metadata.sh`, both installers, `test-release-packaging.sh` |
+| 2 | Repository owner/name is minimal and movable | Exactly two self-contained defaults (`repository=` in `install.sh`, `$Repository=` in `install.ps1`); `--repo` / `NEKOTUI_REPOSITORY` override; workflows/image follow the GitHub event; moving = edit two lines + republish image | done | both installers, `docs/release.md` §"One source", `release.yml`/`containers.yml` header comments |
 | 3 | Preflight is mandatory and installs what it can | macOS: Homebrew → Colima → Docker; Linux: package manager → daemon; Windows: WSL2 → dockerd; fail fast with a command otherwise | done | §6, §7; live macOS `--subsystems` run |
 | 4 | `--subsystems` installs the ecosystem; without it only NekoTUI | Separate `nekotui-subsystems.tar.gz`; catalog import, packs, image, AdGuard seed; starts nothing | done | live macOS run: 50 strategies, status OK; smoke |
 | 5 | Artifacts are built in GitHub Actions | `release.yml` builds archives and subsystem bundle; `containers.yml` builds multi-arch image; installers never run cargo | done | §8; both workflows run on `iter/103-installer` |
@@ -57,8 +57,8 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | `scripts/render-container-engine-pins.py` | pin generator | `--check` drift gate; renders zapret/zapret2/sing-box |
 | `scripts/package-subsystems.sh` | bundle builder | `nekotui-subsystems.tar.gz` with scripts, libs, container files, fixtures, packs, manifests |
 | `.github/workflows/containers.yml` | image publish | multi-arch GHCR, tags `v<version>`, `latest`, `sha-<short>`, pin check, best-effort public visibility |
-| `scripts/prepare-release-metadata.sh` | release metadata | builds and checksums the subsystem bundle |
-| `scripts/verify-release-bundle.py` | bundle contract | one top-level dir, required subsystem members, fixture presence, checksum coverage |
+| `scripts/prepare-release-metadata.sh` | release metadata | builds and checksums the five archives + subsystem bundle; no installer/version assets |
+| `scripts/verify-release-bundle.py` | bundle contract | one top-level dir, required subsystem members, fixture presence, checksum coverage of the six release assets |
 | `scripts/test-install-sh.sh` | installer smoke | versioned install, upgrade, rollback, list, uninstall-preserves-config |
 | `scripts/test-release-packaging.sh` | packaging smoke | bundled subsystems asset, baked installer, local install |
 | `scripts/archive-release.py` | archive staging | requires `bin/mieru` as well |
@@ -173,12 +173,20 @@ now removes the Roaming config as well as the LocalAppData tree.
   macOS image), and `windows-2025`. The assemble job produced `release-bundle-v0.1.103`, and run
   `46515377096` rebuilt it after the Linux OpenSSL fix; every checksum and every artifact
   architecture was verified from the downloaded bundle.
+- The release is published as `v0.1.103` with the compact tag/title and marked latest. After the
+  packaging cleanup it carries only the five archives, `nekotui-subsystems.tar.gz` and
+  `checksums.txt`; the installers live in the repository, and the old `install`, `install.sh`,
+  `install.ps1`, `install-zapret*` and `version.txt` assets are removed.
 - The local macOS host no longer cross-compiles Linux or Windows; those platforms are built and
   tested by the GitHub Actions matrix, as requested.
 
 ## 9. Orb Linux verification
 
 - `orb -m ubuntu sh -lc 'cd … && sh scripts/test-install-sh.sh'` → `install.sh smoke: PASS`.
+- **Repository-hosted one-liner, published release:** in the arm64 Orb VM,
+  `curl -fsSL https://raw.githubusercontent.com/<repository>/<branch>/scripts/install.sh | sh`
+  installed `v0.1.103`, printed its paths, listed `v0.1.103 (current)` and left `ldd` without
+  `libssl`/`libcrypto`.
 - **Real CI artifact, first run:** the Linux arm64 archive from `release-bundle-v0.1.103` installed
   correctly through the baked `install.sh`, but `nekotui --version` failed with
   `libssl.so.1.1: cannot open shared object file` on Ubuntu 24.04. The release is built in
@@ -208,15 +216,23 @@ now removes the Roaming config as well as the LocalAppData tree.
   log says so, and later exits reuse the cache.
 - Risk: a release that runs before `containers.yml` installs the previous `latest` image. The
   installer warns; it is a temporary mismatch, not a broken install.
-- Must not break: the running packaged instance and its DB; the host-engine path (`install-zapret`)
-  remains deprecated but published; `just zapret-ctr-*` still works in a checkout; a locally built
-  image never enters the fetch path.
+- Must not break: the running packaged instance and its DB; `install-zapret` stays in the repository
+  as a deprecated script but is no longer a release asset; `just zapret-ctr-*` still works in a
+  checkout; a locally built image never enters the fetch path.
+- Decision: when the repository moves, edit exactly the two installer defaults
+  (`scripts/install.sh`, `scripts/install.ps1`) and republish the GHCR image. Workflows, release
+  notes and the image name follow `${{ github.repository }}` / `GITHUB_REPOSITORY`; the docs use
+  `OWNER/THIS_REPO`. This is written in `docs/release.md` and in the headers of `release.yml` and
+  `containers.yml`.
 
 ## 11. Open items after this iteration
 
-- Execute the Windows sequence on real hardware (report §"What remains").
-- Replace the temporary branch trigger with a `workflow_dispatch` run once `containers.yml` reaches
-  the default branch.
+- Execute the Windows `install.ps1` sequence on real hardware (report §"What remains"), including
+  the new GitHub-API latest lookup and `irm ... | iex`.
+- Run `containers.yml` and `release.yml` with the real gates after the pre-existing lint/dependency
+  debt is cleared. The `publish=release` job was not exercised end to end in Actions yet; `v0.1.103`
+  was published manually from the verified bundle. Once the branch is merged, dispatch both from the
+  default branch so `workflow_dispatch` is available.
 - The Orb x86 VM needs its `tar`/x32 personality fixed before it can test archives.
 - Clear the pre-existing release-preflight debt: `cargo deny` advisories/licenses/wildcards and the
   pinned-1.99.1 clippy findings. The final branch restored both gates; the verification runs used

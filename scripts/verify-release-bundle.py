@@ -10,9 +10,8 @@ This script adds the content contract the generated installers depend on:
 * that directory carries ``nekotui``, ``nekotuid``, both digest-verified runtimes — sing-box and
   Xray, the engine behind both WARP transports since ``ADR-0203`` — and, on Windows, the elevated
   TUN helper;
-* ``version.txt`` is a ``vX.Y.Z`` tag matching the workspace version;
-* ``checksums.txt`` covers exactly the archives plus the installer assets, and every recorded
-  digest matches the file on disk.
+* ``checksums.txt`` covers exactly the five archives plus the subsystem bundle, and every recorded
+  digest matches the file on disk. The installers live in the repository and are not release assets.
 
 Used both by ``scripts/test-release-packaging.sh`` (no network) and by the release workflow's
 assembly job, so the smoke and CI cannot disagree about what a valid bundle is.
@@ -34,30 +33,11 @@ ARCHIVE_PLATFORMS = {
     "linux-arm64": "tar.gz",
     "windows-amd64": "zip",
 }
-# Every non-archive asset `prepare-release-metadata.sh` writes into checksums.txt. The zapret
-# installer trio is in the list because that script hashes it too: `checksums.txt` is the set of
-# published assets, and a release whose assembly job rejected its own file would never upload.
+# Every non-archive asset `prepare-release-metadata.sh` writes into checksums.txt. The installers
+# are deliberately absent: they live in the repository and are fetched from raw.githubusercontent.com.
 METADATA_FILES = (
-    "install",
-    "install.sh",
-    "install.ps1",
-    "install-zapret",
-    "install-zapret.sh",
-    "install-zapret.ps1",
     "nekotui-subsystems.tar.gz",
-    "version.txt",
 )
-
-
-def workspace_version() -> str:
-    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    match = re.search(
-        r'(?ms)^\[workspace\.package\]\s*$.*?^version\s*=\s*"([^"]+)"\s*$',
-        text,
-    )
-    if match is None:
-        raise RuntimeError("workspace.package version not found in Cargo.toml")
-    return match.group(1)
 
 
 def sha256(path: Path) -> str:
@@ -154,14 +134,7 @@ def verify_subsystems(dist: Path) -> None:
         )
 
 
-def verify_metadata(dist: Path, version: str) -> None:
-    version_file = dist / "version.txt"
-    if not version_file.is_file():
-        raise RuntimeError("release bundle is missing version.txt")
-    tag = version_file.read_text(encoding="utf-8").strip()
-    if tag != f"v{version}":
-        raise RuntimeError(f"version.txt reports {tag!r}, expected 'v{version}'")
-
+def verify_metadata(dist: Path) -> None:
     checksums = dist / "checksums.txt"
     if not checksums.is_file():
         raise RuntimeError("release bundle is missing checksums.txt")
@@ -205,13 +178,13 @@ def main() -> int:
         for platform, extension in ARCHIVE_PLATFORMS.items():
             verify_archive(dist, platform, extension)
         verify_subsystems(dist)
-        verify_metadata(dist, workspace_version())
+        verify_metadata(dist)
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 1
     print(
         f"release bundle verified: {len(ARCHIVE_PLATFORMS)} archives, "
-        f"{len(METADATA_FILES)} metadata assets, version.txt and checksums.txt"
+        f"subsystem bundle and checksums.txt"
     )
     return 0
 

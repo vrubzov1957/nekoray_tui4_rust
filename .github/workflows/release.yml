@@ -1,5 +1,13 @@
 name: Release build (manual)
 
+# Repository handling: this workflow never hardcodes the owner/name. `${{ github.repository }}` and
+# `$GITHUB_REPOSITORY` follow the repository in which the workflow runs, and the generated release
+# notes use the event repository plus its default branch. When moving the project to another GitHub
+# repository, the only manual edits are the two installer defaults:
+#   * scripts/install.sh   -> repository="OWNER/REPO"
+#   * scripts/install.ps1  -> [string]$Repository = "OWNER/REPO"
+# No file under .github/workflows/ needs editing, and the installers are not release assets.
+
 on:
   workflow_dispatch:
     inputs:
@@ -206,9 +214,11 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
-      - name: Prepare checksums and installers
+      - name: Prepare checksums and subsystem bundle
         shell: bash
-        run: sh scripts/prepare-release-metadata.sh "$GITHUB_REPOSITORY" "${{ inputs.version }}" dist
+        # The installers live in the repository, so this step only hashes the release assets. It
+        # takes no repository argument; the release publication below uses the event repository.
+        run: sh scripts/prepare-release-metadata.sh "${{ inputs.version }}" dist
       - name: Verify the assembled bundle
         shell: bash
         run: python3 scripts/verify-release-bundle.py dist
@@ -239,8 +249,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           PUBLISH_MODE: ${{ inputs.publish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${DEFAULT_BRANCH}/scripts"
+          notes="$(printf '%s\n' \
+            '## Install' \
+            '' \
+            'macOS / Linux:' \
+            '```sh' \
+            "curl -fsSL ${base}/install.sh | sh" \
+            '```' \
+            '' \
+            'Windows (PowerShell):' \
+            '```powershell' \
+            "irm ${base}/install.ps1 | iex" \
+            '```' \
+            '' \
+            "Pin a version with \`--version vX.Y.Z\` (PowerShell: \`-Version vX.Y.Z\`). The install" \
+            'scripts live in the repository; the release carries the platform archives, the' \
+            'subsystem bundle and `checksums.txt`.')"
           if [ "$PUBLISH_MODE" = "draft" ]; then
             draft_args=(--draft)
           else
@@ -249,20 +277,20 @@ jobs:
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             gh release upload "$RELEASE_VERSION" dist/* --clobber
             if [ "$PUBLISH_MODE" = "draft" ]; then
-              gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION"
+              gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION" --notes "$notes"
             else
-              gh release edit "$RELEASE_VERSION" --draft=false --latest --title "$RELEASE_VERSION"
+              gh release edit "$RELEASE_VERSION" --draft=false --latest --title "$RELEASE_VERSION" --notes "$notes"
             fi
           else
             gh release create "$RELEASE_VERSION" dist/* "${draft_args[@]}" \
-              --title "$RELEASE_VERSION" --generate-notes
+              --title "$RELEASE_VERSION" --notes "$notes"
           fi
-          gh release view "$RELEASE_VERSION" --json url,isDraft,isLatest,tagName \
-            -q '"release \(.tagName) draft=\(.isDraft) latest=\(.isLatest) \(.url)"'
+          gh release view "$RELEASE_VERSION" --json url,isDraft,tagName \
+            -q '"release \(.tagName) draft=\(.isDraft) \(.url)"'
           {
             echo "### Release $RELEASE_VERSION"
             echo ""
             echo "- mode: \`$PUBLISH_MODE\`"
             echo "- url: $(gh release view "$RELEASE_VERSION" --json url -q .url)"
-            echo "- install: \`curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | sh\`"
+            echo "- install: \`curl -fsSL ${base}/install.sh | sh\`"
           } >> "$GITHUB_STEP_SUMMARY"

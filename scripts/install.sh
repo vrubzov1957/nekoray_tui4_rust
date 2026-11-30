@@ -3,13 +3,12 @@
 #
 # The documented one-liners are:
 #
-#   curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh
-#   curl -fsSL https://github.com/OWNER/THIS_REPO/releases/latest/download/install.sh | sh -s -- --subsystems
+#   curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/OWNER/THIS_REPO/main/scripts/install.sh | sh -s -- --subsystems
 #
-# The second form also prepares the container ecosystem the raw tier needs: Colima on macOS, a native
-# container runtime on Linux, the published exit image, the strategy catalog and the AdGuard Home
-# image. It starts no exit and turns no resolver on — preparation and activation are different acts
-# (ADR-0041, ADR-0044).
+# The script lives in the repository, not in the release; the release carries only the platform
+# archives, the subsystem bundle and `checksums.txt`. The `releases/latest` page is used solely to
+# discover the latest tag and to download those assets.
 #
 # What an upgrade does, and does not do:
 #   * every release unpacks into `versions/<vX.Y.Z>/`, so the previous release stays on disk;
@@ -23,13 +22,11 @@ set -eu
 # ---------------------------------------------------------------------------------------------
 # Release source
 # ---------------------------------------------------------------------------------------------
-# The download repository is named **once**, on the next line. The release build substitutes
-# `@REPOSITORY@` with `${{ github.repository }}`; a checkout derives it from `origin`; an explicit
-# `--repo` or `NEKOTUI_REPOSITORY` wins. A fork edits this one line (the PowerShell twin has the
-# same single default), and no other source file carries the owner/name. The placeholder is not a
-# valid fallback: an unbaked template fails immediately instead of downloading from a guessed repo.
-repository="@REPOSITORY@"
-repository_placeholder="@""REPOSITORY@"
+# The download repository is named **once**, on the next line. This script is fetched from the
+# repository itself (`raw.githubusercontent.com`), so this line is the only place the owner/name
+# lives; the PowerShell twin carries the same single default. When the project moves, edit these two
+# lines. `NEKOTUI_REPOSITORY` and `--repo` override the default without editing the file.
+repository="vrubzov1957/nekoray_tui4_rust"
 
 version="latest"
 force=0
@@ -41,6 +38,7 @@ rollback=0
 rollback_to=""
 list_versions=0
 assume_yes=0
+repository_from_flag=0
 download_base="${NEKOTUI_DOWNLOAD_BASE:-}"
 install_root="${NEKOTUI_INSTALL_ROOT:-}"
 bin_dir="${NEKOTUI_BIN_DIR:-$HOME/.local/bin}"
@@ -66,13 +64,14 @@ Environment:
   NEKOTUI_INSTALL_ROOT    Application root (macOS: ~/Library/Application Support/NekoTUI/App)
   NEKOTUI_BIN_DIR         Where the launchers go (default: ~/.local/bin)
   NEKOTUI_DOWNLOAD_BASE   Mirror prefix for tests; normally unset
+  NEKOTUI_RELEASE_VERSION Version to use when NEKOTUI_DOWNLOAD_BASE is set
   NEKOTUI_REPOSITORY      Override owner/name for this run
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --repo) [ "$#" -ge 2 ] || { echo "--repo requires a value" >&2; exit 2; }; repository="$2"; shift 2 ;;
+        --repo) [ "$#" -ge 2 ] || { echo "--repo requires a value" >&2; exit 2; }; repository="$2"; repository_from_flag=1; shift 2 ;;
         --version) [ "$#" -ge 2 ] || { echo "--version requires a value" >&2; exit 2; }; version="$2"; shift 2 ;;
         --force) force=1; shift ;;
         --subsystems) subsystems=1; shift ;;
@@ -141,24 +140,11 @@ else
 fi
 backup_dir="$data_dir/installer-backups"
 
-if [ -z "$repository" ] || [ "$repository" = "$repository_placeholder" ]; then
-    repository="${NEKOTUI_REPOSITORY:-}"
+if [ "$repository_from_flag" -eq 0 ] && [ -n "${NEKOTUI_REPOSITORY:-}" ]; then
+    repository="$NEKOTUI_REPOSITORY"
 fi
 if [ -z "$repository" ]; then
-    # A checkout's own origin is the only local source of truth. Parsing GitHub's two URL shapes is
-    # enough for this installer; a mirror with a different host must pass `--repo` explicitly.
-    if command -v git >/dev/null 2>&1; then
-        origin="$(git config --get remote.origin.url 2>/dev/null || true)"
-        case "$origin" in
-            https://github.com/*/*|http://github.com/*/*) repository="${origin#*github.com/}" ;;
-            git@github.com:*/*) repository="${origin#*github.com:}" ;;
-            ssh://git@github.com/*/*) repository="${origin#*github.com/}" ;;
-        esac
-        repository="${repository%.git}"
-    fi
-fi
-if [ -z "$repository" ]; then
-    die "the release repository is unknown; pass --repo owner/name (this checkout has no GitHub origin)"
+    die "the download repository is empty; set repository= in this script or pass --repo owner/name"
 fi
 case "$repository" in
     *://*|*/*/*) die "invalid GitHub repository: $repository; pass --repo owner/name" ;;
@@ -644,12 +630,37 @@ need_cmd grep
 need_cmd tr
 need_cmd sed
 
+resolve_latest_version() {
+    # GitHub redirects `/releases/latest` to `/releases/tag/vX.Y.Z`. Reading the final URL avoids
+    # the GitHub API and its rate limit; the installer still needs no JSON parser.
+    effective="$(curl -fsSIL -o /dev/null -w '%{url_effective}' \
+        "https://github.com/$repository/releases/latest")" \
+        || die "could not discover the latest release for $repository; pass --version vX.Y.Z"
+    resolved="$(printf '%s\n' "$effective" | sed -n 's|.*/releases/tag/\(v[0-9][^/]*\)$|\1|p')"
+    if ! printf '%s\n' "$resolved" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+        die "could not parse the latest release tag from $effective; pass --version vX.Y.Z"
+    fi
+    printf '%s\n' "$resolved"
+}
+
 asset="nekotui-$platform.tar.gz"
 case "$version" in
-    latest|"") release_ref="latest/download" ;;
-    v*) release_ref="download/$version" ;;
-    *) version="v$version"; release_ref="download/$version" ;;
+    latest|"")
+        if [ -n "$download_base" ]; then
+            [ -n "${NEKOTUI_RELEASE_VERSION:-}" ] \
+                || die "with NEKOTUI_DOWNLOAD_BASE set, pass --version vX.Y.Z (or NEKOTUI_RELEASE_VERSION)"
+            release_version="$NEKOTUI_RELEASE_VERSION"
+        else
+            release_version="$(resolve_latest_version)"
+        fi
+        ;;
+    v*) release_version="$version" ;;
+    *) release_version="v$version" ;;
 esac
+if ! printf '%s\n' "$release_version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+    die "invalid release version: $release_version"
+fi
+release_ref="download/$release_version"
 if [ -n "$download_base" ]; then
     base_url="${download_base%/}/$release_ref"
 else
@@ -660,33 +671,6 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/nekotui-install.XXXXXX")"
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT HUP INT TERM
 
-release_version=""
-if [ "$force" -eq 0 ] && [ -n "$current_version" ]; then
-    if [ "$version" = "latest" ] || [ "$version" = "" ] || [ "$version" = "$current_version" ]; then
-        # Ask the release what the latest version is, but do not download the archive to discover
-        # that it is the one already installed.
-        curl -fsSL --retry 3 --retry-delay 1 "$base_url/version.txt" -o "$tmp/version.txt" || true
-        if [ -s "$tmp/version.txt" ]; then
-            candidate="$(tr -d '\r\n ' < "$tmp/version.txt")"
-            if [ "$candidate" = "$current_version" ]; then
-                say "NekoTUI is already up to date: $candidate"
-                if [ "$subsystems" -eq 1 ]; then
-                    install_subsystems "$current_version"
-                fi
-                exit 0
-            fi
-        fi
-    fi
-fi
-
-curl -fsSL --retry 3 --retry-delay 1 "$base_url/version.txt" -o "$tmp/version.txt"
-release_version="$(tr -d '\r\n ' < "$tmp/version.txt")"
-if ! printf '%s\n' "$release_version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
-    die "release returned an invalid version: $release_version"
-fi
-if [ "$version" != "latest" ] && [ "$version" != "" ] && [ "$version" != "$release_version" ]; then
-    die "requested $version but release metadata reports $release_version"
-fi
 if [ "$force" -eq 0 ] && [ "$current_version" = "$release_version" ]; then
     say "NekoTUI is already up to date: $release_version"
     if [ "$subsystems" -eq 1 ]; then
