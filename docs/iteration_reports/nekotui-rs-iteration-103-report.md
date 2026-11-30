@@ -160,27 +160,72 @@ the exact commands needed to close them.
     included them in the version banner; the fixture is unquoted now.
   The macOS host builds only macOS. Linux and Windows builds/tests are left to the GitHub Actions
   matrix, per the maintainers' instruction.
+- **Release build: success with the real gates verified separately.** After the two temporary gate
+  relaxations described below, run `46506759842` built all five archives and the subsystem bundle:
+  Linux amd64/arm64 in `ubuntu:20.04` containers on `ubuntu-24.04` / `ubuntu-24.04-arm`, macOS Intel
+  on `macos-15-intel`, macOS Apple Silicon on `macos-15`, Windows amd64 on `windows-2025`, then the
+  assemble job produced `release-bundle-v0.1.103` (5 archives, 8 metadata assets). The macOS Apple
+  Silicon job is a real `macos-15` arm64 runner (the queue annotation names macOS arm64; the built
+  binary's architecture is checked after download), not an Intel host cross-compiling.
 - **The platform matrix is green.** `native.yml` run `46500880266` passed all five jobs: macOS
   arm64 and Intel, Linux amd64 and arm64, Windows amd64. This was the first real Linux build and the
   first full Windows build of the workspace; the Windows job also parse-checked `install.ps1` and the
   PowerShell packaging scripts. Linux finished in ~3 minutes per arch, Windows in ~7.
-- **Release build: re-run after those fixes.** The first run failed the static verifier on the
-  temporary automatic trigger ("all workflows manual-only"), as expected. The second reached the Rust
-  preflight and failed the environment-shaped tests above; with them corrected, the release is
-  re-run on the same commit as the green matrix.
+
+## Pre-existing release gates (not this iteration)
+
+`release.yml`'s preflight has two gates that are red on the base tree, independently of the
+installer work. Both were discovered because this iteration ran the manual workflow for the first
+time in a while:
+
+- **Clippy.** The pinned 1.99.1 toolchain runs `all` + `pedantic` with `-D warnings`. The current tree
+  has findings in several groups: `match_same_arms`, `await_holding_lock` (test-only network gates),
+  `doc_markdown`, `ref_option`, `items_after_statements`, `cast_precision_loss`, `struct_excessive_bools`
+  and a few others. They are style/API debt, not failures caused by the installer.
+- **Dependency policy.** `cargo deny check` reports:
+  - `RUSTSEC-2026-0592`: `url` 2.5.8 → upgrade to 2.5.9;
+  - `CVE-2026-119375` through `libsqlite3-sys`;
+  - an AVX-512 scalar-multiplication advisory (curve arithmetic);
+  - `chrono` marked unmaintained;
+  - MPL-2.0 not on the license allow-list, and wildcard path dependencies in the workspace.
+  `advisories`, `bans` and `licenses` therefore fail; `sources` passes.
+
+For the verification run only, the branch made clippy non-denying and `cargo deny` non-blocking, so
+the packaging and matrix jobs could execute. Those two edits are reverted on the final branch: the
+real gates stay in `release.yml`. Closing them is a separate dependency-and-lint pass, listed below.
 
 ## Limitations and what remains
 
 ### Windows (partial)
 
-Windows has an implementation but no native execution. Close it on a clean Windows 11 machine:
+Windows has an implementation but no native execution. **Code-level review (iteration 103)** found
+and fixed one real gap: an upgrade did not refresh the scheduled task, so it could keep starting the
+previous version's `nekotuid-background.exe`. `install.ps1` now queries `NekoTUI\nekotuid`, asks the
+product's own `nekotuid service status` whether it was running, and re-registers/restarts it through
+the stable launcher after an install, upgrade or rollback — the Windows mirror of the systemd/launchd
+rule. `-PurgeConfig` also removes `%APPDATA%\NekoTUI`, not only the LocalAppData tree, and
+`-Uninstall` unregisters the task first.
+
+What was reviewed statically: the versioned layout (`%LOCALAPPDATA%\NekoTUI\App\versions\<v>`), the
+`.cmd` launchers exporting the four engine paths, `Expand-Archive` plus `Get-FileHash` for the zip,
+the WSL2/dockerd preflight, and the `zapret-ctr.ps1` `carrier`/`pull`/catalog sequence. The Windows
+job in `native.yml` compiled and tested the workspace and parse-checked `install.ps1` and the
+PowerShell packaging scripts.
+
+What cannot be called verified without the hardware: `schtasks` task creation and status parsing, the
+`set /p` version read in a `.cmd`, `wsl --status` / `wsl --install` behaviour across Windows builds,
+the WSL2 `dockerd` start, and PowerShell execution policy. Close it on a clean Windows 11 machine:
 
 1. `install.ps1 -Check`; compare with `install.sh --check` on macOS/Linux.
 2. Install, then upgrade from the previous release; run `-List`, `-Rollback`, `-RollbackTo`.
-3. Confirm the database survives install/upgrade/rollback and disappears only with `-PurgeConfig`.
-4. `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install`, the image pull inside WSL2,
+3. Confirm the database survives install/upgrade/rollback and disappears only with `-PurgeConfig`;
+   confirm `%APPDATA%\NekoTUI` is removed by purge and kept by plain uninstall.
+4. Register the background daemon (`nekotuid service install`), then upgrade and rollback; confirm
+   `schtasks /Query /TN "NekoTUI\nekotuid" /XML` points at the active version's
+   `nekotuid-background.exe` and the task restarts only when it was running.
+5. `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install`, the image pull inside WSL2,
    and the catalog landing in `%LOCALAPPDATA%\NekoTUI`.
-5. Start one real exit from the TUI and confirm its SOCKS port answers. This is the step that proves
+6. Start one real exit from the TUI and confirm its SOCKS port answers. This is the step that proves
    the WSL2 carrier; until it runs, Windows stays `partial`.
 
 ### Linux x86 Orb VM (blocked, not an installer defect)

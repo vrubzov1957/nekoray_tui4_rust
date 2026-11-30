@@ -57,6 +57,12 @@ flate2 = "1.1.2"
 futures-util = "0.3.31"
 hex = "0.4.3"
 http = "1.3.1"
+# OpenSSL is the TLS backend `reqwest`/`native-tls` uses (the zapret probe needs its ClientHello
+# behaviour, `ADR-0051`). On Linux the release bundle is built in Ubuntu 20.04 for the glibc 2.31
+# baseline, and linking the distro's `libssl.so.1.1` makes the binary unusable on modern distros that
+# only ship OpenSSL 3. `vendored` compiles the library into the binary; it is only requested for
+# Linux, so macOS keeps the system Security framework and Windows keeps schannel.
+openssl = { version = "0.10.81", features = ["vendored"] }
 # The machine's own LAN address (`neko-platform::net`). A *safe* wrapper over `getifaddrs` /
 # `GetAdaptersAddresses`, and the only dependency added for it: the alternative was three hand-written
 # per-platform implementations of the same enumeration, two of which would have to shell out

@@ -109,7 +109,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git build-essential pkg-config libssl-dev python3 tar gzip unzip
+            ca-certificates curl git build-essential pkg-config libssl-dev python3 tar gzip unzip perl
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

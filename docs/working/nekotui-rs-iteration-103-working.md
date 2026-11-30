@@ -131,6 +131,12 @@ into `%LOCALAPPDATA%\NekoTUI\App\versions\<v>`, keeps the DB at
 launchers, and prepares the raw tier by installing a native dockerd **inside WSL2**. The `native.yml`
 matrix parse-checks it.
 
+The code review also fixed a real upgrade gap: the scheduled task was never refreshed, so it could
+keep starting the previous version's `nekotuid-background.exe`. The installer now reads
+`NekoTUI\nekotuid` with `schtasks`, asks `nekotuid service status` whether it was running, and
+re-registers/restarts it through the stable launcher after install/upgrade/rollback. `-PurgeConfig`
+now removes the Roaming config as well as the LocalAppData tree.
+
 **It has not been executed on real Windows hardware.** The exact follow-up sequence is in
 `ADR-0259` and in the report; until that sequence runs, the Windows half is `partial`.
 
@@ -159,6 +165,9 @@ matrix parse-checks it.
   and the first full Windows build, alongside both macOS runners. Run `46500880266` is green on all
   five jobs: build, workspace tests, chain tests and the PowerShell parse check. Linux amd64/arm64
   each finished in about three minutes; Windows in seven.
+- `release.yml` run `46506759842` then built all five archives and the subsystem bundle. Runners:
+  `ubuntu-24.04` / `ubuntu-24.04-arm` inside `ubuntu:20.04`, `macos-15-intel`, `macos-15` (the arm64
+  macOS image), and `windows-2025`. The assemble job produced `release-bundle-v0.1.103`.
 - The local macOS host no longer cross-compiles Linux or Windows; those platforms are built and
   tested by the GitHub Actions matrix, as requested.
 

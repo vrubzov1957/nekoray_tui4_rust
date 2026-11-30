@@ -78,6 +78,42 @@ function Get-DatabasePath {
     return (Join-Path $dataDir "catalog-v1.sqlite3")
 }
 
+# The scheduled task is the Windows spelling of the Unix service definition. It is discovered before
+# the version switch so an upgrade can refresh it through the stable launcher and restart it only if
+# it was already running — the same rule `install.sh` applies to systemd/launchd.
+function Get-ServiceState {
+    $schtasks = Join-Path $env:SystemRoot "System32\schtasks.exe"
+    $installed = $false
+    if (Test-Path $schtasks) {
+        & $schtasks /Query /TN "NekoTUI\nekotuid" *> $null
+        $installed = $LASTEXITCODE -eq 0
+    }
+    $running = $false
+    $launcher = Join-Path $binDir "nekotuid.cmd"
+    if ($installed -and (Test-Path $launcher)) {
+        try {
+            $status = ((& $launcher service status 2>$null) -join " ").Trim()
+            $running = $status -eq "Running"
+        } catch { }
+    }
+    return @{ Installed = $installed; Running = $running }
+}
+
+$serviceState = Get-ServiceState
+
+function Update-ServiceAfterSwitch {
+    if (-not $serviceState.Installed) { return }
+    $launcher = Join-Path $binDir "nekotuid.cmd"
+    if (-not (Test-Path $launcher)) { return }
+    & $launcher service install *> $null
+    if ($LASTEXITCODE -ne 0) { Warn "Could not refresh the background service definition" }
+    if ($serviceState.Running) {
+        Say "Restarting the background service; active proxy/TUN connections may be interrupted."
+        & $launcher service stop *> $null
+        & $launcher service start *> $null
+    }
+}
+
 function Backup-Database([string]$From) {
     if (-not $From) { return }
     $db = Get-DatabasePath
@@ -112,6 +148,7 @@ function Switch-Version([string]$Target) {
     if ($currentVersion) { Set-Content -Path $previousFile -Value $currentVersion -Encoding ASCII }
     Set-Content -Path $currentFile -Value $Target -Encoding ASCII
     Say "Active version: $(if ($currentVersion) { $currentVersion } else { 'none' }) -> $Target"
+    Update-ServiceAfterSwitch
 }
 
 if ($Check) {
@@ -160,10 +197,20 @@ if ($Rollback) {
 }
 
 if ($Uninstall) {
+    if ($serviceState.Installed) {
+        $launcher = Join-Path $binDir "nekotuid.cmd"
+        if (Test-Path $launcher) {
+            & $launcher service uninstall *> $null
+            if ($LASTEXITCODE -ne 0) { Warn "Could not unregister the existing background service; remove the NekoTUI scheduled task by hand" }
+        }
+    }
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $binDir "nekotui.cmd"), (Join-Path $binDir "nekotuid.cmd")
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $installRoot
     if ($PurgeConfig) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dataDir
+        # The config lives in Roaming while the database/state live in Local; `-PurgeConfig` means
+        # both, or a "removed" installation comes back with its settings on the next launch.
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:APPDATA "NekoTUI")
         Say "Removed NekoTUI application files and user configuration."
     } else {
         Say "Removed NekoTUI application files; user configuration and installer backups were kept."
@@ -353,6 +400,7 @@ set "NEKOTUI_MIERU=$installRoot\versions\%NEKOTUI_VERSION%\bin\mieru.exe"
     Say "Launchers: $binDir"
     Say "Database: $(Get-DatabasePath)"
     Say "Run: nekotui doctor"
+    Update-ServiceAfterSwitch
 
     if ($Subsystems) { Install-Subsystems $releaseVersion $baseUrl $temp }
 } finally {
