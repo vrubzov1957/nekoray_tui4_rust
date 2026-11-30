@@ -347,6 +347,26 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// A bindable address that is not the exit's loopback target.
+    ///
+    /// The tests originally used `127.0.0.2`, which Linux routes to `lo` and macOS does not: binding
+    /// it there needs `ifconfig lo0 alias` and root, which a CI runner does not have. A real interface
+    /// address is the other way to have two distinct IPv4 addresses, and a UDP `connect` asks the
+    /// routing table without sending a packet. If the machine has no route at all (a sandbox), the
+    /// fixed loopback alias is the last resort.
+    pub(super) fn lan_address() -> Ipv4Addr {
+        let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            return Ipv4Addr::new(127, 0, 0, 2);
+        };
+        // TEST-NET-1, chosen only because it is guaranteed not to be this machine: `connect` on UDP
+        // selects the route and sends nothing.
+        let _ = probe.connect("192.0.2.1:9");
+        match probe.local_addr().map(|address| address.ip()) {
+            Ok(std::net::IpAddr::V4(address)) if !address.is_loopback() => address,
+            _ => Ipv4Addr::new(127, 0, 0, 2),
+        }
+    }
+
     /// An echo server on an ephemeral loopback port: the stand-in for an exit's published SOCKS port.
     async fn echo_server() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
@@ -364,16 +384,15 @@ mod tests {
 
     /// The forwarder carries bytes both ways: connect on the LAN address, read back what was written.
     ///
-    /// `127.0.0.2` rather than `127.0.0.1` because the listener must be a *different* address from the
-    /// target, exactly as it is in production: the point is that the address a device dials is not the
-    /// address the exit listens on.
+    /// The listener must be a *different* address from the target, exactly as it is in production:
+    /// the point is that the address a device dials is not the address the exit listens on.
     #[tokio::test]
     async fn a_forwarder_carries_a_connection_to_the_loopback_port() {
         let _network = network();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let echo = echo_server().await;
-        let relay = LanRelay::start(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)), echo)
+        let relay = LanRelay::start(SocketAddr::from((lan_address(), 0)), echo)
             .await
             .expect("the LAN address binds");
 
@@ -390,7 +409,7 @@ mod tests {
     async fn dropping_a_forwarder_frees_the_port() {
         let _network = network();
         let echo = echo_server().await;
-        let address = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0));
+        let address = SocketAddr::from((lan_address(), 0));
         let relay = LanRelay::start(address, echo).await.expect("binds");
         let listen = relay.listen;
         drop(relay);
@@ -443,11 +462,13 @@ mod publisher_tests {
         port
     }
 
-    /// A publisher whose only "LAN" address is `127.0.0.2`, so the test never touches the machine's
-    /// real interfaces: the decision under test is binding-and-forwarding, not interface discovery.
-    async fn publish(port: u16) -> (Published, HashMap<u16, Entry>) {
+    /// A publisher whose only "LAN" address is this machine's own interface address, so the test never
+    /// touches a public network: the decision under test is binding-and-forwarding, not interface
+    /// discovery. The address differs from the exit's loopback target, which is the property that
+    /// matters.
+    async fn publish(port: u16, lan: Ipv4Addr) -> (Published, HashMap<u16, Entry>) {
         let mut entries: HashMap<u16, Entry> = HashMap::new();
-        let published = one(&mut entries, port, &[Ipv4Addr::new(127, 0, 0, 2)]).await;
+        let published = one(&mut entries, port, &[lan]).await;
         (published, entries)
     }
 
@@ -456,17 +477,18 @@ mod publisher_tests {
     #[tokio::test]
     async fn a_shared_exit_is_reachable_on_the_address_the_endpoint_names() {
         let _network = super::tests::network();
+        let lan = super::tests::lan_address();
         let port = echo_server().await;
-        let (published, entries) = publish(port).await;
+        let (published, entries) = publish(port, lan).await;
         assert_eq!(
             published.endpoint.as_deref(),
-            Some(format!("127.0.0.2:{port}").as_str()),
+            Some(format!("{lan}:{port}").as_str()),
             "{published:?}"
         );
         assert!(published.error.is_none(), "{published:?}");
         assert_eq!(entries.len(), 1, "one entry for one port");
 
-        let mut client = TcpStream::connect(("127.0.0.2", port)).await.expect("dial");
+        let mut client = TcpStream::connect((lan, port)).await.expect("dial");
         client.write_all(b"youtube").await.expect("write");
         let mut buffer = [0u8; 7];
         client.read_exact(&mut buffer).await.expect("read");
@@ -481,15 +503,16 @@ mod publisher_tests {
     #[tokio::test]
     async fn a_port_published_by_someone_else_is_recognised_not_rebound() {
         let _network = super::tests::network();
+        let lan = super::tests::lan_address();
         let port = echo_server().await;
         // The "runtime's" publish: something already listening on the LAN address.
-        let held = TcpListener::bind(("127.0.0.2", port))
+        let held = TcpListener::bind((lan, port))
             .await
             .expect("the LAN address is free");
-        let (published, entries) = publish(port).await;
+        let (published, entries) = publish(port, lan).await;
         assert_eq!(
             published.endpoint.as_deref(),
-            Some(format!("127.0.0.2:{port}").as_str()),
+            Some(format!("{lan}:{port}").as_str()),
             "{published:?}"
         );
         assert!(published.error.is_none(), "{published:?}");
@@ -512,7 +535,7 @@ mod publisher_tests {
         drop(listener);
 
         let mut entries: HashMap<u16, Entry> = HashMap::new();
-        let published = one(&mut entries, port, &[Ipv4Addr::new(127, 0, 0, 2)]).await;
+        let published = one(&mut entries, port, &[super::tests::lan_address()]).await;
         assert!(published.endpoint.is_none(), "{published:?}");
         let error = published.error.expect("a reason");
         assert!(error.contains("did not answer"), "{error}");
