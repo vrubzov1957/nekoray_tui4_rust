@@ -69,11 +69,12 @@ needed to close them.
    `ghcr.io/<repository>/zapret-exit` image with `v<workspace version>`, `latest` and `sha-<short>`
    tags. The installer tries the exact release tag first and falls back to `latest`.
 8. **The release is actually published — done.** The manual workflow's `publish` input defaults to
-   `release`; the job uploads the seven assets, gives the release the compact `vX.Y.Z` tag/title and
-   marks it latest. `draft` and `none` remain for review/artifact-only runs. `v0.1.103` was
-   published from the verified run's bundle; after the packaging cleanup it carries only the five
-   platform archives, `nekotui-subsystems.tar.gz` and `checksums.txt`. The repository-hosted
-   `scripts/install.sh` then resolved that release and installed it on macOS and Linux.
+   `release`; the job uploads the seven assets, creates a tag at the workflow commit
+   (`--target "$GITHUB_SHA"`), gives the release the compact `vX.Y.Z` tag/title and marks it latest.
+   `draft` and `none` remain for review/artifact-only runs. `v0.1.103` was published from the
+   verified run's bundle; after the packaging cleanup it carries only the five platform archives,
+   `nekotui-subsystems.tar.gz` and `checksums.txt`. The repository-hosted `scripts/install.sh` then
+   resolved that release and installed it on macOS and Linux.
 9. **Windows is an honest mirror — partial.** `install.ps1` has the same parameter surface, versioned
    tree, backups, rollback/list/check and `.cmd` launchers, and prepares the subsystem half through
    WSL2. Code review during the iteration also made an upgrade refresh the `NekoTUI\nekotuid`

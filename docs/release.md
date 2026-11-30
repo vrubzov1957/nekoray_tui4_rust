@@ -285,7 +285,8 @@ gh workflow run release.yml -f version=v0.1.2 -f publish=release
 `publish=release` (the default) publishes a real GitHub Release after every package succeeds, so
 `/releases/latest` points at it immediately. `publish=draft` creates or updates a draft instead, and
 `publish=none` only produces workflow artifacts. The release tag is compact (`vX.Y.Z`, the same value
-as the workspace version), and the release title is the tag. The workflow performs:
+as the workspace version), the release title is the tag, and a newly created tag points at the
+workflow commit (`gh release create --target "$GITHUB_SHA"`). The workflow performs:
 
 1. requested/workspace version validation;
 2. static verifier + full Rust preflight + pinned `cargo-deny` + release-packaging smoke;
