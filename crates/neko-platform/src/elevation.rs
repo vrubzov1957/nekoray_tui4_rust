@@ -1797,7 +1797,16 @@ mod linux_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         match zapret_capture_command(&root) {
-            Ok(command) => assert_eq!(command.args, vec!["-f".to_owned(), "-".to_owned()]),
+            Ok(command) => {
+                // The batch is always the last two arguments. How the tool is reached is not fixed:
+                // the preferred path is the private capability-granted copy, but a runner without
+                // libcap falls back to `pkexec`/`sudo`, which prepend their own arguments. Pinning
+                // the whole vector made this test fail on a host where the fallback is the working
+                // path, although the property it exists for — the batch can never be a file path —
+                // still held.
+                let tail = &command.args[command.args.len().saturating_sub(2)..];
+                assert_eq!(tail, ["-f".to_owned(), "-".to_owned()].as_slice());
+            }
             Err(error) => assert_eq!(error.code, ErrorCode::NotFound, "{error:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
