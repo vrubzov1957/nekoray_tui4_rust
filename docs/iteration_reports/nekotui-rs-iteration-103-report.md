@@ -1,0 +1,177 @@
+# Iteration 103 report: the installer owns the installation
+
+**Project:** NekoTUI (Rust/ratatui) · **Date:** 2026-11-30 · **Working document:**
+`docs/working/nekotui-rs-iteration-103-working.md`
+
+## Status
+
+**SUCCESS, with two explicitly partial areas**
+
+NekoTUI now has a real install/update system on macOS, Linux and Windows: a versioned install tree,
+atomic `current`/`previous` pointers, database backups, `--rollback`, `--list`, `--check`, and an
+opt-in `--subsystems` half that prepares Colima (macOS), native Docker/Podman (Linux) or WSL2 (Windows)
+plus the exit image, strategy catalog and AdGuard Home. The published exit image carries **pins, not
+engine bytes**: the first exit fetches the pinned zapret, zapret2 and sing-box releases into a
+host-mounted cache and every later exit reuses it. All artifacts are built by GitHub Actions; the
+installer never compiles Rust.
+
+macOS and Linux arm64 were executed end to end. Windows is implemented and syntax-checked but has not
+run on real Windows hardware; the Linux x86 Orb VM used for testing has a broken `tar` (x32 syscall
+personality), so only arm64 exercised the Linux installer. Both limitations are recorded below with
+the exact commands needed to close them.
+
+## What was done
+
+1. **The installation is versioned and reversible — done.** Every release lands in
+   `<install_root>/versions/<vX.Y.Z>/`; `current` and `previous` are the only mutable pointers and are
+   replaced by rename. `--rollback` / `--rollback-to` switch between installed releases, `--list`
+   shows them, and an upgrade keeps the previous directory instead of overwriting it. Stable launchers
+   read `current` on every start and export every engine path, including `NEKOTUI_MIERU`; an existing
+   background service is re-registered through the launcher and restarted only when it was already
+   running. `ADR-0259`.
+2. **The database cannot be replaced by an upgrade — done.** It lives at the platform's data
+   location, outside `versions/`; before a switch the installer takes a consistent SQLite backup into
+   `<data>/installer-backups/` and keeps the three newest. `--uninstall` preserves configuration and
+   backups; `--purge-config` removes them. A rollback keeps the DB and prints the backup directory,
+   because a newer release may already have migrated it.
+3. **`--subsystems` prepares the raw tier; without it nothing is fetched — done.** The ecosystem is a
+   separate release asset, `nekotui-subsystems.tar.gz`, built by `scripts/package-subsystems.sh` and
+   verified by `verify-release-bundle.py`. The installer installs Homebrew/Colima/Docker on macOS,
+   the package-manager Docker/Podman on Linux and WSL2 + dockerd on Windows, pulls the published
+   image, imports the Flowseal catalog, installs the zapret2 and bobr packs, and seeds AdGuard Home.
+   It starts no exit and enables no resolver. `--check` reports without changing anything; `--yes`
+   answers prompts under `curl | sh`.
+4. **One repository source — done.** `@REPOSITORY@` is substituted by the release build from
+   `${{ github.repository }}`; a checkout derives it from `origin`; `--repo`/`-Repository` and
+   `NEKOTUI_REPOSITORY` override it. An unbaked placeholder is never accepted as a repository, and
+   the packaging smoke checks the baked sentinel.
+5. **The public image no longer redistributes engines — done.** `Dockerfile.published` carries
+   `entrypoint.sh`, `fetch-engines.sh` and the generated `engine-pins.sh`; `fetch-engines.sh` verifies
+   archive and member digests and fills `/var/cache/nekotui-zapret`. The product gained
+   `ExitRun::engine_cache_dir`, mounts `<data>/zapret-ctr/engines` there, and records the mount in the
+   run bundle. A local `build` still bakes engines and never fetches. `ADR-0031`, `ADR-0259`.
+6. **Pins cannot drift — done.** `scripts/render-container-engine-pins.py` generates the table from
+   `upstream/zapret.toml`, `upstream/zapret2.toml` and `upstream/sing-box.toml`; `--check` gates the
+   container workflow, and the `xtask` test requires the generated table to equal the manifest
+   digests, including every zapret2 Lua member and sing-box.
+7. **GitHub Actions build the artifacts — done.** `release.yml` produces the five archives plus the
+   subsystem bundle; `.github/workflows/containers.yml` produces the multi-arch
+   `ghcr.io/<repository>/zapret-exit` image with `v<workspace version>`, `latest` and `sha-<short>`
+   tags. The installer tries the exact release tag first and falls back to `latest`.
+8. **Windows is an honest mirror — partial.** `install.ps1` has the same parameter surface, versioned
+   tree, backups, rollback/list/check and `.cmd` launchers, and prepares the subsystem half through
+   WSL2. It is parse-checked by `native.yml`; it has not run on Windows hardware.
+
+## Changed and new files
+
+| Path | Type | What changed and why |
+|---|---|---|
+| `scripts/install.sh` | modified | versioned tree, pointers, DB backup/pruning, rollback/list/check, preflight, Colima/Linux runtime install, subsystem bundle and catalog import, launchers |
+| `scripts/install.ps1` | modified | matching parameters and semantics; WSL2 preflight and dockerd preparation |
+| `scripts/zapret-ctr.sh` | modified | `pull`, published-image default, local image short-circuit, pins derivation |
+| `scripts/zapret-ctr.ps1` | modified | matching `pull` and image handling |
+| `packaging/zapret-ctr/Dockerfile.published` | new | public image: pins + fetcher, no engine bytes |
+| `packaging/zapret-ctr/fetch-engines.sh` | new | verify and fetch zapret/zapret2/Lua/sing-box into the host cache |
+| `packaging/zapret-ctr/engine-pins.sh` | new | generated Linux pins for both arches |
+| `packaging/zapret-ctr/entrypoint.sh` | modified | fetch first, then start from the cache |
+| `scripts/render-container-engine-pins.py` | new | generator and `--check` drift gate |
+| `scripts/package-subsystems.sh` | new | builds `nekotui-subsystems.tar.gz` |
+| `.github/workflows/containers.yml` | new | manual multi-arch GHCR publish with pin gate |
+| `scripts/prepare-release-metadata.sh` | modified | builds and checksums the subsystem bundle |
+| `scripts/verify-release-bundle.py` | modified | subsystem bundle contract and checksum coverage |
+| `scripts/test-install-sh.sh` | modified | upgrade/rollback/list/uninstall-preserves-config coverage |
+| `scripts/test-release-packaging.sh` | modified | subsystem asset in the packaged release |
+| `scripts/archive-release.py` | modified | `bin/mieru` is required in every archive |
+| `crates/neko-runtime/src/zapret/exit.rs` | modified | `ExitRun::engine_cache_dir` |
+| `crates/neko-runtime/src/zapret/carrier.rs` | modified | mount the host engine cache; record it in the bundle |
+| `crates/neko-control/src/zapret.rs` | modified | create the cache directory before the exit starts |
+| `tools/xtask/src/main.rs` | modified | pin table must match zapret + zapret2 + Lua + sing-box digests |
+| `Cargo.toml`, `Cargo.lock` | modified | `0.1.103` |
+| `CHANGELOG.md`, `README.md`, `docs/release.md` | modified | iteration entry, install/update/subsystem documentation |
+| `docs/adr/ADR-0259-installer-owns-the-install-tree.md` | new | the delivery decisions and the Windows follow-up |
+| `docs/working/nekotui-rs-iteration-103-working.md` | new | this iteration's memory |
+
+## Verification
+
+### Automated
+
+| Check | Result |
+|---|---|
+| `cargo test -p xtask --locked` | 21 passed, 0 failed (including the pin equality test) |
+| `cargo fmt --all -- --check` | clean |
+| `cargo check -p neko-runtime -p neko-control` | passed |
+| `cargo build -p nekotui -p nekotuid` | passed |
+| `python3 scripts/verify-static.py` | 308 passed, 0 failed, 1 warning (the existing "no generated build caches" warning) |
+| `sh scripts/test-install-sh.sh` (macOS) | PASS |
+| `sh scripts/test-release-packaging.sh` | `release bundle verified: 5 archives, 8 metadata assets`; PASS |
+| `sh scripts/test-install-sh.sh` (Orb `ubuntu`, arm64) | `install.sh smoke: PASS` |
+| `sh scripts/test-install-sh.sh` (Orb `ubuntu-x86`) | blocked by the VM's `tar` defect (§Limitations) |
+| `cargo test -p neko-runtime --lib` | 556 passed, 4 failed — all four `lan_relay` tests need `127.0.0.2` on `lo0`, which this host does not have; pre-existing and unrelated |
+
+### macOS, live
+
+- Install from a local release mirror: `Installed NekoTUI: none -> v0.1.103`, tree under
+  `~/Library/Application Support/NekoTUI/App/versions/v0.1.103`, launchers in `~/.local/bin`.
+- `nekotui paths` reports the platform directories and DB; the launcher resolves the versioned engines.
+- Upgrade `v0.1.103 → v0.1.104`: previous version kept, `previous` written, SQLite backup created and
+  `pragma quick_check` returned `ok`, imported catalog present in the backup.
+- `--rollback`: active version returned to `v0.1.103` without a download.
+- `--uninstall`: launchers and `App/` removed, configuration and `installer-backups/` kept.
+- `--subsystems` with Colima: published image pulled and tagged, 50 strategies imported, zapret2 and
+  bobr packs installed, AdGuard Home prepared, `status` OK. Nothing started.
+- Published image: first exit fetched zapret `72.13`, zapret2 `1.0.6` and sing-box `1.14.4` into the
+  host cache; the exit came up (`general [flowseal]`, `socks on :1080 · nfqws pid …`) and
+  `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned `95.179.120.201`.
+  `nekotui zapret exit down --all` left no container, rule or process.
+- The already running packaged instance was not restarted; only its old zapret containers and images
+  were replaced, which the iteration allowed.
+
+### GitHub Actions
+
+- `containers.yml` was exercised on `iter/103-installer`. Because GitHub only offers
+  `workflow_dispatch` for a workflow that already exists on the default branch, the branch carried a
+  **temporary** `push` trigger for the run; it was removed before the final commit. The permanent
+  entry point is the dispatch input.
+- `release.yml` cannot run while that temporary automatic trigger exists: `verify-static.py` enforces
+  "all workflows manual-only for pre-stable phase". It failed on the temporary commit for exactly that
+  reason, and was re-run after the trigger was removed.
+
+## Limitations and what remains
+
+### Windows (partial)
+
+Windows has an implementation but no native execution. Close it on a clean Windows 11 machine:
+
+1. `install.ps1 -Check`; compare with `install.sh --check` on macOS/Linux.
+2. Install, then upgrade from the previous release; run `-List`, `-Rollback`, `-RollbackTo`.
+3. Confirm the database survives install/upgrade/rollback and disappears only with `-PurgeConfig`.
+4. `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install`, the image pull inside WSL2,
+   and the catalog landing in `%LOCALAPPDATA%\NekoTUI`.
+5. Start one real exit from the TUI and confirm its SOCKS port answers. This is the step that proves
+   the WSL2 carrier; until it runs, Windows stays `partial`.
+
+### Linux x86 Orb VM (blocked, not an installer defect)
+
+`ubuntu-x86` cannot extract any tar archive: `tar: d/f: Cannot open: Function not implemented`, and
+`strace` says `Process PID=… runs in x32 mode`. A hand-made `echo hi > d/f; tar -czf; tar -xzf` fails
+identically, while Python's `tarfile` extracts the same archive. The arm64 VM passes the full smoke.
+Fix the VM's tar/x32 personality, or run the installer on another x86 Linux host, to cover that path.
+
+### Host test noise
+
+Four `neko-runtime::zapret::lan_relay` tests fail on this macOS host because `127.0.0.2` is not
+assigned to `lo0`; they predate the iteration and do not touch the engine-cache change.
+
+## What was deliberately not done
+
+- No pruning of old installed versions. They are the rollback targets; `--uninstall` removes them.
+- No automatic release publication: both workflows remain manual, as the pre-stable project requires.
+- No engine bytes in any published artifact: local builds may bake them, public ones may not.
+- No change to the running packaged application or its database.
+
+## ADRs
+
+- **`ADR-0259 — The installer owns the install tree, and the published image fetches its engines`**:
+  `docs/adr/ADR-0259-installer-owns-the-install-tree.md`. It records the versioned tree, the database
+  and backup rule, the separate subsystem asset, the Colima/Linux/WSL2 runtime choices, the
+  pins-not-bytes image, the one repository source, and the Windows follow-up.

@@ -1,0 +1,182 @@
+# Working document: iteration 103 — the installer owns the installation
+
+> Document status: done
+> Started: 2026-11-30 · Last updated: 2026-11-30
+> This is the iteration's memory. After context compaction, re-read it in full and compare it with
+> `git status`. It must describe the real state of the working tree, not intentions.
+
+## 1. Task
+
+The maintainers asked for a real install/update system on macOS, Linux and Windows: one `install.sh`
+and one `install.ps1` that do the same things, a `--subsystems` half that can prepare the
+zapret/Colima/AdGuard ecosystem, GitHub Actions builds of the artifacts, versioned upgrades with
+rollback, one source for the repository owner/name, and verification on the current macOS host and in
+the Linux Orb VMs.
+
+| # | Task item | Acceptance criterion (verifiable) | State | Evidence |
+|---|---|---|---|---|
+| 1 | `install.sh` and `install.ps1` perform the same actions | Same flags, same versioned tree, same backup/rollback/list semantics; platform differences limited to paths, service manager and the container runtime | done | §3, §7; `scripts/test-install-sh.sh`; PowerShell parse job in `native.yml` |
+| 2 | Repository owner/name is not hardcoded | `@REPOSITORY@` substitution, `origin`, `--repo`, `NEKOTUI_REPOSITORY`; unbaked placeholder fails; smoke validates the baked sentinel | done | `prepare-release-metadata.sh`, both installers, `test-release-packaging.sh` |
+| 3 | Preflight is mandatory and installs what it can | macOS: Homebrew → Colima → Docker; Linux: package manager → daemon; Windows: WSL2 → dockerd; fail fast with a command otherwise | done | §6, §7; live macOS `--subsystems` run |
+| 4 | `--subsystems` installs the ecosystem; without it only NekoTUI | Separate `nekotui-subsystems.tar.gz`; catalog import, packs, image, AdGuard seed; starts nothing | done | live macOS run: 50 strategies, status OK; smoke |
+| 5 | Artifacts are built in GitHub Actions | `release.yml` builds archives and subsystem bundle; `containers.yml` builds multi-arch image; installers never run cargo | done | §8; both workflows run on `iter/103-installer` |
+| 6 | Engine pins cannot drift | Generated `engine-pins.sh` + `render-container-engine-pins.py --check` + `xtask` digest equality test | done | `cargo test -p xtask --locked` (21 passed) |
+| 7 | Upgrade preserves the DB and keeps the previous version | Database outside install root; SQLite backup before switch; `versions/` retained; `--rollback` is a pointer move | done | live macOS upgrade `v0.1.103 → v0.1.104`, backup contained data, rollback succeeded |
+| 8 | Running packaged application is not disturbed | No process was restarted; its DB untouched; only its old zapret containers/images were replaced, as allowed | done | running PID stayed up throughout |
+| 9 | The Linux install is tested in Orb without Rust | arm64 VM: `sh scripts/test-install-sh.sh` PASS; artifacts downloaded from CI | done (arm64), blocked (x86) | `install.sh smoke: PASS`; x86 VM `tar` defect §9 |
+| 10 | Windows is honest about being partial | Report lists exact follow-up steps on real hardware | done | §10, ADR-0259 "Windows follow-up" |
+| 11 | Unused scripts are marked deprecated | `install-zapret.*` already carries DEPRECATED (ADR-0044); no new unused script was introduced | done | headers of `scripts/install-zapret.sh` / `.ps1` |
+| 12 | ADR, CHANGELOG, README, release docs, report | Written and consistent with the code | done | `ADR-0259`, `CHANGELOG.md`, `README.md`, `docs/release.md`, report |
+
+States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` · `not done (reason: …)`
+
+## 2. Initial repository state
+
+- Branch `main`, commit `f37c4de` (iteration 102); working tree clean.
+- Version `0.1.102`; this iteration's version is `0.1.103`.
+- `install.sh` unpacked one archive into one directory and had no upgrade/rollback/database backup;
+  `install.ps1` was a shorter mirror.
+- `scripts/zapret-ctr.sh build` baked the bol-van engines into a **local** image; nothing published a
+  public image.
+- The Flowseal corpus and `zapret-ctr` lived only in the repository, so an installed product could not
+  prepare the raw tier from a release.
+- Orb VMs: `ubuntu` (arm64) works; `ubuntu-x86` has a broken `tar` (§9).
+
+## 3. Code map
+
+| File / module | Responsibility | What changed |
+|---|---|---|
+| `scripts/install.sh` | Unix installer/updater | versioned tree, `current`/`previous`, atomic switch, DB backup/pruning, `--list`, `--rollback`, `--rollback-to`, `--check`, `--subsystems`, `--yes`, stable launchers incl. `NEKOTUI_MIERU`, preflight, Colima/Homebrew/Docker/Linux package install, subsystem bundle fetch + checksum + catalog import + DNS seed |
+| `scripts/install.ps1` | Windows mirror | same parameters and versioned layout, `Get-FileHash`, SQLite backup, rollback/list/check, WSL2 + dockerd preparation, `.cmd` launchers |
+| `scripts/zapret-ctr.sh` | raw-tier ecosystem | `pull` command, published-image default, local image short-circuit, engine pins derivation, `build` remains the local path |
+| `scripts/zapret-ctr.ps1` | Windows ecosystem | matching `pull` and published-image handling |
+| `packaging/zapret-ctr/Dockerfile.published` | public image | pins + fetcher, no engine bytes |
+| `packaging/zapret-ctr/fetch-engines.sh` | first-start fetch | downloads and verifies zapret, zapret2 (incl. Lua) and sing-box into the cache |
+| `packaging/zapret-ctr/engine-pins.sh` | generated pins | URLs/digests for both Linux arches, generated from `upstream/*.toml` |
+| `packaging/zapret-ctr/entrypoint.sh` | exit runtime | fetches when `NEKOTUI_ZAPRET_FETCH=1`, then starts engines from the cache |
+| `scripts/render-container-engine-pins.py` | pin generator | `--check` drift gate; renders zapret/zapret2/sing-box |
+| `scripts/package-subsystems.sh` | bundle builder | `nekotui-subsystems.tar.gz` with scripts, libs, container files, fixtures, packs, manifests |
+| `.github/workflows/containers.yml` | image publish | multi-arch GHCR, tags `v<version>`, `latest`, `sha-<short>`, pin check, best-effort public visibility |
+| `scripts/prepare-release-metadata.sh` | release metadata | builds and checksums the subsystem bundle |
+| `scripts/verify-release-bundle.py` | bundle contract | one top-level dir, required subsystem members, fixture presence, checksum coverage |
+| `scripts/test-install-sh.sh` | installer smoke | versioned install, upgrade, rollback, list, uninstall-preserves-config |
+| `scripts/test-release-packaging.sh` | packaging smoke | bundled subsystems asset, baked installer, local install |
+| `scripts/archive-release.py` | archive staging | requires `bin/mieru` as well |
+| `crates/neko-runtime/src/zapret/exit.rs` | exit model | `ExitRun::engine_cache_dir` |
+| `crates/neko-runtime/src/zapret/carrier.rs` | container run | mounts `<data>/zapret-ctr/engines` at `/var/cache/nekotui-zapret`; records the mount point in the run bundle |
+| `crates/neko-control/src/zapret.rs` | control layer | creates the cache directory before the exit starts |
+| `tools/xtask/src/main.rs` | pin test | generated table must equal zapret + zapret2 + Lua + sing-box digests |
+| `Cargo.toml`, `Cargo.lock` | version | `0.1.103` |
+
+## 4. What the old installer actually did
+
+| # | Question | Check | Result |
+|---|---|---|---|
+| H1 | Could an upgrade be undone? | read `scripts/install.sh` at `f37c4de` | no: one directory was replaced in place |
+| H2 | Was the database in the application directory? | read the platform paths and `resolve_db` | no on macOS/Linux by luck, but nothing enforced it and no backup existed |
+| H3 | Could an installed release prepare zapret? | look for `zapret-ctr` in the released bundle | no: the script and corpus were repository-only |
+| H4 | Did a public image exist? | `containers.yml`, GHCR | no; `zapret-ctr.sh build` was local and baked engines |
+| H5 | Was the owner hardcoded? | grep `OWNER/THIS_REPO` | only in docs/placeholders; scripts derive `@REPOSITORY@`, but the subsystem image reference had no path yet |
+
+## 5. Work plan
+
+- [x] Step 1 — versioned install tree, pointers, stable launchers, DB backup, rollback, list
+- [x] Step 2 — matching PowerShell implementation and WSL2 preflight
+- [x] Step 3 — separate subsystem bundle and its release metadata contract
+- [x] Step 4 — published image with pins + first-start fetch; engine cache mount in the product
+- [x] Step 5 — pin generator, drift check and xtask equality test
+- [x] Step 6 — container workflow and release workflow integration
+- [x] Step 7 — macOS end-to-end install/upgrade/rollback/subsystem/image verification
+- [x] Step 8 — Linux arm64 Orb smoke; x86 VM defect documented
+- [x] Step 9 — ADR, CHANGELOG, README, release docs, report
+
+## 6. Live macOS verification
+
+All paths below are redacted to `~`; the actual runs used the repository's `tmp/` mirror and
+`target/` test homes, both gitignored.
+
+1. **Install from a release mirror.**
+   `NEKOTUI_DOWNLOAD_BASE=file:///…/tmp/nekotui-mirror sh scripts/install.sh --repo example/nekotui`
+   → `Installed NekoTUI: none -> v0.1.103`, application files under
+   `~/Library/Application Support/NekoTUI/App/versions/v0.1.103`, launchers in `~/.local/bin`.
+2. **The launcher and the product agree on paths.** `nekotui paths` printed the platform config,
+   data, logs, DB, zapret-catalog and zapret-ctr paths; the launcher exported the versioned engine
+   paths.
+3. **Upgrade.** Installing the same mirror at `v0.1.104` kept `versions/v0.1.103`, wrote
+   `previous`, took `installer-backups/catalog-v1-v0.1.103-<stamp>.sqlite3`, and the backup passed
+   `pragma quick_check` and contained the imported catalog.
+4. **Rollback.** `install.sh --rollback` moved `current` back to `v0.1.103`; `--list` marked
+   `(current)` and `(previous)` correctly.
+5. **Uninstall.** `install.sh --uninstall` removed the launchers and `App/`, kept configuration and
+   `installer-backups/`, and printed the backup directory.
+6. **Subsystems.** `install.sh --subsystems` on a machine with Colima pulled the locally built
+   published image, tagged it, imported 50 Flowseal strategies, installed the zapret2 and bobr packs,
+   prepared AdGuard Home and ended with `status` OK. It started no exit and enabled no resolver.
+7. **Published image exit.** Built `Dockerfile.published`, ran `fetch-engines.sh` into a host cache,
+   started an exit from the TUI: the log showed the zapret and zapret2 fetches, then
+   `installed zapret 72.13 and zapret2 1.0.6`, the capture rule, `socks on :1080 · nfqws pid …`, and
+   `curl --socks5-hostname 127.0.0.1:2081 https://api.ipify.org` returned `95.179.120.201`.
+   `nekotui zapret exit down --all` removed the container and left no rule or process.
+
+The running packaged instance (PID `7862`) was never restarted; only its old zapret containers and
+images were removed, which the iteration explicitly allowed.
+
+## 7. Windows implementation
+
+`install.ps1` has the same `-Check`, `-List`, `-Rollback`, `-RollbackTo`, `-Uninstall`,
+`-PurgeConfig`, `-Subsystems`, `-Yes`, `-Force`, `-Version` and `-Repository` surface. It installs
+into `%LOCALAPPDATA%\NekoTUI\App\versions\<v>`, keeps the DB at
+`%LOCALAPPDATA%\NekoTUI\catalog-v1.sqlite3`, backs it up before a switch, writes stable `.cmd`
+launchers, and prepares the raw tier by installing a native dockerd **inside WSL2**. The `native.yml`
+matrix parse-checks it.
+
+**It has not been executed on real Windows hardware.** The exact follow-up sequence is in
+`ADR-0259` and in the report; until that sequence runs, the Windows half is `partial`.
+
+## 8. GitHub Actions
+
+- `release.yml` builds the five archives, the subsystem bundle, checksums and installers, and verifies
+  the assembled bundle. It was dispatched on `iter/103-installer` at `v0.1.103`.
+- `containers.yml` is new. `workflow_dispatch` is only offered for a workflow present on the default
+  branch, so the iteration branch carried a **temporary** `push` trigger plus `event_name == 'push'`
+  conditions to exercise a real GHCR push; both were removed before the final commit. The permanent
+  entry point is the dispatch input.
+- The image is `ghcr.io/<repository>/zapret-exit` with `v0.1.103`, `latest` and `sha-<short>` tags.
+  The installer tries `v0.1.103` first and falls back to `latest`.
+
+## 9. Orb Linux verification
+
+- `orb -m ubuntu sh -lc 'cd … && sh scripts/test-install-sh.sh'` → `install.sh smoke: PASS`.
+- The x86 VM (`ubuntu-x86`) cannot extract **any** tar archive:
+  `tar: d/f: Cannot open: Function not implemented`, and `strace` reports
+  `Process PID=… runs in x32 mode`. A hand-made `echo hi > d/f` then `tar -czf` / `tar -xzf` fails the
+  same way, so this is the VM's tar/syscall personality, not the installer. Python's `tarfile`
+  extracts the same archive fine. The x86 installer path is therefore untested; arm64 covers the
+  Linux code path.
+
+## 10. Decisions, risks, must-not-break
+
+- Decision: complete version directories + pointer files, not in-place overwrite (`ADR-0259`).
+- Decision: the DB is always outside the install tree; three DB backups are kept.
+- Decision: a rollback does not restore the DB; it prints the backup directory, because silently
+  replacing a migrated database is worse than an explicit recovery.
+- Decision: the subsystem half is a separate release asset; without `--subsystems` it is not fetched.
+- Decision: the public image carries pins and fetches from the copyright holders; local builds still
+  bake engines (`ADR-0031`).
+- Decision: the installer prefers the exact release image tag and falls back to `latest`.
+- Risk: the first exit on a fresh machine downloads ~86 MB of sing-box plus the zapret archives; the
+  log says so, and later exits reuse the cache.
+- Risk: a release that runs before `containers.yml` installs the previous `latest` image. The
+  installer warns; it is a temporary mismatch, not a broken install.
+- Must not break: the running packaged instance and its DB; the host-engine path (`install-zapret`)
+  remains deprecated but published; `just zapret-ctr-*` still works in a checkout; a locally built
+  image never enters the fetch path.
+
+## 11. Open items after this iteration
+
+- Execute the Windows sequence on real hardware (report §"What remains").
+- Replace the temporary branch trigger with a `workflow_dispatch` run once `containers.yml` reaches
+  the default branch.
+- The Orb x86 VM needs its `tar`/x32 personality fixed before it can test archives.
+- The four `neko-runtime` `lan_relay` tests fail on the macOS host because `127.0.0.2` is not assigned
+  to `lo0`; this predates the iteration and is unrelated to the engine-cache change.
