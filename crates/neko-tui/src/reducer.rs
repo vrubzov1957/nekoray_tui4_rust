@@ -299,9 +299,7 @@ fn mega_arm_warning(title: &str, body: &str) -> ModalState {
 /// the modal says so in one line under the rows rather than asking for a tick that the user would
 /// have to be told to give (handbook §11.4 is about *defaults*, and an explicit create is not one).
 pub(crate) fn open_warp_add(state: &mut UiState) {
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+    let seed = crate::app::panel_seed();
     state.modal = Some(ModalState::WarpAdd {
         source: crate::state::AcquisitionSource::Warp,
         proton: Box::new(crate::state::ProtonPanel::new()),

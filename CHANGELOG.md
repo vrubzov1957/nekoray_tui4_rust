@@ -37,6 +37,10 @@ countries when measured), `Android 12`/`ProtonVPN 5.18.75.1` headers, AmneziaWG 
   silently editing `Account`/`Device`.
 - **`D` says which server it will delete.** The confirmation names the row (`Delete "US_114"?`), and
   the modal carries its id, so the name on screen and the row removed cannot disagree.
+- **The Proton default spreads across the free catalogue.** Selecting the Proton source and every
+  fresh or updated catalogue pick a random country and a random server inside it, instead of always
+  opening on the first row. The panel takes a seed (same seed → same pair) and the arrows still
+  override the draw; an empty catalogue stays at zero.
 - **An imported `.conf` keeps its port.** The parser now writes the file's `Endpoint` port into
   `endpoint_ports`, and an older non-WARP `Wg` row with an empty list recovers the stored
   `tunnel.port`. WARP registrations keep their multi-port probe unchanged.

@@ -65,6 +65,11 @@ ordinary group row.**
    `SidecarUnreachable`, its message names the endpoint and the route (`directly` / `through the
    chain`), and nothing asks a Cloudflare trace endpoint about it. `SidecarJob::Warp` keeps its
    historical name because it carries both WireGuard and MASQUE; it does not mean "Cloudflare".
+10. **The Proton default is random, not the first row.** Selecting the Proton source and every
+    catalogue fetch/refresh draw a random country and a random server inside it (`ProtonPanel`'s
+    `randomize(seed)`), so installations that accept the default do not all point at one free
+    endpoint. The panel stores indices and takes a seed rather than keeping a clock, so the choice
+    is testable; an explicit arrow key still overrides it.
 
 ## Consequences
 

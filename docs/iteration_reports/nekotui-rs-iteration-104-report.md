@@ -168,6 +168,9 @@ Both are now fixed and tested:
 - The `Source` row keeps the cursor in both halves and both directions.
 - The delete confirmation names the row (`Delete "US_114"?`) instead of saying "Delete cursor
   server?"; the modal carries the server id, so the name shown and the row removed are the same.
+- The Proton selector no longer opens on the first country/server: selecting the source and every
+  catalogue fetch/refresh draw a random country and a random server inside it, so the free tier's
+  default is spread rather than pointed at one endpoint.
 
 ## Not done and limitations
 

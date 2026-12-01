@@ -629,6 +629,29 @@ impl ProtonPanel {
             .min(neko_domain::PROTON_PORTS.len().saturating_sub(1));
     }
 
+    /// Start on a random country and a random server in it.
+    ///
+    /// The panel used to open on the first country and its first server, so every NekoTUI installation
+    /// that accepted the default pointed at the same free endpoint. Proton's free tier is shared and
+    /// load-sensitive; picking from the whole catalogue is the difference between one server carrying
+    /// every default user and the defaults spreading. `seed` is the caller's (the panel holds no
+    /// clock), which is what keeps this testable: the same seed always selects the same pair.
+    ///
+    /// A country is drawn first and the server within it second, in that order, because the selector
+    /// is two levels: a server drawn globally would have to invent a country that does not own it.
+    pub fn randomize(&mut self, seed: u64) {
+        let countries = self.countries().len();
+        if countries == 0 {
+            self.country_index = 0;
+            self.server_index = 0;
+            return;
+        }
+        let mut state = seed;
+        self.country_index = draw(&mut state, countries);
+        let servers = self.servers().len();
+        self.server_index = draw(&mut state, servers);
+    }
+
     /// Move the country selector and reset the server selector, because the old server belongs to
     /// the old country.
     pub fn cycle_country(&mut self, delta: isize) {
@@ -663,6 +686,28 @@ pub fn cycle(index: usize, len: usize, delta: isize) -> usize {
     } else {
         (index + 1) % len
     }
+}
+
+/// One uniform draw in `0..len`, or `0` for an empty range.
+///
+/// `splitmix64` rather than a dependency: one seed in, one well-mixed value out, and the test can
+/// pass the same seed to get the same pair. The modulo bias is irrelevant here (a catalogue of tens
+/// of rows), and a rejection loop would be more code than the selection is worth.
+fn draw(state: &mut u64, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let bound = u64::try_from(len).unwrap_or(u64::MAX);
+    let value = splitmix64(state);
+    usize::try_from(value % bound).unwrap_or(0)
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// What the WARP acquire panel is currently doing (`ADR-0217`).
@@ -4280,6 +4325,14 @@ mod zapret_in_flight_tests {
 /// whole of `ADR-0117`'s identity change, and a fixture that kept the name would have hidden it.
 #[cfg(test)]
 mod warp_group_tests;
+
+/// The Proton half's default selection: a random country and a random server inside it.
+///
+/// The panel used to open on the first country and its first server, so every installation that
+/// accepted the default pointed at the same free endpoint. The seed is an argument, not a clock, so
+/// these tests can pin both the determinism and the spread.
+#[cfg(test)]
+mod proton_panel_tests;
 
 /// The endpoint cache the chain map reads (`UiState::server_endpoint`).
 ///

@@ -1268,6 +1268,16 @@ fn seed_after_bootstrap(client: &Client, rt: &tokio::runtime::Handle, state: &mu
     refresh_zapret_state(client, rt, state);
 }
 
+/// A clock seed for a choice that should differ between sessions.
+///
+/// The panel holds no clock of its own: the seed is taken where a choice is opened (the source row, a
+/// fresh catalogue) and passed to `ProtonPanel::randomize`, which stays a pure function of it.
+pub(crate) fn panel_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |elapsed| elapsed.as_nanos() as u64)
+}
+
 /// Fill the acquire panel's two catalogues the first time it is drawn (`ADR-0217`).
 ///
 /// The devices and the selected device's endpoints are small reads, and they happen **once per
@@ -1315,6 +1325,10 @@ fn hydrate_warp_panel(client: &Client, rt: &tokio::runtime::Handle, state: &mut 
                     proton.catalog = status.catalog;
                     proton.stale = status.catalog_stale;
                     proton.clamp();
+                    // A cached catalogue is still a list of free endpoints: opening on its first
+                    // country/server would put every installation on the same one. Randomising here
+                    // means the default is spread even before `Account` has fetched anything new.
+                    proton.randomize(panel_seed());
                     *error = None;
                 }
                 Err(failure) => *error = Some(warp_notice(&failure)),
@@ -5374,6 +5388,11 @@ fn apply_pending_proton(state: &mut UiState, message: WarpMessage) -> bool {
                 proton.stale = acquired.cached;
                 proton.loaded = true;
                 proton.clamp();
+                // A fetch or refresh is the moment the free-server list may have changed, and the
+                // default must not stay pinned to one row. The previous choice is deliberately not
+                // preserved: the request is "spread the default", and an index kept across a list
+                // the user did not curate would silently re-select the same endpoint.
+                proton.randomize(panel_seed());
                 *slot = None;
                 *busy = crate::state::WarpBusy::Idle;
                 *current_via = via;
@@ -6318,6 +6337,9 @@ fn handle_modal_key(
                             // at lose the highlight, and the next Left/Right edits a different
                             // value than the one they meant to change.
                             *source = source.flip();
+                            if *source == crate::state::AcquisitionSource::Proton {
+                                proton.randomize(panel_seed());
+                            }
                             *section = 0;
                             *error = None;
                         }
@@ -6559,6 +6581,9 @@ fn handle_modal_key(
                         // cursor, so the next arrow changes the source again rather than silently
                         // editing the Device row.
                         *source = source.flip();
+                        if *source == crate::state::AcquisitionSource::Proton {
+                            proton.randomize(panel_seed());
+                        }
                         *section = 0;
                         *error = None;
                     }
