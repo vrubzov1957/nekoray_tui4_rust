@@ -1,7 +1,7 @@
 # Working document: iteration 103 — the installer owns the installation
 
 > Document status: done
-> Started: 2026-11-30 · Last updated: 2026-11-30
+> Started: 2026-11-30 · Last updated: 2026-12-01
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
 
@@ -24,7 +24,7 @@ the Linux Orb VMs.
 | 7 | Upgrade preserves the DB and keeps the previous version | Database outside install root; SQLite backup before switch; `versions/` retained; `--rollback` is a pointer move | done | live macOS upgrade `v0.1.103 → v0.1.104`, backup contained data, rollback succeeded |
 | 8 | Running packaged application is not disturbed | No process was restarted; its DB untouched; only its old zapret containers/images were replaced, as allowed | done | running PID stayed up throughout |
 | 9 | The Linux install is tested in Orb without Rust | arm64 VM: `sh scripts/test-install-sh.sh` PASS; artifacts downloaded from CI | done (arm64), blocked (x86) | `install.sh smoke: PASS`; x86 VM `tar` defect §9 |
-| 10 | Windows is honest about being partial | Report lists exact follow-up steps on real hardware | done | §10, ADR-0259 "Windows follow-up" |
+| 10 | Windows is executed and its gaps are named | Install, upgrade, rollback, list, uninstall, task and subsystems run on Windows 11; remaining machine-specific steps listed | done | §7, report "Windows", ADR-0259 |
 | 11 | Unused scripts are marked deprecated | `install-zapret.*` already carries DEPRECATED (ADR-0044); no new unused script was introduced | done | headers of `scripts/install-zapret.sh` / `.ps1` |
 | 12 | ADR, CHANGELOG, README, release docs, report | Written and consistent with the code | done | `ADR-0259`, `CHANGELOG.md`, `README.md`, `docs/release.md`, report |
 
@@ -122,23 +122,47 @@ All paths below are redacted to `~`; the actual runs used the repository's `tmp/
 The running packaged instance (PID `7862`) was never restarted; only its old zapret containers and
 images were removed, which the iteration explicitly allowed.
 
-## 7. Windows implementation
+## 7. Windows implementation and the hardware run
 
 `install.ps1` has the same `-Check`, `-List`, `-Rollback`, `-RollbackTo`, `-Uninstall`,
 `-PurgeConfig`, `-Subsystems`, `-Yes`, `-Force`, `-Version` and `-Repository` surface. It installs
 into `%LOCALAPPDATA%\NekoTUI\App\versions\<v>`, keeps the DB at
 `%LOCALAPPDATA%\NekoTUI\catalog-v1.sqlite3`, backs it up before a switch, writes stable `.cmd`
-launchers, and prepares the raw tier by installing a native dockerd **inside WSL2**. The `native.yml`
-matrix parse-checks it.
+launchers, and prepares the raw tier through a native dockerd **inside WSL2**.
 
-The code review also fixed a real upgrade gap: the scheduled task was never refreshed, so it could
-keep starting the previous version's `nekotuid-background.exe`. The installer now reads
-`NekoTUI\nekotuid` with `schtasks`, asks `nekotuid service status` whether it was running, and
-re-registers/restarts it through the stable launcher after install/upgrade/rollback. `-PurgeConfig`
-now removes the Roaming config as well as the LocalAppData tree.
+Executed on Windows 11 / PowerShell 5.1 against `v0.1.103` (the second version came from a local
+mirror): `-Check`; install through the `iex` form; `nekotui --version`/`paths`; the `Path` block;
+upgrade; `-List`; `-Rollback`/`-RollbackTo`; `-Uninstall`; the scheduled task across all of those; and
+`-Subsystems -Yes` (native WSL2 dockerd, GHCR image, 198 strategies including bobr, AdGuard seed).
 
-**It has not been executed on real Windows hardware.** The exact follow-up sequence is in
-`ADR-0259` and in the report; until that sequence runs, the Windows half is `partial`.
+Defects found by that run, all fixed:
+
+1. `-Check` died on a clean machine — `schtasks` stderr is a terminating error under
+   `$ErrorActionPreference = "Stop"`. Native calls whose failure is an answer go through
+   `Invoke-NativeQuiet`.
+2. `-RollbackTo` alone ran the install path; it now implies the rollback.
+3. `tar.exe` from Git for Windows (GNU tar) rejected `C:\` archive paths; the system bsdtar is used.
+4. `-Subsystems` on an up-to-date install never had `checksums.txt`; it is fetched when missing.
+5. `pack-install-bobr` existed only in help/error text; `Invoke-PackInstallBobr` and its dispatch
+   arm now exist.
+6. Replacing a version directory under a running daemon left the locked exe and nested the new tree
+   inside the old one; the installer stops the users of the directory, waits, asserts it is gone and
+   fails loudly instead.
+7. The old daemon could survive an upgrade (task replaced before `/End`) and uninstall could leave
+   its locked exe. Stop before re-registering, sweep `nekotuid-background` under the tree, and do the
+   same before uninstall removes it.
+8. `nekotuid service status` never said `Running` on Windows; it now reads the daemon discovery
+   record. The installer additionally detects the live process, so an upgrade from an older release
+   still stops what was running.
+
+**The installer never starts the daemon.** The product installs and starts it. On a switch the
+installer stops the old daemon (so the new files can be installed) and refreshes the task definition
+through the stable launcher; it prints that the service was stopped and that the user can start it
+again from NekoTUI.
+
+Remaining machine-specific work: a clean machine without WSL2 (`wsl --install`), `-PurgeConfig`
+(not run because it would delete the pre-existing developer data on this host), the remote raw-URL
+`iex` (the local `Invoke-Expression` equivalent passed), and a real exit's SOCKS request.
 
 ## 8. GitHub Actions
 
@@ -225,9 +249,12 @@ now removes the Roaming config as well as the LocalAppData tree.
   log says so, and later exits reuse the cache.
 - Risk: a release that runs before `containers.yml` installs the previous `latest` image. The
   installer warns; it is a temporary mismatch, not a broken install.
+- Decision: the installer stops an old daemon on a version switch but never starts one; the product
+  owns the daemon's lifecycle.
 - Must not break: the running packaged instance and its DB; `install-zapret` stays in the repository
   as a deprecated script but is no longer a release asset; `just zapret-ctr-*` still works in a
-  checkout; a locally built image never enters the fetch path.
+  checkout; a locally built image never enters the fetch path; no Unix path was changed for the
+  Windows work (`install.sh`, `zapret-ctr.sh`, `package-subsystems.sh` are untouched).
 - Decision: when the repository moves, edit exactly the two installer defaults
   (`scripts/install.sh`, `scripts/install.ps1`) and republish the GHCR image. Workflows, release
   notes and the image name follow `${{ github.repository }}` / `GITHUB_REPOSITORY`; the docs use
@@ -236,8 +263,10 @@ now removes the Roaming config as well as the LocalAppData tree.
 
 ## 11. Open items after this iteration
 
-- Execute the Windows `install.ps1` sequence on real hardware (report §"What remains"), including
-  the new GitHub-API latest lookup and `irm ... | iex`.
+- Windows follow-up on a clean machine: the `wsl --install` branch, `-PurgeConfig`, the remote
+  raw-URL `iex`, and a real exit's SOCKS request (the rest ran on Windows 11; report §"Windows").
+- Publish a release after these Windows fixes so the product's `nekotuid service status` reports
+  `Running`; until then the installer compensates by detecting the live daemon process.
 - Run `containers.yml` and `release.yml` with the real gates after the pre-existing lint/dependency
   debt is cleared. The `publish=release` job was not exercised end to end in Actions yet; `v0.1.103`
   was published manually from the verified bundle. Once the branch is merged, dispatch both from the

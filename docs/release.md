@@ -502,9 +502,13 @@ and `-Yes`. Normal installation is unprivileged; TUN authorization remains a run
 subsystem path is passed explicitly to the WSL setup, so the `irm ... | iex` form does not depend on
 `$PSScriptRoot` being set.
 
-The Windows path is implemented and syntax-checked by the native workflow, but the install/upgrade/
-rollback/subsystem sequence has not been executed on real Windows hardware. The remaining verification
-steps are listed in `docs/iteration_reports/nekotui-rs-iteration-103-report.md`.
+The Windows path was executed on Windows 11 / PowerShell 5.1 against `v0.1.103`: `-Check`, the
+`iex` install form, upgrade, `-List`, `-Rollback`, `-RollbackTo`, `-Uninstall`, the SQLite backup, the
+user `Path`, the `NekoTUI\nekotuid` scheduled task and `-Subsystems -Yes` (native WSL2 dockerd, GHCR
+image, catalog and AdGuard seed). The installer stops an old daemon when it replaces the files but
+never starts one — that belongs to the product. The few steps that need a specific machine (a clean
+host without WSL2, `-PurgeConfig`, the remote raw-URL one-liner and a real exit's SOCKS request) are
+listed in `docs/iteration_reports/nekotui-rs-iteration-103-report.md`.
 
 ## Installer/release smoke
 
@@ -529,6 +533,6 @@ installer/checksum metadata, validates the baked repository installer sentinel, 
 the generated installer from a local `file://` mirror. That last step is the only check that ties the
 archive name, the archive's inner directory and the installer's asset resolution together.
 
-PowerShell syntax is parse-checked on a Windows runner by the native platform matrix.
-PowerShell install-execution smoke must still run on a Windows native runner before stable
-publication.
+PowerShell syntax is parse-checked on a Windows runner by the native platform matrix, and the
+install/upgrade/rollback/subsystem sequence has been executed by hand on Windows 11 (iteration 103
+follow-up). There is no automated PowerShell install-execution smoke yet.

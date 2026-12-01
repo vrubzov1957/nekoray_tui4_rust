@@ -5,7 +5,8 @@
 
 ## Status
 
-**SUCCESS, with two explicitly partial areas**
+**SUCCESS, with one explicitly partial area (the Linux x86 Orb VM) and a short list of
+Windows machine-specific follow-ups**
 
 NekoTUI now has a real install/update system on macOS, Linux and Windows: a versioned install tree,
 atomic `current`/`previous` pointers, database backups, `--rollback`, `--list`, `--check`, and an
@@ -21,10 +22,12 @@ macOS arm64 and Linux arm64 were executed end to end from the **published GitHub
 macOS that includes `--subsystems` (Colima, published GHCR image, 50-strategy catalog, AdGuard Home
 seed); on Linux it is the NekoTUI install only, as agreed. The first real Linux artifact exposed the
 OpenSSL 1.1 portability defect described below; after the fix the published release installs and
-runs. Windows is implemented, statically reviewed and syntax-checked, but has not run on real Windows
-hardware. The Linux x86 Orb VM used for testing has a broken `tar` (x32 syscall personality), so only
-arm64 exercised the Linux installer. Both limitations are recorded below with the exact commands
-needed to close them.
+runs. Windows was executed on real Windows 11 hardware in the follow-up to this iteration: the base
+install through the `iex` form, upgrade, rollback, list and uninstall with the SQLite backup, the
+scheduled task, and `--subsystems` through the native WSL2 dockerd. That run exposed eight
+Windows-only defects, all fixed; what it could not cover is listed with the exact remaining steps.
+The Linux x86 Orb VM used for testing has a broken `tar` (x32 syscall personality), so only arm64
+exercised the Linux installer. Both limitations are recorded below.
 
 ## What was done
 
@@ -75,12 +78,16 @@ needed to close them.
    verified run's bundle; after the packaging cleanup it carries only the five platform archives,
    `nekotui-subsystems.tar.gz` and `checksums.txt`. The repository-hosted `scripts/install.sh` then
    resolved that release and installed it on macOS and Linux.
-9. **Windows is an honest mirror — partial.** `install.ps1` has the same parameter surface, versioned
-   tree, backups, rollback/list/check and `.cmd` launchers, and prepares the subsystem half through
-   WSL2. Code review during the iteration also made an upgrade refresh the `NekoTUI\nekotuid`
-   scheduled task through the stable launcher (and restart it only when it was running), and made
-   `-PurgeConfig` remove the Roaming config as well as the LocalAppData tree. It is parse-checked by
-   `native.yml`; it has not run on Windows hardware.
+9. **Windows is the same design, verified on Windows 11 — done.** `install.ps1` has the same
+   parameter surface, versioned tree, backups, rollback/list/check and `.cmd` launchers, and prepares
+   the subsystem half through WSL2. The follow-up run found and fixed eight real defects: native
+   stderr aborted `-Check` under `$ErrorActionPreference = "Stop"`; `-RollbackTo` alone ran an
+   install; `tar.exe` came from PATH (Git's GNU tar read `C:\` as a remote host); `-Subsystems` on an
+   up-to-date install never fetched `checksums.txt`; `pack-install-bobr` had no implementation; a
+   version directory whose daemon was running could not be replaced and the new tree was nested
+   inside it; and `nekotuid service status` never reported `Running`, so the upgrade rule could not
+   see the daemon. The installer now stops the old daemon (the product starts it), sweeps any daemon
+   left under the install tree, and refuses to continue if a directory is still locked.
 
 ## Changed and new files
 
@@ -107,6 +114,7 @@ needed to close them.
 | `crates/neko-runtime/src/zapret/carrier.rs` | modified | mount the host engine cache; record it in the bundle |
 | `crates/neko-control/src/zapret.rs` | modified | create the cache directory before the exit starts |
 | `tools/xtask/src/main.rs` | modified | pin table must match zapret + zapret2 + Lua + sing-box digests |
+| `crates/neko-platform/src/service.rs` | modified | Windows `service status` reports `Running` from the daemon's discovery record instead of always `InstalledStopped` |
 | `Cargo.toml`, `Cargo.lock`, `crates/neko-runtime/Cargo.toml` | modified | `0.1.103`; Linux-only vendored OpenSSL so the Ubuntu 20.04 build does not require `libssl.so.1.1` |
 | `.github/workflows/release.yml` | modified | `perl` in the build container for `openssl-src`; `publish=release/draft/none`; compact `vX.Y.Z` title/tag; repository follows `${{ github.repository }}` |
 | `CHANGELOG.md`, `README.md`, `docs/release.md` | modified | iteration entry, install/update/subsystem documentation |
@@ -120,7 +128,7 @@ needed to close them.
 | Check | Result |
 |---|---|
 | `cargo test -p xtask --locked` | 21 passed, 0 failed (including the pin equality test) |
-| `cargo fmt --all -- --check` | clean |
+| `cargo fmt --all -- --check` | **not clean**: a pre-existing formatting diff in `crates/neko-control/tests/layer_slice.rs` (not touched by the installer work); the Windows follow-up did not reformat an unrelated file |
 | `cargo check -p neko-runtime -p neko-control` | passed |
 | `cargo build -p nekotui -p nekotuid` | passed |
 | `python3 scripts/verify-static.py` | 308 passed, 0 failed, 1 warning (the existing "no generated build caches" warning) |
@@ -128,6 +136,14 @@ needed to close them.
 | `sh scripts/test-release-packaging.sh` | `release bundle verified: 5 archives, subsystem bundle and checksums.txt`; PASS |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu`, arm64) | `install.sh smoke: PASS` |
 | `sh scripts/test-install-sh.sh` (Orb `ubuntu-x86`) | blocked by the VM's `tar` defect (§Limitations) |
+| PowerShell parser on `install.ps1` / `zapret-ctr.ps1` | 0 errors on both |
+| `cargo test -p neko-platform --lib` | 135 passed, 0 failed, 2 ignored |
+| `python3 scripts/verify-static.py` | 308 passed, 0 failed, 1 pre-existing warning |
+| Windows 11: `install.ps1 -Check` | reported paths, repository, version and WSL2/docker preflight; exit 0 |
+| Windows 11: `iex` base install from `v0.1.103` | `none -> v0.1.103`; launcher reported `nekotui 0.1.103`; rerun "already up to date" |
+| Windows 11: upgrade → `-List` → `-Rollback` → `-RollbackTo` → `-Uninstall` | previous kept, backup `quick_check` ok, pointer moves without download, task/launchers removed, data kept |
+| Windows 11: scheduled task across install/upgrade/rollback | task XML followed the active version's `nekotuid-background.exe`; upgrade stopped the daemon and did not start it |
+| Windows 11: `-Subsystems -Yes` | native WSL2 dockerd, GHCR image `v0.1.103`, 198 strategies (172 nfqws + 26 nfqws2), AdGuard seed; no exit started, no resolver enabled |
 | `cargo test -p neko-runtime --lib` | 560 passed, 0 failed (the four `lan_relay` tests now bind this machine's interface address instead of the macOS-unavailable `127.0.0.2`) |
 | `cargo test -p neko-runtime --lib zapret::lan_relay` | 9 passed |
 
@@ -253,40 +269,59 @@ real gates stay in `release.yml`. Closing them is a separate dependency-and-lint
 
 ## Limitations and what remains
 
-### Windows (partial)
+### Windows (executed on Windows 11; remaining machine-specific steps)
 
-Windows has an implementation but no native execution. **Code-level review (iteration 103)** found
-and fixed one real gap: an upgrade did not refresh the scheduled task, so it could keep starting the
-previous version's `nekotuid-background.exe`. `install.ps1` now queries `NekoTUI\nekotuid`, asks the
-product's own `nekotuid service status` whether it was running, and re-registers/restarts it through
-the stable launcher after an install, upgrade or rollback — the Windows mirror of the systemd/launchd
-rule. `-PurgeConfig` also removes `%APPDATA%\NekoTUI`, not only the LocalAppData tree, and
-`-Uninstall` unregisters the task first.
+Windows was executed on a Windows 11 host with PowerShell 5.1 and the published `v0.1.103` release.
+The run covered `-Check`, the documented `iex` form (piped locally through `Invoke-Expression`), a
+fresh install to `%LOCALAPPDATA%\NekoTUI`, the `Path` block, `nekotui --version`/`paths`, upgrade to
+a second version from a local mirror, `-List`, `-Rollback`, `-RollbackTo`, `-Uninstall`, the SQLite
+backup (`pragma quick_check` → `ok`), the `NekoTUI\nekotuid` scheduled task across install, upgrade and
+rollback, and `-Subsystems -Yes` against the native WSL2 `dockerd` — GHCR image, 198 strategies,
+bobr/zapret2 packs, community profiles and the AdGuard Home seed, with no exit started and no resolver
+enabled.
 
-What was reviewed statically: the versioned layout (`%LOCALAPPDATA%\NekoTUI\App\versions\<v>`), the
-`.cmd` launchers exporting the four engine paths, `Expand-Archive` plus `Get-FileHash` for the zip,
-the WSL2/dockerd preflight, and the `zapret-ctr.ps1` `carrier`/`pull`/catalog sequence. The Windows
-job in `native.yml` compiled and tested the workspace and parse-checked `install.ps1` and the
-PowerShell packaging scripts.
+**Every defect the run exposed was fixed in this iteration:**
 
-What cannot be called verified without the hardware: `schtasks` task creation and status parsing, the
-`set /p` version read in a `.cmd`, `wsl --status` / `wsl --install` behaviour across Windows builds,
-the WSL2 `dockerd` start, and PowerShell execution policy. Close it on a clean Windows 11 machine:
+1. `-Check` aborted on a clean machine. `schtasks /Query` writes its "task not found" sentence to
+   stderr, and PowerShell 5.1 turns a native program's stderr into a terminating error under
+   `$ErrorActionPreference = "Stop"`. Native calls whose failure is an answer now run through
+   `Invoke-NativeQuiet`.
+2. `-RollbackTo vX.Y.Z` on its own fell through to the install path and reported "already up to
+   date". It now implies the rollback, as `--rollback-to` does in `install.sh`.
+3. `tar.exe` was resolved from PATH. With Git for Windows installed, GNU tar treated the archive's
+   `C:\…` member paths as a remote host (`Cannot connect to C: resolve failed`). The installer prefers
+   `%SystemRoot%\System32\tar.exe` (bsdtar).
+4. `-Subsystems` on an already-current installation failed before downloading the bundle: the
+   up-to-date branch has no application download, so `checksums.txt` was never in the temp directory.
+   The subsystem step now fetches it when absent.
+5. `pack-install-bobr` was advertised in the help and in the dispatcher's "try:" list but had no
+   implementation. `zapret-ctr.ps1` now has `Invoke-PackInstallBobr` and the switch arm, mirroring
+   `cmd_pack_install_bobr`.
+6. Replacing a version directory whose daemon was running could not delete the locked
+   `nekotuid-background.exe`; `Move-Item` then nested the new tree inside the old directory, leaving
+   launchers that pointed at a missing binary. The installer now stops what uses the directory,
+   waits for it, asserts the directory is gone, and fails loudly instead of nesting.
+7. An upgrade could leave the previous version's daemon alive (the task was replaced before `/End`),
+   and `-Uninstall` could leave its locked executable behind. The task is now stopped before it is
+   re-created, the daemon processes under the installation are swept, and uninstall does the same
+   before removing the tree. The installer still **never starts** the daemon: the product owns that;
+   it only stops the old one so the new files can be installed.
+8. `nekotuid service status` answered `InstalledStopped` for a running Windows daemon, because the
+   probe only asked `schtasks` whether the task existed. It now reads the daemon's discovery record
+   and reports `Running`; the installer also detects the live `nekotuid-background` process so an
+   upgrade from a release older than this fix still stops what was running.
 
-1. `install.ps1 -Check`; compare with `install.sh --check` on macOS/Linux.
-2. Run the documented `irm https://raw.githubusercontent.com/<owner>/<repo>/<branch>/scripts/install.ps1 | iex`
-   on a clean machine; confirm it resolves the latest tag through the GitHub API and installs the
-   base product. Then install, upgrade from the previous release; run `-List`, `-Rollback`,
-   `-RollbackTo`.
-3. Confirm the database survives install/upgrade/rollback and disappears only with `-PurgeConfig`;
-   confirm `%APPDATA%\NekoTUI` is removed by purge and kept by plain uninstall.
-4. Register the background daemon (`nekotuid service install`), then upgrade and rollback; confirm
-   `schtasks /Query /TN "NekoTUI\nekotuid" /XML` points at the active version's
-   `nekotuid-background.exe` and the task restarts only when it was running.
-5. Save the script and run `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install`, the
-   image pull inside WSL2, and the catalog landing in `%LOCALAPPDATA%\NekoTUI`.
-6. Start one real exit from the TUI and confirm its SOCKS port answers. This is the step that proves
-   the WSL2 carrier; until it runs, Windows stays `partial`.
+What still needs a specific machine:
+
+1. A clean Windows machine **without** WSL2, to exercise `wsl --install` and the restart prompt; this
+   host already had Ubuntu, `dockerd` and Docker Desktop.
+2. `-PurgeConfig`; deliberately not run here because it removes the pre-existing developer database
+   and configuration on this host. It is `-Uninstall` plus two `Remove-Item` calls.
+3. The remote `irm https://raw.githubusercontent.com/.../install.ps1 | iex` form. The same script piped
+   through `Invoke-Expression` (which is what `iex` does) installed correctly; the remote form also
+   depends on the branch containing these fixes.
+4. One real exit started from the TUI with a SOCKS request. The subsystem run did create a real exit
+   container through the product's daemon, but its SOCKS listener was not exercised.
 
 ### Linux arm64 Orb VM (real CI artifact)
 

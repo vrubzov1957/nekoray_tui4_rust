@@ -157,9 +157,15 @@ release predates a container rebuild; a locally tagged image is reused without a
 
 `install.ps1` mirrors the parameters, versioned tree, backups, rollback and launchers. It separates
 "the TUI runs on Windows" from "the raw tier runs in WSL2": the subsystem half installs a native
-dockerd inside WSL2, where the L3 carrier and network namespaces exist. This path is parse-checked on
-the Windows runner but has not been executed on real Windows hardware; the report records it as
-partial.
+dockerd inside WSL2, where the L3 carrier and network namespaces exist. The path is parse-checked on
+the Windows runner **and** has been executed on Windows 11 against the published release: the base
+install, upgrade, rollback, list, uninstall, SQLite backup, user `Path`, scheduled task, WSL2 carrier,
+image pull, catalog import and AdGuard seed all ran. Running it exposed Windows-only defects (PowerShell
+5.1 native stderr, `tar.exe` precedence, a missing bobr step, a locked version directory, an
+old daemon surviving the upgrade, and a `service status` that never said `Running`); they are fixed
+in the iteration and listed in its report. The installer **stops** an existing daemon so the files can
+be replaced and refreshes the task definition, but it never starts the daemon — that belongs to the
+product.
 
 ## Why not the alternatives
 
@@ -194,17 +200,40 @@ partial.
   is therefore vendored **for Linux only**; macOS keeps the system Security framework and Windows
   keeps schannel. `perl` is part of the Linux build container because `openssl-src` needs it.
 
-## Windows follow-up
+## Windows verification and what remains
 
-1. Run `install.ps1 -Check` on a clean Windows 11 machine and compare its output with `install.sh
-   --check` on macOS/Linux.
-2. Install, upgrade from the previous release, `-Rollback`, `-List`, `-Uninstall`, then
-   `-PurgeConfig`; confirm the database survives the first four and disappears only with the last.
-3. Register the background daemon (`nekotuid service install`), then upgrade and roll back; confirm
-   `schtasks /Query /TN "NekoTUI\nekotuid" /XML` points at the active version's
-   `nekotuid-background.exe` and that the task is restarted only when it was already running.
-4. Run `-Subsystems -Yes` on a machine without WSL2; confirm `wsl --install` is attempted, the
-   published image is pulled inside WSL2, and the strategy catalog lands in the Windows data
-   directory.
-5. Start one real exit from the TUI and confirm the SOCKS port answers; this is the only step that
-   proves the WSL2 carrier, and it is why this document calls Windows partial rather than verified.
+Executed on Windows 11 (PowerShell 5.1) against `v0.1.103`, with a local mirror for the second version
+so the upgrade path did not need a second publication:
+
+1. `install.ps1 -Check` — reported the platform paths, the repository, the active version and the
+   subsystem preflight without changing anything. This was the first defect: on a clean machine the
+   absent scheduled task's stderr aborted the whole script under `$ErrorActionPreference = "Stop"`.
+2. The product installed through the documented `iex` form to `%LOCALAPPDATA%\NekoTUI`, the launcher
+   directory was appended to the user `Path` once, `nekotui --version` and `nekotui paths` agreed with
+   the installer, and a rerun said "already up to date".
+3. Upgrade `v0.1.103 → v0.1.104` kept the previous directory, wrote `previous`, took an SQLite backup
+   that passed `pragma quick_check`, and `-Rollback` / `-RollbackTo` moved the pointer without a
+   download. `-Uninstall` removed the application and launchers while keeping configuration and
+   backups.
+4. With the scheduled task registered, an upgrade stopped the old daemon, replaced the tree cleanly
+   and re-registered the task at the active version's `nekotuid-background.exe`; the installer did
+   not start it. `nekotuid service status` reported `Running` only after the Windows status probe was
+   taught to read the daemon's discovery record.
+5. `-Subsystems -Yes` found the native WSL2 `dockerd`, pulled the published GHCR image, imported 198
+   strategies, installed the zapret2 and bobr packs, imported the community profiles and seeded
+   AdGuard Home. It started no exit and enabled no resolver.
+
+What still needs a specific machine, and is why the report keeps a short limitation list:
+
+1. A clean Windows machine **without** WSL2, to exercise `wsl --install` and the restart prompt; the
+   test machine already had Ubuntu and a native dockerd.
+2. `-PurgeConfig`: deliberately not run on the test machine because it removes the pre-existing
+   developer configuration and database. The code path is the same as `-Uninstall` plus two
+   `Remove-Item` calls.
+3. The remote one-liner itself (`irm https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/install.ps1 |
+   iex`). The same script was piped locally through `Invoke-Expression`, which is what the one-liner
+   does, and it installed correctly; the remote form additionally depends on the branch containing
+   these fixes.
+4. One real exit started from the TUI with a SOCKS request, if the Windows carrier is to be called
+   proved end to end. The subsystem run did start a real exit container through the product's daemon,
+   but its SOCKS listener was not exercised.

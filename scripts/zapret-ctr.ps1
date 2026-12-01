@@ -1411,6 +1411,24 @@ function Invoke-PackInstall {
     Invoke-Product -Arguments @('zapret', 'pack', 'install')
 }
 
+# Install the one-strategy **bobr** pack into the home `NEKOTUI_CTR_HOME` names — the same
+# `cmd_pack_install_bobr` the POSIX script runs, and the step between the Flowseal z2 pack and the
+# community profiles (ADR-0090).
+#
+# Unlike `pack-install` this pack is a file, not `include_bytes!`, so its absence is a real missing
+# input and is reported rather than skipped. The packaging scripts put it in the subsystem bundle at
+# `packaging/zapret-pack/bobr/`, and this script's `$Root` is the bundle root, so the default relative
+# path resolves there exactly as it does in a checkout.
+function Invoke-PackInstallBobr {
+    $pack = if ($env:NEKOTUI_BOBR_Z2_PACK) { $env:NEKOTUI_BOBR_Z2_PACK } else { 'packaging/zapret-pack/bobr/bobr-v1.jsonl.deflate' }
+    if (-not [System.IO.Path]::IsPathRooted($pack)) { $pack = Join-Path $Root $pack }
+    if (-not (Test-Path $pack -PathType Leaf)) { Die "bobr pack is missing: $pack (run just bobr-pack-build)" }
+    Write-Home
+    Say "database $(Get-ProductPath db)"
+    Say ''
+    Invoke-Product -Arguments @('zapret', 'pack', 'install', '--file', $pack)
+}
+
 # Convert the salvaged community z1 profiles into the home `NEKOTUI_CTR_HOME` names — the same
 # `cmd_import_suppliers` the POSIX script runs, and the third catalog step.
 #
@@ -1596,6 +1614,7 @@ switch ($Command.ToLowerInvariant()) {
     # The z2 half of the catalog: the vendored pack the binary carries, composed by the recipes with
     # `import` so that a prepared home holds both engines' strategies rather than only the z1 corpus.
     'pack-install' { Invoke-PackInstall; $exit = $LASTEXITCODE }
+    'pack-install-bobr' { Invoke-PackInstallBobr; $exit = $LASTEXITCODE }
     # The salvaged community z1 profiles. Runs *after* the two
     # Flowseal layers because the order of these calls is the catalog's order (ADR-0090).
     'import-suppliers' { Invoke-ImportSuppliers; $exit = $LASTEXITCODE }

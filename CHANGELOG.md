@@ -52,11 +52,29 @@ through the stable launcher and restarted only when it was already running.
   start on a modern distribution. `openssl` is now vendored for Linux only (macOS keeps the system
   Security framework, Windows keeps schannel); `perl` was added to the build container. This is the
   same class of portability defect the real-artifact test was added to catch.
-- **The Windows mirror refreshes the background task on upgrade.** `install.ps1` reads
-  `NekoTUI\nekotuid` with `schtasks`, asks the product whether it was running, and re-registers and
-  restarts it through the stable launcher after install/upgrade/rollback; `-PurgeConfig` now removes
-  the Roaming config as well. Not executed on Windows hardware yet — the exact sequence is in the
-  iteration report.
+- **The Windows mirror refreshes the background task on upgrade, and never starts it.** `install.ps1`
+  reads `NekoTUI\nekotuid` with `schtasks`, asks the product whether the daemon was running, stops it
+  so the new version's files can replace the old ones, and re-registers the task through the stable
+  launcher. Starting the daemon is the product's job, not the installer's; `-PurgeConfig` also
+  removes the Roaming config.
+- **The Windows path was executed on Windows 11 hardware and fixed where it broke.** The checked-in
+  script could not even answer `-Check` on a clean machine: PowerShell 5.1 turns a native program's
+  stderr into a terminating error, and the absent scheduled task is exactly such a program. Also
+  fixed: `-RollbackTo` alone silently ran an install; `tar.exe` was taken from PATH and Git's GNU tar
+  rejected the archive's `C:\` paths; `-Subsystems` on an up-to-date install never fetched
+  `checksums.txt`; `pack-install-bobr` was named in the help and in the dispatcher's "try:" list but
+  had no implementation; replacing a version directory whose daemon was running left the locked
+  executable and nested the new tree inside the old one; and an old-version daemon could survive the
+  upgrade and uninstall. `nekotuid service status` now reports `Running` on Windows from the daemon's
+  discovery record instead of always answering `InstalledStopped`.
+- **The Windows half was verified end to end.** On Windows 11 the documented `iex` path installed
+  `v0.1.103` to `%LOCALAPPDATA%\NekoTUI`, added the launcher directory to the user `Path` once, and
+  a rerun reported "already up to date". Upgrade, `-List`, `-Rollback`, `-RollbackTo` and `-Uninstall`
+  were exercised with the SQLite backup passing `pragma quick_check`; the scheduled task followed
+  the active version and was stopped, not started, by the upgrade. `-Subsystems -Yes` prepared the
+  native WSL2 dockerd, pulled `ghcr.io/<repository>/zapret-exit:v0.1.103`, imported 198 strategies
+  (172 nfqws + 26 nfqws2, including the bobr pack) and seeded AdGuard Home without starting an exit
+  or touching the resolver.
 - **A release is published, with a compact `vX.Y.Z` tag and title.** The manual workflow defaults to
   `publish=release` (draft/none remain), publishes the seven assets and marks the release latest. The
   installers resolve the latest tag without a metadata asset: Unix follows the
@@ -72,8 +90,10 @@ documented `curl .../scripts/install.sh | sh` one-liner installed `v0.1.103`, a 
 "already up to date", `--subsystems` imported 50 strategies and prepared AdGuard Home, and a real
 published-image exit answered through SOCKS. The same one-liner installed and listed `v0.1.103` on
 Linux arm64 (Ubuntu 24.04) with no OpenSSL 1.1 dependency. The native matrix is green on macOS
-arm64/Intel, Linux amd64/arm64 and Windows amd64. Windows is implemented, reviewed and parse-checked
-but has not been executed on real Windows hardware; the follow-up steps are in the iteration report.
+arm64/Intel, Linux amd64/arm64 and Windows amd64. Windows was additionally executed on Windows 11
+against the same published release, through a local mirror for the second version, and every defect
+that run exposed was fixed before this entry; the remaining machine-specific steps (a clean machine
+without WSL2, `-PurgeConfig`) are listed in the iteration report and `ADR-0259`.
 
 ## Unreleased — iteration 102
 

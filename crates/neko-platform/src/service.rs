@@ -69,10 +69,18 @@ pub fn status() -> Result<ServiceStatus, PublicError> {
             "C:\\Windows\\System32\\schtasks.exe",
             &["/Query", "/TN", WINDOWS_TASK],
         );
-        return Ok(if output.is_ok_and(|o| o.status.success()) {
-            ServiceStatus::InstalledStopped
-        } else {
+        // A registered task is not a running daemon: `schtasks /Query` succeeds for both, and the
+        // task's `Status` field is localized. The daemon's own discovery record is not — it is
+        // written when the daemon starts listening and its pid/start pair is the identity check the
+        // rest of the product trusts. Without this the installer was told `InstalledStopped` for a
+        // live daemon and its upgrade rule ("refresh the task, restart only what was running") could
+        // never restart anything.
+        return Ok(if !output.is_ok_and(|o| o.status.success()) {
             ServiceStatus::NotInstalled
+        } else if windows_daemon_record_is_live() {
+            ServiceStatus::Running
+        } else {
+            ServiceStatus::InstalledStopped
         });
     }
     #[allow(unreachable_code)]

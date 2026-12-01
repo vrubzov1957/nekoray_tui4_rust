@@ -51,6 +51,19 @@ function Say([string]$Text) { Write-Host $Text }
 function Warn([string]$Text) { Write-Host "warning: $Text" -ForegroundColor Yellow }
 function Die([string]$Text) { throw $Text }
 
+# Run a native command whose **failure is an answer**, not an error.
+#
+# Windows PowerShell 5.1 writes a native program's stderr as an error record, and
+# `$ErrorActionPreference = "Stop"` turns the first one into a terminating error. `schtasks /Query`
+# prints "The system cannot find the file specified" when the task does not exist — which is exactly
+# the clean-machine case — and that killed `-Check` before it printed a line. `zapret-ctr.ps1` solves
+# the same problem with the same helper; the exit code is still the caller's to read.
+function Invoke-NativeQuiet([scriptblock]$Body) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Body } finally { $ErrorActionPreference = $previous }
+}
+
 function Add-BinDirToUserPath {
     $current = [Environment]::GetEnvironmentVariable("Path", "User")
     $parts = @($current -split ';' | Where-Object { $_ })
@@ -105,6 +118,17 @@ function Get-ContainerRuntime {
     return ""
 }
 
+# A directory prefix that can be compared with a process path.
+#
+# `$installRoot` and `$binDir` may be overridden with either separator (`NEKOTUI_INSTALL_ROOT`), while
+# `Process.Path` always comes back as `C:\…`. Comparing the strings as written missed every process
+# on a forward-slash override, which is how an upgrade left the previous version's daemon running.
+function Get-ProcessPrefix([string]$Dir) {
+    $full = $Dir
+    try { $full = [System.IO.Path]::GetFullPath($Dir) } catch { }
+    return $full.TrimEnd('\', '/') + '\'
+}
+
 function Test-Daemon([string]$Runtime) {
     if (-not $Runtime) { return $false }
     try {
@@ -133,16 +157,28 @@ function Get-ServiceState {
     $schtasks = Join-Path $env:SystemRoot "System32\schtasks.exe"
     $installed = $false
     if (Test-Path $schtasks) {
-        & $schtasks /Query /TN "NekoTUI\nekotuid" *> $null
+        Invoke-NativeQuiet { & $schtasks /Query /TN "NekoTUI\nekotuid" *> $null }
         $installed = $LASTEXITCODE -eq 0
     }
     $running = $false
     $launcher = Join-Path $binDir "nekotuid.cmd"
     if ($installed -and (Test-Path $launcher)) {
         try {
-            $status = ((& $launcher service status 2>$null) -join " ").Trim()
+            $status = ((Invoke-NativeQuiet { & $launcher service status 2>$null }) -join " ").Trim()
             $running = $status -eq "Running"
         } catch { }
+    }
+    # A release older than iteration 104 reports a registered-but-running task as `InstalledStopped`
+    # (the Windows status probe only asked `schtasks` whether the task existed). The daemon's own
+    # process is the same fact without the wording, so an upgrade from such a release still stops
+    # what was running instead of leaving the previous version's daemon alive.
+    if ($installed -and -not $running) {
+        $prefix = Get-ProcessPrefix $installRoot
+        foreach ($proc in @(Get-Process nekotuid-background -ErrorAction SilentlyContinue)) {
+            $path = $null
+            try { $path = $proc.Path } catch { continue }
+            if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $running = $true; break }
+        }
     }
     return @{ Installed = $installed; Running = $running }
 }
@@ -153,13 +189,82 @@ function Update-ServiceAfterSwitch {
     if (-not $serviceState.Installed) { return }
     $launcher = Join-Path $binDir "nekotuid.cmd"
     if (-not (Test-Path $launcher)) { return }
-    & $launcher service install *> $null
+    # The installer does not start the daemon: the product installs and starts it. What an upgrade
+    # may do is **stop** the old daemon so the new version's files can replace the old ones, and
+    # refresh the task definition so the next login starts the active version. `/End` addresses the
+    # task by name, so stop before `/Create /F` replaces that task.
+    if ($serviceState.Running) {
+        Say "Stopping the background service so the new version's files can be installed."
+        Invoke-NativeQuiet { & $launcher service stop *> $null }
+        Stop-BackgroundDaemonProcesses
+    }
+    Invoke-NativeQuiet { & $launcher service install *> $null }
     if ($LASTEXITCODE -ne 0) { Warn "Could not refresh the background service definition" }
     if ($serviceState.Running) {
-        Say "Restarting the background service; active proxy/TUN connections may be interrupted."
-        & $launcher service stop *> $null
-        & $launcher service start *> $null
+        Say "The background service was stopped for the upgrade; start it again from NekoTUI when needed."
     }
+}
+
+# Windows will not let a running executable's directory be removed: the old locked file stays, the new
+# tree is then moved *inside* the old directory, and the launchers point at a binary that is no longer
+# there. Unix replaces files under a running process and install.sh needs no such step. Stopping the
+# service is the graceful half; a TUI started straight from the version directory is the other. The
+# service is not started again — the product owns that — so only the files are the installer's job.
+function Stop-ProcessesUnder([string]$Dir) {
+    $prefix = Get-ProcessPrefix $Dir
+    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {
+        if ($proc.Id -eq $PID) { continue }
+        $path = $null
+        try { $path = $proc.Path } catch { continue }
+        if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Say "Stopping $(Split-Path -Leaf $path) (pid $($proc.Id)) from ${Dir}."
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        $busy = $false
+        foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {
+            $path = $null
+            try { $path = $proc.Path } catch { continue }
+            if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $busy = $true; break }
+        }
+        if (-not $busy) { return }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# Stop only the daemon binaries, never an interactive process the user is working in. `schtasks /End`
+# is asynchronous, and a daemon that is still exiting keeps the previous version's executable locked.
+function Stop-BackgroundDaemonProcesses {
+    $prefix = Get-ProcessPrefix $installRoot
+    $found = $false
+    foreach ($proc in @(Get-Process nekotuid-background -ErrorAction SilentlyContinue)) {
+        $path = $null
+        try { $path = $proc.Path } catch { continue }
+        if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $found = $true
+        }
+    }
+    for ($attempt = 0; $found -and $attempt -lt 40; $attempt++) {
+        $busy = $false
+        foreach ($proc in @(Get-Process nekotuid-background -ErrorAction SilentlyContinue)) {
+            $path = $null
+            try { $path = $proc.Path } catch { continue }
+            if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $busy = $true; break }
+        }
+        if (-not $busy) { return }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function Stop-VersionProcesses([string]$Dir) {
+    $serviceLauncher = Join-Path $binDir "nekotuid.cmd"
+    if ($serviceState.Running -and (Test-Path $serviceLauncher)) {
+        Say "Stopping the background service so ${Dir} can be replaced."
+        Invoke-NativeQuiet { & $serviceLauncher service stop *> $null }
+    }
+    Stop-ProcessesUnder $Dir
 }
 
 function Backup-Database([string]$From) {
@@ -171,7 +276,7 @@ function Backup-Database([string]$From) {
     $destination = Join-Path $backupDir "catalog-v1-$From-$stamp.sqlite3"
     $sqlite = Get-Command sqlite3 -ErrorAction SilentlyContinue
     if ($sqlite) {
-        & $sqlite.Source $db ".backup '$destination'"
+        Invoke-NativeQuiet { & $sqlite.Source $db ".backup '$destination'" }
         if ($LASTEXITCODE -ne 0) { Copy-Item $db $destination -Force }
     } else {
         Copy-Item $db $destination -Force
@@ -257,7 +362,10 @@ if ($List) {
     exit 0
 }
 
-if ($Rollback) {
+# `-RollbackTo` implies the rollback, exactly as `--rollback-to` sets `rollback=1` in install.sh.
+# Without this the switch fell through to the install path, which found the current version equal to
+# `latest` and reported "already up to date" — a switch that silently did nothing.
+if ($Rollback -or $RollbackTo) {
     $target = $RollbackTo
     if (-not $target) { $target = $previousVersion }
     if ($target -and -not $target.StartsWith("v")) { $target = "v$target" }
@@ -275,9 +383,14 @@ if ($Uninstall) {
             if ($LASTEXITCODE -ne 0) { Warn "Could not unregister the existing background service; remove the NekoTUI scheduled task by hand" }
         }
     }
+    # A daemon started from a version directory that the task no longer names (a leftover from an
+    # earlier upgrade, or a TUI started straight from the tree) would keep its executable locked and
+    # survive the removal below. The registration is already gone; what remains is the processes.
+    if (Test-Path $installRoot) { Stop-ProcessesUnder $installRoot }
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $binDir "nekotui.cmd"), (Join-Path $binDir "nekotuid.cmd")
     Remove-BinDirFromUserPath
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $installRoot
+    if (Test-Path $installRoot) { Warn "Some files under $installRoot could not be removed; close NekoTUI and re-run -Uninstall." }
     if ($PurgeConfig) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dataDir
         # The config lives in Roaming while the database/state live in Local; `-PurgeConfig` means
@@ -300,15 +413,17 @@ if ($Uninstall) {
 function Test-WslReady {
     $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
     if (-not $wsl) { return $false }
-    & wsl.exe --status *> $null
+    Invoke-NativeQuiet { & wsl.exe --status *> $null }
     return $LASTEXITCODE -eq 0
 }
 
 function Get-WslDistro {
-    $raw = (& wsl.exe -l --running -q 2>$null) -join "`n"
+    # `wsl.exe -l -q` writes UTF-16LE even when redirected, so half the bytes are NULs; stripping
+    # them is what turns the output back into text for the only consumer that reads it as text.
+    $raw = (Invoke-NativeQuiet { & wsl.exe -l --running -q 2>$null }) -join "`n"
     $names = ($raw -replace "`0", '') -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9._-]+$' -and $_ -notlike 'docker-desktop*' }
     foreach ($name in $names) {
-        & wsl.exe -d $name -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' *> $null
+        Invoke-NativeQuiet { & wsl.exe -d $name -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' *> $null }
         if ($LASTEXITCODE -eq 0) { return $name }
     }
     return ($names | Select-Object -First 1)
@@ -333,7 +448,7 @@ function Ensure-WindowsRuntime([string]$Carrier) {
         Die "Ubuntu is being installed. Complete its first-run setup, then re-run: install.ps1 -Subsystems"
     }
     Say "WSL2 distribution: $distro"
-    & wsl.exe -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' *> $null
+    Invoke-NativeQuiet { & wsl.exe -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' *> $null }
     if ($LASTEXITCODE -ne 0) {
         Say "Installing docker.io inside $distro (this needs the distribution's apt and network)."
         & wsl.exe -d $distro -u root -- sh -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io'
@@ -347,14 +462,31 @@ function Ensure-WindowsRuntime([string]$Carrier) {
     }
 }
 
+# The `tar.exe` Windows ships for this archive, not whichever one PATH finds first.
+#
+# Git for Windows puts GNU tar on PATH ahead of `C:\Windows\System32`, and GNU tar reads a
+# `C:\…` member path as `host:file` and fails with "Cannot connect to C: resolve failed". The system
+# bsdtar is the one that extracts the bundle the release actually contains.
+function Get-TarExe {
+    $system = Join-Path $env:SystemRoot "System32\tar.exe"
+    if (Test-Path $system) { return $system }
+    $found = Get-Command tar.exe -ErrorAction SilentlyContinue
+    if ($found) { return $found.Source }
+    Die "tar.exe is required to extract the subsystem bundle (Windows 10 1803+)"
+}
+
 function Install-Subsystems([string]$ReleaseVersion, [string]$BaseUrl, [string]$Temp) {
     $asset = "nekotui-subsystems.tar.gz"
     $bundleRoot = Join-Path $installRoot "subsystems"
     $destination = Join-Path $bundleRoot $ReleaseVersion
     $script = Join-Path $destination "scripts\zapret-ctr.ps1"
     if (-not (Test-Path $script)) {
+        # An up-to-date install enters here without the application download, so the checksum file is
+        # not in $Temp yet; fetch it for this asset rather than assuming the install path left it.
+        $checksums = Join-Path $Temp "checksums.txt"
+        if (-not (Test-Path $checksums)) { Invoke-WebRequest "$BaseUrl/checksums.txt" -OutFile $checksums }
         Invoke-WebRequest "$BaseUrl/$asset" -OutFile (Join-Path $Temp $asset)
-        $expectedLine = Get-Content (Join-Path $Temp "checksums.txt") | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+$([regex]::Escape($asset))$" } | Select-Object -First 1
+        $expectedLine = Get-Content $checksums | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+$([regex]::Escape($asset))$" } | Select-Object -First 1
         if (-not $expectedLine) { Die "checksums.txt does not contain $asset" }
         $expected = ($expectedLine -split '\s+')[0].ToLowerInvariant()
         $actual = (Get-FileHash (Join-Path $Temp $asset) -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -362,7 +494,8 @@ function Install-Subsystems([string]$ReleaseVersion, [string]$BaseUrl, [string]$
         $staged = Join-Path $bundleRoot (".$ReleaseVersion.tmp." + $PID)
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $staged
         New-Item -ItemType Directory -Force $staged | Out-Null
-        & tar.exe -xzf (Join-Path $Temp $asset) -C $staged
+        $tar = Get-TarExe
+        Invoke-NativeQuiet { & $tar -xzf (Join-Path $Temp $asset) -C $staged }
         if ($LASTEXITCODE -ne 0) { Die "Could not extract $asset (tar.exe is required on Windows 10 1803+)" }
         New-Item -ItemType Directory -Force $bundleRoot | Out-Null
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $destination
@@ -394,7 +527,14 @@ function Install-Subsystems([string]$ReleaseVersion, [string]$BaseUrl, [string]$
     if ($LASTEXITCODE -eq 0) { Say "DNS resolver prepared; turn it on with shift+Z in the TUI." }
     else { Warn "The resolver's ecosystem was not prepared; the zapret half is ready and this is a bonus subsystem" }
     Say ""
-    & $script status
+    # The `package` home has no state directory, so `status` refuses it by design; install.sh runs the
+    # same command with `|| true`. Mirror that rather than turning a prepared install into a failure,
+    # and name the command that does report the state.
+    Invoke-NativeQuiet { & $script status 2>$null }
+    if ($LASTEXITCODE -ne 0) {
+        Warn "The subsystem status needs a state directory; it is not part of the installed product's own home."
+        Say "Review with: `$env:NEKOTUI_CTR_HOME='dev'; & '$script' status"
+    }
 }
 
 # --- Application ------------------------------------------------------------------------------
@@ -443,8 +583,15 @@ try {
     $staged = Join-Path (Join-Path $installRoot "versions") (".$releaseVersion.tmp." + $PID)
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $staged
     Copy-Item -Recurse $bundle $staged
+    if (Test-Path $releaseDir) { Stop-VersionProcesses $releaseDir }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $releaseDir
+    if (Test-Path $releaseDir) {
+        Die "Could not replace ${releaseDir}: a process started from it is still running. Close NekoTUI and re-run."
+    }
     Move-Item $staged $releaseDir
+    if (-not (Test-Path (Join-Path $releaseDir "nekotui.exe"))) {
+        Die "The release did not land at ${releaseDir}; the staged tree is still at ${staged}"
+    }
 
     foreach ($name in @("nekotui", "nekotuid")) {
         $launcher = Join-Path $binDir "$name.cmd"
