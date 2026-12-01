@@ -246,6 +246,14 @@ enum WarpIntent {
     },
     /// Delete a device row; its nodes are snapshots and stay.
     DeleteDevice { id: String },
+    /// Create or refresh the Proton guest account and fetch its catalogue.
+    ProtonAcquire { via: Option<u16>, refresh: bool },
+    /// Write one catalogue row as an ordinary `Wg` node.
+    ProtonCreate {
+        server_id: String,
+        port: u16,
+        via: Option<u16>,
+    },
 }
 
 /// What a finished WARP acquire hands back to the render thread.
@@ -300,6 +308,23 @@ enum WarpMessage {
         name: String,
         server_id: Option<neko_domain::ServerId>,
     },
+    /// The Proton account/catalogue request landed.
+    ProtonAcquired {
+        acquired: neko_control::ProtonAcquired,
+        via: Option<u16>,
+    },
+    /// The Proton account request was refused.
+    ProtonRefused {
+        error: neko_domain::PublicError,
+        via: Option<u16>,
+    },
+    /// The Proton node was written; the catalogue must be re-read.
+    ProtonAdded {
+        name: String,
+        server_id: Option<neko_domain::ServerId>,
+    },
+    /// Writing the Proton node was refused.
+    ProtonCreateRefused { error: neko_domain::PublicError },
 }
 
 /// A snapshot-layer call running on the Tokio runtime instead of the render thread.
@@ -1256,6 +1281,8 @@ fn hydrate_warp_panel(client: &Client, rt: &tokio::runtime::Handle, state: &mut 
         return false;
     };
     let ModalState::WarpAdd {
+        source,
+        proton,
         devices,
         device_index,
         devices_loaded,
@@ -1275,6 +1302,28 @@ fn hydrate_warp_panel(client: &Client, rt: &tokio::runtime::Handle, state: &mut 
     if busy.in_flight() {
         state.modal = Some(modal);
         return false;
+    }
+    // The Proton half reads two local files (its account and the last catalogue) and no network:
+    // the request only happens when `Account` is activated. Doing it once per panel is what keeps a
+    // redraw from reading the filesystem every frame.
+    if *source == crate::state::AcquisitionSource::Proton {
+        let mut changed = false;
+        if !proton.loaded {
+            match rt.block_on(client.proton_status()) {
+                Ok(status) => {
+                    proton.account = status.account;
+                    proton.catalog = status.catalog;
+                    proton.stale = status.catalog_stale;
+                    proton.clamp();
+                    *error = None;
+                }
+                Err(failure) => *error = Some(warp_notice(&failure)),
+            }
+            proton.loaded = true;
+            changed = true;
+        }
+        state.modal = Some(modal);
+        return changed;
     }
     let mut changed = false;
     if !*devices_loaded {
@@ -1530,45 +1579,53 @@ enum ConnectIntent {
     /// `Enter` on the row that already holds the role: drop the Primary and keep everything else
     /// (`§7.3` `OFF` п.1, `§7.5` M-8).
     ///
-    /// It carries the row even though the call does not take one, because the notice names it and
-    /// because "the row this move acts on" is what makes the intent one shape rather than two.
-    DisconnectPrimary(neko_domain::ServerId),
+    /// It carries no row: the call drops the Primary, whoever it is, and the notice is the same
+    /// sentence whatever the row's protocol.
+    DisconnectPrimary,
 }
 
-impl ConnectIntent {
-    /// The row this move acts on.
-    ///
-    /// Every arm names one, which is what lets the notice's "is this a WARP node" question be a
-    /// single lookup instead of one per arm — and it is the arm-independent half of the intent, so it
-    /// belongs to the intent rather than to the caller.
-    fn server(&self) -> neko_domain::ServerId {
-        match self {
-            Self::Primary(id)
-            | Self::Lan(id)
-            | Self::Aux { id, .. }
-            | Self::DisconnectPrimary(id) => *id,
-            Self::LanSet { server_id, .. } => *server_id,
-        }
+/// The engine word a node's sidecar process is named by.
+///
+/// This is **not** a claim about the provider. A `Wg` row can be Cloudflare WARP, a Proton
+/// endpoint, a plain `wireguard://` link or an imported `.conf`; the only fact the notice can state
+/// is which engine carries it. Before this function the notice said "WARP" for every `Wg`/`Masque`
+/// row, which sent a Proton or plain-WireGuard user looking for a Cloudflare subsystem that was
+/// never involved (research doc §5.3).
+fn sidecar_engine_word(protocol: neko_domain::ProtocolKind) -> Option<&'static str> {
+    match protocol {
+        neko_domain::ProtocolKind::Wg => Some("WireGuard"),
+        neko_domain::ProtocolKind::Masque => Some("MASQUE"),
+        neko_domain::ProtocolKind::Awg => Some("AmneziaWG"),
+        neko_domain::ProtocolKind::Mieru => Some("mieru"),
+        _ => None,
     }
 }
 
-/// Whether the row `id` names is a WARP node.
+/// Whether the row `id` names needs a sidecar process before it can be reached.
 ///
-/// The question the notice has to ask, and the reason the freeze looked intermittent. A `WGx`/`MASQUEx`
-/// node carries a **sidecar prerequisite** (`ADR-0117`): the plan dials a loopback SOCKS port that a
-/// process this product owns has to be listening on, so the connect starts that process first. An
-/// ordinary server has no such step — its connect is a compile and an apply — which is why the same
-/// key is instant on a VLESS row and not on a WARP one, and why the wait is worth naming rather than
-/// leaving the user to guess from a slow screen.
-///
-/// `ProtocolKind` names the node kind, and a `WGx`/`MASQUEx` row is the question this answers.
-fn is_warp_node(state: &UiState, id: neko_domain::ServerId) -> bool {
-    state.catalog.row(id).is_some_and(|row| {
-        matches!(
-            row.protocol,
-            neko_domain::ProtocolKind::Wg | neko_domain::ProtocolKind::Masque
-        )
-    })
+/// A `WGx`/`MASQUEx`/`AWGlx`/`mieru` node carries a **sidecar prerequisite** (`ADR-0117`): the plan
+/// dials a loopback SOCKS port that a process this product owns has to be listening on, so the
+/// connect starts that process first. An ordinary server has no such step — its connect is a compile
+/// and an apply — which is why the same key is instant on a VLESS row and not on a sidecar-backed
+/// one, and why the wait is worth naming rather than leaving the user to guess from a slow screen.
+fn needs_sidecar(state: &UiState, id: neko_domain::ServerId) -> bool {
+    state
+        .catalog
+        .row(id)
+        .and_then(|row| sidecar_engine_word(row.protocol))
+        .is_some()
+}
+
+/// The sentence a sidecar-backed connect shows before it waits, or `None` for an ordinary row.
+fn sidecar_start_notice(state: &UiState, id: neko_domain::ServerId, then: &str) -> Option<String> {
+    if !needs_sidecar(state, id) {
+        return None;
+    }
+    let engine = state
+        .catalog
+        .row(id)
+        .and_then(|row| sidecar_engine_word(row.protocol))?;
+    Some(format!("starting the {engine} sidecar, then {then}"))
 }
 
 /// The confirmation a request to **promote `id` to Primary** must pass (`§7.5` M-4).
@@ -1726,22 +1783,22 @@ fn request_connect(
         state.set_notice("a snapshot restore is in progress…".to_owned());
         return;
     }
-    let warp = is_warp_node(state, intent.server());
-    let notice = match (&intent, warp) {
-        // No sidecar step: a disconnect starts nothing, whatever the row's protocol is. The `_` on
-        // the WARP half says so rather than repeating the arm twice.
-        (ConnectIntent::DisconnectPrimary(_), _) => "disconnecting the primary…",
-        (ConnectIntent::Primary(_), true) => "starting the WARP sidecar, then connecting…",
-        (ConnectIntent::Primary(_), false) => "connecting…",
-        (ConnectIntent::Aux { .. }, true) => "starting the WARP sidecar, then the AUX channel…",
-        (ConnectIntent::Aux { .. }, false) => "switching the AUX channel…",
-        (ConnectIntent::Lan(_), true) => "starting the WARP sidecar, then LAN sharing…",
-        (ConnectIntent::Lan(_), false) => "switching LAN sharing…",
+    let notice = match &intent {
+        // No sidecar step: a disconnect starts nothing, whatever the row's protocol is.
+        ConnectIntent::DisconnectPrimary => "disconnecting the primary…".to_owned(),
+        ConnectIntent::Primary(id) => sidecar_start_notice(state, *id, "connecting…")
+            .unwrap_or_else(|| "connecting…".to_owned()),
+        ConnectIntent::Aux { id, .. } => sidecar_start_notice(state, *id, "the AUX channel…")
+            .unwrap_or_else(|| "switching the AUX channel…".to_owned()),
+        ConnectIntent::Lan(id) => sidecar_start_notice(state, *id, "LAN sharing…")
+            .unwrap_or_else(|| "switching LAN sharing…".to_owned()),
         // Unreachable from here: the modal's arm is [`try_request_lan`], which owns its own notice
         // because it owns its own refusal. Kept exhaustive rather than `_`-wildcarded so that a new
         // intent has to make the same decision rather than inheriting this one silently.
-        (ConnectIntent::LanSet { .. }, true) => "starting the WARP sidecar, then LAN sharing…",
-        (ConnectIntent::LanSet { .. }, false) => "switching LAN sharing…",
+        ConnectIntent::LanSet { server_id, .. } => {
+            sidecar_start_notice(state, *server_id, "LAN sharing…")
+                .unwrap_or_else(|| "switching LAN sharing…".to_owned())
+        }
     };
     let client = client.clone();
     let handle = rt.spawn(async move { run_connect(&client, intent).await });
@@ -1751,7 +1808,7 @@ fn request_connect(
         // the backend through [`try_request_lan`], which is where the other origin is set.
         origin: ConnectOrigin::Key,
     });
-    state.set_notice(notice.to_owned());
+    state.set_notice(notice);
 }
 
 /// Run one runtime move to completion, on the runtime rather than the render thread.
@@ -1766,7 +1823,7 @@ async fn run_connect(
         // The modal's absolute call. `Lan` above keeps the toggling meaning of `_` (`D-02`); this one
         // states the target, so a retry after a refused enable enables rather than disables (`D-03`).
         ConnectIntent::LanSet { server_id, enabled } => client.set_lan(server_id, enabled).await,
-        ConnectIntent::DisconnectPrimary(_) => client.disconnect_primary().await,
+        ConnectIntent::DisconnectPrimary => client.disconnect_primary().await,
     }
 }
 
@@ -3713,13 +3770,7 @@ fn perform_action(
                         ));
                         return Ok(());
                     }
-                    request_connect(
-                        client,
-                        rt,
-                        state,
-                        pending,
-                        ConnectIntent::DisconnectPrimary(id),
-                    );
+                    request_connect(client, rt, state, pending, ConnectIntent::DisconnectPrimary);
                     return Ok(());
                 }
                 // `M-4`: while the chain is applied, moving the Primary re-points every AUX and
@@ -3905,6 +3956,14 @@ fn perform_action(
         }
         Action::ImportJson => {
             let clipboard = neko_platform::clipboard::read_text()?;
+            // `I` was the full-backup door and rejected everything that was not `.json`, so a copied
+            // `.conf` file or its text failed before the smart importer could see it (research doc
+            // §4.8). A `wg-quick` profile is a *server* import, not a backup: route it to the ordinary
+            // preview/apply pipeline, which already knows one file = one node in the current group.
+            if let Some(kind) = clipboard_conf_source(&clipboard) {
+                request_import(client, rt, state, pending, clipboard, kind, None);
+                return Ok(());
+            }
             let source = neko_platform::transfer::read_json_import_source(&clipboard)?;
             let bytes = source.contents.len();
             state.modal = Some(ModalState::ConfigImportConfirm {
@@ -4408,6 +4467,66 @@ fn perform_action(
     Ok(())
 }
 
+/// Whether clipboard text is a `wg-quick`/`.conf` import rather than a full JSON backup.
+///
+/// Two shapes reach `I`: the **text** of a profile (multi-line `[Interface]`/`[Peer]`) and the
+/// **path** to one (a single line, optionally a `file://` URL). The text is classified structurally
+/// by the importer's own grammar, not by extension; the path is classified by extension because the
+/// file is read by the preview pipeline. A `.json` path is deliberately absent: it stays the backup
+/// door, and the preview must not silently become a restore.
+fn clipboard_conf_source(raw: &str) -> Option<SourceKind> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') {
+        return None;
+    }
+    if looks_like_wg_quick_text(trimmed) {
+        return Some(SourceKind::Clipboard);
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let path = trimmed
+        .trim_matches(|character| character == '"' || character == '\'')
+        .strip_prefix("file://")
+        .unwrap_or(trimmed);
+    if path.contains("://") {
+        return None;
+    }
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())?
+        .to_ascii_lowercase();
+    matches!(extension.as_str(), "conf" | "vpn").then_some(SourceKind::File)
+}
+
+/// The structural half of the importer's `wg-quick` detector, kept local because this crate does not
+/// depend on `neko-import` and a path that only *looks* like a profile is still refused by the
+/// preview with the parser's own reason.
+fn looks_like_wg_quick_text(text: &str) -> bool {
+    let mut interface = false;
+    let mut private_key = false;
+    for line in text.lines().take(64) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("[Interface]") {
+            interface = true;
+            continue;
+        }
+        if interface
+            && let Some((key, _)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("PrivateKey")
+        {
+            private_key = true;
+        }
+        if private_key && line.eq_ignore_ascii_case("[Peer]") {
+            return true;
+        }
+    }
+    interface && private_key
+}
+
 /// Kick off `preview_import` in the background instead of blocking the render thread on it.
 ///
 /// A URL source (explicit `SourceKind::Url`, or a single-line `http(s)://` pasted through
@@ -4875,6 +4994,8 @@ fn request_warp(
         }
         WarpIntent::Accept { .. } => "creating the WARP node…".to_owned(),
         WarpIntent::DeleteDevice { .. } => "deleting the WARP device…".to_owned(),
+        WarpIntent::ProtonAcquire { .. } => "contacting ProtonVPN…".to_owned(),
+        WarpIntent::ProtonCreate { .. } => "creating the Proton node…".to_owned(),
     };
     // The panel's own busy state, so the working section is grey and the first `Esc` knows to
     // cancel (`ADR-0217`).
@@ -4888,6 +5009,8 @@ fn request_warp(
             },
             WarpIntent::Accept { .. } => crate::state::WarpBusy::Accepting,
             WarpIntent::DeleteDevice { .. } => crate::state::WarpBusy::Idle,
+            WarpIntent::ProtonAcquire { .. } => crate::state::WarpBusy::ProtonAcquiring,
+            WarpIntent::ProtonCreate { .. } => crate::state::WarpBusy::ProtonCreating,
         };
     }
     let client = client.clone();
@@ -4967,6 +5090,34 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
             },
             Err(error) => WarpOutcome {
                 message: Some(WarpMessage::ScanRefused { error }),
+            },
+        },
+        WarpIntent::ProtonAcquire { via, refresh } => {
+            match client.proton_acquire(via, refresh).await {
+                Ok(acquired) => WarpOutcome {
+                    message: Some(WarpMessage::ProtonAcquired { acquired, via }),
+                },
+                Err(error) => WarpOutcome {
+                    message: Some(WarpMessage::ProtonRefused { error, via }),
+                },
+            }
+        }
+        WarpIntent::ProtonCreate {
+            server_id,
+            port,
+            via,
+        } => match client.proton_create_node(&server_id, port, via).await {
+            Ok(added) => {
+                let row = added.node_id.parse::<neko_domain::ServerId>().ok();
+                WarpOutcome {
+                    message: Some(WarpMessage::ProtonAdded {
+                        name: added.name,
+                        server_id: row,
+                    }),
+                }
+            }
+            Err(error) => WarpOutcome {
+                message: Some(WarpMessage::ProtonCreateRefused { error }),
             },
         },
     }
@@ -5071,6 +5222,8 @@ fn apply_pending_warp(
                 // refusal has to land somewhere the user can fix it, and rebuilding it from the
                 // fields the task carried back is what makes that true without a second read.
                 state.modal = Some(ModalState::WarpAdd {
+                    source: crate::state::AcquisitionSource::Warp,
+                    proton: Box::new(crate::state::ProtonPanel::new()),
                     transport,
                     via,
                     field: 3,
@@ -5195,6 +5348,76 @@ fn apply_pending_warp(
             state.set_flash(format!("WARP profile added: {name}"));
             true
         }
+        message @ (WarpMessage::ProtonAcquired { .. }
+        | WarpMessage::ProtonRefused { .. }
+        | WarpMessage::ProtonAdded { .. }
+        | WarpMessage::ProtonCreateRefused { .. }) => apply_pending_proton(state, message),
+    }
+}
+
+/// The four Proton endings, split out of [`apply_pending_warp`] so the WARP state machine stays a
+/// size a reader can hold: the account answer fills the open panel, the create is the only arm
+/// that asks for a catalogue re-read, and both refusals keep the panel open with the reason.
+fn apply_pending_proton(state: &mut UiState, message: WarpMessage) -> bool {
+    match message {
+        WarpMessage::ProtonAcquired { acquired, via } => {
+            if let Some(ModalState::WarpAdd {
+                proton,
+                error: slot,
+                busy,
+                via: current_via,
+                ..
+            }) = state.modal.as_mut()
+            {
+                proton.account = Some(acquired.account.clone());
+                proton.catalog = Some(acquired.catalog.clone());
+                proton.stale = acquired.cached;
+                proton.loaded = true;
+                proton.clamp();
+                *slot = None;
+                *busy = crate::state::WarpBusy::Idle;
+                *current_via = via;
+            }
+            state.set_flash(if acquired.created {
+                "Proton account created".to_owned()
+            } else {
+                "Proton account refreshed".to_owned()
+            });
+            false
+        }
+        WarpMessage::ProtonRefused { error, via } => {
+            if let Some(ModalState::WarpAdd {
+                error: slot,
+                busy,
+                via: current_via,
+                ..
+            }) = state.modal.as_mut()
+            {
+                *slot = Some(warp_notice(&error));
+                *busy = crate::state::WarpBusy::Idle;
+                *current_via = via;
+            }
+            false
+        }
+        WarpMessage::ProtonAdded { name, server_id } => {
+            if let Some(row) = server_id {
+                state.cursor_id = Some(row);
+            }
+            state.modal = None;
+            state.set_flash(format!("Proton node added: {name}"));
+            true
+        }
+        WarpMessage::ProtonCreateRefused { error } => {
+            if let Some(ModalState::WarpAdd {
+                error: slot, busy, ..
+            }) = state.modal.as_mut()
+            {
+                *slot = Some(warp_notice(&error));
+                *busy = crate::state::WarpBusy::Idle;
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -5447,11 +5670,16 @@ const fn flip_transport(current: neko_domain::WarpTunnelKind) -> neko_domain::Wa
 /// A named function rather than the arithmetic at two call sites because the row indices are the
 /// contract: a reordered row that kept an old index would activate the wrong thing, and only a pure
 /// function can be tested for that (`ADR-0109`).
+/// The WARP half's row ring.
+///
+/// Row `0` is the **Source** selector, which is always reachable; `1..=4` are Device, Transport, Via
+/// and the action. A stored device has no editable transport or via, so only Source and Device are
+/// choices — `Up`/`Down` walk those two rather than landing on rows that cannot be changed.
 const fn warp_add_next_field(field: u8, direction: i8, generated: bool) -> u8 {
+    const ROWS: u8 = 5;
     if !generated {
-        return if field == 0 { 3 } else { 0 };
+        return if field == 0 { 1 } else { 0 };
     }
-    const ROWS: u8 = 4;
     if direction < 0 {
         (field + ROWS - 1) % ROWS
     } else {
@@ -5463,26 +5691,27 @@ const fn warp_add_next_field(field: u8, direction: i8, generated: bool) -> u8 {
 mod warp_add_navigation_tests {
     use super::warp_add_next_field;
 
-    /// For a generated device the ring visits the four rows in order and wraps at both ends. For a
-    /// stored device only Device and the action are choices, because the other two are read-only.
+    /// For a generated device the ring visits Source, Device, Transport, Get Via and the action in
+    /// order and wraps at both ends. For a stored device only Source and Device are choices, because
+    /// the transport and via are facts about its credential.
     #[test]
     fn the_row_ring_visits_every_drawn_row_and_wraps() {
         let mut field = 0;
         let mut seen = vec![field];
-        for _ in 0..4 {
+        for _ in 0..5 {
             field = warp_add_next_field(field, 1, true);
             seen.push(field);
         }
-        assert_eq!(seen, [0, 1, 2, 3, 0]);
+        assert_eq!(seen, [0, 1, 2, 3, 4, 0]);
         assert_eq!(
             warp_add_next_field(0, -1, true),
-            3,
+            4,
             "and `Up` wraps to the action"
         );
 
-        assert_eq!(warp_add_next_field(0, 1, false), 3);
-        assert_eq!(warp_add_next_field(3, 1, false), 0);
-        assert_eq!(warp_add_next_field(0, -1, false), 3);
+        assert_eq!(warp_add_next_field(0, 1, false), 1);
+        assert_eq!(warp_add_next_field(1, 1, false), 0);
+        assert_eq!(warp_add_next_field(0, -1, false), 1);
     }
 
     /// The endpoint half's ring is the three buttons and nothing else: the measured rows are only
@@ -5632,7 +5861,10 @@ fn handle_modal_key(
                         // panel over live processes and let a new scan start beside them.
                         *busy = crate::state::WarpBusy::Cancelling;
                     }
-                    crate::state::WarpBusy::CreatingDevice | crate::state::WarpBusy::Accepting => {
+                    crate::state::WarpBusy::CreatingDevice
+                    | crate::state::WarpBusy::Accepting
+                    | crate::state::WarpBusy::ProtonAcquiring
+                    | crate::state::WarpBusy::ProtonCreating => {
                         if let Some(finished) = pending.warp.take() {
                             finished.handle.abort();
                         }
@@ -5996,6 +6228,8 @@ fn handle_modal_key(
         // over. A **selected** device keeps the Transport and Get Via rows on screen, read-only, so
         // the form does not appear to lose fields when the user switches to an existing account.
         ModalState::WarpAdd {
+            source,
+            proton,
             transport,
             via,
             field,
@@ -6017,6 +6251,109 @@ fn handle_modal_key(
             // with nothing in flight. While work is in flight the panel draws grey and refuses a
             // second start, which is this guard.
             if busy.in_flight() {
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+            // The Proton half is a different form over the same state: horizontal selectors over
+            // the account, the catalogue and the port list. Its keys do not share the endpoint
+            // half's ring, so it is answered before any of that geometry is computed.
+            if *source == crate::state::AcquisitionSource::Proton {
+                let rows = 7u8;
+                let submit = key.code == KeyCode::Enter && *field == 6;
+                let control_submit =
+                    key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL);
+                if submit || control_submit {
+                    if proton.account.is_none() {
+                        *error = Some(
+                            "create the Proton account first: press Enter on the Account row"
+                                .to_owned(),
+                        );
+                    } else if proton.server().is_none() {
+                        *error = Some(
+                            "no Proton catalogue yet: press Enter on the Account row to fetch it"
+                                .to_owned(),
+                        );
+                    } else {
+                        let server = proton.server().expect("checked above");
+                        let server_id = server.id.clone();
+                        let port = proton.port();
+                        let via_selected = state.warp_via_selected(*via);
+                        state.modal = Some(modal);
+                        request_warp(
+                            client,
+                            rt,
+                            state,
+                            pending,
+                            WarpIntent::ProtonCreate {
+                                server_id,
+                                port,
+                                via: via_selected,
+                            },
+                        );
+                        return Ok(true);
+                    }
+                    state.modal = Some(modal);
+                    return Ok(true);
+                }
+                let forward = !matches!(key.code, KeyCode::Left | KeyCode::Char('['));
+                match key.code {
+                    KeyCode::Up => {
+                        *field = if *field == 0 { rows - 1 } else { *field - 1 };
+                        *error = None;
+                    }
+                    KeyCode::Down => {
+                        *field = (*field + 1) % rows;
+                        *error = None;
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Char('[' | ']')
+                    | KeyCode::Char(' ')
+                    | KeyCode::Enter => match *field {
+                        0 => {
+                            *source = source.flip();
+                            *field = 1;
+                            *section = 0;
+                            *error = None;
+                        }
+                        1 => {
+                            if key.code == KeyCode::Enter {
+                                let via_selected = state.warp_via_selected(*via);
+                                state.modal = Some(modal);
+                                request_warp(
+                                    client,
+                                    rt,
+                                    state,
+                                    pending,
+                                    WarpIntent::ProtonAcquire {
+                                        via: via_selected,
+                                        refresh: false,
+                                    },
+                                );
+                                return Ok(true);
+                            }
+                        }
+                        2 => {
+                            let ports = state.warp_via_ports();
+                            cycle_warp_via(via, &ports, if forward { 1 } else { -1 });
+                            *error = None;
+                        }
+                        3 => {
+                            proton.cycle_country(if forward { 1 } else { -1 });
+                            *error = None;
+                        }
+                        4 => {
+                            proton.cycle_server(if forward { 1 } else { -1 });
+                            *error = None;
+                        }
+                        5 => {
+                            proton.cycle_port(if forward { 1 } else { -1 });
+                            *error = None;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
                 state.modal = Some(modal);
                 return Ok(true);
             }
@@ -6171,7 +6508,7 @@ fn handle_modal_key(
             if *section == 0 {
                 // `Ctrl+Enter` is the create from anywhere on the form; `Enter` on the action row is
                 // the same call. A selected device has nothing to create, so both do nothing.
-                if is_new && (submit || (key.code == KeyCode::Enter && *field == 3)) {
+                if is_new && (submit || (key.code == KeyCode::Enter && *field == 4)) {
                     let transport_value = *transport;
                     let via = state.warp_via_selected(*via);
                     state.modal = Some(modal);
@@ -6196,7 +6533,7 @@ fn handle_modal_key(
                         *error = None;
                     }
                     KeyCode::Down => {
-                        if *field == 3 {
+                        if *field == 4 || (!is_new && *field == 1) {
                             *section = 1;
                             *bottom_row = 0;
                         } else {
@@ -6204,10 +6541,24 @@ fn handle_modal_key(
                         }
                         *error = None;
                     }
+                    // The Source row is the modal's first question, and it is a two-value selector:
+                    // `←`/`→` (or the bracket keys) switch WARP/Proton without leaving the panel.
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Char('[' | ']')
+                    | KeyCode::Enter
+                    | KeyCode::Char(' ')
+                        if *field == 0 =>
+                    {
+                        *source = source.flip();
+                        *field = 1;
+                        *section = 0;
+                        *error = None;
+                    }
                     // Device row: `←`/`→` and `[`/`]` walk the stored devices and then `New` (the
                     // last slot). The bracket keys are the ones the group bar uses, so the
                     // horizontal selector answers to the same gesture everywhere.
-                    KeyCode::Left | KeyCode::Right | KeyCode::Char('[' | ']') if *field == 0 => {
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char('[' | ']') if *field == 1 => {
                         let len = devices.len();
                         if len > 0 {
                             *device_index =
@@ -6217,9 +6568,9 @@ fn handle_modal_key(
                                     (*device_index + 1) % (len + 1)
                                 };
                             // A stored device has no editable transport or via, so the cursor goes
-                            // back to the row that is always a choice. Leaving it on a read-only
-                            // row would draw no highlight at all.
-                            *field = 0;
+                            // back to the Device row. Leaving it on a read-only row would draw no
+                            // highlight at all.
+                            *field = 1;
                         }
                         *error = None;
                     }
@@ -6241,18 +6592,18 @@ fn handle_modal_key(
                     // A generated device's two settings. A stored device shows its own transport and
                     // `—` for via, and neither can be changed: the credential is what it is.
                     KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                        if is_new && *field == 1 =>
+                        if is_new && *field == 2 =>
                     {
                         *transport = flip_transport(*transport);
                         *error = None;
                     }
-                    KeyCode::Left if is_new && *field == 2 => {
+                    KeyCode::Left if is_new && *field == 3 => {
                         let ports = state.warp_via_ports();
                         cycle_warp_via(via, &ports, -1);
                         *error = None;
                     }
                     KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ')
-                        if is_new && *field == 2 =>
+                        if is_new && *field == 3 =>
                     {
                         let ports = state.warp_via_ports();
                         cycle_warp_via(via, &ports, 1);
@@ -6270,7 +6621,7 @@ fn handle_modal_key(
                 KeyCode::Up => {
                     if *bottom_row == 0 {
                         *section = 0;
-                        *field = 3;
+                        *field = if is_new { 4 } else { 1 };
                     } else {
                         *bottom_row = warp_bottom_next_row(*bottom_row, -1, bottom_rows);
                     }
@@ -6713,17 +7064,11 @@ fn handle_modal_key(
                     request_connect(client, rt, state, pending, ConnectIntent::Primary(id));
                 }
                 ChainIntercept::DisconnectPrimary {
-                    id,
+                    id: _,
                     and_delete: false,
                     ..
                 } => {
-                    request_connect(
-                        client,
-                        rt,
-                        state,
-                        pending,
-                        ConnectIntent::DisconnectPrimary(id),
-                    );
+                    request_connect(client, rt, state, pending, ConnectIntent::DisconnectPrimary);
                 }
                 ChainIntercept::DisconnectPrimary {
                     id,
@@ -9169,7 +9514,7 @@ mod warp_transition_tests;
 
 #[cfg(test)]
 mod connect_intent_tests {
-    use super::{ConnectIntent, is_warp_node};
+    use super::{needs_sidecar, sidecar_start_notice};
     use crate::state::{ServerSort, test_state};
     use neko_domain::{
         GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
@@ -9203,14 +9548,17 @@ mod connect_intent_tests {
         }
     }
 
-    /// The predicate the notice is built from answers for the two WARP kinds and for nothing else —
-    /// and the "nothing else" half is the load-bearing one, because a false positive would name a
-    /// sidecar on every ordinary connect, and the notice is the only thing that explains the wait.
+    /// The predicate names the **sidecar**, not the provider: the four sidecar-backed protocols
+    /// are true, every ordinary protocol is false, and the sentence says WireGuard/MASQUE/…
+    /// instead of WARP for a node that may be Proton or a plain imported `.conf`
+    /// (research doc §5.3).
     #[test]
-    fn only_the_two_warp_kinds_are_warp_nodes() {
+    fn only_sidecar_backed_kinds_name_a_sidecar() {
         let mut state = test_state();
         let wireguard = ServerId::new();
         let masque = ServerId::new();
+        let awg = ServerId::new();
+        let mieru = ServerId::new();
         let ordinary = ServerId::new();
         let absent = ServerId::new();
         state.catalog.replace(
@@ -9218,37 +9566,56 @@ mod connect_intent_tests {
             vec![
                 row(wireguard, ProtocolKind::Wg),
                 row(masque, ProtocolKind::Masque),
+                row(awg, ProtocolKind::Awg),
+                row(mieru, ProtocolKind::Mieru),
                 row(ordinary, ProtocolKind::Vless),
             ],
             ServerSort::Original,
             None,
         );
-        assert!(is_warp_node(&state, wireguard));
-        assert!(is_warp_node(&state, masque));
-        assert!(!is_warp_node(&state, ordinary));
+        assert!(needs_sidecar(&state, wireguard));
+        assert!(needs_sidecar(&state, masque));
+        assert!(needs_sidecar(&state, awg));
+        assert!(needs_sidecar(&state, mieru));
+        assert!(!needs_sidecar(&state, ordinary));
         assert!(
-            !is_warp_node(&state, absent),
-            "an id the catalogue does not hold is not a WARP node"
+            !needs_sidecar(&state, absent),
+            "an id the catalogue does not hold has no sidecar"
+        );
+
+        let wg = sidecar_start_notice(&state, wireguard, "connecting…").expect("a sidecar");
+        assert!(wg.contains("WireGuard"), "{wg}");
+        assert!(
+            !wg.contains("WARP"),
+            "a Wg row may be Proton or a plain import; WARP is a provider, not the engine: {wg}"
+        );
+        assert!(
+            sidecar_start_notice(&state, ordinary, "connecting…").is_none(),
+            "an ordinary row has no sidecar step"
         );
     }
 
-    /// Every arm of a runtime move names the row it acts on, which is what lets the notice be
-    /// written once rather than once per arm.
+    /// `I` sends a copied `.conf` path or its text to the smart importer, and still sends a JSON
+    /// backup to the restore door.
     #[test]
-    fn every_intent_names_its_row() {
-        let id = ServerId::new();
-        assert_eq!(ConnectIntent::Primary(id).server(), id);
-        assert_eq!(ConnectIntent::Aux { id, port: None }.server(), id);
+    fn a_copied_conf_is_routed_to_the_importer_not_the_backup_reader() {
+        use super::clipboard_conf_source;
+        use neko_domain::SourceKind;
         assert_eq!(
-            ConnectIntent::Aux {
-                id,
-                port: Some(2081)
-            }
-            .server(),
-            id
+            clipboard_conf_source("/Users/me/Downloads/Proton.conf"),
+            Some(SourceKind::File)
         );
-        assert_eq!(ConnectIntent::Lan(id).server(), id);
-        assert_eq!(ConnectIntent::DisconnectPrimary(id).server(), id);
+        assert_eq!(
+            clipboard_conf_source("file:///Users/me/Downloads/Proton.vpn"),
+            Some(SourceKind::File)
+        );
+        assert_eq!(
+            clipboard_conf_source("[Interface]\nPrivateKey = x\n[Peer]\nPublicKey = y\n"),
+            Some(SourceKind::Clipboard)
+        );
+        assert_eq!(clipboard_conf_source("/Users/me/backup.json"), None);
+        assert_eq!(clipboard_conf_source("{\"schema_version\":1}"), None);
+        assert_eq!(clipboard_conf_source("https://example.com/a.conf"), None);
     }
 }
 

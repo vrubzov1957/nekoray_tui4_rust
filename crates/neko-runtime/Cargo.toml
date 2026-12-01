@@ -34,6 +34,10 @@ rand.workspace = true
 p256 = { workspace = true }
 # The WARP account's WireGuard key pair (`ADR-0101`); only `warp::register` uses it.
 x25519-dalek = { workspace = true }
+# Proton's certificate key pair (`research doc §6.8`). The seed is the one secret both the Ed25519
+# certificate and the WireGuard private key are derived from, so the two must be produced here
+# together; a second independent X25519 key would make Proton refuse the peer.
+ed25519-dalek.workspace = true
 # Base64 for the two DER encodings the account and the API exchange. Already in the workspace graph
 # (`bcrypt` pulls it), so naming it here adds no crate to `Cargo.lock`.
 #

@@ -23,11 +23,15 @@ pub mod import_registry;
 mod layer;
 mod legacy_backup;
 pub mod operation_registry;
+pub mod proton;
 pub mod subscription_service;
 
 pub use app::{AppService, AppServiceConfig};
 pub use dns::{DnsDoctor, DnsGuardAction, DnsGuardOutcome, DnsProbeReport, DnsService, DnsSetup};
 pub use event_hub::EventSubscription;
+pub use proton::{
+    CATALOG_TTL_MS, ProtonAcquire, ProtonAcquired, ProtonNodeAdded, ProtonStatus, via_url,
+};
 // `user_groups` by name, because the TUI's funnel reaches for it as `neko_control::user_groups` —
 // the same call `AppService::groups` makes, which is the point. `complete_group_reorder` is *not*
 // re-exported: it is how a reorder of the visible list reaches the store, which is `AppService`'s

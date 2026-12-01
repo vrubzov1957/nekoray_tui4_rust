@@ -39,6 +39,11 @@ fn a_warp_conf_becomes_an_account_and_a_decoy() {
     assert_eq!(import.account.mtu, 1280);
     assert_eq!(import.account.peer_public_key, WARP_PEER_PUBLIC_KEY);
     assert_eq!(import.endpoint.as_deref(), Some("162.159.195.1:500"));
+    assert_eq!(
+        import.account.endpoint_ports,
+        vec![500],
+        "the file names one endpoint port; losing it sent the node to Cloudflare's 2408 sweep"
+    );
     assert_eq!(import.decoy.jc, 4);
     assert_eq!(import.decoy.chain.len(), 1);
     assert!(matches!(import.decoy.chain[0], DecoyPart::Bytes(_)));

@@ -2225,6 +2225,54 @@ impl WarpAcquire {
     }
 }
 
+/// The one Proton row write, shared by the acquire surface and the WARP facade.
+///
+/// A free function rather than a method on [`WarpAcquire`] because the Proton service owns no
+/// resolver or WARP configuration; building a whole `WarpAcquire` to reach a database insert would
+/// make the Proton path depend on the WARP engine's construction for nothing.
+pub(crate) async fn insert_proton_node(
+    db: &DbHandle,
+    key: &str,
+    name: &str,
+    material: &neko_runtime::warp::WireGuardMaterial,
+) -> Result<ServerId, PublicError> {
+    let group = db.warp_ensure_group(WARP_GROUP_NAME.to_owned()).await?;
+    let revision = db
+        .list_groups()
+        .await?
+        .iter()
+        .find(|summary| summary.id == group)
+        .map_or(0, |summary| summary.revision);
+    let port = material
+        .account
+        .endpoint_ports
+        .first()
+        .copied()
+        .unwrap_or(neko_domain::PROTON_DEFAULT_PORT);
+    let spec = neko_domain::ServerSpec::Wg(neko_domain::WgWarpSpec {
+        tunnel: neko_domain::Endpoint {
+            host: material.endpoint.clone(),
+            port,
+        },
+        account: material.account.clone(),
+        decoy: material.decoy.clone(),
+        source: neko_domain::SourceMeta {
+            source_kind: neko_domain::SourceKind::Proton,
+            source_name: Some("ProtonVPN (free)".to_owned()),
+            imported_at_ms: now_ms(),
+            original_format: neko_domain::ImportFormat::ProtonWg,
+        },
+    });
+    db.warp_insert_node(
+        group,
+        revision,
+        name.to_owned(),
+        format!("proton:{key}"),
+        spec,
+    )
+    .await
+}
+
 /// The TLS name a newly written node should carry, if a level above the default names one
 /// (`ADR-0203`).
 ///
@@ -2474,11 +2522,24 @@ pub fn sidecar_job_for(
 #[must_use]
 pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> {
     match spec {
-        neko_domain::ServerSpec::Wg(v) => Some(WarpSecrets::WireGuard(WireGuardMaterial {
-            account: v.account.clone(),
-            decoy: v.decoy.clone(),
-            endpoint: v.tunnel.host.clone(),
-        })),
+        neko_domain::ServerSpec::Wg(v) => {
+            let mut account = v.account.clone();
+            // A row imported before the parser learned to keep the file's port (task 6) carries an
+            // empty list while its `tunnel` already names the right port. Fill it **only** for a
+            // non-WARP peer: a WARP registration deliberately keeps the four advertised ports and a
+            // synthetic single port would turn its Cloudflare probe off (`ADR-0154`).
+            if account.endpoint_ports.is_empty()
+                && account.peer_public_key != neko_domain::WARP_PEER_PUBLIC_KEY
+                && v.tunnel.port != 0
+            {
+                account.endpoint_ports = vec![v.tunnel.port];
+            }
+            Some(WarpSecrets::WireGuard(WireGuardMaterial {
+                account,
+                decoy: v.decoy.clone(),
+                endpoint: v.tunnel.host.clone(),
+            }))
+        }
         neko_domain::ServerSpec::Masque(v) => Some(WarpSecrets::Masque(v.account.clone())),
         _ => None,
     }

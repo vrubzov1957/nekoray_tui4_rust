@@ -504,6 +504,167 @@ impl UiCatalog {
     }
 }
 
+/// Which acquisition surface the one `a` modal is showing.
+///
+/// The two are **sources**, not modes: both write an ordinary node into the labelled group, and the
+/// row's provenance (`SourceKind::Proton`) is what remembers which was used. WARP is the default so an
+/// untouched panel behaves exactly as before this selector existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquisitionSource {
+    Warp,
+    Proton,
+}
+
+impl AcquisitionSource {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Warp => "WARP",
+            Self::Proton => "ProtonVPN (free)",
+        }
+    }
+
+    #[must_use]
+    pub const fn flip(self) -> Self {
+        match self {
+            Self::Warp => Self::Proton,
+            Self::Proton => Self::Warp,
+        }
+    }
+}
+
+/// The Proton half of the acquire panel: the account and catalogue read from disk, plus the three
+/// horizontal selections over the catalogue.
+///
+/// It stores **indices**, not values, for the same reason the WARP device row does: the catalogue can
+/// be refreshed under the panel, and an index that is re-clamped against the new list cannot select a
+/// server that no longer exists. The two files it reads are the only state it carries; nothing here
+/// is a connection.
+#[derive(Debug, Clone, Default)]
+pub struct ProtonPanel {
+    /// Whether the first disk read has happened. A panel that has not read must not say "no account".
+    pub loaded: bool,
+    pub account: Option<neko_domain::ProtonAccountSummary>,
+    pub catalog: Option<neko_domain::ProtonCatalog>,
+    /// The catalogue is older than its TTL. Shown, not hidden and not silently refreshed.
+    pub stale: bool,
+    pub country_index: usize,
+    pub server_index: usize,
+    /// Index into [`neko_domain::PROTON_PORTS`]; defaults to the official `51820`.
+    pub port_index: usize,
+}
+
+impl ProtonPanel {
+    /// The panel a freshly opened modal starts with: `51820`, the official profile's port.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            port_index: neko_domain::PROTON_PORTS
+                .iter()
+                .position(|port| *port == neko_domain::PROTON_DEFAULT_PORT)
+                .unwrap_or(0),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn countries(&self) -> Vec<String> {
+        self.catalog
+            .as_ref()
+            .map_or_else(Vec::new, neko_domain::ProtonCatalog::countries)
+    }
+
+    #[must_use]
+    pub fn country(&self) -> Option<String> {
+        let countries = self.countries();
+        countries
+            .get(self.country_index.min(countries.len().saturating_sub(1)))
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn servers(&self) -> Vec<&neko_domain::ProtonServerSummary> {
+        let country = self.country();
+        self.catalog
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| catalog.for_country(country.as_deref()))
+    }
+
+    #[must_use]
+    pub fn server(&self) -> Option<&neko_domain::ProtonServerSummary> {
+        let servers = self.servers();
+        servers
+            .get(self.server_index.min(servers.len().saturating_sub(1)))
+            .copied()
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        neko_domain::PROTON_PORTS
+            .get(
+                self.port_index
+                    .min(neko_domain::PROTON_PORTS.len().saturating_sub(1)),
+            )
+            .copied()
+            .unwrap_or(neko_domain::PROTON_DEFAULT_PORT)
+    }
+
+    /// Keep every index inside what the current snapshot holds, after a refresh or a read.
+    pub fn clamp(&mut self) {
+        let countries = self.countries().len();
+        if countries == 0 {
+            self.country_index = 0;
+            self.server_index = 0;
+            return;
+        }
+        self.country_index = self.country_index.min(countries - 1);
+        let servers = self.servers().len();
+        self.server_index = if servers == 0 {
+            0
+        } else {
+            self.server_index.min(servers - 1)
+        };
+        self.port_index = self
+            .port_index
+            .min(neko_domain::PROTON_PORTS.len().saturating_sub(1));
+    }
+
+    /// Move the country selector and reset the server selector, because the old server belongs to
+    /// the old country.
+    pub fn cycle_country(&mut self, delta: isize) {
+        let len = self.countries().len();
+        if len == 0 {
+            return;
+        }
+        self.country_index = cycle(self.country_index, len, delta);
+        self.server_index = 0;
+    }
+
+    pub fn cycle_server(&mut self, delta: isize) {
+        let len = self.servers().len();
+        if len > 0 {
+            self.server_index = cycle(self.server_index, len, delta);
+        }
+    }
+
+    pub fn cycle_port(&mut self, delta: isize) {
+        self.port_index = cycle(self.port_index, neko_domain::PROTON_PORTS.len(), delta);
+    }
+}
+
+/// A wrapping index step, shared by the three selectors.
+#[must_use]
+pub fn cycle(index: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if delta < 0 {
+        (index + len - 1) % len
+    } else {
+        (index + 1) % len
+    }
+}
+
 /// What the WARP acquire panel is currently doing (`ADR-0217`).
 ///
 /// The panel has two sections and both can start work: the top obtains a device, the bottom
@@ -525,6 +686,10 @@ pub enum WarpBusy {
     },
     /// Writing the accepted node.
     Accepting,
+    /// Creating or refreshing the Proton guest account and fetching its catalogue.
+    ProtonAcquiring,
+    /// Writing a Proton catalogue row as an ordinary `Wg` node.
+    ProtonCreating,
     /// A scan was asked to stop and has not returned yet. Still in flight: a second `Esc` must not
     /// close the panel over sidecars that are still being stopped, and a new scan must not start
     /// beside them.
@@ -781,6 +946,15 @@ pub enum ModalState {
     /// lands in an ordinary group; a WARP panel that also read a file grew a source row and a path
     /// row for one arm, which is the form clutter the maintainer asked to remove.
     WarpAdd {
+        /// Which source the one panel is showing. `Warp` is the default, so the pre-Proton form is
+        /// unchanged for a user who never touches the first row.
+        source: AcquisitionSource,
+        /// The Proton account/catalogue/selections. Present even while `source` is `Warp`, so
+        /// switching back and forth does not throw away a fetched catalogue.
+        ///
+        /// Boxed because the snapshot makes this variant the largest in `ModalState`, and every key
+        /// and draw carries the enum by value.
+        proton: Box<ProtonPanel>,
         /// The transport a new device registers as. A selected device shows its own transport here
         /// read-only instead, so the row never disappears.
         transport: neko_domain::WarpTunnelKind,

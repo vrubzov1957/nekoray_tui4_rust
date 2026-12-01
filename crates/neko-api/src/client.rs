@@ -1337,6 +1337,60 @@ impl Client {
         }
     }
 
+    /// The Proton account and cached catalogue.
+    pub async fn proton_status(&self) -> Result<neko_control::ProtonStatus, PublicError> {
+        match self {
+            Self::Embedded(a) => a.proton_status(),
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::PROTON_STATUS_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Create or refresh the Proton guest account and fetch the catalogue.
+    pub async fn proton_acquire(
+        &self,
+        via: Option<u16>,
+        refresh: bool,
+    ) -> Result<neko_control::ProtonAcquired, PublicError> {
+        match self {
+            Self::Embedded(a) => a.proton_acquire_account(via, refresh).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::PROTON_ACQUIRE_PATH,
+                    Some(serde_json::json!({ "via": via, "refresh": refresh })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Write one catalogue row as an ordinary `Wg` node.
+    pub async fn proton_create_node(
+        &self,
+        server_id: &str,
+        port: u16,
+        via: Option<u16>,
+    ) -> Result<neko_control::ProtonNodeAdded, PublicError> {
+        match self {
+            Self::Embedded(a) => a.proton_create_node(server_id, port, via).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::PROTON_NODE_PATH,
+                    Some(serde_json::json!({
+                        "server_id": server_id,
+                        "port": port,
+                        "via": via,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         self.start_latency_current_from(None, TestOrder::Original)
             .await

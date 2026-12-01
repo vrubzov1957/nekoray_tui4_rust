@@ -199,6 +199,15 @@ fn parse_conf(text: &str, warp_only: bool) -> Result<WgConf, PublicError> {
 
     let endpoint = fields.get("Endpoint").map(|value| value.trim().to_owned());
     let mut endpoint = endpoint.filter(|value| !value.is_empty());
+    // A `.conf` names **one** endpoint. Keeping its port is not a WARP-sweep concern: a Proton or
+    // plain WireGuard server listens on the port the file says, and an empty list would make
+    // `attempts_for` fall back to Cloudflare's registered ports (`2408`, `500`, …). The WARP
+    // acquisition path may still replace the *host* with a pool address, but the port is a fact the
+    // file wrote and is carried through (`ADR-0217`, research doc §4.3).
+    let endpoint_ports: Vec<u16> = endpoint
+        .as_deref()
+        .and_then(split_endpoint)
+        .map_or_else(Vec::new, |(_, port)| vec![port]);
 
     let account = WgAccount {
         private_key: SecretString::new(private_key.trim()),
@@ -216,7 +225,7 @@ fn parse_conf(text: &str, warp_only: bool) -> Result<WgConf, PublicError> {
             .and_then(|value| value.trim().parse::<u16>().ok()),
         device_id: String::new(),
         access_token: SecretString::new(""),
-        endpoint_ports: Vec::new(),
+        endpoint_ports,
         created_at_ms: now_ms(),
     };
 

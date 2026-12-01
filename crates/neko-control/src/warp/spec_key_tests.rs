@@ -206,9 +206,53 @@ Endpoint = 198.51.100.9:37330
     );
 }
 
-/// A port lost to another process is the one start failure worth retrying: it says nothing about
-/// the node, and a fresh port costs microseconds. The loss reaches this function in two shapes,
-/// and both are retried; everything else fails the same way on every port.
+/// An imported non-WARP `Wg` row whose stored port list is empty (written before the parser kept
+/// the file's port) still dials the port its `tunnel` names; a WARP row keeps the empty list so its
+/// registration sweep and Cloudflare probe stay intact.
+#[test]
+fn an_old_plain_wg_row_recovers_its_stored_port_but_a_warp_row_does_not() {
+    let account = |peer: &str, ports: Vec<u16>| neko_domain::WgAccount {
+        private_key: neko_domain::SecretString::new("placeholder"),
+        address_v4: "10.2.0.2".into(),
+        address_v6: String::new(),
+        peer_public_key: peer.into(),
+        mtu: 1420,
+        reserved: None,
+        pre_shared_key: None,
+        keepalive: Some(25),
+        device_id: String::new(),
+        access_token: neko_domain::SecretString::new(""),
+        endpoint_ports: ports,
+        created_at_ms: 0,
+    };
+    let spec = |peer: &str| {
+        neko_domain::ServerSpec::Wg(neko_domain::WgWarpSpec {
+            tunnel: neko_domain::Endpoint {
+                host: "198.51.100.9".into(),
+                port: 51820,
+            },
+            account: account(peer, Vec::new()),
+            decoy: neko_domain::WarpDecoy::none(),
+            source: source(),
+        })
+    };
+
+    let plain = secrets_from_spec(&spec("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="))
+        .expect("a WireGuard profile");
+    let WarpSecrets::WireGuard(plain) = plain else {
+        panic!("a Wg spec is WireGuard");
+    };
+    assert_eq!(plain.account.endpoint_ports, vec![51820]);
+
+    let warp = secrets_from_spec(&spec(neko_domain::WARP_PEER_PUBLIC_KEY)).expect("a WARP profile");
+    let WarpSecrets::WireGuard(warp) = warp else {
+        panic!("a Wg spec is WireGuard");
+    };
+    assert!(
+        warp.account.endpoint_ports.is_empty(),
+        "a WARP registration must keep sweeping its advertised ports"
+    );
+}
 #[test]
 fn only_a_lost_port_is_retried_and_only_while_attempts_remain() {
     let busy = PublicError::new(ErrorCode::PortBusy, "the port is taken");

@@ -15,6 +15,9 @@ pub mod dns;
 pub mod engine_env;
 pub mod plan;
 pub mod ports;
+// ProtonVPN's guest API and key material. Unconditional like `warp`: a Proton node is an ordinary
+// `Wg` row, and the acquisition panel is part of the product rather than a cargo feature.
+pub mod proton;
 pub mod recovery;
 pub mod runtime_log;
 pub mod sidecar;

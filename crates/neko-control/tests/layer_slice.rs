@@ -456,7 +456,11 @@ async fn concurrent_capture_is_busy() {
     // refused as busy, never fails for another reason, and at least one can always run.
     for result in &outcomes {
         if let Err(error) = result {
-            assert_eq!(error.code, ErrorCode::RuntimeBusy, "the gate must answer RuntimeBusy");
+            assert_eq!(
+                error.code,
+                ErrorCode::RuntimeBusy,
+                "the gate must answer RuntimeBusy"
+            );
         }
     }
     assert!(

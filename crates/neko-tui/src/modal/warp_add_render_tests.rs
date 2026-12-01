@@ -33,6 +33,8 @@ fn draw_with(
     state.runtime.applied.connections =
         vec![connection("127.0.0.1:2080"), connection("127.0.0.1:2085")];
     state.modal = Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: Box::new(crate::state::ProtonPanel::new()),
         transport: WarpTunnelKind::WireGuard,
         via,
         field,
@@ -79,6 +81,8 @@ fn draw_configured(
     state.runtime.applied.connections =
         vec![connection("127.0.0.1:2080"), connection("127.0.0.1:2085")];
     state.modal = Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: Box::new(crate::state::ProtonPanel::new()),
         transport: WarpTunnelKind::WireGuard,
         via: None,
         field: 0,
@@ -131,7 +135,7 @@ fn row_cell<'a>(
 
 /// The generate form: no device, the action row selected.
 fn draw(via: Option<u16>) -> (Terminal<TestBackend>, String) {
-    draw_with(Vec::new(), Vec::new(), via, 3, 0, 0)
+    draw_with(Vec::new(), Vec::new(), via, 4, 0, 0)
 }
 
 fn existing() -> neko_domain::WarpDeviceSummary {
@@ -155,7 +159,11 @@ fn both_halves_are_drawn_for_a_new_and_a_stored_device() {
     assert!(generate.contains("Get Via"), "{generate}");
     assert!(generate.contains("Create device"), "{generate}");
     assert!(generate.contains("Cloudflare"), "{generate}");
-    assert!(!generate.contains("Source"), "{generate}");
+    assert!(
+        generate.contains("Source"),
+        "the source selector is the panel's first row: {generate}"
+    );
+    assert!(generate.contains("WARP"), "{generate}");
     assert!(!generate.contains("Path        "), "{generate}");
 
     let (terminal, stored) = draw_with(vec![existing()], Vec::new(), Some(2085), 0, 0, 0);
@@ -451,6 +459,8 @@ fn the_selected_endpoint_row_is_highlighted_to_the_panel_edge() {
     let mut state = test_state();
     state.status.warp_unwanted_colos = vec!["DME".to_owned()];
     state.modal = Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: Box::new(crate::state::ProtonPanel::new()),
         transport: WarpTunnelKind::WireGuard,
         via: None,
         field: 0,
@@ -526,5 +536,127 @@ fn the_selected_endpoint_row_is_highlighted_to_the_panel_edge() {
     assert!(
         saw_red,
         "an unwanted colo on a row without the cursor is red"
+    );
+}
+
+/// The Proton half is the same modal with the source switched: one horizontal form over the
+/// account and the official catalogue, no WARP endpoint table, and the node still lands in the
+/// WARP group. `←`/`→` is the selector, so the rows read as values, not as text fields.
+#[test]
+fn the_proton_half_is_a_horizontal_catalogue_form() {
+    let mut proton = crate::state::ProtonPanel::new();
+    proton.loaded = true;
+    proton.account = Some(neko_domain::ProtonAccountSummary {
+        plan: "free".to_owned(),
+        max_connect: 2,
+        data_limit: None,
+        cert_mode: "session".to_owned(),
+        cert_expires_at: Some(1_830_297_600),
+        refresh_at: None,
+        device_name: "nekotui".to_owned(),
+    });
+    proton.catalog = Some(neko_domain::ProtonCatalog {
+        fetched_at_ms: 1,
+        servers: vec![neko_domain::ProtonServerSummary {
+            id: "logical:198.51.100.1".to_owned(),
+            name: "NL-FREE#285".to_owned(),
+            country: "NL".to_owned(),
+            city: None,
+            tier: 0,
+            load: 12,
+            score: 0.5,
+            entry_ip: "198.51.100.1".to_owned(),
+            exit_ip: "198.51.100.2".to_owned(),
+            public_key: "AAAA".to_owned(),
+            status: 1,
+        }],
+    });
+    proton.clamp();
+
+    let mut state = test_state();
+    state.modal = Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Proton,
+        proton: Box::new(proton),
+        transport: WarpTunnelKind::WireGuard,
+        via: None,
+        field: 2,
+        error: None,
+        section: 0,
+        devices: Vec::new(),
+        device_index: 0,
+        devices_loaded: true,
+        endpoints: Vec::new(),
+        endpoints_for: None,
+        endpoint_index: 0,
+        bottom_row: 0,
+        picking: false,
+        busy: crate::state::WarpBusy::Idle,
+        seed: 1,
+        round: 0,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+    terminal
+        .draw(|frame| render(frame, &mut state, None))
+        .expect("draw the modal");
+    let buffer = terminal.backend().buffer();
+    let text = (0..HEIGHT)
+        .map(|y| {
+            (0..WIDTH)
+                .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for row in [
+        "Source",
+        "ProtonVPN (free)",
+        "Account",
+        "free · cert to 2028-01-01 · 2 conn · session",
+        "Via",
+        "— (direct)",
+        "Country",
+        "NL",
+        "Server",
+        "NL-FREE#285 · 198.51.100.1",
+        "Port",
+        "51820 (UDP)",
+        "Create node",
+        "catalogue: 1 free servers in 1 countries",
+        "the node is an ordinary WireGuard row in the WARP group",
+    ] {
+        assert!(text.contains(row), "the row `{row}` is drawn: {text}");
+    }
+    for absent in ["Transport", "Get Via", "Cloudflare", "[n] Scan"] {
+        assert!(
+            !text.contains(absent),
+            "the WARP endpoint half is not drawn for Proton: {absent} in {text}"
+        );
+    }
+    // The source row is the cursor's first stop, and `field = 2` lands on Via, so the two value
+    // rows around it are not inverted while Via is.
+    let area = crate::layout::centered(88, 80, ratatui::layout::Rect::new(0, 0, WIDTH, HEIGHT));
+    let row_y = |needle: &str| {
+        (area.y..area.bottom()).find(|y| {
+            let row: String = (area.x..area.right())
+                .filter_map(|x| buffer.cell((x, *y)).map(|cell| cell.symbol().to_owned()))
+                .collect();
+            row.contains(needle)
+        })
+    };
+    let via = row_y("Via").expect("the Via row is drawn");
+    let source = row_y("Source").expect("the Source row is drawn");
+    assert_eq!(
+        buffer.cell((area.x + 1, via)).expect("a painted cell").bg,
+        theme::SELECTION,
+        "the cursor is on the row that is selected"
+    );
+    assert_ne!(
+        buffer
+            .cell((area.x + 1, source))
+            .expect("a painted cell")
+            .bg,
+        theme::SELECTION,
+        "and not on the source row"
     );
 }

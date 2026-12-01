@@ -303,6 +303,8 @@ pub(crate) fn open_warp_add(state: &mut UiState) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |elapsed| elapsed.as_nanos() as u64);
     state.modal = Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: Box::new(crate::state::ProtonPanel::new()),
         transport: neko_domain::WarpTunnelKind::WireGuard,
         via: None,
         field: 0,

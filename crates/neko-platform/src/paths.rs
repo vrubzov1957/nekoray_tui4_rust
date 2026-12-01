@@ -302,6 +302,29 @@ impl AppPaths {
         self.zapret_ctr_dir().join("image")
     }
 
+    /// The ProtonVPN account and catalog directory.
+    ///
+    /// Under `data_dir`, because both files outlive a `runtime_dir` sweep: the account carries the
+    /// seed and tokens that make every Proton node reachable, and the catalog is the last snapshot
+    /// that lets the panel open before the API answers (or while the network is hostile). The
+    /// account file is written with [`crate::fs_private::write_private`]; the catalog is public.
+    #[must_use]
+    pub fn proton_dir(&self) -> PathBuf {
+        self.data_dir.join("proton")
+    }
+
+    /// The one guest/account record this install owns.
+    #[must_use]
+    pub fn proton_account_file(&self) -> PathBuf {
+        self.proton_dir().join("account.json")
+    }
+
+    /// The last catalog snapshot the API returned.
+    #[must_use]
+    pub fn proton_catalog_file(&self) -> PathBuf {
+        self.proton_dir().join("catalog.json")
+    }
+
     /// The **mirror** of the DNS subsystem's applied state, for the boot guard (§D8).
     ///
     /// In `state_dir` rather than in the database because it must be readable *before* the store is

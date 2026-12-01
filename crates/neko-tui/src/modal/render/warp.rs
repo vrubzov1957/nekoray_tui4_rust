@@ -10,6 +10,226 @@ use super::super::{
 use crate::state::{ModalState, UiState};
 use ratatui::{Frame, layout::Rect, widgets::Block};
 
+pub(crate) fn render_proton(
+    frame: &mut Frame,
+    state: &UiState,
+    modal: &ModalState,
+    area: Rect,
+    block: Block,
+) {
+    let ModalState::WarpAdd {
+        proton,
+        via,
+        field,
+        error,
+        busy,
+        ..
+    } = modal
+    else {
+        return;
+    };
+    let (via, field, error, busy) = (*via, *field, error.as_deref(), *busy);
+    let inner = area.inner(Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let working = matches!(
+        busy,
+        crate::state::WarpBusy::ProtonAcquiring | crate::state::WarpBusy::ProtonCreating
+    );
+    let invert = Style::default()
+        .bg(theme::SELECTION)
+        .fg(theme::TEXT)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(theme::MUTED);
+    let plain = if working {
+        muted
+    } else {
+        Style::default().fg(theme::TEXT)
+    };
+    let row_style = |index: u8| {
+        if working {
+            muted
+        } else if field == index {
+            invert
+        } else {
+            plain
+        }
+    };
+    let chunks = Layout::vertical([
+        Constraint::Length(9),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(5),
+    ])
+    .split(inner);
+    frame.render_widget(block.title(" WARP — ProtonVPN (free) "), area);
+    let width = usize::from(inner.width);
+
+    let account_value = proton.account.as_ref().map_or_else(
+        || "not created — press Enter".to_owned(),
+        |account| {
+            format!(
+                "{} · cert to {} · {} conn · {}",
+                account.plan,
+                neko_domain::format_unix_date(account.cert_expires_at),
+                account.max_connect,
+                if account.cert_mode.is_empty() {
+                    "no certificate"
+                } else {
+                    account.cert_mode.as_str()
+                }
+            )
+        },
+    );
+    let via_value = state
+        .warp_via_selected(via)
+        .map_or_else(|| "— (direct)".to_owned(), |port| format!(":{port}"));
+    let country_value = proton.country().unwrap_or_else(|| "—".to_owned());
+    let server_value = proton.server().map_or_else(
+        || "—".to_owned(),
+        |server| format!("{} · {}", server.name, server.entry_ip),
+    );
+    let port_value = format!("{} (UDP)", proton.port());
+
+    let mut top: Vec<Line> = Vec::new();
+    let rows = [
+        (
+            "Source",
+            crate::state::AcquisitionSource::Proton.label().to_owned(),
+        ),
+        ("Account", account_value),
+        ("Via", via_value),
+        ("Country", country_value),
+        ("Server", server_value),
+        ("Port", port_value),
+    ];
+    for (index, (label, value)) in rows.iter().enumerate() {
+        let row = format!("{label:<11} [ < {value:<40} > ]");
+        top.push(Line::from(Span::styled(
+            fill_row(row, width),
+            row_style(u8::try_from(index).unwrap_or(0)),
+        )));
+    }
+    top.push(Line::from(Span::styled(
+        fill_row(" Create node ".to_owned(), width),
+        if working {
+            muted
+        } else if field == 6 {
+            invert
+        } else {
+            Style::default()
+                .fg(theme::BLUE)
+                .add_modifier(Modifier::BOLD)
+        },
+    )));
+    top.push(Line::from(Span::styled(
+        "  one guest account · one node in the WARP group · Enter on Account refreshes",
+        muted,
+    )));
+    if working {
+        top.push(Line::from(Span::styled(
+            if matches!(busy, crate::state::WarpBusy::ProtonAcquiring) {
+                "  contacting ProtonVPN…   Esc cancels the wait"
+            } else {
+                "  creating the Proton node…"
+            },
+            muted,
+        )));
+    } else {
+        top.push(Line::from(""));
+    }
+    frame.render_widget(Paragraph::new(Text::from(top)), chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(usize::from(chunks[1].width)),
+            muted,
+        ))),
+        chunks[1],
+    );
+
+    let mut info: Vec<Line> = Vec::new();
+    match (&proton.account, &proton.catalog) {
+        (None, None) => info.push(Line::from(Span::styled(
+            "  no Proton account and no catalogue yet — Enter on Account creates both",
+            muted,
+        ))),
+        (Some(_), None) => info.push(Line::from(Span::styled(
+            "  account ready; no catalogue yet — Enter on Account fetches it",
+            muted,
+        ))),
+        (None, Some(catalog)) => info.push(Line::from(Span::styled(
+            format!(
+                "  catalogue: {} free servers in {} countries",
+                catalog.servers.len(),
+                catalog.countries().len()
+            ),
+            muted,
+        ))),
+        (Some(_), Some(catalog)) => {
+            info.push(Line::from(Span::styled(
+                format!(
+                    "  catalogue: {} free servers in {} countries{}",
+                    catalog.servers.len(),
+                    catalog.countries().len(),
+                    if proton.stale { " · stale" } else { "" }
+                ),
+                if proton.stale {
+                    Style::default().fg(theme::YELLOW)
+                } else {
+                    muted
+                },
+            )));
+            info.push(Line::from(Span::styled(
+                "  Proton free is one account at a time; every node shares this one key",
+                muted,
+            )));
+        }
+    }
+    if let Some(server) = proton.server() {
+        info.push(Line::from(Span::styled(
+            format!(
+                "  {} · {} · load {} · score {:.2}",
+                server.name, server.country, server.load, server.score
+            ),
+            muted,
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(info)).wrap(Wrap { trim: false }),
+        chunks[2],
+    );
+
+    let mut footer: Vec<Line> = vec![
+        Line::from(Span::styled(
+            "↑/↓ rows · ←/→ or [ ] change the selection · Enter activates the row",
+            muted,
+        )),
+        Line::from(Span::styled(
+            "Enter on Account: create or refresh · Enter on Create node: write the node",
+            muted,
+        )),
+        Line::from(Span::styled(
+            "[Esc] close · the node is an ordinary WireGuard row in the WARP group",
+            muted,
+        )),
+        Line::from(""),
+    ];
+    if let Some(value) = error {
+        footer.push(Line::from(Span::styled(
+            format!("Error: {value}"),
+            Style::default().fg(theme::RED),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(footer)).wrap(Wrap { trim: false }),
+        chunks[3],
+    );
+}
+
 pub(crate) fn render(
     frame: &mut Frame,
     state: &UiState,
@@ -20,6 +240,7 @@ pub(crate) fn render(
 ) {
     match modal {
         ModalState::WarpAdd {
+            source,
             transport,
             via,
             field,
@@ -35,6 +256,10 @@ pub(crate) fn render(
             busy,
             ..
         } => {
+            if *source == crate::state::AcquisitionSource::Proton {
+                render_proton(frame, state, modal, area, block);
+                return;
+            }
             let inner = area.inner(Margin {
                 horizontal: 1,
                 vertical: 1,
@@ -52,8 +277,9 @@ pub(crate) fn render(
             };
             let accepting = matches!(busy, crate::state::WarpBusy::Accepting);
             let cancelling = matches!(busy, crate::state::WarpBusy::Cancelling);
-            // Four rows, a blank, and the terms line; the busy sentence takes one more.
-            let top_height = if creating { 7 } else { 6 };
+            // Five rows now (Source, Device, Transport, Get Via, action), a blank, and the terms
+            // line; the busy sentence takes one more.
+            let top_height = if creating { 8 } else { 7 };
             let chunks = Layout::vertical([
                 Constraint::Length(top_height),
                 Constraint::Length(1),
@@ -90,12 +316,24 @@ pub(crate) fn render(
 
             let width = usize::from(inner.width);
             let mut top: Vec<Line> = Vec::new();
+            let source_row = format!(
+                "Source      [ < {:<40} > ]",
+                crate::state::AcquisitionSource::Warp.label()
+            );
+            top.push(Line::from(Span::styled(
+                fill_row(source_row, width),
+                if *section == 0 && *field == 0 {
+                    invert
+                } else {
+                    top_style
+                },
+            )));
             let device_value =
                 selected.map_or_else(|| "New".to_owned(), |device| device.name.clone());
             let device_row = format!("Device      [ < {device_value:<40} > ]");
             top.push(Line::from(Span::styled(
                 fill_row(device_row, width),
-                if *section == 0 && *field == 0 {
+                if *section == 0 && *field == 1 {
                     invert
                 } else {
                     top_style
@@ -110,7 +348,7 @@ pub(crate) fn render(
             let transport_row = format!("Transport   [ < {transport_value:<40} > ]");
             top.push(Line::from(Span::styled(
                 fill_row(transport_row, width),
-                if *section == 0 && *field == 1 && is_new {
+                if *section == 0 && *field == 2 && is_new {
                     invert
                 } else if is_new {
                     top_style
@@ -129,7 +367,7 @@ pub(crate) fn render(
             let via_row = format!("Get Via     [ < {via_value:<40} > ]");
             top.push(Line::from(Span::styled(
                 fill_row(via_row, width),
-                if *section == 0 && *field == 2 && is_new {
+                if *section == 0 && *field == 3 && is_new {
                     invert
                 } else if is_new {
                     top_style
@@ -145,7 +383,7 @@ pub(crate) fn render(
             };
             top.push(Line::from(Span::styled(
                 fill_row(action.to_owned(), width),
-                action_style(*section == 0 && *field == 3),
+                action_style(*section == 0 && *field == 4),
             )));
             top.push(Line::from(Span::styled(
                 if is_new {

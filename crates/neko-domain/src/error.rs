@@ -169,6 +169,11 @@ pub enum ErrorCode {
     /// The remedy is another endpoint or another device — the panel says which pair collided — so it
     /// is not `Conflict` (a revision race) and not `InvalidArgument` (a malformed request).
     WarpEndpointDuplicate,
+    /// Proton's guest flow asked for human verification (`Code 9001`/`12087`).
+    ///
+    /// Its own code because the remedy is a person, not a retry: the acquire stops and names the URL,
+    /// and nothing in the product loops against a CAPTCHA.
+    ProtonHumanVerification,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

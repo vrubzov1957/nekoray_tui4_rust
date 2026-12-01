@@ -15,6 +15,9 @@ pub mod mieru;
 pub mod operation;
 pub mod ports;
 pub mod profile;
+// ProtonVPN's public vocabulary (catalog, plan limits, node name). Unconditional: a Proton node is
+// an ordinary `Wg` row, so the panel and the diagnostic need these types wherever `wgconf` is built.
+pub mod proton;
 // Whether a start brings the previous runtime back (`NEKOTUI_RESTORE`). Unconditional: the policy
 // is read by both binaries and by neither subsystem in particular.
 pub mod restore_on_start;
@@ -44,6 +47,7 @@ pub use mieru::*;
 pub use operation::*;
 pub use ports::*;
 pub use profile::*;
+pub use proton::*;
 pub use restore_on_start::*;
 pub use runtime::*;
 pub use server::*;

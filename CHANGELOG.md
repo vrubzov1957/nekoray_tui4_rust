@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — iteration 104
+
+### ProtonVPN's free WireGuard nodes join the WARP panel, and a `Wg` row stops calling itself WARP
+
+The `a` modal on the WARP group now opens with a `Source` row. `WARP` is still the default and still
+the form it was; `ProtonVPN (free)` replaces the device/endpoint half with the account and the
+official catalogue. It creates one guest account per installation, refreshes it on demand, and
+writes the selected free server as an ordinary WireGuard node in the same `warp_label=1` group — no
+second group, subscription or table. The node is one row per logical server (116 free servers in 10
+countries when measured), `Android 12`/`ProtonVPN 5.18.75.1` headers, AmneziaWG 1.5 with Proton's own
+`I1` and `Jc/Jmin/Jmax`, and no 3.1 fields.
+
+- **The source is the first question and the default is unchanged.** `←`/`→` switches sources
+  without closing the panel. Proton's form is horizontal: `Account`, `Via`, `Country`, `Server`,
+  `Port`, `Create node`. `Enter` on `Account` creates a guest account or refreshes the existing one
+  and fetches the catalogue; `Enter` on `Create node` writes the row. A CAPTCHA is a named terminal
+  state and is never retried automatically.
+- **One `Via` SOCKS port carries both the account and the catalogue**, over `socks5h`, so the local
+  resolver is not consulted. Direct is attempted only when `Via = —`; on a blocked network the
+  transport error names the selector instead of blaming Proton. `ADR-0260`.
+- **Provenance distinguishes the row, not the group.** A Proton node stores
+  `source.kind=proton` / `original_format=proton_wg`; its name is
+  `Proton <country> <server> (est. YYYY-MM-DD)`, with plan and connection limits kept in the
+  panel's account summary instead of repeated on every row. Its export is Proton's own recipe
+  (`/32`, `10.2.0.1`, no `S`/`H`), not a WARP profile with an edited DNS line.
+- **A `Wg` row is no longer called WARP.** `is_warp_node` became `needs_sidecar`, and the connect
+  notice names the engine — WireGuard, MASQUE, AmneziaWG or mieru — so an imported or Proton node no
+  longer sends the user looking for a Cloudflare subsystem that is not involved.
+- **An imported `.conf` keeps its port.** The parser now writes the file's `Endpoint` port into
+  `endpoint_ports`, and an older non-WARP `Wg` row with an empty list recovers the stored
+  `tunnel.port`. WARP registrations keep their multi-port probe unchanged.
+- **`I` imports a copied `.conf`.** A `.conf`/`.vpn` path or a `[Interface]` block is routed to the
+  ordinary preview importer, one file to one node in the current group; JSON backups still reach the
+  restore door.
+
 ## Unreleased — iteration 103
 
 ### The installer upgrades, rolls back and can prepare the raw tier, and the published image carries no engine bytes

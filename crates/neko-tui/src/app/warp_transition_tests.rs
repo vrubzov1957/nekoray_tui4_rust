@@ -78,6 +78,8 @@ fn a_refused_create_reopens_the_modal_with_its_settings() {
     );
     assert!(!reload);
     let Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: _,
         transport,
         via,
         error,
@@ -102,6 +104,8 @@ fn a_refused_create_reopens_the_modal_with_its_settings() {
 /// A panel with one device and the given rows, ready for a key.
 fn panel(endpoints: Vec<neko_domain::WarpEndpointSummary>) -> crate::state::ModalState {
     crate::state::ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: Box::new(crate::state::ProtonPanel::new()),
         transport: neko_domain::WarpTunnelKind::WireGuard,
         via: None,
         field: 3,
@@ -195,6 +199,8 @@ fn a_finished_scan_selects_the_best_desirable_endpoint() {
         }),
     );
     let Some(ModalState::WarpAdd {
+        source: crate::state::AcquisitionSource::Warp,
+        proton: _,
         endpoints,
         endpoint_index,
         bottom_row,
@@ -220,4 +226,121 @@ fn a_finished_scan_selects_the_best_desirable_endpoint() {
     );
     assert_eq!(*round, 1);
     assert_eq!(*busy, WarpBusy::Idle);
+}
+
+/// The account/catalogue answer fills the Proton half without closing it, keeps the `via` the
+/// request used, and leaves the cursor on the account row so Create is the next decision.
+#[test]
+fn a_proton_acquire_fills_the_open_panel_and_names_creation() {
+    use crate::state::{AcquisitionSource, ModalState, ProtonPanel, WarpBusy};
+
+    let mut state = test_state();
+    state.modal = Some(ModalState::WarpAdd {
+        source: AcquisitionSource::Proton,
+        proton: Box::new(ProtonPanel::new()),
+        transport: neko_domain::WarpTunnelKind::WireGuard,
+        via: None,
+        field: 1,
+        error: Some("stale error".to_owned()),
+        section: 0,
+        devices: Vec::new(),
+        device_index: 0,
+        devices_loaded: true,
+        endpoints: Vec::new(),
+        endpoints_for: None,
+        endpoint_index: 0,
+        bottom_row: 0,
+        picking: false,
+        busy: WarpBusy::ProtonAcquiring,
+        seed: 1,
+        round: 0,
+    });
+    let account = neko_domain::ProtonAccountSummary {
+        plan: "free".to_owned(),
+        max_connect: 2,
+        data_limit: None,
+        cert_mode: "session".to_owned(),
+        cert_expires_at: Some(1_830_297_600),
+        refresh_at: None,
+        device_name: "nekotui".to_owned(),
+    };
+    let catalog = neko_domain::ProtonCatalog {
+        fetched_at_ms: 1,
+        servers: Vec::new(),
+    };
+    let reload = apply_pending_warp(
+        &mut state,
+        Ok(WarpOutcome {
+            message: Some(WarpMessage::ProtonAcquired {
+                acquired: neko_control::ProtonAcquired {
+                    account,
+                    catalog,
+                    created: true,
+                    cached: false,
+                },
+                via: Some(2085),
+            }),
+        }),
+    );
+
+    assert!(
+        !reload,
+        "the modal will make the node; the table has not moved"
+    );
+    let Some(ModalState::WarpAdd {
+        proton,
+        error,
+        busy,
+        via,
+        ..
+    }) = state.modal.as_ref()
+    else {
+        panic!("the panel stays open for Create");
+    };
+    assert!(proton.loaded, "the snapshot is now the panel's");
+    assert_eq!(
+        proton.account.as_ref().map(|a| a.plan.as_str()),
+        Some("free")
+    );
+    assert!(proton.catalog.is_some());
+    assert_eq!(*via, Some(2085), "the via the request used is kept");
+    assert!(error.is_none(), "the previous error is cleared");
+    assert_eq!(*busy, WarpBusy::Idle);
+    assert!(
+        state
+            .flash
+            .as_deref()
+            .is_some_and(|text| text.contains("account created")),
+        "the flash says the account is new: {:?}",
+        state.flash
+    );
+}
+
+/// A written Proton node closes the panel, moves the cursor to the row it made, and asks for the
+/// re-read — the same ending as a WARP create, because the row is an ordinary group row.
+#[test]
+fn a_proton_node_lands_the_cursor_and_asks_for_the_re_read() {
+    let mut state = test_state();
+    let row = neko_domain::ServerId::new();
+    let reload = apply_pending_warp(
+        &mut state,
+        Ok(WarpOutcome {
+            message: Some(WarpMessage::ProtonAdded {
+                name: "Proton NL NL-FREE#285 (est. 2028-01-01)".to_owned(),
+                server_id: Some(row),
+            }),
+        }),
+    );
+
+    assert!(reload, "the group grew, so the caller reads it");
+    assert!(state.modal.is_none(), "the panel has done its job");
+    assert_eq!(state.cursor_id, Some(row));
+    assert!(
+        state
+            .flash
+            .as_deref()
+            .is_some_and(|text| text.contains("Proton node added")),
+        "{:?}",
+        state.flash
+    );
 }

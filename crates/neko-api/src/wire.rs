@@ -461,6 +461,40 @@ pub const WARP_SCAN_PATH: &str = "/v1/warp/scan";
 pub const WARP_SCAN_CANCEL_PATH: &str = "/v1/warp/scan/cancel";
 pub const WARP_ACCEPT_ENDPOINT_PATH: &str = "/v1/warp/accept";
 
+/// ProtonVPN acquisition, over the same labelled group and the existing WireGuard renderer.
+///
+/// Three flat routes, like the WARP panel's: status is a cheap disk read, acquire is the one network
+/// round that creates/refreshes the account and fetches the catalogue, and node turns one catalogue
+/// row into an ordinary `Wg` row. There is deliberately no scan route: Proton's addresses come from
+/// its API, not from a pool this product may probe (research doc §7.4).
+pub const PROTON_STATUS_PATH: &str = "/v1/proton";
+pub const PROTON_ACQUIRE_PATH: &str = "/v1/proton/acquire";
+pub const PROTON_NODE_PATH: &str = "/v1/proton/node";
+
+/// `POST /v1/proton/acquire`.
+///
+/// `via` is a **loopback SOCKS port**, not a URL: the interface picks it from the applied plan, and a
+/// URL crossing this boundary would be a second way to spell an address the runtime already owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtonAcquireRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<u16>,
+    /// Fetch the catalogue even when the two-hour cache is fresh.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// `POST /v1/proton/node`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtonNodeRequest {
+    /// A row id from the last catalogue (`logical:entry-ip`).
+    pub server_id: String,
+    /// One of `neko_domain::PROTON_PORTS`.
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<u16>,
+}
+
 /// `POST /v1/warp/devices` — create or import a device without writing a node (`ADR-0217`).
 ///
 /// Internally tagged with struct variants, the same shape `WarpProfileAddRequest` uses and for the

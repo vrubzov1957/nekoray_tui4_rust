@@ -23,6 +23,11 @@ use crate::wire::{
     WARP_STATUS_PATH, WarpAcceptRequest, WarpDeviceAddRequest, WarpDeviceIdRequest,
     WarpEndpointsQuery, WarpProfileAddRequest, WarpScanRequest, WarpSetupRequest,
 };
+// The Proton wire names, imported the same way and for the same reason.
+use crate::wire::{
+    PROTON_ACQUIRE_PATH, PROTON_NODE_PATH, PROTON_STATUS_PATH, ProtonAcquireRequest,
+    ProtonNodeRequest,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -207,7 +212,10 @@ impl ApiServer {
             .route(WARP_ENDPOINTS_PATH, get(warp_endpoints))
             .route(WARP_SCAN_PATH, post(warp_scan))
             .route(WARP_SCAN_CANCEL_PATH, post(warp_scan_cancel))
-            .route(WARP_ACCEPT_ENDPOINT_PATH, post(warp_accept_endpoint));
+            .route(WARP_ACCEPT_ENDPOINT_PATH, post(warp_accept_endpoint))
+            .route(PROTON_STATUS_PATH, get(proton_status))
+            .route(PROTON_ACQUIRE_PATH, post(proton_acquire))
+            .route(PROTON_NODE_PATH, post(proton_node));
         let import = Router::new()
             .route("/v1/import/preview", post(import_preview))
             .route("/v1/import/apply", post(import_apply))
@@ -818,6 +826,30 @@ async fn warp_accept_endpoint(
 ) -> Result<Json<neko_control::WarpProfileAdded>, ApiErr> {
     Ok(Json(
         s.app.warp_accept_endpoint(&v.device_id, v.endpoint).await?,
+    ))
+}
+
+async fn proton_status(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_control::ProtonStatus>, ApiErr> {
+    Ok(Json(s.app.proton_status()?))
+}
+
+async fn proton_acquire(
+    State(s): State<ApiState>,
+    Json(v): Json<ProtonAcquireRequest>,
+) -> Result<Json<neko_control::ProtonAcquired>, ApiErr> {
+    Ok(Json(s.app.proton_acquire_account(v.via, v.refresh).await?))
+}
+
+async fn proton_node(
+    State(s): State<ApiState>,
+    Json(v): Json<ProtonNodeRequest>,
+) -> Result<Json<neko_control::ProtonNodeAdded>, ApiErr> {
+    Ok(Json(
+        s.app
+            .proton_create_node(&v.server_id, v.port, v.via)
+            .await?,
     ))
 }
 

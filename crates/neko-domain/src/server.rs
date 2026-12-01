@@ -466,6 +466,10 @@ pub enum SourceKind {
     Url,
     Subscription,
     Migration,
+    /// A node the product acquired from an account it owns — today only `ProtonVPN`. Kept distinct
+    /// from `File`/`Subscription` because the row is **generated**, not imported: deleting it is
+    /// the only way to forget it, and a refresh re-reads the provider rather than a URL.
+    Proton,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +488,10 @@ pub enum ImportFormat {
     /// key is accepted, and the `S`/`H` parameters are refused because the Xray `WireGuard` outbound
     /// cannot render `AmneziaWG`'s obfuscation.
     AmneziaWg,
+    /// A `wg-quick` profile exported by `ProtonVPN`'s own client: the same `[Interface]`/`[Peer]`
+    /// grammar as [`Self::AmneziaWg`], but the node is an ordinary account the product generated and
+    /// its export must stay Proton's (address/DNS/`S=0`, no Cloudflare `H` lines).
+    ProtonWg,
     NekoJson,
     /// A zapret-style DPI-bypass strategy (`zapret://` link or a winws `.bat` file) rather than a
     /// proxy node. The strategy pipeline is a separate track from the server importer (handbook

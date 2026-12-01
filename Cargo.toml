@@ -21,8 +21,8 @@ default-members = ["bins/nekotui", "bins/nekotuid", "bins/nekotui-helper"]
 # The only place the product version is written (`ADR-0184`): every member says
 # `version.workspace = true`, and the binaries embed this value through
 # `env!("CARGO_PKG_VERSION")`. While the iteration convention is in force the
-# number is `0.1.<iteration>` — iteration 103 ships as 0.1.103.
-version = "0.1.103"
+# number is `0.1.<iteration>` — iteration 104 ships as 0.1.104.
+version = "0.1.104"
 edition = "2024"
 rust-version = "1.99.0"
 license = "MIT"
@@ -43,6 +43,13 @@ axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }
 # `crypto-common 0.2` and `hybrid-array` alongside the ones already there.
 bcrypt = "0.17.1"
 base64 = "0.22.1"
+# Ed25519, for exactly one thing: Proton's client certificate key pair. The certificate is signed by
+# Proton over an **Ed25519** SPKI public key, and the WireGuard private key must be derived from the
+# same 32-byte seed (clamped `SHA-512(seed)[0..32]`) — generating an ordinary X25519 pair instead
+# produces a tunnel Proton never associates with the certificate (research doc §6.8). `default-features
+# = false` drops the `fast` precomputed verification tables, mirroring why `x25519-dalek` above does
+# not enable them; the crate reuses the `curve25519-dalek 4`/`sha2` already in the graph.
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std", "zeroize"] }
 bytes = "1.10.1"
 # The machine's timezone, for exactly one thing: the log clock's offset (`neko-tui::local_time`,
 # `ADR-0146` follow-up). A *safe* wrapper over the platform's own lookup — `localtime_r` on Unix, the

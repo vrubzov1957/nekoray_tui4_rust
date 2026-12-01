@@ -383,7 +383,7 @@ impl crate::app::AppService {
     ///
     /// Silent on failure: the row is written either way, and failing an acquire because a *cache*
     /// could not be refilled would report a write that succeeded as one that did not.
-    async fn reload_warp_group(&self) {
+    pub(crate) async fn reload_warp_group(&self) {
         let Ok(groups) = self.inner.db.list_groups().await else {
             return;
         };

@@ -601,6 +601,16 @@ impl WgWarpSpec {
     pub fn to_amnezia_wg_conf(&self) -> String {
         use std::fmt::Write as _;
 
+        // Proton's export is a different recipe, not a WARP profile with an edited DNS line: the
+        // address carries `/32`, `S`/`H` are absent (`S = 0` is the default), the resolver is the
+        // tunnel's own and the route is IPv4-only. Rendering WARP's `1.1.1.1`/`H1..H4` into a Proton
+        // node's copied file would produce a profile Proton never measured (research doc §6.9).
+        if self.source.source_kind == crate::SourceKind::Proton
+            || self.source.original_format == crate::ImportFormat::ProtonWg
+        {
+            return self.to_proton_wg_conf();
+        }
+
         let mut out = String::new();
         let _ = writeln!(out, "[Interface]");
         let _ = writeln!(out, "PrivateKey = {}", self.account.private_key.expose());
@@ -669,6 +679,69 @@ impl WgWarpSpec {
             let _ = writeln!(out, "PresharedKey = {}", key.expose().trim());
         }
         let _ = writeln!(out, "AllowedIPs = 0.0.0.0/0, ::/0");
+        let host = if self.tunnel.host.contains(':') && !self.tunnel.host.starts_with('[') {
+            format!("[{}]", self.tunnel.host)
+        } else {
+            self.tunnel.host.clone()
+        };
+        let _ = writeln!(out, "Endpoint = {host}:{}", self.tunnel.port);
+        if let Some(keepalive) = self.account.keepalive
+            && keepalive != 0
+        {
+            let _ = writeln!(out, "PersistentKeepalive = {keepalive}");
+        }
+        out
+    }
+
+    /// `ProtonVPN`'s own `wg-quick` export, projected from the same self-contained spec.
+    ///
+    /// This is the shape the official client writes (research doc §6.9): `/32` address, the tunnel
+    /// resolver, no `S`/`H` lines (their defaults are zero), `Jc/Jmin/Jmax` and one `I1`. It is what
+    /// `c` copies from a Proton node's details; importing it back through the ordinary `.conf`
+    /// grammar is a test, not a promise.
+    fn to_proton_wg_conf(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let _ = writeln!(out, "[Interface]");
+        let address = self.account.address_v4.trim();
+        let address = if address.is_empty() || address.contains('/') {
+            address.to_owned()
+        } else {
+            format!("{address}/32")
+        };
+        let _ = writeln!(out, "Address = {address}");
+        let _ = writeln!(out, "DNS = {}", crate::PROTON_TUNNEL_DNS_V4);
+        let _ = writeln!(out, "MTU = {}", self.account.mtu);
+        let _ = writeln!(out, "PrivateKey = {}", self.account.private_key.expose());
+        let _ = writeln!(out, "Jc = {}", self.decoy.jc);
+        let _ = writeln!(out, "Jmin = {}", self.decoy.jmin);
+        let _ = writeln!(out, "Jmax = {}", self.decoy.jmax);
+        if !self.decoy.chain.is_empty() {
+            let mut chain = String::new();
+            for part in &self.decoy.chain {
+                if !chain.is_empty() {
+                    chain.push(' ');
+                }
+                match part {
+                    DecoyPart::Bytes(bytes) => {
+                        chain.push_str("<b 0x");
+                        for byte in bytes {
+                            let _ = write!(chain, "{byte:02x}");
+                        }
+                        chain.push('>');
+                    }
+                    DecoyPart::Random(count) => {
+                        let _ = write!(chain, "<r {count}>");
+                    }
+                }
+            }
+            let _ = writeln!(out, "I1 = {chain}");
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[Peer]");
+        let _ = writeln!(out, "PublicKey = {}", self.account.peer_public_key.trim());
+        let _ = writeln!(out, "AllowedIPs = 0.0.0.0/0");
         let host = if self.tunnel.host.contains(':') && !self.tunnel.host.starts_with('[') {
             format!("[{}]", self.tunnel.host)
         } else {
@@ -885,5 +958,65 @@ Endpoint = 198.51.100.7:51820
         assert_eq!(round.account.peer_public_key, node.account.peer_public_key);
         assert_eq!(round.decoy, node.decoy);
         assert_eq!(round.endpoint.as_deref(), Some("198.51.100.7:51820"));
+    }
+
+    /// A Proton node's export is Proton's recipe: `/32`, the tunnel resolver, no Cloudflare `S`/`H`,
+    /// and the node's own `Jc/Jmin/Jmax` and `I1`. The round trip proves the copied file is the same
+    /// node, not merely valid text.
+    #[test]
+    fn a_proton_node_exports_protons_own_profile() {
+        let decoy = WarpDecoy::parse_chain(&format!("<b 0x{}>", crate::PROTON_DEFAULT_I1_HEX))
+            .map(|chain| WarpDecoy::from_parts(chain, 3, 1, 3))
+            .expect("the Proton I1 parses");
+        let node = WgWarpSpec {
+            tunnel: Endpoint {
+                host: "198.51.100.9".into(),
+                port: 51820,
+            },
+            account: WgAccount {
+                private_key: SecretString::new("placeholder-private-key"),
+                address_v4: "10.2.0.2".into(),
+                address_v6: String::new(),
+                peer_public_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=".into(),
+                mtu: 1420,
+                reserved: None,
+                pre_shared_key: None,
+                keepalive: Some(25),
+                device_id: String::new(),
+                access_token: SecretString::new(""),
+                endpoint_ports: vec![51820],
+                created_at_ms: 0,
+            },
+            decoy,
+            source: SourceMeta {
+                source_kind: crate::SourceKind::Proton,
+                source_name: Some("ProtonVPN (free)".into()),
+                imported_at_ms: 0,
+                original_format: crate::ImportFormat::ProtonWg,
+            },
+        };
+        let text = node.to_amnezia_wg_conf();
+        assert!(text.contains("Address = 10.2.0.2/32"), "{text}");
+        assert!(text.contains("DNS = 10.2.0.1"), "{text}");
+        assert!(text.contains("Jc = 3"), "{text}");
+        assert!(
+            !text.contains("S1 ="),
+            "Proton leaves S at its zero default: {text}"
+        );
+        assert!(
+            !text.contains("H1 ="),
+            "Proton writes no header types: {text}"
+        );
+        assert!(text.contains("AllowedIPs = 0.0.0.0/0\n"), "{text}");
+        assert!(text.contains("Endpoint = 198.51.100.9:51820"), "{text}");
+        let crate::wgconf::WgConf::Wireguard(round) =
+            crate::wgconf::parse_wireguard(&text).expect("re-import")
+        else {
+            panic!("a Proton profile is vanilla WireGuard");
+        };
+        assert_eq!(round.account.address_v4, "10.2.0.2");
+        assert_eq!(round.account.mtu, 1420);
+        assert_eq!(round.decoy, node.decoy);
+        assert_eq!(round.endpoint.as_deref(), Some("198.51.100.9:51820"));
     }
 }
