@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased — iteration 105
+
+### A direct API route that survives a poisoned resolver and a cut SNI
+
+ProtonVPN acquisition no longer needs a connected node. With `Via = —` the account, certificate and
+catalogue requests are resolved over DoH/DoT and sent through an ephemeral Xray that connects without
+SNI and still verifies Proton's certificate by name. A selected `Via` keeps iteration 104's
+behaviour: it is already an encrypted tunnel, so the local network never sees the SNI and adding a
+second hop would only add a way to fail.
+
+- **One reusable transport, not a Proton special case.** `neko_runtime::api_transport` takes a host,
+  a port and a `Manipulation` (`None`, `NoSni`, `FakeSni(name)`), and answers a base URL, an optional
+  `Host` header and an optional proxy. Proton and Cloudflare registration both use it.
+- **DNS is resolved over IP literals with a fallback chain.** Three DoH providers
+  (`cloudflare-dns.com`/`1.1.1.1`, `dns.google`/`8.8.8.8`, `dns.quad9.net`/`9.9.9.9`) are tried in
+  order, then the same three over DoT on 853. The first `NOERROR` answer with an `A` record wins; the
+  local resolver is never consulted and every provider's failure is named. On the reference network
+  Cloudflare's DoH answers `SERVFAIL` for `proton.me` while Google and Quad9 answer `NOERROR`, which is
+  why one provider would not have been enough.
+- **True no-SNI, not an insecure shortcut.** The ephemeral Xray renders `freedom` + TLS with
+  `verifyPeerCertByName` and no `serverName`, and `alpn: ["http/1.1"]`. The certificate is still
+  validated; `allowInsecure` is not used. Fake-SNI is supported by the renderer as a reserve and is
+  not enabled by default.
+- **One engine per acquire.** The target owns the process across the account, the certificate and the
+  catalogue, and stops it on every result path. Its config lives under
+  `runtime_dir/api-transport/attempt-<uuid>` and is written `0600`.
+- **Proton:** `Via = —` → DoH/DoT + no-SNI; a selected `Via` → the existing SOCKS pass-through.
+  `NEKOTUI_PROTON_API_NO_SNI=0` turns the direct manipulation off without changing the `Via` path.
+- **Cloudflare:** registration passes `Manipulation::None`, so the measured direct/`--via` request is
+  unchanged. `NEKOTUI_WARP_API_NO_SNI=1` is the switch a blocked network flips; it uses the same code
+  and the bundled Xray, not a second implementation.
+- **Failures name the layer.** A failing resolver lists the providers; a failing request includes the
+  route; a manipulated route without Xray is a named refusal that points at `Via`; a sidecar start
+  failure no longer calls a Proton request a "WARP sidecar". TUN and other VPNs are not changed: the
+  transport alters no route, DNS or firewall, and the error says `Via` is the remedy when the current
+  default route cannot reach the API.
+
 ## Unreleased — iteration 104
 
 ### ProtonVPN's free WireGuard nodes join the WARP panel, and a `Wg` row stops calling itself WARP

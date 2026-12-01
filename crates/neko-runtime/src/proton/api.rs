@@ -23,6 +23,7 @@
 //! automatic acquire: the error names the state and never retries, because a loop against a human
 //! check is the one failure that can turn a refused guest into a refused IP.
 
+use crate::api_transport::{ApiRoute, ApiTarget};
 use neko_domain::{
     ErrorCode, ProtonAccountSummary, ProtonCatalog, ProtonServerSummary, PublicError, SecretString,
 };
@@ -33,6 +34,11 @@ use super::ProtonKeys;
 
 /// The official API origin. Never configurable from a node or a profile (research doc §9).
 pub const API_BASE: &str = "https://vpn-api.proton.me";
+
+/// The host and port the transport resolves and shapes TLS for. Spelled apart from [`API_BASE`] so a
+/// caller that needs a `TransportSpec` does not have to parse a URL it already knows.
+pub const API_HOST: &str = "vpn-api.proton.me";
+pub const API_PORT: u16 = 443;
 
 /// The Android client string this flow authenticates as.
 ///
@@ -55,14 +61,18 @@ pub const API_TIMEOUT: Duration = Duration::from_secs(45);
 pub struct ProtonApi {
     client: reqwest::Client,
     base: String,
-    via: Option<String>,
+    /// The name to send when `base` is an IP literal served by the ephemeral no-SNI Xray.
+    host_header: Option<String>,
+    /// How the request was routed, for the error detail and the panel's status line.
+    route: ApiRoute,
 }
 
 impl std::fmt::Debug for ProtonApi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtonApi")
             .field("base", &self.base)
-            .field("via", &self.via)
+            .field("host_header", &self.host_header)
+            .field("route", &self.route)
             .finish_non_exhaustive()
     }
 }
@@ -106,20 +116,37 @@ pub struct ProtonCertificate {
 }
 
 impl ProtonApi {
-    /// Build a client. `via` is a `socks5://`/`socks5h://` proxy URL, or `None` for a direct request.
+    /// Build a client for the ordinary path: direct, or through the caller's `via`.
+    ///
+    /// `via` is a `socks5://`/`socks5h://` proxy URL, or `None` for a direct request. This is the
+    /// legacy constructor; the acquire path builds an [`ApiTarget`] so the direct request can use
+    /// DoH/DoT and no-SNI.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::InvalidArgument`] when the proxy URL is not one `reqwest` accepts, and
     /// [`ErrorCode::Internal`] when the client itself cannot be built.
     pub fn new(via: Option<&str>) -> Result<Self, PublicError> {
+        Self::from_target(&ApiTarget::passthrough("https", API_HOST, API_PORT, via))
+    }
+
+    /// Build a client around a prepared route: an ordinary origin, or a loopback SOCKS with a `Host`
+    /// header for the ephemeral no-SNI Xray.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::new`].
+    pub fn from_target(target: &ApiTarget) -> Result<Self, PublicError> {
         let mut builder = reqwest::Client::builder()
             .timeout(API_TIMEOUT)
             // A redirect is not a Proton answer, and following one would send the bearer token to
             // whatever the redirect named.
             .redirect(reqwest::redirect::Policy::none());
-        let via = via.map(str::trim).filter(|value| !value.is_empty());
-        if let Some(via) = via {
+        if let Some(via) = target.proxy() {
+            // The transport chose the route. `no_proxy` disables the ambient proxy and, critically,
+            // the environment's `NO_PROXY=127.0.0.1` rule that would otherwise bypass the loopback
+            // SOCKS the no-SNI route needs. It is called before the explicit proxy is added.
+            builder = builder.no_proxy();
             let parsed = url::Url::parse(via).map_err(|error| {
                 PublicError::new(
                     ErrorCode::InvalidArgument,
@@ -149,9 +176,18 @@ impl ProtonApi {
         })?;
         Ok(Self {
             client,
-            base: API_BASE.to_owned(),
-            via: via.map(str::to_owned),
+            base: target.base_url().to_owned(),
+            host_header: target.host_header().map(str::to_owned),
+            route: target.route().clone(),
         })
+    }
+
+    /// Add the name the ephemeral Xray needs when the URL is an IP literal.
+    fn with_host(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.host_header {
+            Some(host) => request.header(reqwest::header::HOST, host),
+            None => request,
+        }
     }
 
     /// `POST /auth/v4/sessions` — the anonymous session, step 0.
@@ -407,7 +443,7 @@ impl ProtonApi {
 
     async fn get(&self, path: &str, access_token: &str, uid: &str) -> Result<Value, PublicError> {
         let url = format!("{}{path}", self.base);
-        let response = self
+        let request = self
             .client
             .get(&url)
             .header("User-Agent", CLIENT_USER_AGENT)
@@ -415,10 +451,12 @@ impl ProtonApi {
             .header("x-pm-apiversion", API_VERSION)
             .header("Accept", "application/vnd.protonmail.v1+json")
             .header("Authorization", format!("Bearer {access_token}"))
-            .header("x-pm-uid", uid)
+            .header("x-pm-uid", uid);
+        let response = self
+            .with_host(request)
             .send()
             .await
-            .map_err(|error| transport_error(via_hint(self.via.as_deref()), error))?;
+            .map_err(|error| transport_error(&self.route, error))?;
         Self::decode(response, &url, false).await
     }
 
@@ -443,10 +481,11 @@ impl ProtonApi {
                 .header("Authorization", format!("Bearer {token}"))
                 .header("x-pm-uid", uid);
         }
-        let response = request
+        let response = self
+            .with_host(request)
             .send()
             .await
-            .map_err(|error| transport_error(via_hint(self.via.as_deref()), error))?;
+            .map_err(|error| transport_error(&self.route, error))?;
         Self::decode(response, &url, true).await
     }
 
@@ -481,26 +520,23 @@ impl ProtonApi {
     }
 }
 
-fn via_hint(via: Option<&str>) -> Option<&str> {
-    via
-}
-
-fn transport_error(via: Option<&str>, error: reqwest::Error) -> PublicError {
-    let mut failure = PublicError::new(
+fn transport_error(route: &ApiRoute, error: reqwest::Error) -> PublicError {
+    // The direct path tries DoH/DoT and no-SNI, which fixes a poisoned resolver and a cut SNI but not
+    // a blocked IP. When it fails the remedy is the `Via` selector; naming it here saves the user
+    // reading a DNS timeout as "Proton is down". A request that already used a `Via` does not get the
+    // advice, because it already did that.
+    let hint = if route.is_direct() {
+        "; select a Via node if the direct path is blocked (the direct route already resolves over \
+         DoH/DoT and reaches the API without SNI)"
+    } else {
+        ""
+    };
+    PublicError::new(
         ErrorCode::ExternalProcessFailed,
         "cannot reach the Proton API",
     )
-    .detail(format!("{error}"));
-    if via.is_none() {
-        // The direct path exists for a network that answers it; when it fails, the remedy is the
-        // `Via` selector, not a different URL. Naming that here saves the user reading a DNS timeout
-        // as "Proton is down".
-        failure = failure.detail(format!(
-            "{error}; select a Via node (Proton's API is blocked on many networks, and the local \
-             resolver may be poisoned)"
-        ));
-    }
-    failure
+    .retryable(true)
+    .detail(format!("{error}; route: {}{hint}", route.describe()))
 }
 
 fn api_error(
@@ -718,5 +754,30 @@ mod tests {
     fn the_http_client_refuses_an_unknown_proxy_scheme_before_any_request() {
         let error = ProtonApi::new(Some("ftp://127.0.0.1:21")).expect_err("scheme");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn the_two_spellings_of_the_official_origin_agree() {
+        assert_eq!(API_BASE, format!("https://{API_HOST}"));
+        assert_eq!(API_PORT, 443);
+        let api = ProtonApi::new(None).expect("client");
+        assert_eq!(api.base, API_BASE);
+        assert!(api.host_header.is_none());
+        assert_eq!(api.route, ApiRoute::Direct);
+    }
+
+    #[test]
+    fn a_no_sni_target_keeps_the_ip_base_and_sends_the_dns_name() {
+        let target = crate::api_transport::test_target(
+            "http://203.0.113.10:443",
+            Some(API_HOST),
+            Some("socks5h://127.0.0.1:18096"),
+        );
+        let api = ProtonApi::from_target(&target).expect("client");
+        // The URL names the address the DoH resolver returned; the `Host` header is what makes it
+        // Proton's virtual host, and it must not carry `:443` (Proton answers 421 to that).
+        assert_eq!(api.base, "http://203.0.113.10:443");
+        assert_eq!(api.host_header.as_deref(), Some(API_HOST));
+        assert_eq!(api.route, target.route().clone());
     }
 }

@@ -22,6 +22,11 @@ toml.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+# DNS-over-TLS and the client that owns the TLS stream. Both were already in the graph through
+# `reqwest`'s `native-tls` feature; naming them here is what lets `api_transport::dns` speak DoT
+# without adding a second TLS stack (`rustls`) to the product.
+native-tls.workspace = true
+tokio-native-tls.workspace = true
 # Only the DNS subsystem's seed-config generator needs this: it turns the per-install AdGuard Home
 # password into the bcrypt hash the config file requires (`dns::secret`). Nothing on the zapret,
 # sing-box or TUN path touches it.

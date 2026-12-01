@@ -20,9 +20,11 @@ use neko_domain::{
     ErrorCode, ImportFormat, ProtonAccountSummary, ProtonCatalog, ProtonServerSummary, PublicError,
     SourceKind, WarpDecoy, WgAccount, format_proton_node_name,
 };
-use neko_platform::AppPaths;
+use neko_platform::{AppConfig, AppPaths};
+use neko_runtime::XrayResolver;
+use neko_runtime::api_transport::{ApiTarget, Manipulation, TransportSettings, TransportSpec};
 use neko_runtime::proton::{
-    ProtonAccountStore, create_account, fetch_catalog, now_ms, now_secs, refresh_account,
+    ProtonAccountStore, create_account_on, fetch_catalog_on, now_ms, now_secs, refresh_account_on,
 };
 use neko_runtime::warp::WireGuardMaterial;
 use neko_store::DbHandle;
@@ -69,6 +71,9 @@ pub struct ProtonNodeAdded {
 pub struct ProtonAcquire {
     paths: AppPaths,
     db: DbHandle,
+    /// Where the direct route finds the Xray binary. A `Via` route never touches it.
+    xray: XrayResolver,
+    cfg: AppConfig,
 }
 
 impl std::fmt::Debug for ProtonAcquire {
@@ -79,10 +84,61 @@ impl std::fmt::Debug for ProtonAcquire {
     }
 }
 
+/// `NEKOTUI_PROTON_API_NO_SNI=0` disables the direct no-SNI route, leaving only a `via` or an ordinary
+/// direct request. The default is on, because the direct route is what makes `Via = —` usable.
+pub const PROTON_API_NO_SNI_ENV: &str = "NEKOTUI_PROTON_API_NO_SNI";
+
+/// What the environment says about the direct route.
+///
+/// A `via` always wins: it is already an encrypted route, so the local network never sees the target
+/// SNI and manipulation has nothing left to hide. The switch exists for a support run that wants the
+/// old ordinary direct request back.
+fn proton_manipulation(via: Option<&str>, no_sni: Option<&str>) -> Manipulation {
+    if via.is_some() {
+        return Manipulation::None;
+    }
+    let value = no_sni.map_or("", str::trim).to_ascii_lowercase();
+    match value.as_str() {
+        "0" | "false" | "off" | "no" => Manipulation::None,
+        _ => Manipulation::NoSni,
+    }
+}
+
 impl ProtonAcquire {
     #[must_use]
-    pub fn new(paths: AppPaths, db: DbHandle) -> Self {
-        Self { paths, db }
+    pub fn new(paths: AppPaths, db: DbHandle, xray: XrayResolver, cfg: AppConfig) -> Self {
+        Self {
+            paths,
+            db,
+            xray,
+            cfg,
+        }
+    }
+
+    /// Prepare the route for one acquire. One target, one ephemeral Xray, reused by account,
+    /// certificate and catalogue.
+    async fn api_target(
+        &self,
+        via: Option<&str>,
+        manipulation: Manipulation,
+    ) -> Result<ApiTarget, PublicError> {
+        let xray = if manipulation.is_manipulated() {
+            self.xray.resolve_optional(&self.cfg)?.map(|info| info.path)
+        } else {
+            None
+        };
+        let settings = TransportSettings::new(xray, self.paths.api_transport_runtime_dir());
+        ApiTarget::prepare(
+            TransportSpec {
+                scheme: "https",
+                host: neko_runtime::proton::api::API_HOST,
+                port: neko_runtime::proton::api::API_PORT,
+                manipulation,
+                via,
+            },
+            &settings,
+        )
+        .await
     }
 
     /// The on-disk state, with no request.
@@ -124,26 +180,45 @@ impl ProtonAcquire {
         refresh_catalog: bool,
     ) -> Result<ProtonAcquired, PublicError> {
         let via = via_url(via);
+        let manipulation = proton_manipulation(
+            via.as_deref(),
+            std::env::var(PROTON_API_NO_SNI_ENV).ok().as_deref(),
+        );
+        // One target for the whole acquire: starting the no-SNI engine per HTTP request would pay
+        // its ~1 s startup three times and leave three processes to stop.
+        let target = self.api_target(via.as_deref(), manipulation).await?;
+        let result = self.acquire_on(&target, refresh_catalog).await;
+        target.shutdown().await;
+        result
+    }
+
+    /// The body of [`Self::acquire`] with the route already prepared, so the target is stopped on
+    /// every result — success, API refusal, or a store failure.
+    async fn acquire_on(
+        &self,
+        target: &ApiTarget,
+        refresh_catalog: bool,
+    ) -> Result<ProtonAcquired, PublicError> {
         let store = ProtonAccountStore::new(self.paths.proton_account_file());
         let mut created = false;
         let mut account = match store.load() {
             Ok(account) => account,
             Err(error) if error.code == ErrorCode::NotFound => {
                 created = true;
-                let (account, _plan) = create_account(via.as_deref(), now_secs()).await?;
+                let (account, _plan) = create_account_on(target, now_secs()).await?;
                 store.store(&account)?;
                 account
             }
             Err(error) => return Err(error),
         };
         if !created {
-            match refresh_account(&mut account, via.as_deref(), now_secs()).await {
+            match refresh_account_on(&mut account, target, now_secs()).await {
                 Ok(_plan) => store.store(&account)?,
                 // The one failure that means the stored token is gone: replace the guest rather than
                 // retry the same bearer token. A network failure is *not* this arm and must not mint
                 // a second account.
                 Err(error) if error.code == ErrorCode::AuthRequired => {
-                    let (fresh, _plan) = create_account(via.as_deref(), now_secs()).await?;
+                    let (fresh, _plan) = create_account_on(target, now_secs()).await?;
                     store.store(&fresh)?;
                     account = fresh;
                     created = true;
@@ -160,7 +235,7 @@ impl ProtonAcquire {
         {
             (catalog, true)
         } else {
-            let catalog = fetch_catalog(&account, via.as_deref(), now_ms()).await?;
+            let catalog = fetch_catalog_on(&account, target, now_ms()).await?;
             self.store_catalog(&catalog)?;
             (catalog, false)
         };
@@ -210,9 +285,18 @@ impl ProtonAcquire {
             }
         })?;
         // A certificate that has reached its refresh time is renewed before it is written into a
-        // node name and a spec, so `est.` is the date the node will actually carry.
+        // node name and a spec, so `est.` is the date the node will actually carry. No network is
+        // touched when the certificate is still valid, so no ephemeral engine is started either.
         if account.needs_certificate(now_secs()) {
-            refresh_account(&mut account, via_url(via).as_deref(), now_secs()).await?;
+            let via = via_url(via);
+            let manipulation = proton_manipulation(
+                via.as_deref(),
+                std::env::var(PROTON_API_NO_SNI_ENV).ok().as_deref(),
+            );
+            let target = self.api_target(via.as_deref(), manipulation).await?;
+            let refreshed = refresh_account_on(&mut account, &target, now_secs()).await;
+            target.shutdown().await;
+            refreshed?;
             store.store(&account)?;
         }
         let catalog = self.read_catalog()?.ok_or_else(|| {
@@ -394,7 +478,12 @@ pub fn describe_server(server: &ProtonServerSummary) -> String {
 
 impl crate::AppService {
     fn proton_acquire(&self) -> ProtonAcquire {
-        ProtonAcquire::new(self.inner.cfg.paths.clone(), self.inner.db.clone())
+        ProtonAcquire::new(
+            self.inner.cfg.paths.clone(),
+            self.inner.db.clone(),
+            self.inner.cfg.warp_xray_resolver.clone(),
+            self.inner.cfg.app_config.clone(),
+        )
     }
 
     /// The Proton account and cached catalogue (`GET /v1/proton`).
@@ -496,6 +585,32 @@ mod tests {
         assert_eq!(
             proton_source(),
             (SourceKind::Proton, ImportFormat::ProtonWg)
+        );
+    }
+
+    #[test]
+    fn the_direct_route_manipulates_unless_the_switch_says_no() {
+        assert_eq!(proton_manipulation(None, None), Manipulation::NoSni);
+        assert_eq!(proton_manipulation(None, Some("1")), Manipulation::NoSni);
+        assert_eq!(proton_manipulation(None, Some("on")), Manipulation::NoSni);
+        for value in ["0", "false", "off", "no", " OFF "] {
+            assert_eq!(
+                proton_manipulation(None, Some(value)),
+                Manipulation::None,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_via_beats_the_switch_because_the_tunnel_already_hides_the_sni() {
+        assert_eq!(
+            proton_manipulation(Some("socks5h://127.0.0.1:2081"), None),
+            Manipulation::None
+        );
+        assert_eq!(
+            proton_manipulation(Some("socks5h://127.0.0.1:2081"), Some("1")),
+            Manipulation::None
         );
     }
 }

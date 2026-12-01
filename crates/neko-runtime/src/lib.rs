@@ -3,6 +3,11 @@
 // Chain mode's configuration builders (handbook §4.4). Pure JSON: no process, no file, no clock, so
 // the field names and merge rules are tested without a binary. Not yet called by the runtime — the
 // call sites arrive with the chain session in PR A.
+// The direct route to an API host that the local resolver or a middlebox would otherwise stop:
+// DoH/DoT resolution plus an ephemeral Xray TLS connection with no SNI. Proton uses it on the direct
+// path and Cloudflare's registration shares it with manipulation off, so the switch for a blocked
+// Cloudflare host is a value rather than a second implementation (`ADR-0261`).
+pub mod api_transport;
 pub mod chain;
 pub mod coordinator;
 // The DNS subsystem's runtime half. Its own module rather than a corner of `zapret`, because it is a

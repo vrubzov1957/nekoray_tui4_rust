@@ -57,6 +57,7 @@ use neko_domain::{
 };
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
+use neko_runtime::api_transport::{Manipulation, TransportSettings};
 use neko_runtime::sidecar::process::{RunningSidecar, SidecarRuntimePaths, sweep_all};
 use neko_runtime::sidecar::{SidecarJob, SidecarResolver, render as render_sidecar};
 use neko_runtime::warp::account::AccountStore;
@@ -1584,6 +1585,23 @@ impl std::fmt::Debug for WarpAcquire {
     }
 }
 
+/// `NEKOTUI_WARP_API_NO_SNI=1` asks Cloudflare's registration to use the same DoH/DoT + no-SNI route
+/// as Proton. Off by default: the direct registration is measured working, and this is the switch a
+/// network that starts cutting Cloudflare's SNI flips (`ADR-0261`).
+pub const WARP_API_NO_SNI_ENV: &str = "NEKOTUI_WARP_API_NO_SNI";
+
+/// What the environment says about WARP's API manipulation.
+///
+/// Deliberately a value rather than a second request path: `register` already hands every host to the
+/// shared transport, so this only chooses `Manipulation::None` (the product) or `NoSni` (the future).
+fn warp_manipulation(no_sni: Option<&str>) -> Manipulation {
+    let value = no_sni.map_or("", str::trim).to_ascii_lowercase();
+    match value.as_str() {
+        "1" | "true" | "on" | "yes" => Manipulation::NoSni,
+        _ => Manipulation::None,
+    }
+}
+
 impl WarpAcquire {
     /// The surface over these handles.
     #[must_use]
@@ -1598,6 +1616,30 @@ impl WarpAcquire {
             xray,
             cfg,
         }
+    }
+
+    /// The registration options every Cloudflare entry point shares.
+    ///
+    /// The product passes [`Manipulation::None`], which is today's direct HTTPS + `--via` path
+    /// unchanged. `NEKOTUI_WARP_API_NO_SNI=1` is the switch a network that starts cutting Cloudflare's
+    /// SNI flips; it needs the same Xray the sidecar already uses, so no new dependency appears.
+    ///
+    /// # Errors
+    ///
+    /// A configured Xray that is present but unusable — the same refusal the WARP status reports.
+    fn register_options(&self, via: Option<&str>) -> Result<RegisterOptions, PublicError> {
+        let mut options = RegisterOptions::accepting_tos();
+        options.via = via.map(ToOwned::to_owned);
+        options.manipulation =
+            warp_manipulation(std::env::var(WARP_API_NO_SNI_ENV).ok().as_deref());
+        if options.manipulation.is_manipulated() {
+            let xray = self.xray.resolve_optional(&self.cfg)?.map(|info| info.path);
+            options.transport = Some(TransportSettings::new(
+                xray,
+                self.paths.api_transport_runtime_dir(),
+            ));
+        }
+        Ok(options)
     }
 
     /// What this machine can acquire, and what it already has.
@@ -1655,8 +1697,7 @@ impl WarpAcquire {
     ///
     /// As [`Self::add_generated`].
     pub async fn setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
-        let mut options = RegisterOptions::accepting_tos();
-        options.via = via.map(ToOwned::to_owned);
+        let options = self.register_options(via)?;
         let account = register(&options).await?;
         let device_id = account.device_id.clone();
         let node_id = self
@@ -1689,8 +1730,7 @@ impl WarpAcquire {
         transport: WarpTunnelKind,
         via: Option<&str>,
     ) -> Result<WarpProfileAdded, PublicError> {
-        let mut options = RegisterOptions::accepting_tos();
-        options.via = via.map(ToOwned::to_owned);
+        let options = self.register_options(via)?;
         let (secrets, name, key) = match transport {
             WarpTunnelKind::WireGuard => {
                 let WgRegistration {
@@ -1849,8 +1889,7 @@ impl WarpAcquire {
         transport: WarpTunnelKind,
         via: Option<&str>,
     ) -> Result<neko_domain::WarpDeviceSummary, PublicError> {
-        let mut options = RegisterOptions::accepting_tos();
-        options.via = via.map(ToOwned::to_owned);
+        let options = self.register_options(via)?;
         match transport {
             WarpTunnelKind::WireGuard => {
                 let WgRegistration {
@@ -2844,6 +2883,29 @@ mod tests {
             named_with_device("WARP (WireGuard)", "import:a1b2c3d4e5f60718"),
             "WARP a1b2 (WireGuard)"
         );
+    }
+
+    /// Cloudflare is deliberately off today: the switch exists so a blocked network changes a value,
+    /// not the request path (`ADR-0261`).
+    #[test]
+    fn cloudflare_manipulation_is_off_unless_the_switch_says_on() {
+        for value in [
+            None,
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("no"),
+            Some(""),
+        ] {
+            assert_eq!(warp_manipulation(value), Manipulation::None, "{value:?}");
+        }
+        for value in ["1", "true", "on", "yes", " ON "] {
+            assert_eq!(
+                warp_manipulation(Some(value)),
+                Manipulation::NoSni,
+                "{value}"
+            );
+        }
     }
 }
 

@@ -21,8 +21,8 @@ default-members = ["bins/nekotui", "bins/nekotuid", "bins/nekotui-helper"]
 # The only place the product version is written (`ADR-0184`): every member says
 # `version.workspace = true`, and the binaries embed this value through
 # `env!("CARGO_PKG_VERSION")`. While the iteration convention is in force the
-# number is `0.1.<iteration>` — iteration 104 ships as 0.1.104.
-version = "0.1.104"
+# number is `0.1.<iteration>` — iteration 105 ships as 0.1.105.
+version = "0.1.105"
 edition = "2024"
 rust-version = "1.99.0"
 license = "MIT"
@@ -116,6 +116,13 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 # matters (`www.youtube.com`, `youtu.be`, `redirector.googlevideo.com` cut on every run); with the
 # platform stack it reports 9/9 in twelve runs out of thirteen. See `ADR-0050`.
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls", "stream", "gzip", "brotli", "deflate", "socks", "http2"] }
+# DNS-over-TLS. The endpoint transport needs a TLS client it can point at an IP literal while
+# validating the certificate by the provider's name (`dns.google`, `cloudflare-dns.com`), which
+# `reqwest` cannot do: it speaks HTTP, and DoT is a length-prefixed DNS message on the TLS stream.
+# Both crates are already in the tree through `reqwest`'s `native-tls` feature, so naming them here
+# changes no dependency version and, deliberately, does not introduce a second TLS stack.
+native-tls = "0.2.18"
+tokio-native-tls = "0.3.1"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
 serde_json = "1.0.143"

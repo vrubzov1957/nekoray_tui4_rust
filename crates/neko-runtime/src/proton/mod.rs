@@ -13,9 +13,14 @@
 //!
 //! # Direct or `via`
 //!
-//! [`ProtonApi`] is handed a SOCKS URL by the caller. The selector in the acquire panel supplies the
-//! user's applied node; when it is `None` the request is direct, which answers only on a network that
-//! does not block Proton's API. There is no silent fallback: a direct failure names the `Via` row.
+//! [`ProtonApi`] is handed a prepared [`ApiTarget`] by the caller. With a `via` it is the user's
+//! applied SOCKS node, exactly as iteration 104 shipped it. Without one the acquire layer prepares
+//! the direct route: DoH/DoT resolution plus an ephemeral Xray that connects without SNI and verifies
+//! the certificate by name (`api_transport`, `ADR-0261`). That is what makes `Via = —` usable on a
+//! network that cuts the Proton SNI instead of requiring a node first.
+//!
+//! There is still no silent fallback. If the direct route cannot be prepared — no Xray, every DoH/DoT
+//! provider failed — the error says which half is missing, and the remedy is the `Via` selector.
 
 pub mod account;
 pub mod api;
@@ -25,6 +30,7 @@ pub use account::{ProtonAccountFile, ProtonAccountStore};
 pub use api::{ProtonApi, ProtonCertificate, ProtonPlan, ProtonSession};
 pub use keys::ProtonKeys;
 
+use crate::api_transport::ApiTarget;
 use neko_domain::{ProtonCatalog, PublicError};
 
 /// Now in Unix seconds, the unit every Proton API timestamp uses.
@@ -59,7 +65,24 @@ pub async fn create_account(
     via: Option<&str>,
     now: i64,
 ) -> Result<(ProtonAccountFile, ProtonPlan), PublicError> {
-    let api = ProtonApi::new(via)?;
+    let target = ApiTarget::passthrough("https", api::API_HOST, api::API_PORT, via);
+    create_account_on(&target, now).await
+}
+
+/// Create one guest account through an already-prepared route.
+///
+/// The acquire layer prepares the route once (DoH/DoT + no-SNI, or a `via`) and reuses it for the
+/// account, the certificate and the catalogue. This is that entry point; [`create_account`] is the
+/// ordinary-path wrapper the live test and older callers use.
+///
+/// # Errors
+///
+/// The same as [`create_account`].
+pub async fn create_account_on(
+    target: &ApiTarget,
+    now: i64,
+) -> Result<(ProtonAccountFile, ProtonPlan), PublicError> {
+    let api = ProtonApi::from_target(target)?;
     let anonymous = api.anonymous_session().await?;
     let guest = api.guest_session(&anonymous).await?;
     let keys = ProtonKeys::generate();
@@ -102,7 +125,21 @@ pub async fn refresh_account(
     via: Option<&str>,
     now: i64,
 ) -> Result<ProtonPlan, PublicError> {
-    let api = ProtonApi::new(via)?;
+    let target = ApiTarget::passthrough("https", api::API_HOST, api::API_PORT, via);
+    refresh_account_on(account, &target, now).await
+}
+
+/// Refresh through an already-prepared route.
+///
+/// # Errors
+///
+/// The same as [`refresh_account`].
+pub async fn refresh_account_on(
+    account: &mut ProtonAccountFile,
+    target: &ApiTarget,
+    now: i64,
+) -> Result<ProtonPlan, PublicError> {
+    let api = ProtonApi::from_target(target)?;
     let (summary, plan) = api
         .plan(account.access_token.expose(), &account.uid)
         .await?;
@@ -144,7 +181,21 @@ pub async fn fetch_catalog(
     via: Option<&str>,
     now: i64,
 ) -> Result<ProtonCatalog, PublicError> {
-    let api = ProtonApi::new(via)?;
+    let target = ApiTarget::passthrough("https", api::API_HOST, api::API_PORT, via);
+    fetch_catalog_on(account, &target, now).await
+}
+
+/// Fetch the catalogue through an already-prepared route.
+///
+/// # Errors
+///
+/// The same as [`fetch_catalog`].
+pub async fn fetch_catalog_on(
+    account: &ProtonAccountFile,
+    target: &ApiTarget,
+    now: i64,
+) -> Result<ProtonCatalog, PublicError> {
+    let api = ProtonApi::from_target(target)?;
     api.catalog(account.access_token.expose(), &account.uid, now)
         .await
 }

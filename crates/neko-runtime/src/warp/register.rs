@@ -28,6 +28,7 @@
 //! was never told the terms is a side effect on a third party's service that the product should not be
 //! able to perform by accident (handbook §11.4 п.6).
 
+use crate::api_transport::{ApiTarget, Manipulation, TransportSettings, TransportSpec};
 use crate::warp::account::{base64_decode, base64_encode};
 use crate::warp::redact;
 use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount, WgRegistration};
@@ -99,6 +100,16 @@ pub struct RegisterOptions {
     /// registration is ours: when Cloudflare is blocked, the way through is the zapret exit, which is
     /// an ordinary loopback SOCKS listener.
     pub via: Option<String>,
+    /// Whether the API host may be resolved over DoH/DoT and reached without SNI (`ADR-0261`).
+    ///
+    /// The product passes [`Manipulation::None`]: WARP registration is measured working directly on
+    /// the networks this was built for, and the transport was introduced for Proton. Sharing the code
+    /// is what makes the switch a value: a network that starts cutting Cloudflare's SNI flips this to
+    /// [`Manipulation::NoSni`] and supplies [`Self::transport`], with no second request path.
+    pub manipulation: Manipulation,
+    /// The Xray binary and runtime root a manipulated route needs. Unused for
+    /// [`Manipulation::None`], and a named refusal when manipulation was asked for without it.
+    pub transport: Option<TransportSettings>,
     /// The user has explicitly accepted Cloudflare's terms. Without it, **no request is made**.
     pub accept_tos: bool,
     /// The device model string sent in step 1. Upstream's default is `PC`.
@@ -121,6 +132,8 @@ impl Default for RegisterOptions {
                 .map(|host| (*host).to_owned())
                 .collect(),
             via: None,
+            manipulation: Manipulation::None,
+            transport: None,
             accept_tos: false,
             model: DEFAULT_MODEL.to_owned(),
             locale: DEFAULT_LOCALE.to_owned(),
@@ -166,13 +179,33 @@ pub async fn register(options: &RegisterOptions) -> Result<MasqueAccount, Public
             "no WARP API host to try",
         ));
     }
-    let client = build_client(options)?;
+    // Validate the caller's proxy once, before any host is tried: an unusable `--via` is an argument
+    // error, not a fact about one host, and the old behaviour (and its test) is that no request is
+    // attempted.
+    build_proxy(options.via.as_deref())?;
 
     let keys = RegistrationKeys::generate();
     let mut attempts: Vec<String> = Vec::new();
     for host in &options.hosts {
-        let base = host.trim_end_matches('/');
-        match attempt(&client, base, options, &keys).await {
+        let target = match prepare_target(host, options).await {
+            Ok(target) => target,
+            Err(error) => {
+                attempts.push(format!("{host}: {}", error.message));
+                continue;
+            }
+        };
+        let base = target.base_url().to_owned();
+        let client = match build_client(options, &target) {
+            Ok(client) => client,
+            Err(error) => {
+                target.shutdown().await;
+                attempts.push(format!("{base}: {}", error.message));
+                continue;
+            }
+        };
+        let result = attempt(&client, &base, options, &target, &keys).await;
+        target.shutdown().await;
+        match result {
             Ok(account) => {
                 tracing::info!(
                     target: "nekoray_diag::warp",
@@ -236,7 +269,8 @@ pub async fn register_wg(options: &RegisterOptions) -> Result<WgRegistration, Pu
             "no WARP API host to try",
         ));
     }
-    let client = build_client(options)?;
+    // See `register`: an unusable `--via` is an argument error before any host is tried.
+    build_proxy(options.via.as_deref())?;
 
     // One key pair for every host tried, so a failover does not register a device against a public
     // key whose secret was thrown away with the first attempt.
@@ -247,8 +281,25 @@ pub async fn register_wg(options: &RegisterOptions) -> Result<WgRegistration, Pu
 
     let mut attempts: Vec<String> = Vec::new();
     for host in &options.hosts {
-        let base = host.trim_end_matches('/');
-        match attempt_wg(&client, base, options, &private_key, &public_key).await {
+        let target = match prepare_target(host, options).await {
+            Ok(target) => target,
+            Err(error) => {
+                attempts.push(format!("{host}: {}", error.message));
+                continue;
+            }
+        };
+        let base = target.base_url().to_owned();
+        let client = match build_client(options, &target) {
+            Ok(client) => client,
+            Err(error) => {
+                target.shutdown().await;
+                attempts.push(format!("{base}: {}", error.message));
+                continue;
+            }
+        };
+        let result = attempt_wg(&client, &base, options, &target, &private_key, &public_key).await;
+        target.shutdown().await;
+        match result {
             Ok(registration) => {
                 tracing::info!(
                     target: "nekoray_diag::warp",
@@ -276,16 +327,66 @@ pub async fn register_wg(options: &RegisterOptions) -> Result<WgRegistration, Pu
     .detail(attempts.join("; ")))
 }
 
-/// The `reqwest` client both registrations share, with the `--via` proxy applied.
+/// Prepare one host's route through the shared endpoint transport.
+///
+/// For the product's [`Manipulation::None`] this is exactly the host URL and the `--via` proxy it
+/// always was. The point is that the one code path that would later resolve over DoH/DoT and start
+/// the no-SNI Xray is already here, selected by a value rather than by a second implementation.
+async fn prepare_target(host: &str, options: &RegisterOptions) -> Result<ApiTarget, PublicError> {
+    let parsed = url::Url::parse(host.trim_end_matches('/')).map_err(|error| {
+        PublicError::new(ErrorCode::InvalidArgument, "the WARP API host is not a URL")
+            .detail(format!("{host}: {error}"))
+    })?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the WARP API host must be http or https",
+        )
+        .detail(format!("{host}: unsupported scheme `{scheme}`")));
+    }
+    let name = parsed.host_str().ok_or_else(|| {
+        PublicError::new(ErrorCode::InvalidArgument, "the WARP API host has no name")
+            .detail(host.to_owned())
+    })?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        PublicError::new(ErrorCode::InvalidArgument, "the WARP API host has no port")
+            .detail(host.to_owned())
+    })?;
+    // Unused for `None`; a manipulated route without real settings reaches the explicit "xray is not
+    // installed" refusal in `ApiTarget::prepare`. A clone keeps the borrow local and costs two paths.
+    let settings = options
+        .transport
+        .clone()
+        .unwrap_or_else(|| TransportSettings::new(None, std::env::temp_dir()));
+    ApiTarget::prepare(
+        TransportSpec {
+            scheme,
+            host: name,
+            port,
+            manipulation: options.manipulation.clone(),
+            via: options.via.as_deref(),
+        },
+        &settings,
+    )
+    .await
+}
+
+/// The `reqwest` client both registrations share, with the target's proxy applied.
 ///
 /// Factored out because the two paths must agree on the transport down to the proxy handling: a
 /// WireGuard registration that silently ignored `--via` would fail on exactly the blocked network the
-/// flag exists for.
-fn build_client(options: &RegisterOptions) -> Result<reqwest::Client, PublicError> {
-    let proxy = build_proxy(options.via.as_deref())?;
+/// flag exists for. `no_proxy` first, then the explicit proxy: a common `NO_PROXY=127.0.0.1` must not
+/// bypass the loopback SOCKS the no-SNI route needs, and an ambient proxy must not add a second route.
+fn build_client(
+    options: &RegisterOptions,
+    target: &ApiTarget,
+) -> Result<reqwest::Client, PublicError> {
     let mut builder = reqwest::Client::builder().timeout(options.host_timeout);
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(proxy);
+    if let Some(proxy) = build_proxy(target.proxy())? {
+        // The target named a proxy, so the ambient one must not add a second route and
+        // `NO_PROXY=127.0.0.1` must not bypass the loopback SOCKS the no-SNI route needs.
+        builder = builder.no_proxy().proxy(proxy);
     }
     builder.build().map_err(|error| {
         PublicError::new(
@@ -301,6 +402,7 @@ async fn attempt_wg(
     client: &reqwest::Client,
     base: &str,
     options: &RegisterOptions,
+    target: &ApiTarget,
     private_key: &str,
     public_key: &str,
 ) -> Result<WgRegistration, String> {
@@ -317,7 +419,7 @@ async fn attempt_wg(
         tunnel_type: TUNNEL_TYPE_WG.to_owned(),
         locale: options.locale.clone(),
     };
-    let device: WgRegisteredDevice = send(client.post(&url), &body, &url).await?;
+    let device: WgRegisteredDevice = send(client.post(&url), &body, &url, target).await?;
     build_wg_registration(&device, private_key)
 }
 
@@ -326,10 +428,11 @@ async fn attempt(
     client: &reqwest::Client,
     base: &str,
     options: &RegisterOptions,
+    target: &ApiTarget,
     keys: &RegistrationKeys,
 ) -> Result<MasqueAccount, String> {
-    let registered = post_registration(client, base, options, keys).await?;
-    let enrolled = enroll_masque_key(client, base, options, keys, &registered).await?;
+    let registered = post_registration(client, base, options, target, keys).await?;
+    let enrolled = enroll_masque_key(client, base, options, target, keys, &registered).await?;
     build_account(&registered, &enrolled, keys)
 }
 
@@ -591,6 +694,7 @@ async fn post_registration(
     client: &reqwest::Client,
     base: &str,
     options: &RegisterOptions,
+    target: &ApiTarget,
     keys: &RegistrationKeys,
 ) -> Result<RegisteredDevice, String> {
     let body = RegistrationRequest {
@@ -609,7 +713,7 @@ async fn post_registration(
         locale: options.locale.clone(),
     };
     let url = format!("{base}/{API_VERSION}/reg");
-    let device: RegisteredDevice = send(client.post(&url), &body, &url).await?;
+    let device: RegisteredDevice = send(client.post(&url), &body, &url, target).await?;
     if device.id.trim().is_empty() || device.token.trim().is_empty() {
         return Err(format!("{url}: the answer carried no device id or token"));
     }
@@ -620,6 +724,7 @@ async fn enroll_masque_key(
     client: &reqwest::Client,
     base: &str,
     options: &RegisterOptions,
+    target: &ApiTarget,
     keys: &RegistrationKeys,
     registered: &RegisteredDevice,
 ) -> Result<EnrolledDevice, String> {
@@ -631,7 +736,7 @@ async fn enroll_masque_key(
     };
     let url = format!("{base}/{API_VERSION}/reg/{}", registered.id);
     let mut request = client.patch(&url).bearer_auth(registered.token.as_str());
-    request = apply_headers(request);
+    request = apply_headers(request, target);
     let response = request
         .json(&body)
         .send()
@@ -822,19 +927,24 @@ fn describe_failure(status: reqwest::StatusCode, body: &str) -> String {
     format!("HTTP {status}: {quoted}")
 }
 
-fn apply_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    request
+fn apply_headers(request: reqwest::RequestBuilder, target: &ApiTarget) -> reqwest::RequestBuilder {
+    let request = request
         .header(reqwest::header::USER_AGENT, HEADER_USER_AGENT)
         .header(HEADER_CLIENT_VERSION, CLIENT_VERSION)
-        .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
+        .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE);
+    match target.host_header() {
+        Some(host) => request.header(reqwest::header::HOST, host),
+        None => request,
+    }
 }
 
 async fn send<T: for<'de> Deserialize<'de>>(
     request: reqwest::RequestBuilder,
     body: &RegistrationRequest,
     url: &str,
+    target: &ApiTarget,
 ) -> Result<T, String> {
-    let response = apply_headers(request)
+    let response = apply_headers(request, target)
         .json(body)
         .send()
         .await

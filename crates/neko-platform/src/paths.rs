@@ -443,6 +443,16 @@ impl AppPaths {
         self.warp_profiles_dir().join(format!("{id}.json"))
     }
 
+    /// Where the endpoint transport's ephemeral Xray keeps its `config.json`, pid record and log.
+    ///
+    /// Under `runtime_dir`, not `data_dir`: the config is derived from the request, holds no
+    /// long-lived secret, and is removed when the acquire ends. One unique subdirectory per attempt
+    /// is created under this root, so two acquires cannot overwrite each other's pid record.
+    #[must_use]
+    pub fn api_transport_runtime_dir(&self) -> PathBuf {
+        self.runtime_dir.join("api-transport")
+    }
+
     /// Where the WARP sidecar's **transient** files live: the rendered `config.json`, the pid file and
     /// the engine's own log.
     ///
@@ -586,6 +596,20 @@ mod tests {
             !paths
                 .zapret_run_dir()
                 .starts_with(paths.zapret_catalog_dir())
+        );
+    }
+
+    #[test]
+    fn the_api_transport_sidecar_is_derived_state_under_runtime() {
+        let paths = AppPaths::under(PathBuf::from("/tmp/nekotui"));
+        assert_eq!(
+            paths.api_transport_runtime_dir(),
+            paths.runtime_dir.join("api-transport")
+        );
+        assert!(
+            !paths
+                .api_transport_runtime_dir()
+                .starts_with(&paths.data_dir)
         );
     }
 }

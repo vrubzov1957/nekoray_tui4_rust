@@ -148,7 +148,7 @@ NEKOTUI_PROTON_LIVE=1 NEKOTUI_PROTON_VIA=2081 \
 
 The packaged app was exercised with two real Proton `.conf` files and the `a` modal:
 
-- `US_114.conf` was imported into `Default` but did not connect: its endpoint (`84.20.27.34:51820`)
+- `US_114.conf` was imported into `Default` but did not connect: its endpoint (`<proton endpoint>:51820`)
   answers nothing from this machine directly, while `NL_69.conf` connects directly and the same US
   profile connects through the applied chain. The endpoint is the limitation, not the import.
 - The failure exposed a real wording/verdict bug: every `Wg` row went through the WARP start and its
