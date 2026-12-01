@@ -6820,11 +6820,12 @@ impl AppService {
 /// `ADR-0212`). A trace through an ordinary proxy would report the proxy provider's edge and put a
 /// meaningless code on the row, and the service suite would spend nine probes on a node whose table
 /// has no `svc` column by construction (`ADR-0215`, `ADR-0218`).
+///
+/// A `Wg` spec is **not** automatically WARP: Proton's free tier and an imported server `.conf`
+/// share the same Xray sidecar, and asking Cloudflare's trace endpoint about them is a request about
+/// a service they do not use. The peer key decides it (`WarpSecrets::is_cloudflare`).
 fn is_warp_spec(spec: &neko_domain::ServerSpec) -> bool {
-    matches!(
-        spec,
-        neko_domain::ServerSpec::Wg(_) | neko_domain::ServerSpec::Masque(_)
-    )
+    crate::warp::secrets_from_spec(spec).is_some_and(|secrets| secrets.is_cloudflare())
 }
 
 /// Pin one candidate: the device's account with exactly this address and port.

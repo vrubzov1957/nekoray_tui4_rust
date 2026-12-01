@@ -6311,8 +6311,11 @@ fn handle_modal_key(
                     | KeyCode::Char(' ')
                     | KeyCode::Enter => match *field {
                         0 => {
+                            // The cursor stays on the row the user just flipped: a switch that
+                            // moves it to `Account`/`Device` makes the selector they are looking
+                            // at lose the highlight, and the next Left/Right edits a different
+                            // value than the one they meant to change.
                             *source = source.flip();
-                            *field = 1;
                             *section = 0;
                             *error = None;
                         }
@@ -6550,8 +6553,10 @@ fn handle_modal_key(
                     | KeyCode::Char(' ')
                         if *field == 0 =>
                     {
+                        // As on the Proton half: the selector the user just flipped keeps the
+                        // cursor, so the next arrow changes the source again rather than silently
+                        // editing the Device row.
                         *source = source.flip();
-                        *field = 1;
                         *section = 0;
                         *error = None;
                     }

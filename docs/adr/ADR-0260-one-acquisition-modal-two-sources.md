@@ -58,6 +58,13 @@ ordinary group row.**
    account. The date is the certificate expiry — the one fact that says when the node stops working.
 8. The sidecar notice names the **engine** (`WireGuard`, `MASQUE`, `AmneziaWG`, `mieru`), not a
    provider. `needs_sidecar` replaces `is_warp_node`.
+9. **WARP is a service, not a protocol.** The transport is WireGuard (`Wg`); Cloudflare is one peer.
+   The control layer identifies it from the peer key/registration (`WarpSecrets::is_cloudflare`) and
+   reserves the WARP probe, the colo observation, the WARP error code and WARP wording for it. A
+   Proton or imported server `.conf` is an ordinary WireGuard sidecar: its failure is
+   `SidecarUnreachable`, its message names the endpoint and the route (`directly` / `through the
+   chain`), and nothing asks a Cloudflare trace endpoint about it. `SidecarJob::Warp` keeps its
+   historical name because it carries both WireGuard and MASQUE; it does not mean "Cloudflare".
 
 ## Consequences
 
@@ -71,6 +78,10 @@ ordinary group row.**
   account file, `neko-domain` owns the vocabulary. No provider-specific network code enters the TUI.
 - **Provenance is stored, not inferred.** A future rule that applies to Proton only can read
   `source.source_kind`; it does not have to guess from the endpoint address or the group.
+- **An imported and an acquired WireGuard node behave the same.** Both are `Wg` sidecars with a
+  peer, a key and a decoy; both report a dead peer as unavailable, and neither is asked for a
+  Cloudflare colo. Only the Cloudflare peer key/registration enters the WARP-specific paths, so the
+  `warp_label` group stays a storage and acquisition surface rather than a claim about the peer.
 - **The direct Proton path remains best-effort.** On a hostile network the user has to choose a
   working `Via` first. That is a known limitation, not a hidden fallback: the transport error says
   so and names the selector.

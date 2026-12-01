@@ -160,6 +160,25 @@ impl WarpSecrets {
         }
     }
 
+    /// Whether these secrets are Cloudflare's WARP service, as opposed to an ordinary WireGuard
+    /// server the user pointed at.
+    ///
+    /// This is the question the **wording** and the Cloudflare-only observations ask: a Proton or
+    /// plain-server node is a `Wg` sidecar, but it is not a WARP node, and calling it one turned a
+    /// dead peer into "the WARP node did not reach the tunnel". The peer key is the one fact that
+    /// survives every import path: Cloudflare's registrations and WARP `.conf` exports carry
+    /// `WARP_PEER_PUBLIC_KEY`, while a server profile carries its own.
+    #[must_use]
+    pub fn is_cloudflare(&self) -> bool {
+        match self {
+            Self::Masque(_) => true,
+            Self::WireGuard(material) => {
+                material.account.peer_public_key == super::wgconf::WARP_PEER_PUBLIC_KEY
+                    || self.is_warp_registration()
+            }
+        }
+    }
+
     /// Why these secrets cannot be launched, in a sentence, or `None`.
     ///
     /// The checks are the ones each renderer performs anyway, lifted to where a caller can ask

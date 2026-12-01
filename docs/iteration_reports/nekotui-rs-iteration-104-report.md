@@ -144,6 +144,29 @@ NEKOTUI_PROTON_LIVE=1 NEKOTUI_PROTON_VIA=2081 \
    answers through the node (when the selected server answers the network).
 5. `I` with a copied `.conf` path imports one node with the file's endpoint port.
 
+## Follow-up after the live run
+
+The packaged app was exercised with two real Proton `.conf` files and the `a` modal:
+
+- `US_114.conf` was imported into `Default` but did not connect: its endpoint (`84.20.27.34:51820`)
+  answers nothing from this machine directly, while `NL_69.conf` connects directly and the same US
+  profile connects through the applied chain. The endpoint is the limitation, not the import.
+- The failure exposed a real wording/verdict bug: every `Wg` row went through the WARP start and its
+  error said "the WARP node … did not reach the tunnel", with the useful `variants tried` detail
+  replaced by a wrapper sentence. The row was also marked `error` instead of `unavailable`.
+- Flipping `Source` moved the cursor to `Account`/`Device` instead of leaving it on the selector.
+
+Both are now fixed and tested:
+
+- `WarpSecrets::is_cloudflare` separates Cloudflare's peer key/registration from Proton and imported
+  servers. Only Cloudflare gets the `warp=on` probe, the colo observation and `WarpUnreachable`; the
+  others keep the generic `SidecarUnreachable` and the message names the endpoint and the route.
+- `is_warp_spec` (the colo/`svc` gate) now asks the same identity question.
+- A WireGuard profile never resolves the MASQUE SNI list, so an invalid SNI setting cannot block a
+  plain/Proton node.
+- `ensure_sidecar_for` appends its context to the actor's detail instead of overwriting it.
+- The `Source` row keeps the cursor in both halves and both directions.
+
 ## Not done and limitations
 
 - **No Proton Stealth transports** (WireGuard over TCP/TLS, Smart/Stealth). v1 is UDP WireGuard with

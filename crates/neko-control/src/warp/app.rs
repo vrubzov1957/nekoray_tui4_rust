@@ -84,11 +84,16 @@ impl crate::app::AppService {
             .warp
             .up_spec(&key, job, hop, profile_sni)
             .await
-            .map_err(|error| {
-                error.detail(format!(
-                    "the sidecar for node {} could not be started; the node was not reached",
-                    key
-                ))
+            .map_err(|mut error| {
+                // Keep the actor's own detail — `variants tried — wg:…: unreachable` is the one
+                // sentence that says *what* did not answer, and replacing it with a generic
+                // wrapper is how the first report of a dead peer lost its endpoint.
+                let context = format!("the sidecar for node {key} could not be started");
+                error.detail = Some(match error.detail.take() {
+                    Some(detail) if !detail.trim().is_empty() => format!("{detail}; {context}"),
+                    _ => context,
+                });
+                error
             })?;
         Ok(Some(port))
     }

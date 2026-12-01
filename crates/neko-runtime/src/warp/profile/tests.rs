@@ -129,6 +129,33 @@ fn a_one_port_registration_is_still_observed_for_its_colo() {
     assert!(!plain_wg(Vec::new()).is_warp_registration());
 }
 
+/// Cloudflare is the **service** the profile talks to, not the transport it runs on. A Proton or
+/// plain-server profile is an ordinary `Wg` sidecar with its own peer key and no identity, so it is
+/// not asked for a colo, and its failures are not reported as a WARP failure.
+#[test]
+fn an_ordinary_wireguard_server_is_not_cloudflare() {
+    let mut proton = plain_wg(vec![51820]);
+    let WarpSecrets::WireGuard(material) = &mut proton else {
+        unreachable!("the helper builds a WireGuard profile")
+    };
+    material.account.peer_public_key = "weCSxoXSpUf0pBwokYIRqxzHNc60zcEthqkNpuCCsWY=".to_owned();
+
+    assert!(!proton.is_cloudflare());
+    assert!(!proton.is_warp_registration());
+    assert!(
+        wg(vec![2408], "162.159.195.1").is_cloudflare(),
+        "a registration is Cloudflare"
+    );
+    assert!(
+        plain_wg(vec![51820]).is_cloudflare(),
+        "an imported WARP .conf keeps Cloudflare's peer key even without a device id"
+    );
+    assert!(
+        WarpSecrets::Masque(masque_account()).is_cloudflare(),
+        "MASQUE is Cloudflare's own transport"
+    );
+}
+
 /// A MASQUE attempt's label is the variant id, unchanged — so a `warp_state.last_ok_variant`
 /// written by the previous implementation keeps meaning what it meant.
 #[test]

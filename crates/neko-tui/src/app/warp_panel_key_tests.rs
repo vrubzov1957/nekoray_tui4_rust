@@ -229,6 +229,36 @@ async fn the_device_selector_also_walks_with_brackets() {
     assert_eq!(index(&state), 0, "the arrows still do the same");
 }
 
+/// Flipping the source in either direction leaves the cursor on the selector itself. A cursor that
+/// jumped to `Account`/`Device` made the row the user was changing lose its highlight, and the next
+/// Left/Right silently edited a different value.
+#[tokio::test]
+async fn the_source_selector_keeps_the_cursor_when_it_flips_either_way() {
+    let rt = tokio::runtime::Handle::current();
+    let client = client();
+    let mut state = test_state();
+    state.modal = Some(panel());
+    let mut pending = PendingWork::default();
+    if let Some(ModalState::WarpAdd { source, field, .. }) = state.modal.as_mut() {
+        *source = crate::state::AcquisitionSource::Proton;
+        *field = 0;
+    }
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Left);
+    let Some(ModalState::WarpAdd { source, field, .. }) = state.modal.as_ref() else {
+        panic!("the panel stays open");
+    };
+    assert_eq!(*source, crate::state::AcquisitionSource::Warp);
+    assert_eq!(*field, 0, "Proton → WARP keeps the Source row focused");
+
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Right);
+    let Some(ModalState::WarpAdd { source, field, .. }) = state.modal.as_ref() else {
+        panic!("the panel stays open");
+    };
+    assert_eq!(*source, crate::state::AcquisitionSource::Proton);
+    assert_eq!(*field, 0, "WARP → Proton keeps the Source row focused");
+}
+
 /// The first row is the source selector: switching it to Proton turns the same modal into the
 /// horizontal catalogue form, and the country/server/port selectors walk the snapshot rather than
 /// asking the network.
@@ -249,7 +279,7 @@ async fn the_source_row_switches_to_proton_and_the_selectors_walk_the_catalogue(
         panic!("the panel stays open");
     };
     assert_eq!(*source, crate::state::AcquisitionSource::Proton);
-    assert_eq!(*field, 1, "the cursor lands on Account");
+    assert_eq!(*field, 0, "the cursor stays on the Source row");
 
     // A synthetic snapshot: two countries, one server each, so the selectors have something to walk.
     let server = |id: &str, country: &str| neko_domain::ProtonServerSummary {
@@ -276,12 +306,13 @@ async fn the_source_row_switches_to_proton_and_the_selectors_walk_the_catalogue(
 
     press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
     press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
+    press(&client, &rt, &mut state, &mut pending, KeyCode::Down);
     assert!(
         matches!(
             state.modal.as_ref(),
             Some(ModalState::WarpAdd { field: 3, .. })
         ),
-        "Account → Via → Country"
+        "Source → Account → Via → Country"
     );
     press(&client, &rt, &mut state, &mut pending, KeyCode::Right);
     let Some(ModalState::WarpAdd { proton, .. }) = state.modal.as_ref() else {

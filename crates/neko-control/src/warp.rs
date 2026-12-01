@@ -370,7 +370,9 @@ impl WarpEngineHandle {
     ///
     /// [`ErrorCode::WarpEngineUnavailable`] when the node's engine is not installed,
     /// [`ErrorCode::PortBusy`] when the OS-chosen port was taken between the probe and the bind, and
-    /// [`ErrorCode::WarpUnreachable`] when every variant was tried and none tunnelled.
+    /// [`ErrorCode::WarpUnreachable`] for a Cloudflare WARP node or
+    /// [`ErrorCode::SidecarUnreachable`] for an ordinary WireGuard one when every variant was tried
+    /// and none tunnelled.
     pub fn up_spec<'a>(
         &'a self,
         key: &'a str,
@@ -929,9 +931,31 @@ impl Actor {
         // The TLS server name is resolved **before** the digest, because a node started with another
         // name is another config: reusing the live process would keep presenting the old SNI and read
         // as "the new name does not pass this network" (`ADR-0203`).
-        let snis = self.snis_for(key, profile_sni)?;
+        //
+        // A WireGuard profile has no TLS layer at all — Cloudflare WARP included — so it never
+        // consults the SNI list. That is not an optimisation: an invalid `warp_masque_sni` is a
+        // configuration defect for MASQUE, and a plain WireGuard node must not fail to start because
+        // of a setting its renderer will never read.
+        let secrets = match job {
+            SidecarJob::Warp(secrets) => secrets,
+            _ => {
+                return Err(PublicError::new(
+                    ErrorCode::Internal,
+                    "a non-WARP job reached the WARP start",
+                ));
+            }
+        };
+        let snis = match &**secrets {
+            neko_runtime::warp::WarpSecrets::WireGuard(_) => vec![String::new()],
+            neko_runtime::warp::WarpSecrets::Masque(_) => self.snis_for(key, profile_sni)?,
+        };
         let wanted = spec_digest(job, hop, &snis.join(","));
-        let port = match self.prepare_slot(key, &wanted, hop, "warp").await? {
+        let kind = if secrets.is_cloudflare() {
+            "warp"
+        } else {
+            "wireguard"
+        };
+        let port = match self.prepare_slot(key, &wanted, hop, kind).await? {
             SlotStart::Reuse(port) => return Ok(port),
             SlotStart::Start(port) => port,
         };
@@ -1208,8 +1232,10 @@ impl Actor {
         let requires_warp_probe = secrets.requires_warp_probe();
         // The liveness answer stays the link's (`ADR-0154`). A registered device pinned to one port
         // is still a Cloudflare edge to observe, so its trace runs as an auxiliary observation and
-        // only the colo is used (`ADR-0224`).
-        let observe_colo = requires_warp_probe || secrets.is_warp_registration();
+        // only the colo is used (`ADR-0224`). The identity is the peer key **and** the registration:
+        // an imported WARP `.conf` has no device id but still talks to Cloudflare, while a Proton or
+        // plain-server profile has neither and must not be probed for a colo it does not have.
+        let observe_colo = requires_warp_probe || secrets.is_cloudflare();
         // A restart is a replacement, not an addition: the old process holds this node's port, so it
         // has to be gone before the new one can bind it.
         self.stop_running(Some(key)).await?;
@@ -1334,11 +1360,32 @@ impl Actor {
         // A variant that never started is a different failure from one that started and did not
         // tunnel, and the difference is what the user has to act on: `unreachable` would send them
         // to look at the network when the answer is "the engine would not run".
+        // The noun is the **node's**, not the subsystem's: an imported Proton or plain WireGuard
+        // profile is carried by the same Xray sidecar as a WARP device, but calling it "the WARP
+        // node" in the one sentence the user sees is wrong and hides the thing to fix.
+        let cloudflare = secrets.is_cloudflare();
+        let noun = if cloudflare {
+            "WARP node"
+        } else {
+            "WireGuard node"
+        };
+        let route = if hop.is_some() {
+            "through the chain"
+        } else {
+            "directly"
+        };
         let error = match first_start_error {
             Some(error) if tried.iter().all(|line| !line.contains("unreachable")) => error,
             _ => PublicError::new(
-                ErrorCode::WarpUnreachable,
-                format!("the WARP node {key} did not reach the tunnel"),
+                if cloudflare {
+                    ErrorCode::WarpUnreachable
+                } else {
+                    // The generic sibling, and the row's mark depends on it: "WARP unreachable"
+                    // written on a Proton or imported server turned a dead peer into a red build
+                    // error instead of `unavailable` (`ErrorCode::SidecarUnreachable`'s docs).
+                    ErrorCode::SidecarUnreachable
+                },
+                format!("the {noun} {key} did not reach its peer {route}"),
             )
             .detail(format!("variants tried — {}", tried.join("; "))),
         };
@@ -1346,7 +1393,13 @@ impl Actor {
         // top next time rather than repeating a probe that just proved useless.
         self.last_ok.remove(key);
         self.last_ok_sni.remove(key);
-        tracing::warn!(target: "warp", node = %key, message = %error.message, "the WARP sidecar did not come up");
+        tracing::warn!(
+            target: "warp",
+            node = %key,
+            kind = if cloudflare { "warp" } else { "wireguard" },
+            message = %error.message,
+            "the WireGuard sidecar did not come up"
+        );
         Err(error)
     }
 
@@ -2476,7 +2529,12 @@ fn endpoint_address(raw: &str) -> Option<String> {
 ///
 /// This is the **one** place a spec is classified into a sidecar:
 ///
-/// * a WARP transport (`WGx`/`MASQUEx`) — the plan dials a loopback SOCKS listener, never the peer;
+/// * a WireGuard/MASQUE tunnel (`WGx`/`MASQUEx`) — the spec owns its own key (and, for WireGuard, a
+///   decoy recipe), so the plan cannot carry it as an ordinary outbound: it dials a loopback SOCKS
+///   listener and the Xray sidecar talks to the peer. **Cloudflare WARP is one member of this
+///   family, not the definition**: a Proton profile and an imported server `.conf` arrive with the
+///   same shape and take the same route, while only Cloudflare's peer key/registration is a WARP
+///   service (`WarpSecrets::is_cloudflare` in `neko_runtime`);
 /// * an `AmneziaWG` node — stock sing-box and Xray both cannot render it, so the lx sidecar carries it;
 /// * an ordinary node whose **stored** backend needs an engine **and is not the Primary on Xray** —
 ///   the Primary's Xray is started by the coordinator, and a second process for it would be a second
@@ -2499,6 +2557,9 @@ pub fn sidecar_job_for(
     use neko_domain::RequiredBackend;
     use neko_runtime::sidecar::SidecarJob;
     match spec {
+        // The sidecar job is named `Warp` for historical reasons; it carries every Xray
+        // WireGuard/MASQUE profile, and the Cloudflare-specific branches ask
+        // `WarpSecrets::is_cloudflare` rather than this match.
         neko_domain::ServerSpec::Wg(_) | neko_domain::ServerSpec::Masque(_) => {
             secrets_from_spec(spec).map(|secrets| SidecarJob::Warp(Box::new(secrets)))
         }

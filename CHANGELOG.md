@@ -27,7 +27,14 @@ countries when measured), `Android 12`/`ProtonVPN 5.18.75.1` headers, AmneziaWG 
   (`/32`, `10.2.0.1`, no `S`/`H`), not a WARP profile with an edited DNS line.
 - **A `Wg` row is no longer called WARP.** `is_warp_node` became `needs_sidecar`, and the connect
   notice names the engine — WireGuard, MASQUE, AmneziaWG or mieru — so an imported or Proton node no
-  longer sends the user looking for a Cloudflare subsystem that is not involved.
+  longer sends the user looking for a Cloudflare subsystem that is not involved. The control layer
+  now draws the same line: Cloudflare is identified by its peer key or registration, only it gets the
+  `warp=on` probe, the colo observation and the `WarpUnreachable` code; a Proton or imported profile
+  fails as `SidecarUnreachable` — "the WireGuard node … did not reach its peer directly/through the
+  chain", with the endpoint it tried — instead of a red "WARP failed" with the detail replaced.
+- **The `Source` selector keeps the cursor.** Flipping `WARP`/`ProtonVPN (free)` in either direction
+  leaves the highlight on the `Source` row; the next `←`/`→` changes the source again instead of
+  silently editing `Account`/`Device`.
 - **An imported `.conf` keeps its port.** The parser now writes the file's `Endpoint` port into
   `endpoint_ports`, and an older non-WARP `Wg` row with an empty list recovers the stored
   `tunnel.port`. WARP registrations keep their multi-port probe unchanged.
