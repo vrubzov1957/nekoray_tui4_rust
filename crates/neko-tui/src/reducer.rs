@@ -222,8 +222,8 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             // deleted — and it is the honest reading of "identical to an ordinary group". Removing the
             // profile itself (which takes its secrets file with it) remains a separate CLI operation:
             // `d` in this ordinary row list means exactly what it means in every other group.
-            if state.cursor_id.is_some() {
-                state.modal = Some(ModalState::ConfirmDelete);
+            if let Some(server_id) = state.cursor_id {
+                state.modal = Some(ModalState::ConfirmDelete { server_id });
             }
         }
         Action::NewGroup => {
@@ -647,7 +647,7 @@ mod warp_group_key_tests {
         let mut state = standing_on("Anything at all", true);
         reduce_local(&mut state, Action::Delete, ROWS);
         assert!(
-            matches!(state.modal, Some(ModalState::ConfirmDelete)),
+            matches!(state.modal, Some(ModalState::ConfirmDelete { .. })),
             "the row's own confirmation, not the profile's"
         );
     }

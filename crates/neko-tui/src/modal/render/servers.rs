@@ -9,7 +9,7 @@ use ratatui::{Frame, layout::Rect, widgets::Block};
 
 pub(crate) fn render(
     frame: &mut Frame,
-    _state: &UiState,
+    state: &UiState,
     modal: &ModalState,
     area: Rect,
     block: Block,
@@ -85,11 +85,46 @@ pub(crate) fn render(
                 .wrap(Wrap { trim: false }),
             area,
         ),
-        ModalState::ConfirmDelete => frame.render_widget(
-            Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.")
-                .block(block.title(" Confirm delete ")),
-            area,
-        ),
+        ModalState::ConfirmDelete { server_id } => {
+            let name = state
+                .catalog
+                .row(*server_id)
+                .map(|row| row.name.as_ref() as &str);
+            frame.render_widget(
+                Paragraph::new(delete_confirm_text(name)).block(block.title(" Confirm delete ")),
+                area,
+            );
+        }
         _ => {}
+    }
+}
+
+/// The delete prompt, naming the row it is about.
+///
+/// The id is carried by the modal (not re-read from the cursor), but the **name** is read from the
+/// catalogue when the frame is drawn: a prompt that says "Delete server X?" is the only thing that
+/// tells the user they are on the right row when several share a prefix. The fallback is for a row
+/// that vanished under an open prompt — the confirm then deletes nothing, which is the honest answer.
+fn delete_confirm_text(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("Delete \"{name}\"? Enter confirms, Esc cancels."),
+        None => "Delete the selected server? Enter confirms, Esc cancels.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delete_confirm_text;
+
+    #[test]
+    fn the_delete_prompt_names_the_server() {
+        assert_eq!(
+            delete_confirm_text(Some("US_114")),
+            "Delete \"US_114\"? Enter confirms, Esc cancels."
+        );
+        assert_eq!(
+            delete_confirm_text(None),
+            "Delete the selected server? Enter confirms, Esc cancels."
+        );
     }
 }

@@ -166,6 +166,8 @@ Both are now fixed and tested:
   plain/Proton node.
 - `ensure_sidecar_for` appends its context to the actor's detail instead of overwriting it.
 - The `Source` row keeps the cursor in both halves and both directions.
+- The delete confirmation names the row (`Delete "US_114"?`) instead of saying "Delete cursor
+  server?"; the modal carries the server id, so the name shown and the row removed are the same.
 
 ## Not done and limitations
 

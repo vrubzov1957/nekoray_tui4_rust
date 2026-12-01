@@ -6037,7 +6037,7 @@ fn handle_modal_key(
                 &modal,
                 ModalState::ImportPreview { .. }
                     | ModalState::ConfigImportConfirm { .. }
-                    | ModalState::ConfirmDelete
+                    | ModalState::ConfirmDelete { .. }
                     | ModalState::GroupDeleteConfirm { .. }
                     // The four snapshot modals are one- and two-button prompts with no fields, so
                     // plain `Enter` is their confirm — the shape `ConfirmDelete` already has.
@@ -6108,7 +6108,9 @@ fn handle_modal_key(
                 }
                 KeyCode::Char('D') | KeyCode::Delete => {
                     state.cursor_id = Some(*server_id);
-                    state.modal = Some(ModalState::ConfirmDelete);
+                    state.modal = Some(ModalState::ConfirmDelete {
+                        server_id: *server_id,
+                    });
                     return Ok(true);
                 }
                 _ => {}
@@ -6854,11 +6856,11 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
-        ModalState::ConfirmDelete if key.code == KeyCode::Enter => {
-            let (Some(group), Some(server)) = (state.status.current_group_id, state.cursor_id)
-            else {
+        ModalState::ConfirmDelete { server_id } if key.code == KeyCode::Enter => {
+            let Some(group) = state.status.current_group_id else {
                 return Ok(true);
             };
+            let server = *server_id;
             // `§8.3`: deleting the **Primary** while the chain intent is on goes through M-8 first.
             // The reason is the one M-8 states — the AUX servers that run through the row go down with
             // it — and the modal remembers the delete as its **intent** (`§5.4`), so the confirm

@@ -758,7 +758,11 @@ pub enum ModalState {
         server_id: ServerId,
         input: String,
     },
-    ConfirmDelete,
+    ConfirmDelete {
+        /// The row the prompt is about. Carried rather than re-read from the cursor at confirm
+        /// time so the name the prompt showed and the row that is deleted cannot disagree.
+        server_id: ServerId,
+    },
     NewGroup {
         name: String,
         subscription: bool,

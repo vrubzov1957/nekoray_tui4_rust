@@ -35,6 +35,8 @@ countries when measured), `Android 12`/`ProtonVPN 5.18.75.1` headers, AmneziaWG 
 - **The `Source` selector keeps the cursor.** Flipping `WARP`/`ProtonVPN (free)` in either direction
   leaves the highlight on the `Source` row; the next `←`/`→` changes the source again instead of
   silently editing `Account`/`Device`.
+- **`D` says which server it will delete.** The confirmation names the row (`Delete "US_114"?`), and
+  the modal carries its id, so the name on screen and the row removed cannot disagree.
 - **An imported `.conf` keeps its port.** The parser now writes the file's `Endpoint` port into
   `endpoint_ports`, and an older non-WARP `Wg` row with an empty list recovers the stored
   `tunnel.port`. WARP registrations keep their multi-port probe unchanged.

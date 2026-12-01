@@ -17,6 +17,7 @@
 | 8 | Tests | Unit tests cover the changes; `cargo test -p neko-domain -p neko-runtime -p neko-control -p neko-tui` passes (or pre-existing failures are separated). | done | domain 228 passed, control 214 passed (1 ignored live), tui 485 passed, workspace all green |
 | 9 | Docs/ADR/report | Working doc, iteration report, ADR for the source-aware acquisition model, CHANGELOG entry. | done | `ADR-0260`, `CHANGELOG.md`, `docs/iteration_reports/nekotui-rs-iteration-104-report.md` |
 | 10 | Modal follow-up after the live run | Flipping `Source` leaves the cursor on the `Source` row in both directions; an imported `Wg` row is not called WARP by the control layer; a dead peer shows its endpoint and the route (`directly`/`through the chain`) instead of replacing the detail. | done | `the_source_selector_keeps_the_cursor_when_it_flips_either_way`; `an_ordinary_wireguard_server_is_not_cloudflare`; `ensure_sidecar_for` keeps the actor's detail |
+| 11 | Delete confirmation names the row | `D` in an ordinary group (and in the WARP group) asks `Delete "<name>"?`, not "Delete cursor server?"; the modal carries the server id so the name shown and the row deleted cannot differ. | done | `ConfirmDelete { server_id }`; `the_delete_prompt_names_the_server` |
 
 ## 2. Initial repository state
 

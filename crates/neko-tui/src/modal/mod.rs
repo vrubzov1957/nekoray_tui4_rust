@@ -573,7 +573,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         ModalState::AddServers { .. } => render::servers::render,
         ModalState::ServerDetails { .. } => render::servers::render,
         ModalState::EditServer { .. } => render::servers::render,
-        ModalState::ConfirmDelete => render::servers::render,
+        ModalState::ConfirmDelete { .. } => render::servers::render,
         ModalState::NewGroup { .. } => render::groups::render,
         ModalState::EditGroup { .. } => render::groups::render,
         ModalState::GroupDeleteConfirm { .. } => render::groups::render,
