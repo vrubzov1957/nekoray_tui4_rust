@@ -85,12 +85,30 @@ impl RunningTestProxy {
     async fn stop(mut self) -> String {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        for drain in self.drains {
+        for drain in std::mem::take(&mut self.drains) {
             let _ = tokio::time::timeout(Duration::from_millis(250), drain).await;
         }
         self.log
             .lock()
             .map_or_else(|_| String::new(), |log| log.text())
+    }
+}
+
+impl Drop for RunningTestProxy {
+    /// A dropped probe must not leave its `sing-box` running.
+    ///
+    /// The sweep driver is wrapped in a guard for cancellation and panic (`SweepGuard`), but the
+    /// futures inside `buffer_unordered` are dropped **before** that guard runs, and a dropped future
+    /// never reaches [`Self::stop`]. Without this, a cancelled sweep left one test proxy per in-flight
+    /// row and those processes kept their local listener and upstream dial for the life of the
+    /// application — the observed 32 `sing-box` processes after the iteration-106 hang.
+    ///
+    /// `start_kill` is synchronous; tokio's orphan queue reaps the child once it exits.
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        for drain in &self.drains {
+            drain.abort();
+        }
     }
 }
 

@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — iteration 106
+
+### Concurrent tests share one machine budget, and a sweep cannot outlive its operation
+
+A latency or speed sweep used to open its engines per group. Three latency groups and three speed
+groups at once meant six independent pools of probes, and the process ran out of file descriptors
+while starting an `xray` sidecar. A cancelled or panicked sweep also returned before finishing its
+operation: rows stayed `testing…` across restarts and test engines kept running. Both are fixed in
+`neko-control`, so the embedded TUI and `nekotuid` behave the same.
+
+- **One process-wide probe budget.** `TestScheduler` is a semaphore of 16 permits held by every
+  probe from the latency, speed and one-shot paths. It is a property of the machine, not of a group,
+  so starting more sweeps no longer multiplies descriptors, child processes or provider load.
+  `ADR-0262`.
+- **A probe owns its node, and only its node.** `ProbeLease` holds the permit and a per-node
+  refcount; when it is the last owner it stops exactly that node's sidecar and never a plan node or
+  another sweep's in-flight engine. The old per-completion keep-set is gone. A connect that has
+  started a sidecar but not yet published its plan pins that key, so a finishing probe cannot stop
+  the engine the connect is about to dial. `ADR-0262`.
+- **A sweep always reaches a terminal state.** `SweepGuard` finishes the operation and clears its
+  rows' `running` status on cancellation, panic or stall; a 150 s watchdog wraps the probe stream so
+  a dependency that parks a future cannot leave the footer at `0`. The one-shot `latency_current` /
+  `latency_all` path has no operation, so its watchdog drops the probes and clears their rows
+  directly. `ADR-0263`.
+- **A restart retires the previous process's badges.** `AppService::new` calls
+  `reset_running_tests()` before loading the catalogue, so a crash or force-quit cannot leave a row
+  `testing…` forever. `ADR-0263`.
+- **Switching stays responsive during a sweep.** The sidecar actor has an `Interactive` lane and a
+  `Bulk` lane, polled interactive-first; a user connect waits for at most one start, not a sweep's
+  queue. Stops are batched (one grace for the whole set), and a cancelled bulk start answers
+  `Cancelled` without spending a WARP budget. `ADR-0264`.
+- **Dropped owners kill their children.** `RunningSidecar` and `RunningTestProxy` now send
+  `start_kill` from `Drop`, so a panicked sweep cannot leave test `sing-box`/`sing-box-lx`/`xray`
+  processes or zombies behind. `ADR-0264`.
+
 ## Unreleased — iteration 105
 
 ### A direct API route that survives a poisoned resolver and a cut SNI

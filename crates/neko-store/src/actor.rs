@@ -275,6 +275,17 @@ enum DbMsg {
         server_id: ServerId,
         reply: Reply<u64>,
     },
+    /// Clear the transient `running` a sweep painted on these rows (`ADR-0263`).
+    ///
+    /// Returns the rows that actually changed and their new revisions, so the caller can publish the
+    /// same patch through the catalogue and the event stream instead of leaving the table at
+    /// `testing…` until something else reloads it.
+    ClearRunningTests {
+        ids: Vec<ServerId>,
+        reply: Reply<Vec<(ServerId, u64)>>,
+    },
+    /// Clear every persisted `running` status at process start.
+    ResetRunningTests(Reply<usize>),
     PatchSpeed {
         server_id: ServerId,
         sample: SpeedSample,
@@ -1050,6 +1061,30 @@ impl DbHandle {
             reply: tx,
         })
         .await?;
+        recv(rx).await
+    }
+
+    /// Clear the transient `running` status on `ids`; answers `(id, new revision)` per changed row.
+    ///
+    /// A `running` status is a statement about **this process**, never a measurement, so a process
+    /// that ends a sweep without a verdict for some of its rows must take it back (`ADR-0263`).
+    pub async fn clear_running_tests(
+        &self,
+        ids: Vec<ServerId>,
+    ) -> Result<Vec<(ServerId, u64)>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ClearRunningTests { ids, reply: tx })
+            .await?;
+        recv(rx).await
+    }
+
+    /// Clear every persisted `running` status; answers how many rows changed.
+    ///
+    /// Called once at process start. A measurement does not survive the process that was making it,
+    /// so a row left `running` by a crash or a force-quit must not keep claiming it on the next boot.
+    pub async fn reset_running_tests(&self) -> Result<usize, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ResetRunningTests(tx)).await?;
         recv(rx).await
     }
 
@@ -1842,6 +1877,10 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::ClearStaleError { server_id, reply } => {
             send_reply(reply, clear_stale_error(conn, server_id));
         }
+        DbMsg::ClearRunningTests { ids, reply } => {
+            send_reply(reply, clear_running_tests(conn, &ids));
+        }
+        DbMsg::ResetRunningTests(reply) => send_reply(reply, reset_running_tests(conn)),
         DbMsg::PatchSpeed {
             server_id,
             sample,
@@ -4059,6 +4098,49 @@ fn clear_stale_error(conn: &Connection, server_id: ServerId) -> Result<u64, Publ
             other => db_error(other),
         })?;
     Ok(u64::try_from(rev).unwrap_or_default())
+}
+
+/// Clear the transient `running` status on `ids` and answer the rows that changed.
+///
+/// Only rows still `running` are touched: a sweep that lost the race to a final verdict elsewhere must
+/// not overwrite it. Revisions are read per row because the caller publishes exactly the changed ones.
+fn clear_running_tests(
+    conn: &Connection,
+    ids: &[ServerId],
+) -> Result<Vec<(ServerId, u64)>, PublicError> {
+    let at = now_ms();
+    let mut changed = Vec::new();
+    for id in ids {
+        let updated = conn
+            .execute(
+                "UPDATE servers SET test_status='unknown',update_rev=update_rev+1,updated_at=?1 \
+                 WHERE id=?2 AND test_status='running'",
+                params![at, id.to_string()],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            continue;
+        }
+        let rev: i64 = conn
+            .query_row(
+                "SELECT update_rev FROM servers WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        changed.push((*id, u64::try_from(rev).unwrap_or_default()));
+    }
+    Ok(changed)
+}
+
+/// Clear every persisted `running` status, for the start of a process (`ADR-0263`).
+fn reset_running_tests(conn: &Connection) -> Result<usize, PublicError> {
+    conn.execute(
+        "UPDATE servers SET test_status='unknown',update_rev=update_rev+1,updated_at=?1 \
+         WHERE test_status='running'",
+        params![now_ms()],
+    )
+    .map_err(db_error)
 }
 
 fn patch_latency(

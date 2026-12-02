@@ -9,6 +9,7 @@ use crate::{
     import_registry::ImportRegistry,
     operation_registry::OperationRegistry,
     subscription_service,
+    test_scheduler::TestScheduler,
     zapret::{ZapretCatalog, ZapretExitTarget},
 };
 use futures_util::{StreamExt, stream};
@@ -95,6 +96,15 @@ impl LayerStage {
 const SPEED_TEST_PARALLELISM: usize = 3;
 const TEST_PROGRESS_BATCH: u64 = 32;
 const TEST_PROGRESS_MAX_DELAY: Duration = Duration::from_millis(100);
+/// How long a sweep may go without **one** probe finishing before it is treated as wedged.
+///
+/// Every probe is bounded by its own budgets (sidecar start at most 40 s, a latency probe 11 s, a
+/// speed session 12 s), but a future can still be dropped or parked by a bug in a dependency. The
+/// watchdog is the difference between a sweep that reports "interrupted" and one that leaves the
+/// footer at `0` and the rows at `testing…` forever — the failure mode reported in iteration 106.
+/// It is deliberately generous: with the global budget, a whole batch of sixteen probes shares the
+/// same window, and a WARP start can spend most of a minute before its first verdict.
+const TEST_STALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Whether an observed live colo is a new value this process has not written yet (`ADR-0219`).
 ///
@@ -120,40 +130,175 @@ fn observed_colo(report: &neko_domain::WarpProbeReport) -> Option<String> {
 /// machine: two sweeps over two groups would still be restarting the same engine under each other,
 /// so scoping this per group would let exactly the interference through that the scope exists to
 /// prevent.
-/// The server ids a test sweep is **currently measuring** (`ADR-0244`).
+/// One probe's ownership of a global measurement slot and of a node key (`ADR-0262`).
 ///
-/// A probe's engine is needed only while that probe runs. Without this set the sweep kept every
-/// per-node sidecar alive until the whole operation ended — a 1829-row group left up to 390
-/// `xray`/`sing-box-lx` processes running at once, and the starts that then failed were written to
-/// the rows as node verdicts. With it, the sweep releases each engine as its probe finishes and the
-/// live count is bounded by the probe parallelism.
-#[derive(Clone, Default)]
-pub(crate) struct TestInFlight(std::sync::Arc<Mutex<HashSet<ServerId>>>);
+/// The guard is the lifecycle, not a comment: acquiring it waits for the process-wide budget, marks
+/// the node as measured by a live probe, and dropping it gives the slot back and releases the node's
+/// sidecar when this was the last owner. That is what makes the release correct on **every** exit —
+/// a normal verdict, an early `return`, a cancellation, and a panic — without every branch of a
+/// 300-line probe remembering to do it.
+///
+/// The engine of a node is needed only while its probe runs. Keeping it until the whole sweep ends is
+/// what once left up to 390 `xray`/`sing-box-lx` processes running at once (`ADR-0244`); keeping it
+/// after a panic is how a cancelled sweep left 32 test proxies and 22 sidecars behind (iteration 106).
+pub(crate) struct ProbeLease {
+    app: AppService,
+    id: ServerId,
+    /// The slot is held for the whole probe: the sidecar start, the test proxy and the measurement.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
 
-impl TestInFlight {
-    async fn enter(&self, id: ServerId) {
-        self.0.lock().await.insert(id);
+impl ProbeLease {
+    /// Wait for a global slot and claim `id` for this probe.
+    pub(crate) async fn acquire(app: &AppService, id: ServerId) -> Self {
+        let permit = app.inner.tests.acquire().await;
+        app.inner.tests.enter(id).await;
+        Self {
+            app: app.clone(),
+            id,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for ProbeLease {
+    fn drop(&mut self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let app = self.app.clone();
+        let id = self.id;
+        // `Drop` cannot await. A release is one command to the sidecar actor, so handing it to the
+        // runtime is exact rather than a best-effort: the task runs before this probe's slot matters
+        // to anyone else, and a shutdown that drops the task leaves the startup sweep as the backstop.
+        handle.spawn(async move {
+            if app.inner.tests.leave(id).await {
+                app.release_probe_sidecar(id).await;
+            }
+        });
+    }
+}
+
+/// The terminal-state guarantee for one sweep (`ADR-0263`).
+///
+/// A sweep can leave its loop in four ways: it completes, the user cancels it, a probe exceeds the
+/// stall watchdog, or the task unwinds on a panic. Only the first one has a natural place to write
+/// the final message, clear the rows the sweep painted `testing…`, and stop the engines it started.
+/// The guard makes that code run on the other three as well: dropping it without [`disarm`] asks the
+/// service to end the operation and release the sweep's resources.
+///
+/// This is a guard rather than a `match` around the loop because the early `return`s inside the loop
+/// are the bug this iteration removes: `if cancellation.is_cancelled() { return; }` used to skip
+/// both the operation's `finish` and every child's stop.
+///
+/// [`disarm`]: Self::disarm
+pub(crate) struct SweepGuard {
+    app: AppService,
+    operation: OperationId,
+    ids: Vec<ServerId>,
+    message: String,
+    /// The same token every probe and every bulk `UpSpec` of this sweep carries (`ADR-0263`).
+    ///
+    /// Cancelled only when the sweep ends abnormally: queued starts then answer `Cancelled` before
+    /// spending a WARP budget, and an in-progress engine start stops through `RunningSidecar::start`'s
+    /// own cancellation check. Without it, sixteen queued WARP starts could keep the actor busy for
+    /// minutes after the sweep was already gone.
+    cancellation: CancellationToken,
+    armed: bool,
+}
+
+impl SweepGuard {
+    pub(crate) fn new(
+        app: &AppService,
+        operation: OperationId,
+        ids: Vec<ServerId>,
+        message: impl Into<String>,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            app: app.clone(),
+            operation,
+            ids,
+            message: message.into(),
+            cancellation,
+            armed: true,
+        }
     }
 
-    async fn leave(&self, id: ServerId) {
-        self.0.lock().await.remove(&id);
+    /// The sweep reached its own end and has written its terminal state already.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
     }
+}
 
-    /// The **node keys** of the probes still running, the same spelling `retain` keeps.
-    pub(crate) async fn keys(&self) -> Vec<String> {
-        self.0
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.cancellation.cancel();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let app = self.app.clone();
+        let operation = self.operation;
+        let ids = std::mem::take(&mut self.ids);
+        let message = std::mem::take(&mut self.message);
+        handle.spawn(async move {
+            app.end_interrupted_sweep(operation, ids, message).await;
+        });
+    }
+}
+
+/// An interactive connect's claim on the sidecar it just started (`ADR-0262`).
+///
+/// [`AppService::connect_primary`] and [`AppService::toggle_aux_locked`] start the engine before the
+/// plan that owns it is published. A probe that finishes in that window must not stop the engine the
+/// connect is about to dial, so the key is pinned for the whole preparation and dropped on every
+/// exit. The pin is also part of [`AppService::plan_sidecar_keys`], which is what the per-probe release
+/// and every sweep-end retain consult.
+pub(crate) struct SidecarPin {
+    app: AppService,
+    id: ServerId,
+}
+
+impl SidecarPin {
+    pub(crate) fn acquire(app: &AppService, id: ServerId) -> Self {
+        *app.inner
+            .pinned_sidecars
             .lock()
-            .await
-            .iter()
-            .map(ServerId::to_string)
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(id)
+            .or_insert(0) += 1;
+        Self {
+            app: app.clone(),
+            id,
+        }
+    }
+}
+
+impl Drop for SidecarPin {
+    fn drop(&mut self) {
+        let mut pinned = self
+            .app
+            .inner
+            .pinned_sidecars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pinned.get_mut(&self.id) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                pinned.remove(&self.id);
+            }
+            None => {}
+        }
     }
 }
 
 /// The sidecar keys a per-probe release must keep: the applied plan's own, plus every probe still
 /// running (`ADR-0244`).
 ///
-/// Kept as a named function rather than inlined into [`AppService::release_test_sidecars`] because it
+/// Kept as a named function rather than inlined into [`AppService::retain_warp_sidecars`] because it
 /// is the one line that decides what survives: dropping a plan key stops a tunnel the user is using,
 /// and dropping an in-flight key stops the engine a probe is about to dial. Both are silent until the
 /// next failed request, so the union is pinned by a test.
@@ -303,6 +448,17 @@ pub(crate) struct Inner {
     pub(crate) events: EventHub,
     imports: ImportRegistry,
     pub(crate) operations: OperationRegistry,
+    /// The process-wide measurement budget (`ADR-0262`). One per runtime: the descriptors and child
+    /// processes it protects belong to the machine, not to a group.
+    pub(crate) tests: TestScheduler,
+    /// Sidecars an interactive connect has started but the plan that will own them is not published
+    /// yet (`ADR-0262`).
+    ///
+    /// A connect starts the sidecar **before** it updates `desired`, because the plan apply dials the
+    /// row and needs the listener. A probe finishing in that window would otherwise see the node
+    /// outside the plan and stop the engine the connect is about to use. The pin is a refcount and is
+    /// released by RAII, so every refusal and error path closes it.
+    pub(crate) pinned_sidecars: std::sync::Mutex<HashMap<ServerId, usize>>,
     http: reqwest::Client,
     parse_jobs: Arc<Semaphore>,
     /// The host-side publication of LAN-shared exit ports (`ADR-0159`).
@@ -430,6 +586,34 @@ impl AppService {
         runtime: RuntimeHandle,
     ) -> Result<Self, PublicError> {
         let events = EventHub::spawn(cfg.instance_id);
+        // A measurement does not survive the process making it (`ADR-0263`). A crash, a force-quit or
+        // a sweep that ended abnormally can leave rows persisted as `running`; on the next start they
+        // would read as `testing…` with no operation behind them. Clearing them is a repair, not a
+        // verdict: `unknown` means "not measured by this process", which is exactly true.
+        match db.reset_running_tests().await {
+            Ok(0) => {}
+            Ok(count) => {
+                events
+                    .log(
+                        "debug",
+                        format!(
+                            "cleared {count} stale `running` test status(es) from the previous run"
+                        ),
+                    )
+                    .await;
+            }
+            Err(error) => {
+                events
+                    .log(
+                        "warn",
+                        format!(
+                            "stale test statuses could not be cleared: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
         // The WARP engine's context needs the paths, the database and the configuration, all of which
         // the caller has already resolved — so it is built here, where the one owner of those facts
         // lives, rather than being re-derived by every service that needs it.
@@ -451,6 +635,7 @@ impl AppService {
                 events,
                 imports: ImportRegistry::spawn(),
                 operations: OperationRegistry::spawn(),
+                tests: TestScheduler::default(),
                 http: subscription_service::client()?,
                 parse_jobs: Arc::new(Semaphore::new(2)),
                 exit_lan: neko_runtime::zapret::LanPublisher::new(),
@@ -459,6 +644,7 @@ impl AppService {
                 auto_capture_suspended: AtomicBool::new(false),
                 warp_scan_cancel: Arc::new(AtomicBool::new(false)),
                 live_colos: std::sync::Mutex::new(HashMap::new()),
+                pinned_sidecars: std::sync::Mutex::new(HashMap::new()),
                 move_gate: Mutex::new(()),
             }),
         };
@@ -1957,6 +2143,9 @@ impl AppService {
         let _move = self.inner.move_gate.lock().await;
         let profile = self.plan_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
+        // The sidecar is started before `desired` names it; pin it until this function has published
+        // the plan, so a finishing probe cannot stop it in between (`ADR-0262`).
+        let _pin = SidecarPin::acquire(self, server_id);
         // `ADR-0112`: a WARP row's peer is a local sidecar this product owns, so the sidecar has to be
         // running before the runtime can dial the row. One call, one place — which is why the TUI's
         // key paths contain no mention of WARP at all.
@@ -2065,6 +2254,9 @@ impl AppService {
     ) -> Result<RuntimeSnapshot, PublicError> {
         let profile = self.plan_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
+        // The same window as `connect_primary`'s: this function can still refuse after the engine is
+        // up, and a probe must not stop it while the refusal is being decided (`ADR-0262`).
+        let _pin = SidecarPin::acquire(self, server_id);
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
         // row, and a WARP row's peer is a local process this product owns.
         self.ensure_node_sidecar(server_id, self.current_chain_hop(), false)
@@ -3511,8 +3703,17 @@ impl AppService {
             .await;
         let this = self.clone();
         let id = snapshot.id;
+        let sweep_ids: Vec<ServerId> = rows.iter().map(|row| row.id).collect();
         tokio::spawn(async move {
-            let in_flight = TestInFlight::default();
+            // The terminal-state guarantee: completion disarms this; cancellation, the watchdog and a
+            // panic all end the operation, clear `testing…` and release the engines through it.
+            let guard = SweepGuard::new(
+                &this,
+                id,
+                sweep_ids,
+                "latency test interrupted",
+                cancellation.clone(),
+            );
             let mut completed = 0u64;
             let mut summary = TestProgressSummary::default();
             let mut published_completed = 0u64;
@@ -3531,17 +3732,30 @@ impl AppService {
                     let mut probes = stream::iter(batch.into_iter().map(|row| {
                         let this = this.clone();
                         let cancellation = cancellation.clone();
-                        let in_flight = in_flight.clone();
-                        async move {
-                            let id = row.id;
-                            in_flight.enter(id).await;
-                            let status = this.probe_latency_row(row, cancellation).await;
-                            in_flight.leave(id).await;
-                            status
-                        }
+                        async move { this.probe_latency_row(row, cancellation).await }
                     }))
                     .buffer_unordered(LATENCY_TEST_PARALLELISM);
-                    while let Some(status) = probes.next().await {
+                    loop {
+                        let status =
+                            match tokio::time::timeout(TEST_STALL_TIMEOUT, probes.next()).await {
+                                Ok(Some(status)) => status,
+                                // The stream ended before the loop's own condition: treat it as the end of
+                                // this batch rather than as a wedge.
+                                Ok(None) => break,
+                                Err(_) => {
+                                    this.inner
+                                    .events
+                                    .log(
+                                        "warn",
+                                        format!(
+                                            "latency sweep made no progress for {} s; ending it",
+                                            TEST_STALL_TIMEOUT.as_secs()
+                                        ),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
                         if cancellation.is_cancelled() {
                             return;
                         }
@@ -3549,10 +3763,8 @@ impl AppService {
                         if let Some(status) = status {
                             summary.record(status);
                         }
-                        // `ADR-0244`: the engine of the row that just finished is no longer needed
-                        // unless the plan runs it, so it goes now. Keeping every sidecar until the
-                        // sweep ends is what made a large group exhaust the machine.
-                        this.release_test_sidecars(&in_flight).await;
+                        // The engine of the row that just finished is released by its `ProbeLease`
+                        // (`ADR-0262`): one node, one stop, and never another sweep's engine.
                         if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                             || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                         {
@@ -3571,17 +3783,28 @@ impl AppService {
                 let mut probes = stream::iter(rows.into_iter().map(|row| {
                     let this = this.clone();
                     let cancellation = cancellation.clone();
-                    let in_flight = in_flight.clone();
-                    async move {
-                        let id = row.id;
-                        in_flight.enter(id).await;
-                        let status = this.probe_latency_row(row, cancellation).await;
-                        in_flight.leave(id).await;
-                        status
-                    }
+                    async move { this.probe_latency_row(row, cancellation).await }
                 }))
                 .buffer_unordered(LATENCY_TEST_PARALLELISM);
-                while let Some(status) = probes.next().await {
+                loop {
+                    let status = match tokio::time::timeout(TEST_STALL_TIMEOUT, probes.next()).await
+                    {
+                        Ok(Some(status)) => status,
+                        Ok(None) => break,
+                        Err(_) => {
+                            this.inner
+                                .events
+                                .log(
+                                    "warn",
+                                    format!(
+                                        "latency sweep made no progress for {} s; ending it",
+                                        TEST_STALL_TIMEOUT.as_secs()
+                                    ),
+                                )
+                                .await;
+                            return;
+                        }
+                    };
                     if cancellation.is_cancelled() {
                         return;
                     }
@@ -3589,7 +3812,6 @@ impl AppService {
                     if let Some(status) = status {
                         summary.record(status);
                     }
-                    this.release_test_sidecars(&in_flight).await;
                     if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                         || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                     {
@@ -3603,27 +3825,19 @@ impl AppService {
             if completed != published_completed {
                 this.publish_test_progress(id, completed, summary).await;
             }
-            if let Ok(finished) = this
-                .inner
-                .operations
-                .finish(
-                    id,
-                    Some(format!(
-                        "latency complete · {completed}/{total} · light {} · full {}",
-                        summary.reachable, summary.available
-                    )),
-                )
-                .await
-            {
-                this.inner
-                    .events
-                    .emit(Event::OperationFinished { snapshot: finished })
-                    .await;
-            }
+            this.finish_test_operation(
+                id,
+                format!(
+                    "latency complete · {completed}/{total} · light {} · full {}",
+                    summary.reachable, summary.available
+                ),
+            )
+            .await;
             // A sweep over a group can start one sidecar per WARP row. They were needed for the
             // measurement and for nothing else, so they go now (`ADR-0118`) — and the plan's own
-            // nodes are kept, because `keep` names them.
+            // nodes are kept, as is every node another sweep is still measuring.
             this.retain_warp_sidecars(&this.plan_sidecar_keys()).await;
+            guard.disarm();
         });
         Ok(snapshot)
     }
@@ -3636,6 +3850,10 @@ impl AppService {
         if cancellation.is_cancelled() {
             return None;
         }
+        // Wait for the process-wide budget **before** the row is painted `testing…`: otherwise three
+        // scopes would mark 96 rows as in flight while only sixteen are actually measured, and the
+        // table would claim work the machine is not doing (`ADR-0262`).
+        let _lease = ProbeLease::acquire(self, row.id).await;
         let stored = match self.inner.db.get_server(row.id).await {
             Ok(Some(stored)) => stored,
             Ok(None) => return Some(TestStatus::Error),
@@ -3699,12 +3917,13 @@ impl AppService {
         // (`ADR-0117`). Keyed by the row's id, the same key `load_runtime_specs` uses, so a node that
         // is both connected and being measured shares one process instead of starting a second one.
         let warp_port = match self
-            .ensure_sidecar_for(
+            .ensure_sidecar_for_test(
                 Some(row.id),
                 &stored.spec,
                 stored.summary.required_backend,
                 self.sidecar_hop_for_node(row.id),
                 false,
+                cancellation.clone(),
             )
             .await
         {
@@ -3802,6 +4021,77 @@ impl AppService {
                 .events
                 .emit(Event::OperationProgress { snapshot: progress })
                 .await;
+        }
+    }
+
+    /// Move one test operation to its terminal state and tell the interface.
+    async fn finish_test_operation(&self, id: OperationId, message: String) {
+        if let Ok(finished) = self.inner.operations.finish(id, Some(message)).await {
+            self.inner
+                .events
+                .emit(Event::OperationFinished { snapshot: finished })
+                .await;
+        }
+    }
+
+    /// End a sweep that left its loop through cancellation, the stall watchdog or a panic.
+    ///
+    /// Three obligations, in this order because each one is visible to the user for a different
+    /// reason: the operation strip must stop saying the sweep is running, the rows the sweep painted
+    /// `testing…` must stop claiming a measurement, and the engines the sweep started must stop.
+    /// The order is not a race with the probes: their futures have already been dropped by the time
+    /// the guard runs, and every node still owned by another live sweep is kept by the retain.
+    pub(crate) async fn end_interrupted_sweep(
+        &self,
+        id: OperationId,
+        ids: Vec<ServerId>,
+        message: String,
+    ) {
+        // No count surgery here: a probe's `ProbeLease` gives its own count back when its future is
+        // dropped, and a count that belongs to **another** sweep must not be cleared, or that sweep's
+        // sidecar would be stopped mid-measurement (`ADR-0262`).
+        self.clear_running_rows(ids).await;
+        self.finish_test_operation(id, message).await;
+        self.retain_warp_sidecars(&self.plan_sidecar_keys()).await;
+    }
+
+    /// Retire a `running` badge that no operation will ever turn into a verdict.
+    ///
+    /// Both an interrupted sweep and the one-shot path's watchdog can drop a probe between its
+    /// `running` write and its result. The rows are changed in the store and published one revision
+    /// at a time so the table leaves `testing…` without a reload; a final verdict is never touched
+    /// (`clear_running_tests` only matches `running`).
+    async fn clear_running_rows(&self, ids: Vec<ServerId>) {
+        match self.inner.db.clear_running_tests(ids).await {
+            Ok(changed) => {
+                for (id, rev) in changed {
+                    let patch = ServerPatch {
+                        test_status: Some(TestStatus::Unknown),
+                        ..ServerPatch::default()
+                    };
+                    self.inner.catalog.patch(id, rev, patch.clone()).await;
+                    self.inner
+                        .events
+                        .emit(Event::ServerPatched {
+                            id,
+                            update_rev: rev,
+                            patch,
+                        })
+                        .await;
+                }
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "a transient `running` status could not be cleared: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
         }
     }
 
@@ -4176,8 +4466,15 @@ impl AppService {
             .await;
         let this = self.clone();
         let id = snapshot.id;
+        let sweep_ids = ids.clone();
         tokio::spawn(async move {
-            let in_flight = TestInFlight::default();
+            let guard = SweepGuard::new(
+                &this,
+                id,
+                sweep_ids,
+                "speed test interrupted",
+                cancellation.clone(),
+            );
             let mut completed = 0u64;
             let mut summary = TestProgressSummary::default();
             let mut published_completed = 0u64;
@@ -4195,13 +4492,8 @@ impl AppService {
                     let mut probes = stream::iter(batch.into_iter().map(|server_id| {
                         let this = this.clone();
                         let cancellation = cancellation.clone();
-                        let in_flight = in_flight.clone();
                         async move {
-                            in_flight.enter(server_id).await;
-                            let status = match this
-                                .probe_speed_server(server_id, cancellation)
-                                .await
-                            {
+                            match this.probe_speed_server(server_id, cancellation).await {
                                 Ok(status) => status,
                                 Err(error) => {
                                     this.inner
@@ -4216,13 +4508,29 @@ impl AppService {
                                         .await;
                                     Some(TestStatus::Error)
                                 }
-                            };
-                            in_flight.leave(server_id).await;
-                            status
+                            }
                         }
                     }))
                     .buffer_unordered(SPEED_TEST_PARALLELISM);
-                    while let Some(status) = probes.next().await {
+                    loop {
+                        let status =
+                            match tokio::time::timeout(TEST_STALL_TIMEOUT, probes.next()).await {
+                                Ok(Some(status)) => status,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    this.inner
+                                        .events
+                                        .log(
+                                            "warn",
+                                            format!(
+                                                "speed sweep made no progress for {} s; ending it",
+                                                TEST_STALL_TIMEOUT.as_secs()
+                                            ),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                            };
                         if cancellation.is_cancelled() {
                             return;
                         }
@@ -4230,7 +4538,6 @@ impl AppService {
                         if let Some(status) = status {
                             summary.record(status);
                         }
-                        this.release_test_sidecars(&in_flight).await;
                         if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                             || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                         {
@@ -4247,10 +4554,8 @@ impl AppService {
                 let mut probes = stream::iter(ids.into_iter().map(|server_id| {
                     let this = this.clone();
                     let cancellation = cancellation.clone();
-                    let in_flight = in_flight.clone();
                     async move {
-                        in_flight.enter(server_id).await;
-                        let status = match this.probe_speed_server(server_id, cancellation).await {
+                        match this.probe_speed_server(server_id, cancellation).await {
                             Ok(status) => status,
                             Err(error) => {
                                 this.inner
@@ -4265,13 +4570,29 @@ impl AppService {
                                     .await;
                                 Some(TestStatus::Error)
                             }
-                        };
-                        in_flight.leave(server_id).await;
-                        status
+                        }
                     }
                 }))
                 .buffer_unordered(SPEED_TEST_PARALLELISM);
-                while let Some(status) = probes.next().await {
+                loop {
+                    let status = match tokio::time::timeout(TEST_STALL_TIMEOUT, probes.next()).await
+                    {
+                        Ok(Some(status)) => status,
+                        Ok(None) => break,
+                        Err(_) => {
+                            this.inner
+                                .events
+                                .log(
+                                    "warn",
+                                    format!(
+                                        "speed sweep made no progress for {} s; ending it",
+                                        TEST_STALL_TIMEOUT.as_secs()
+                                    ),
+                                )
+                                .await;
+                            return;
+                        }
+                    };
                     if cancellation.is_cancelled() {
                         return;
                     }
@@ -4279,7 +4600,6 @@ impl AppService {
                     if let Some(status) = status {
                         summary.record(status);
                     }
-                    this.release_test_sidecars(&in_flight).await;
                     if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
                         || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
                     {
@@ -4293,23 +4613,16 @@ impl AppService {
             if completed != published_completed {
                 this.publish_test_progress(id, completed, summary).await;
             }
-            if let Ok(done) = this
-                .inner
-                .operations
-                .finish(
-                    id,
-                    Some(format!(
-                        "speed complete · {completed}/{total} · light {} · full {}",
-                        summary.reachable, summary.available
-                    )),
-                )
-                .await
-            {
-                this.inner
-                    .events
-                    .emit(Event::OperationFinished { snapshot: done })
-                    .await;
-            }
+            this.finish_test_operation(
+                id,
+                format!(
+                    "speed complete · {completed}/{total} · light {} · full {}",
+                    summary.reachable, summary.available
+                ),
+            )
+            .await;
+            this.retain_warp_sidecars(&this.plan_sidecar_keys()).await;
+            guard.disarm();
         });
         Ok(snapshot)
     }
@@ -4339,24 +4652,44 @@ impl AppService {
         rows: Vec<neko_domain::ServerSummary>,
     ) -> Result<usize, PublicError> {
         let count = rows.len();
+        let ids: Vec<ServerId> = rows.iter().map(|row| row.id).collect();
         let this = self.clone();
-        let in_flight = TestInFlight::default();
         // The one-shot path (`latency_current` / `latency_all`) has no operation strip, but it
-        // starts the same per-node engines and owes the machine the same release (`ADR-0244`).
+        // starts the same per-node engines and owes the machine the same release (`ADR-0244`). The
+        // budget and the per-node release live inside `probe_latency_row`, so this path cannot
+        // multiply them either (`ADR-0262`).
         let mut probes = stream::iter(rows.into_iter().map(|row| {
             let this = this.clone();
-            let in_flight = in_flight.clone();
             async move {
-                let id = row.id;
-                in_flight.enter(id).await;
                 let _ = this.probe_latency_row(row, CancellationToken::new()).await;
-                in_flight.leave(id).await;
             }
         }))
-        .buffer_unordered(32);
-        while probes.next().await.is_some() {
-            this.release_test_sidecars(&in_flight).await;
+        .buffer_unordered(LATENCY_TEST_PARALLELISM);
+        loop {
+            match tokio::time::timeout(TEST_STALL_TIMEOUT, probes.next()).await {
+                Ok(Some(())) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    this.inner
+                        .events
+                        .log(
+                            "warn",
+                            format!(
+                                "latency probe batch made no progress for {} s; ending it",
+                                TEST_STALL_TIMEOUT.as_secs()
+                            ),
+                        )
+                        .await;
+                    // Drop the in-flight probes **before** repairing the rows: a probe between its
+                    // `running` write and its verdict must not write after the repair. There is no
+                    // operation strip on this path, so the rows are the only visible state (`ADR-0263`).
+                    drop(probes);
+                    this.clear_running_rows(ids.clone()).await;
+                    break;
+                }
+            }
         }
+        this.retain_warp_sidecars(&this.plan_sidecar_keys()).await;
         Ok(count)
     }
 
@@ -4374,6 +4707,9 @@ impl AppService {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
+        // The same global slot as a latency probe: a speed session is heavier, but it is measured
+        // against the machine's descriptor budget, not against the group's row count (`ADR-0262`).
+        let _lease = ProbeLease::acquire(self, server_id).await;
         let Some(stored) = self.inner.db.get_server(server_id).await? else {
             return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
         };
@@ -4430,12 +4766,13 @@ impl AppService {
         // WARP node measures the **tunnel**, so the sidecar has to be up before the measuring plan is
         // compiled (`ADR-0117`), and keyed by the row's id so it is the same process a connect uses.
         let warp_port = match self
-            .ensure_sidecar_for(
+            .ensure_sidecar_for_test(
                 Some(server_id),
                 &stored.spec,
                 stored.summary.required_backend,
                 self.sidecar_hop_for_node(server_id),
                 false,
+                cancellation.clone(),
             )
             .await
         {
@@ -8120,7 +8457,9 @@ fn verdict_after_a_sidecar_failure(error: &PublicError) -> Option<TestStatus> {
         ErrorCode::RuntimeBusy
         | ErrorCode::ExternalProcessFailed
         | ErrorCode::Timeout
-        | ErrorCode::IoError => None,
+        | ErrorCode::IoError
+        // A start the sweep cancelled before it began is not a verdict about the node (`ADR-0263`).
+        | ErrorCode::Cancelled => None,
         _ => Some(TestStatus::Error),
     }
 }

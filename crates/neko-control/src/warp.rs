@@ -43,13 +43,12 @@
 
 mod app;
 
+use futures_util::future::join_all;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::app::{
-    TestInFlight, jitter, member_hop, pin_candidate, require_warp_tos, sidecar_keep_set,
-};
+use crate::app::{jitter, member_hop, pin_candidate, require_warp_tos, sidecar_keep_set};
 use neko_domain::{
     CatalogReason, ChainHop, ChainRoute, DesiredRuntime, Endpoint, ErrorCode, Event, GroupId,
     PublicError, RuntimeConnection, RuntimeSnapshot, ServerId, ServerSpec, WarpDecoy,
@@ -73,17 +72,32 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// Handbook §12.2: `mpsc::channel(8)`. A full channel is `RuntimeBusy`, which is the whole of the
-/// "a second fast `Enter` does not queue up" rule — the interface sends a command and returns, so
-/// this queue is the only place a double press could pile up.
+/// Handbook §12.2: `mpsc::channel(8)` for the **interactive** lane. A full queue is `RuntimeBusy`,
+/// which is the whole of the "a second fast `Enter` does not queue up" rule.
 const COMMAND_QUEUE: usize = 8;
 
-/// How long a **set-wide** command waits for room in that queue before giving up.
+/// The bulk lane's queue: the starts and stops a sweep asks for.
+///
+/// Deeper than the interactive queue on purpose. A sweep hands the actor up to `32` `UpSpec`s in one
+/// millisecond, and a queue of eight turned that into per-row `RuntimeBusy` refusals. The global test
+/// budget (`ADR-0262`) now keeps the live count at sixteen, but a sweep may still have a batch queued
+/// while the actor is finishing a start, so the lane is sized for a whole batch plus its release.
+const BULK_QUEUE: usize = 64;
+
+/// How long a **set-wide** command waits for room in its queue before giving up.
 ///
 /// Long enough for a full latency sweep to drain behind one 40-second start budget, short enough
 /// that a wedged actor is still reported rather than hung on. Only [`WarpEngineHandle::send_waiting`]
 /// uses it; the interactive `try_send` path never waits.
 const COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How long an **interactive** command waits for room behind a sweep.
+///
+/// The actor serves the interactive lane first (`biased` select), so this is only reached when a
+/// user command has arrived while another user command is running. Fifteen seconds is more than a
+/// WARP start's own budget for one variant and short enough that a wedged actor is reported instead
+/// of leaving the switch spinning.
+const USER_COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Handbook §7.2: the whole budget for trying variants, across every one of them.
 const UP_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
@@ -229,6 +243,13 @@ enum Command {
         /// priority the actor resolves; `None` leaves the choice to the environment, the
         /// configuration and the default.
         profile_sni: Option<String>,
+        /// The sweep that asked for this start (`ADR-0263`).
+        ///
+        /// A bulk start can sit in the queue for seconds while another engine starts. If the sweep
+        /// ends first, the actor must not spend a 40-second WARP budget on a sidecar nobody will
+        /// measure — and with sixteen of them queued that tail is what kept a cancelled sweep's
+        /// engines and the user's next connect waiting. An interactive start gets a fresh token.
+        cancellation: CancellationToken,
         reply: oneshot::Sender<Result<u16, PublicError>>,
     },
     /// Stop every sidecar whose key is not in `keep`.
@@ -274,10 +295,25 @@ enum Command {
     },
 }
 
-/// The handle the rest of the product holds: a command channel into the actor.
+/// Which queue a command belongs to.
+///
+/// The split exists because a user's `Enter` and a sweep's sixteenth sidecar are not the same kind of
+/// work: the first has somebody waiting on the keystroke, the second is batch. One queue made the
+/// first wait behind the whole batch, which is the "switching froze while testing" report this
+/// iteration fixes (`ADR-0264`). The actor polls the interactive lane first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidecarLane {
+    /// A user action: connect, switch Primary/AUX, a chain apply.
+    Interactive,
+    /// A measurement or background reconciliation.
+    Bulk,
+}
+
+/// The handle the rest of the product holds: two command channels into the actor.
 #[derive(Clone)]
 pub struct WarpEngineHandle {
-    tx: mpsc::Sender<Command>,
+    interactive: mpsc::Sender<Command>,
+    bulk: mpsc::Sender<Command>,
     ctx: Arc<WarpEngineContext>,
 }
 
@@ -308,23 +344,57 @@ impl WarpEngineHandle {
     /// changes only the thread it happens on.
     #[must_use]
     pub fn spawn(ctx: WarpEngineContext) -> Self {
-        let (tx, mut rx) = mpsc::channel(COMMAND_QUEUE);
+        let (interactive, mut interactive_rx) = mpsc::channel(COMMAND_QUEUE);
+        let (bulk, mut bulk_rx) = mpsc::channel(BULK_QUEUE);
         let shared = Arc::new(ctx);
         let actor_ctx = Arc::clone(&shared);
         tokio::spawn(async move {
             let mut actor = Actor::new(actor_ctx);
-            while let Some(command) = rx.recv().await {
+            let mut interactive_open = true;
+            loop {
+                // `biased` is the contract: a user's command is taken before another batch start or
+                // stop, even when both queues have work. Without it `select!` would pick randomly and
+                // a switch could still wait behind half a sweep.
+                let command = tokio::select! {
+                    biased;
+                    maybe = interactive_rx.recv(), if interactive_open => {
+                        if let Some(command) = maybe {
+                            Some(command)
+                        } else {
+                            interactive_open = false;
+                            continue;
+                        }
+                    },
+                    maybe = bulk_rx.recv() => maybe,
+                };
+                let Some(command) = command else {
+                    break;
+                };
                 match command {
                     Command::UpSpec {
                         key,
                         job,
                         hop,
                         profile_sni,
+                        cancellation,
                         reply,
                     } => {
-                        let result = actor
-                            .up_spec(&key, job, hop.as_ref(), profile_sni.as_deref())
-                            .await;
+                        let result = if cancellation.is_cancelled() {
+                            Err(PublicError::new(
+                                ErrorCode::Cancelled,
+                                "sidecar start cancelled before it began",
+                            ))
+                        } else {
+                            actor
+                                .up_spec(
+                                    &key,
+                                    job,
+                                    hop.as_ref(),
+                                    profile_sni.as_deref(),
+                                    cancellation,
+                                )
+                                .await
+                        };
                         let _ = reply.send(result);
                     }
                     Command::Retain { keep, reply } => {
@@ -357,7 +427,11 @@ impl WarpEngineHandle {
             // not async — so the actor's own end is where the child is actually stopped.
             actor.shutdown().await;
         });
-        Self { tx, ctx: shared }
+        Self {
+            interactive,
+            bulk,
+            ctx: shared,
+        }
     }
 
     /// Bring one node's sidecar up and answer **the port it bound**.
@@ -381,15 +455,53 @@ impl WarpEngineHandle {
         hop: Option<ChainHop>,
         profile_sni: Option<String>,
     ) -> BoxFuture<'a, Result<u16, PublicError>> {
+        self.up_spec_lane(
+            key,
+            job,
+            hop,
+            profile_sni,
+            SidecarLane::Interactive,
+            CancellationToken::new(),
+        )
+    }
+
+    /// The measurement lane's start. The same request, behind the batch queue.
+    ///
+    /// A sweep asks for one sidecar per row; a user's `Enter` must not wait for that batch
+    /// (`ADR-0264`). The sidecar itself is identical, so the lane is the only difference.
+    pub fn up_spec_bulk<'a>(
+        &'a self,
+        key: &'a str,
+        job: SidecarJob,
+        hop: Option<ChainHop>,
+        profile_sni: Option<String>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<u16, PublicError>> {
+        self.up_spec_lane(key, job, hop, profile_sni, SidecarLane::Bulk, cancellation)
+    }
+
+    fn up_spec_lane<'a>(
+        &'a self,
+        key: &'a str,
+        job: SidecarJob,
+        hop: Option<ChainHop>,
+        profile_sni: Option<String>,
+        lane: SidecarLane,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<u16, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send_waiting(Command::UpSpec {
-                key: key.to_owned(),
-                job,
-                hop,
-                profile_sni,
-                reply,
-            })
+            self.send_waiting(
+                Command::UpSpec {
+                    key: key.to_owned(),
+                    job,
+                    hop,
+                    profile_sni,
+                    cancellation,
+                    reply,
+                },
+                lane,
+            )
             .await?;
             answer.await.map_err(|_| actor_gone())?
         })
@@ -405,7 +517,7 @@ impl WarpEngineHandle {
     ) -> BoxFuture<'a, Result<Vec<String>, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::Exited { keys, reply })?;
+            self.send(Command::Exited { keys, reply }, SidecarLane::Bulk)?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -423,7 +535,7 @@ impl WarpEngineHandle {
     ) -> BoxFuture<'_, Result<LiveSidecarPorts, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::LivePorts { keys, reply })?;
+            self.send(Command::LivePorts { keys, reply }, SidecarLane::Bulk)?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -440,7 +552,7 @@ impl WarpEngineHandle {
     ) -> BoxFuture<'_, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send_waiting(Command::SetColos { entries, reply })
+            self.send_waiting(Command::SetColos { entries, reply }, SidecarLane::Bulk)
                 .await?;
             answer.await.map_err(|_| actor_gone())?
         })
@@ -457,7 +569,8 @@ impl WarpEngineHandle {
     pub fn retain<'a>(&'a self, keep: Vec<String>) -> BoxFuture<'a, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send_waiting(Command::Retain { keep, reply }).await?;
+            self.send_waiting(Command::Retain { keep, reply }, SidecarLane::Bulk)
+                .await?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -476,23 +589,33 @@ impl WarpEngineHandle {
     pub fn stop_keys(&self, keys: Vec<String>) -> BoxFuture<'_, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send_waiting(Command::Stop { keys, reply }).await?;
+            self.send_waiting(Command::Stop { keys, reply }, SidecarLane::Bulk)
+                .await?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
 
-    fn send(&self, command: Command) -> Result<(), PublicError> {
+    fn lane(&self, lane: SidecarLane) -> &mpsc::Sender<Command> {
+        match lane {
+            SidecarLane::Interactive => &self.interactive,
+            SidecarLane::Bulk => &self.bulk,
+        }
+    }
+
+    fn send(&self, command: Command, lane: SidecarLane) -> Result<(), PublicError> {
         // `try_send`, not `send`: a full queue means the previous command is still running, and the
         // honest answer to a second `Enter` in that state is `RuntimeBusy` (§12.2) rather than a wait
         // that would put it behind the first one's whole 40-second budget.
-        self.tx.try_send(command).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => PublicError::new(
-                ErrorCode::RuntimeBusy,
-                "the WARP sidecar engine is already working on a command",
-            )
-            .detail("wait for the current operation to finish and try again"),
-            mpsc::error::TrySendError::Closed(_) => actor_gone(),
-        })
+        self.lane(lane)
+            .try_send(command)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => PublicError::new(
+                    ErrorCode::RuntimeBusy,
+                    "the WARP sidecar engine is already working on a command",
+                )
+                .detail("wait for the current operation to finish and try again"),
+                mpsc::error::TrySendError::Closed(_) => actor_gone(),
+            })
     }
 
     /// Queue a command that **must not be dropped** because the queue happened to be full.
@@ -511,8 +634,14 @@ impl WarpEngineHandle {
     /// Waiting for a permit turns that contention into a queue, which is what it is, instead of into
     /// per-row failures. The wait is bounded: a wedged actor answers `RuntimeBusy` after
     /// [`COMMAND_WAIT`] rather than hanging the caller forever.
-    async fn send_waiting(&self, command: Command) -> Result<(), PublicError> {
-        match tokio::time::timeout(COMMAND_WAIT, self.tx.reserve()).await {
+    async fn send_waiting(&self, command: Command, lane: SidecarLane) -> Result<(), PublicError> {
+        // The two lanes have different patience because they have different callers: a sweep may
+        // legitimately queue a batch behind a 40-second start, a keystroke may not.
+        let wait = match lane {
+            SidecarLane::Interactive => USER_COMMAND_WAIT,
+            SidecarLane::Bulk => COMMAND_WAIT,
+        };
+        match tokio::time::timeout(wait, self.lane(lane).reserve()).await {
             Ok(Ok(permit)) => {
                 permit.send(command);
                 Ok(())
@@ -807,13 +936,17 @@ impl Actor {
         job: SidecarJob,
         hop: Option<&ChainHop>,
         profile_sni: Option<&str>,
+        cancellation: CancellationToken,
     ) -> Result<u16, PublicError> {
         match &job {
-            SidecarJob::Warp(_) => self.up_warp(key, &job, hop, profile_sni).await,
+            SidecarJob::Warp(_) => {
+                self.up_warp(key, &job, hop, profile_sni, cancellation)
+                    .await
+            }
             // A sidecar that is not WARP has no variant table and no SNI: one rendering, one probe.
             // `profile_sni` is ignored rather than refused — the caller does not know which kind it
             // is holding, and a name no renderer reads is not an error.
-            _ => self.up_single(key, &job, hop).await,
+            _ => self.up_single(key, &job, hop, cancellation).await,
         }
     }
 
@@ -928,6 +1061,7 @@ impl Actor {
         job: &SidecarJob,
         hop: Option<&ChainHop>,
         profile_sni: Option<&str>,
+        cancellation: CancellationToken,
     ) -> Result<u16, PublicError> {
         // The TLS server name is resolved **before** the digest, because a node started with another
         // name is another config: reusing the live process would keep presenting the old SNI and read
@@ -960,7 +1094,8 @@ impl Actor {
             SlotStart::Reuse(port) => return Ok(port),
             SlotStart::Start(port) => port,
         };
-        self.up_inner(key, port, job, &wanted, hop, &snis).await?;
+        self.up_inner(key, port, job, &wanted, hop, &snis, cancellation)
+            .await?;
         Ok(port)
     }
 
@@ -975,6 +1110,7 @@ impl Actor {
         key: &str,
         job: &SidecarJob,
         hop: Option<&ChainHop>,
+        cancellation: CancellationToken,
     ) -> Result<u16, PublicError> {
         let wanted = spec_digest(job, hop, "");
         let kind = job.label();
@@ -1004,7 +1140,7 @@ impl Actor {
                 &launch,
                 port,
                 paths.clone(),
-                CancellationToken::new(),
+                cancellation.clone(),
             )
             .await
             {
@@ -1145,14 +1281,29 @@ impl Actor {
     /// differ about what an unkillable orphan does. The behaviour below is `retain`'s, unchanged — one
     /// failure does not abort the sweep, and stopping something that is not running is not a failure.
     async fn stop_keys(&mut self, keys: &[String]) -> Result<(), PublicError> {
-        let mut first_error: Option<PublicError> = None;
+        // Take every process out of the registry and signal **all** of them before waiting for any.
+        // The old loop did `stop().await` per process: `SIGTERM`, up to [`STOP_GRACE`], then
+        // `SIGKILL`, so a release of N engines cost N × 2 s on the single actor and a connect queued
+        // behind it. The waits still run concurrently, but the whole batch costs one grace.
+        let mut doomed = Vec::with_capacity(keys.len());
         for id in keys {
-            // Nothing running is not a failure: stopping an idle sidecar is the state the caller
-            // asked for.
-            let Some(live) = self.running.remove(id) else {
+            let Some(mut live) = self.running.remove(id) else {
+                // Nothing running is not a failure: stopping an idle sidecar is the state the
+                // caller asked for.
                 continue;
             };
-            if let Err(error) = live.process.stop().await {
+            live.process.begin_kill();
+            doomed.push((id.clone(), live.process));
+        }
+        let results = join_all(
+            doomed
+                .into_iter()
+                .map(|(id, process)| async move { (id, process.wait_killed().await) }),
+        )
+        .await;
+        let mut first_error: Option<PublicError> = None;
+        for (id, result) in results {
+            if let Err(error) = result {
                 tracing::warn!(target: "warp", node = %id, message = %error.message, "the WARP sidecar did not stop");
                 first_error.get_or_insert(error);
             }
@@ -1167,6 +1318,7 @@ impl Actor {
     ///
     /// `wanted` is the job's digest, computed by the caller from the same job and the same SNI list:
     /// computing it twice is how a sidecar would be restarted on every connect.
+    #[allow(clippy::too_many_arguments)]
     async fn up_inner(
         &mut self,
         key: &str,
@@ -1175,6 +1327,7 @@ impl Actor {
         wanted: &str,
         hop: Option<&ChainHop>,
         snis: &[String],
+        cancellation: CancellationToken,
     ) -> Result<(), PublicError> {
         let SidecarJob::Warp(secrets) = job else {
             return Err(PublicError::new(
@@ -1249,6 +1402,9 @@ impl Actor {
         let many_names = snis.len() > 1;
         for attempt in table {
             for sni in snis {
+                if cancellation.is_cancelled() {
+                    break;
+                }
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
@@ -1269,13 +1425,12 @@ impl Actor {
                         continue;
                     }
                 };
-                let cancellation = CancellationToken::new();
                 match RunningSidecar::start(
                     &engine.path,
                     &launch,
                     port,
                     paths.clone(),
-                    cancellation,
+                    cancellation.clone(),
                 )
                 .await
                 {
@@ -1460,22 +1615,7 @@ impl Actor {
                 .collect(),
             None => self.running.keys().cloned().collect(),
         };
-        let mut first_error: Option<PublicError> = None;
-        for id in targets {
-            // Nothing running is not a failure: stopping an idle sidecar is the state the caller
-            // asked for.
-            let Some(live) = self.running.remove(&id) else {
-                continue;
-            };
-            if let Err(error) = live.process.stop().await {
-                tracing::warn!(target: "warp", node = %id, message = %error.message, "the WARP sidecar did not stop");
-                first_error.get_or_insert(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        self.stop_keys(&targets).await
     }
 
     /// The actor's end: stop every child and sweep. §12.3.

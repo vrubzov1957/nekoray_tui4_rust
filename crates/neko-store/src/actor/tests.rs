@@ -763,6 +763,76 @@ async fn a_group_records_the_last_tester_and_its_kind() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A sweep that ends without a verdict takes its transient `running` back (`ADR-0263`).
+///
+/// `running` is a statement about **this process**, not a measurement, so it must not outlive the
+/// sweep that wrote it. The test also pins the two halves that make the repair safe: only rows still
+/// `running` change (a final verdict written by another sweep is not overwritten), and the returned
+/// revisions are the ones the interface must publish so the table leaves `testing…` immediately.
+#[tokio::test]
+async fn clearing_a_running_status_leaves_every_other_verdict_alone() {
+    let path = std::env::temp_dir().join(format!(
+        "nekotui-store-running-reset-{}.sqlite3",
+        uuid::Uuid::now_v7()
+    ));
+    let db = DbHandle::open(path.clone()).expect("open db");
+    let group = db.list_groups().await.expect("groups").remove(0);
+    let interrupted = test_stored_server(group.id, 1084);
+    let interrupted_id = interrupted.summary.id;
+    let measured = test_stored_server(group.id, 1085);
+    let measured_id = measured.summary.id;
+    db.apply_import(group.id, group.revision, vec![interrupted, measured])
+        .await
+        .expect("seed servers");
+
+    db.patch_latency(interrupted_id, TestStatus::Running, None, None)
+        .await
+        .expect("an interrupted probe leaves its row running");
+    db.patch_latency(measured_id, TestStatus::Available, Some(21), None)
+        .await
+        .expect("a finished probe writes its verdict");
+
+    let changed = db
+        .clear_running_tests(vec![interrupted_id, measured_id])
+        .await
+        .expect("clear the interrupted rows");
+    assert_eq!(
+        changed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![interrupted_id],
+        "a final verdict is not a transient status and must not be cleared"
+    );
+
+    let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+    let row = |id: ServerId| {
+        rows.iter()
+            .find(|row| row.id == id)
+            .expect("the row exists")
+            .test_status
+    };
+    assert_eq!(row(interrupted_id), TestStatus::Unknown);
+    assert_eq!(
+        row(measured_id),
+        TestStatus::Available,
+        "the measured row keeps its verdict"
+    );
+
+    // The startup repair is the same rule over every row: a `running` from a previous process has no
+    // operation behind it on this boot.
+    db.patch_latency(measured_id, TestStatus::Running, None, None)
+        .await
+        .expect("another interrupted probe");
+    assert_eq!(db.reset_running_tests().await.expect("reset at startup"), 1);
+    let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+    assert!(
+        rows.iter()
+            .all(|row| row.test_status != TestStatus::Running),
+        "no row survives a restart claiming a measurement"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
 /// The `measured_via_chain` mark is tri-state at the write, and the third state is the point
 /// (`CD-14`, `ADR-0133`).
 ///

@@ -23,12 +23,17 @@
 //! handbook's §3.5 lists it; it is exercised instead at the level below — `chain_golden.rs` proves the
 //! compiler, and the coordinator's own `epoch` bookkeeping is covered there too. The gap is named in
 //! the iteration report rather than papered over with a fake engine.
+//!
+//! One test here is about the service's boot repair rather than chain (`ADR-0263`). It lives in this
+//! file because this is where the real `AppService` fixture is: a persisted `running` status and a
+//! second start are the whole scenario, and duplicating the fixture for one assertion would be worse
+//! than the naming mismatch.
 
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{
     BackendMode, Endpoint, ErrorCode, GroupKind, ImportFormat, InstanceId, RuntimeCompatibility,
-    RuntimeOwner, SecretString, ServerDraft, ServerId, ServerSpec, SourceKind, SourceMeta, TlsMode,
-    TlsOptions, Transport, VlessSpec,
+    RuntimeOwner, SecretString, ServerDraft, ServerId, ServerSpec, SourceKind, SourceMeta,
+    TestStatus, TlsMode, TlsOptions, Transport, VlessSpec,
 };
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::singbox::capabilities::SingBoxCapabilities;
@@ -727,4 +732,54 @@ async fn a_plan_without_an_applied_chain_still_refuses_a_mega_key() {
         .await
         .expect_err("a plan is not an applied chain");
     assert_eq!(error.code, ErrorCode::ChainRequiresPrimary);
+}
+
+/// A `running` status belongs to the process that wrote it, so the next boot must retire it
+/// (`ADR-0263`).
+///
+/// `AppService::new` clears the whole column before the catalogue is loaded; this test starts the
+/// real service over a database that already contains a stale badge, which is the shape a
+/// force-quit leaves behind. Reading through the store keeps the assertion about persistence, not
+/// about the catalogue's cache.
+#[tokio::test]
+async fn a_restart_clears_a_running_status_left_by_the_previous_process() {
+    let root = TempRoot::new("tester-startup-reset");
+    let id = root.insert_vless("stale-badge").await;
+    root.db
+        .patch_latency(id, TestStatus::Running, None, None)
+        .await
+        .expect("a crashed probe leaves its row running");
+
+    let service = root.service().await;
+    let (_, rows) = root
+        .db
+        .list_summaries(root.group().await)
+        .await
+        .expect("read the repaired row");
+    let status = rows
+        .iter()
+        .find(|row| row.id == id)
+        .expect("the row survives the restart")
+        .test_status;
+    assert_eq!(
+        status,
+        TestStatus::Unknown,
+        "no operation exists for a status written by the previous process"
+    );
+
+    // A second start is idempotent: there is nothing left to repair.
+    drop(service);
+    let _restarted = root.service().await;
+    let (_, rows) = root
+        .db
+        .list_summaries(root.group().await)
+        .await
+        .expect("read the row after a clean restart");
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.id == id)
+            .expect("the row still exists")
+            .test_status,
+        TestStatus::Unknown
+    );
 }

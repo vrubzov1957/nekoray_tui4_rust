@@ -466,6 +466,26 @@ impl RunningSidecar {
         Ok(None)
     }
 
+    /// Send the immediate kill signal without waiting.
+    ///
+    /// Used by the batch stop: a release may concern dozens of measurement engines, and a
+    /// per-process `SIGTERM` + [`STOP_GRACE`] + `SIGKILL` loop made the actor spend two seconds on
+    /// every one of them while every other sidecar command — including a user's connect — waited
+    /// behind it (iteration 106). These engines hold no state that a graceful flush would preserve;
+    /// their config is removed by [`Self::wait_killed`] either way.
+    pub fn begin_kill(&mut self) {
+        let _ = self.child.start_kill();
+    }
+
+    /// Wait for a child that was just killed, bounded, then remove its files.
+    ///
+    /// One [`STOP_GRACE`] per **batch**, because the callers run these futures concurrently.
+    pub async fn wait_killed(mut self) -> Result<(), PublicError> {
+        let _ = tokio::time::timeout(STOP_GRACE, self.child.wait()).await;
+        self.finish();
+        Ok(())
+    }
+
     /// Stop the sidecar: `SIGTERM`, wait up to [`STOP_GRACE`], then kill. Always sweep.
     ///
     /// The order is "ask, then insist, then clean up", and the cleanup is not conditional on the
@@ -566,13 +586,18 @@ impl RunningSidecar {
 }
 
 impl Drop for RunningSidecar {
-    /// Remove the files. Deliberately **not** the child.
+    /// Kill the child and remove the files.
     ///
-    /// An async `Drop` is impossible and a blocking one would stall the runtime on a keystroke, so
-    /// the process is left for [`Self::stop`], the actor's `Drop`, or the next start-up's sweep. The
-    /// files are cheap and safe to remove here because the process is either gone or about to be
-    /// replaced, and a config file that outlives its process is the leak this subsystem must not have.
+    /// A dropped owner must not leave a tunnel running (`ADR-0264`). `Drop` cannot await, but
+    /// `start_kill` is a synchronous signal, and tokio's orphan queue reaps the child when it exits.
+    /// The previous behaviour — leave the process for the next start-up sweep — is exactly how a
+    /// panicked or cancelled sweep left twenty-odd `sing-box-lx` processes tunnelling with no owner
+    /// (iteration 106).
+    ///
+    /// The files are cheap and safe to remove here because the process is either gone or about to
+    /// be, and a config file that outlives its process is the leak this subsystem must not have.
     fn drop(&mut self) {
+        let _ = self.child.start_kill();
         if let Some(task) = self.log_task.take() {
             task.abort();
         }

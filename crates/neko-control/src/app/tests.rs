@@ -477,11 +477,13 @@ fn a_sidecar_that_never_reached_the_tunnel_is_unavailable_not_error() {
     );
 
     // An engine that never came up leaves the row alone: nothing was dialled, and a sweep can
-    // produce these from memory pressure or a lost port race (`ADR-0244`).
+    // produce these from memory pressure or a lost port race (`ADR-0244`). A start the sweep itself
+    // cancelled after its watchdog or its user is the same shape: no probe ran (`ADR-0263`).
     for code in [
         ErrorCode::ExternalProcessFailed,
         ErrorCode::Timeout,
         ErrorCode::IoError,
+        ErrorCode::Cancelled,
     ] {
         let error = PublicError::new(code, "the engine did not start");
         assert_eq!(

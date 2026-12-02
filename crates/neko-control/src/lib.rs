@@ -25,6 +25,9 @@ mod legacy_backup;
 pub mod operation_registry;
 pub mod proton;
 pub mod subscription_service;
+// The process-wide budget for concurrent measurements (iteration 106). Private: it is a field of
+// `AppService`'s `Inner`, not a second public service.
+mod test_scheduler;
 
 pub use app::{AppService, AppServiceConfig};
 pub use dns::{DnsDoctor, DnsGuardAction, DnsGuardOutcome, DnsProbeReport, DnsService, DnsSetup};

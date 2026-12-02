@@ -3,11 +3,13 @@
 //! Moved out of `app.rs` in iteration 100 (analysis stage 2a) and out of `warp.rs` in the same
 //! iteration so neither file carries a module's worth of another's methods.
 
+use tokio_util::sync::CancellationToken;
+
 use super::{
     CatalogReason, ChainHop, ChainRoute, DesiredRuntime, ErrorCode, Event, HashMap, Path,
-    PublicError, RuntimeConnection, RuntimeSnapshot, ServerId, ServerSpec, SidecarJob,
-    TestInFlight, WarpAcquire, WarpProfileAdded, WarpSecrets, WarpSetup, WarpTunnelKind, jitter,
-    member_hop, now_ms, pin_candidate, probe, require_warp_tos, sidecar_keep_set,
+    PublicError, RuntimeConnection, RuntimeSnapshot, ServerId, ServerSpec, SidecarJob, SidecarLane,
+    WarpAcquire, WarpProfileAdded, WarpSecrets, WarpSetup, WarpTunnelKind, jitter, member_hop,
+    now_ms, pin_candidate, probe, require_warp_tos, sidecar_keep_set,
 };
 
 /// The WARP surface: the acquire path, and the sidecar prerequisite.
@@ -60,6 +62,55 @@ impl crate::app::AppService {
         hop: Option<ChainHop>,
         is_primary: bool,
     ) -> Result<Option<u16>, PublicError> {
+        self.ensure_sidecar_for_lane(
+            server_id,
+            spec,
+            stored_backend,
+            hop,
+            is_primary,
+            SidecarLane::Interactive,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// The measurement lane's prerequisite (`ADR-0264`).
+    ///
+    /// Identical to [`Self::ensure_sidecar_for`] except for the queue it uses: a sweep's starts must
+    /// not delay a user's connect, and a user's connect must not be delayed by a sweep. Both call the
+    /// same actor and share the same per-node registry, so a node already up is reused either way.
+    pub(crate) async fn ensure_sidecar_for_test(
+        &self,
+        server_id: Option<ServerId>,
+        spec: &ServerSpec,
+        stored_backend: neko_domain::RequiredBackend,
+        hop: Option<ChainHop>,
+        is_primary: bool,
+        cancellation: CancellationToken,
+    ) -> Result<Option<u16>, PublicError> {
+        self.ensure_sidecar_for_lane(
+            server_id,
+            spec,
+            stored_backend,
+            hop,
+            is_primary,
+            SidecarLane::Bulk,
+            cancellation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_sidecar_for_lane(
+        &self,
+        server_id: Option<ServerId>,
+        spec: &ServerSpec,
+        stored_backend: neko_domain::RequiredBackend,
+        hop: Option<ChainHop>,
+        is_primary: bool,
+        lane: SidecarLane,
+        cancellation: CancellationToken,
+    ) -> Result<Option<u16>, PublicError> {
         // One answer for every kind of node: a WARP transport, an AmneziaWG tunnel, or an ordinary
         // node whose **stored** engine needs a sidecar (`ADR-0209`, `ADR-0210`, `ADR-0212`). The
         // question is asked of the spec plus the stored backend, because the spec alone would
@@ -79,22 +130,26 @@ impl crate::app::AppService {
         // The **port comes back** (`ADR-0118`): a node's sidecar listens on an OS-chosen loopback
         // port, so there is nothing to pass down and nothing to collide on. A node that is already up
         // answers with the port it is already listening on.
-        let port = self
-            .inner
-            .warp
-            .up_spec(&key, job, hop, profile_sni)
-            .await
-            .map_err(|mut error| {
-                // Keep the actor's own detail — `variants tried — wg:…: unreachable` is the one
-                // sentence that says *what* did not answer, and replacing it with a generic
-                // wrapper is how the first report of a dead peer lost its endpoint.
-                let context = format!("the sidecar for node {key} could not be started");
-                error.detail = Some(match error.detail.take() {
-                    Some(detail) if !detail.trim().is_empty() => format!("{detail}; {context}"),
-                    _ => context,
-                });
-                error
-            })?;
+        let started = match lane {
+            SidecarLane::Interactive => self.inner.warp.up_spec(&key, job, hop, profile_sni).await,
+            SidecarLane::Bulk => {
+                self.inner
+                    .warp
+                    .up_spec_bulk(&key, job, hop, profile_sni, cancellation)
+                    .await
+            }
+        };
+        let port = started.map_err(|mut error| {
+            // Keep the actor's own detail — `variants tried — wg:…: unreachable` is the one
+            // sentence that says *what* did not answer, and replacing it with a generic
+            // wrapper is how the first report of a dead peer lost its endpoint.
+            let context = format!("the sidecar for node {key} could not be started");
+            error.detail = Some(match error.detail.take() {
+                Some(detail) if !detail.trim().is_empty() => format!("{detail}; {context}"),
+                _ => context,
+            });
+            error
+        })?;
         Ok(Some(port))
     }
 
@@ -275,19 +330,60 @@ impl crate::app::AppService {
         }
     }
 
-    /// The node ids the **current** plan carries, in the spelling the sidecar registry uses.
+    /// The node ids the **current** plan carries, plus an interactive connect whose plan is being
+    /// prepared, in the spelling the sidecar registry uses.
+    ///
+    /// The second half closes the window between [`crate::app::AppService::connect_primary`] starting
+    /// the engine and publishing the plan that names it (`ADR-0262`). Without it a probe finishing in
+    /// that window sees the node "outside the plan" and stops the engine the connect is about to use.
     pub(crate) fn plan_sidecar_keys(&self) -> Vec<String> {
-        self.inner
-            .runtime
-            .snapshot()
-            .desired
-            .map_or_else(Vec::new, |desired| {
-                desired
-                    .connections
-                    .iter()
-                    .map(|connection| connection.server_id.to_string())
-                    .collect()
-            })
+        let mut keys: Vec<String> =
+            self.inner
+                .runtime
+                .snapshot()
+                .desired
+                .map_or_else(Vec::new, |desired| {
+                    desired
+                        .connections
+                        .iter()
+                        .map(|connection| connection.server_id.to_string())
+                        .collect()
+                });
+        let pinned = self
+            .inner
+            .pinned_sidecars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in pinned.keys() {
+            let key = id.to_string();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Stop the engine of one finished probe, and nothing else (`ADR-0262`).
+    ///
+    /// Called by the dropped [`crate::app::ProbeLease`] when it was the **last** owner of the node.
+    /// It is deliberately not a `retain`: a sweep-wide keep-set computed from one sweep's in-flight
+    /// set stopped the engines of every other concurrent sweep (iteration 106). A plan node is never
+    /// stopped here even if its id is the one being measured, because the user is connected through
+    /// it.
+    pub(crate) async fn release_probe_sidecar(&self, server_id: ServerId) {
+        let key = server_id.to_string();
+        if self.plan_sidecar_keys().iter().any(|plan| plan == &key) {
+            return;
+        }
+        if let Err(error) = self.inner.warp.stop_keys(vec![key]).await {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!("a finished probe's sidecar did not stop: {}", error.message),
+                )
+                .await;
+        }
     }
 
     /// Stop every WARP sidecar the plan is **not** using (`ADR-0118`).
@@ -300,27 +396,12 @@ impl crate::app::AppService {
     /// Best-effort: a sidecar that refuses to stop is logged, not raised. It holds no port anybody
     /// else can want (the ports are OS-chosen), so the honest answer is a warning rather than a failed
     /// connect.
-    /// Release the engines of probes that have finished, keeping the plan's and the running ones'
-    /// (`ADR-0244`).
-    ///
-    /// Called by a sweep after every completion. The raw `retain` rather than
-    /// [`Self::retain_warp_sidecars`]: the overlay sync behind that helper is about the **published**
-    /// sidecars a user connects through, and a measurement's ephemeral engine is not one of them.
-    pub(crate) async fn release_test_sidecars(&self, in_flight: &TestInFlight) {
-        let keep = sidecar_keep_set(self.plan_sidecar_keys(), in_flight.keys().await);
-        if let Err(error) = self.inner.warp.retain(keep).await {
-            self.inner
-                .events
-                .log(
-                    "debug",
-                    format!("a finished probe's sidecar did not stop: {}", error.message),
-                )
-                .await;
-        }
-    }
-
     pub(crate) async fn retain_warp_sidecars(&self, keep: &[String]) {
-        if let Err(error) = self.inner.warp.retain(keep.to_vec()).await {
+        // The plan's nodes plus **every** node a live probe is measuring in this process. The union
+        // is process-wide (`ADR-0262`): a sweep that ended must not stop the engine another sweep is
+        // still dialling.
+        let keep = sidecar_keep_set(keep.to_vec(), self.inner.tests.active_ids().await);
+        if let Err(error) = self.inner.warp.retain(keep.clone()).await {
             self.inner
                 .events
                 .log(
@@ -334,7 +415,7 @@ impl crate::app::AppService {
         }
         // The overlay follows the same boundary: a sidecar that is gone is not a session, and a
         // sidecar that survived is one even when this apply did not start it itself (`ADR-0219`).
-        self.sync_live_sidecars(keep).await;
+        self.sync_live_sidecars(&keep).await;
     }
 
     /// Publish the live facts of the sidecars among `keys` that are still running (`ADR-0219`).
